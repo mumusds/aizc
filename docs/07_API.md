@@ -37,7 +37,7 @@ Scopes：`ingest:write`、`resource:read`、`resource:write`、`resource:delete`
 
 ## 3. 文件上传与媒体
 
-`POST /assets` 用 multipart/form-data，字段 file、purpose。先检查限制和文件签名，再创建私有 artifact；返回 asset_id、size_bytes、media_type。单文件上限 25 MiB，单批最多 20 文件，批次合计 ≤ 100 MiB；JSON/文本请求 ≤ 2 MiB，超长文章改用文件上传。
+`POST /assets` 用 multipart/form-data，字段 file、purpose。先检查限制和文件签名，再创建私有 artifact；返回 Asset：id、size_bytes、media_type、purpose。单文件上限 25 MiB，单批最多 20 文件，批次合计 ≤ 100 MiB；JSON/文本请求 ≤ 2 MiB，超长文章改用文件上传。
 
 `GET /assets/{id}` 先鉴权后流式读取，Content-Type 服务端决定；原始 HTML 以 attachment 下载或隔离站点显示。SVG 默认作为下载附件，不以内联可执行内容显示。既没有被 ingestion 引用、也没有被导入会话的文件登记（`import_files.artifact_id`）引用的暂存文件 24h 后回收。
 
@@ -109,7 +109,7 @@ SearchHit 至少含 resource_id、title、resource_type、original_url、snippet
 
 ### 9.3 存入请求的新字段
 
-`hints.type_hint` 与 `hints.subtype`（斜杠命令或扩展动作指定的类型）、`options.read_later`（放进待看，不带提醒）、`options.link_extract`（把输入当链接清单）、`options.fetch_content`（false 表示只存网址）、`command`（触发的命令，用于审计）、`client`。密文不走存入接口，`type_hint` 不接受 secret。
+`hints.type_hint` 与 `hints.subtype`（斜杠命令或扩展动作指定的类型）、`options.read_later`（放进待看，不带提醒）、`options.link_extract`（把输入文字当链接清单；不是 `none` 时带 `asset_ids` 的 422，文本附件按行拆链接要等 T049，ADR-083 第 2 条）、`options.fetch_content`（false 表示只存网址）、`command`（触发的命令，用于审计；`open_source`、`web` 的附件是链接清单，这两个命令带 `asset_ids` 的 422，ADR-083 第 2 条）、`client`。密文不走存入接口，`type_hint` 不接受 secret。
 
 ### 9.4 操作清单
 

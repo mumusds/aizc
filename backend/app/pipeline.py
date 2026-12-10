@@ -395,9 +395,11 @@ RECONVERTED = text(
        WHERE workspace_id = :ws AND id = :item AND state = :ended AND warnings = CAST(:unreadable AS jsonb)"""
 )
 # The codes a convert job fails with when its file can no longer be had: no longer available (quarantined, deleted),
-# or its bytes not its hash. Its item fails (FAIL_FILE): the original cannot be downloaded, so it is not said kept.
+# its bytes not its hash, or the object store still unread once its tries are used up (R3-05). Its item fails
+# (FAIL_FILE): the original cannot be downloaded now, so it is not said kept.
 ORIGINAL_UNAVAILABLE, ORIGINAL_CORRUPT = "original_unavailable", "original_corrupt"
-ORIGINAL_LOST = frozenset({ORIGINAL_UNAVAILABLE, ORIGINAL_CORRUPT})
+STORAGE_UNAVAILABLE = "storage_unavailable"
+ORIGINAL_LOST = frozenset({ORIGINAL_UNAVAILABLE, ORIGINAL_CORRUPT, STORAGE_UNAVAILABLE})
 FAIL_FILE = text(
     """UPDATE ingestion_items SET state = 'failed', error_code = :failed
        WHERE workspace_id = :ws AND id = :item AND state = 'processing' RETURNING ingestion_id"""
@@ -435,9 +437,10 @@ def end_file(
 
 
 def _convert_failed(w: jobs.Writes, ws: UUID, payload: Mapping[str, Any], code: str) -> None:
-    """A convert job failed for good (ADR-083 point 3). Its file no longer to be had (ORIGINAL_LOST): its item fails
-    (ITEM_FAILED). Otherwise (out of time each attempt, a child's answer refused, its handler raising): the document
-    keeps its original alone, its item ends succeeded with FILE_UNREADABLE."""
+    """A convert job failed for good (ADR-083 point 3). Its file no longer to be had (ORIGINAL_LOST, the store unread
+    each attempt among them): its item fails (ITEM_FAILED). Otherwise (out of time each attempt, a child's answer
+    refused, its handler raising): the document keeps its original alone, its item ends succeeded with
+    FILE_UNREADABLE."""
     item = UUID(str(payload["item_id"]))
     if code not in ORIGINAL_LOST:
         end_file(w, ws, item, [FILE_UNREADABLE], merged=payload.get("merged") == MERGED)
@@ -470,9 +473,14 @@ DOCUMENT_OF = text(
 )
 
 
+CONVERT_VERSION = 1  # the convert job's dedupe key's pipeline version (docs/09 section 3), and its converters'
+CONVERT_KEY_HEAD, CONVERT_KEY_TAIL = f"{CONVERT}:", f":{CONVERT_VERSION}"  # around its item and its file's hash
+
+
 def convert_key(item: UUID, sha256: str) -> str:
-    """A convert job's dedupe key: its item and its file's content (ADR-083 point 3)."""
-    return f"{CONVERT}:{item}:{sha256}"
+    """A convert job's dedupe key: its item, its file's content and the convert version (ADR-083 point 3, R6-03): a
+    newer version queues a new job, not held back by the old one's end."""
+    return f"{CONVERT_KEY_HEAD}{item}:{sha256}{CONVERT_KEY_TAIL}"
 
 
 def _make(w: jobs.Writes, ws: UUID, ingestion: UUID) -> None:

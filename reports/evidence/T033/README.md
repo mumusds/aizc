@@ -197,3 +197,172 @@ T033 按 ADR-083 分片做，每片一个分支，叠在前一片上：
 在 `9986fb1`（工作区干净）：网页的测试（`npm test`，`frontend/apps/web`）898 个通过；`eslint`、`prettier --check`、`tsc --noEmit` 通过。
 
 变异测试：脚本 `reports/runtime/t033-mutants/mutants-t033s5a-r2.py`（SHA-256 `69818580258dce76b2b96b4f5acbd631027abccf7f20e0728b0336e74befc0ec`）有 10 个变异体（超大的文件算进合计、超大的文件也上传、超大的文件不进预览、不放回失败的文件、按全部附件的位置取文件、做出的链接也放回、草稿不记文件项的文件、上传时不记文件项的文件、不经预览存入时不带、经预览存入时不带），在 `9986fb1`（工作区干净）每个跑 `src/uploads.test.tsx`。日志 `reports/runtime/t033-mutants/t033s5a-r2-mutants-9986fb1.log`（SHA-256 `bcf3bb2d905116ce7774f08fc52668d176bece2c49ec7d225df02fc00d3f2c2d`）：未变异的通过；10 个全部被杀。
+
+## 合同审核第 3 轮以后的修改（第 2 片）
+
+合同第 3 轮审核（`reports/evidence/T033/review-contract.md`）的 R3-06 落在第 2 片：
+
+- 第 2a 片（`agent/T033-parse`，`f1df9dd`；先合并了合同片的第 3 轮修改 `4fa4c0f`）：`uploads.sniff` 认定是文本以后，开头 1024 字节（去掉 BOM 与空白，小写）是一张 SVG 图片的（`SVG_START`：可以先有 XML 声明、注释与 `<!doctype svg…>`，然后是 `<svg` 加空白、`/` 或 `>`），不取类型（415，图片归 T048），不论文件名。只是提到 `<svg` 的文本、`<svgs>`、内嵌 SVG 的 HTML 页面、不是 SVG 的 XML 照旧。
+- 第 2b 片（`agent/T033-route`，`0814c73`；先合并了第 2a 片 `cb71e24`）：同一张 SVG 以 `.svg`（`image/svg+xml`）、`.txt`、`.md` 上传都是 415（`unsupported_media_type`），库里没有行，对象存储里没有文件。
+
+在 `f1df9dd` 提交以前、改动与提交相同的工作区上：`tests/unit/test_uploads.py` 159 个通过；`ruff check`、`ruff format --check`、`mypy`（176 个文件）通过。在 `0814c73` 提交以前、改动相同的工作区上：`tests/security/test_uploads_api.py` 36 个通过；`ruff check`、`ruff format --check` 通过。都带 `-W error`，真实 PostgreSQL 17。
+
+变异测试：脚本 `reports/runtime/t033-mutants/mutants-t033-r3.py`（SHA-256 `37a15dcbfafd361890069a1589c368c37b891a5aa2de164eecbc835dba30d402`，按片分组）。`parse` 组 4 个变异体（SVG 当文本、只认没有序言的 `<svg`、`<svg` 后面不要求空白或 `/`、`>`、开头以外的 `<svg` 也算），在 `f1df9dd`（工作区干净）跑 `tests/unit/test_uploads.py -k svg`（`-x -W error`）；日志 `reports/runtime/t033-mutants/mutants-t033-r3-parse.log`（SHA-256 `21f0e5e1208de7ec2e19e0e22ae4f20f210f60ac6efaaeae8382d56b97038413`）：未变异 29 个通过，4 个全部被杀。`route` 组 1 个变异体（SVG 当文本），在 `0814c73`（工作区干净）跑 `tests/security/test_uploads_api.py -k svg`；日志 `mutants-t033-r3-route.log`（SHA-256 `cdb6b1e0955212c028116f4871d9c926b17d6db7b88b4e4d897e5423e1a2e273`）：未变异 3 个通过，被杀。
+
+## 合同审核第 3 轮以后的修改（第 3 片）
+
+合同第 3 轮审核的 R3-04 落在第 3 片（`agent/T033-save-files`，`4d466e4`；先合并了第 2 片的修改 `fb6f014`）：合同保留按 `command` 拒绝带文件的链接清单请求，改写了 `command` 的含义（不只用于审计与统计；两份 OpenAPI 与 docs/07 第 9.3 节在合同片改写）。代码不用改，检查本来就只看 `command` 与 `options.link_extract`；R2-02 的用例加了对照：命令栏构造的同一个请求去掉 `command`（`hints`、`options` 与文件都不变）照常预览（200）、存入（202），文件建成文档。
+
+在 `4d466e4` 提交以前、改动相同的工作区上：`tests/security/test_save_files.py`、`test_ingestion_preview.py`、`test_uploads_api.py` 78 个通过；`ruff check`、`ruff format --check` 通过。都带 `-W error`，真实 PostgreSQL 17。
+
+变异测试：脚本同上，`save-files` 组 2 个变异体（按 `hints` 而不是 `command` 认链接清单、不看 `command`），在 `4d466e4`（工作区干净）跑 `tests/security/test_save_files.py -k link_list`（`-x -W error`）；日志 `reports/runtime/t033-mutants/mutants-t033-r3-save-files.log`（SHA-256 `a7ef2055d267106b9df2f7bf3f0bd9bec8d0c69b07f98028ae3292bda7453f7e`）：未变异 4 个通过，2 个全部被杀。
+
+## 合同审核第 3 轮以后的修改（第 4a 片）
+
+合同第 3 轮审核的 R3-01、R3-05 落在第 4a 片（`agent/T033-convert`，`76062f7`；先合并了第 3 片的修改 `be642c7`）：
+
+- R3-01：写回的锁序（存入、`FOR SHARE` 的文件、文档）本来就与另一次存入的第一个任务（存入、`FOR UPDATE` 的文件、文档）一致，写反的是 ADR 正文（合同片已改）。加了真实 PostgreSQL 的并发用例：另一个连接锁住文档的行，转换的写回停在文档上（已持有文件的共享锁），同一个文件的第二次存入的第一个任务停在文件上；放开以后两个都提交，只有一个版本，第二次存入的项是 `duplicate`、不排自己的转换任务。把写回改成先锁文档时，第二次存入的任务死锁（`OperationalError`），用例失败。
+- R3-05：`pipeline.ORIGINAL_LOST` 加上 `storage_unavailable`：对象存储重试用完仍读不了，这一项 `failed`（`ITEM_FAILED`），文档 `partial`、没有版本，存入 `failed`；存储恢复以后管理员重试转出来，项回到 `succeeded`，存入 `completed`，文档 `ready`。原来的用例（重试用完以后项 `succeeded`、带 `FILE_UNREADABLE`）按新规则改写。
+
+在 `76062f7` 提交以前、改动相同的工作区上：`tests/security/test_convert_job.py`、`test_save_files.py` 72 个通过；`ruff check`、`ruff format --check`、`mypy`（183 个文件）通过。都带 `-W error`，真实 PostgreSQL 17。
+
+变异测试：脚本同上，`convert` 组 2 个变异体（存储读不了到底时项仍是 `FILE_UNREADABLE`、写回先锁文档再锁文件），在 `76062f7`（工作区干净）跑 `tests/security/test_convert_job.py -k "store or never_wait_on_each_other"`（`-x -W error`）；日志 `reports/runtime/t033-mutants/mutants-t033-r3-convert.log`（SHA-256 `3bfb4d9ac91f4bbe720f4c49e9ea05fb947e9a4929d8d67e7b1c792051c8dafa`）：未变异 2 个通过，2 个全部被杀。
+
+## 合同审核第 3 轮以后的修改（第 4b 片）
+
+合同第 3 轮审核的 R3-02、R3-03 落在第 4b 片（`agent/T033-convert-docs`，`a886c89`；先合并了第 4a 片的修改 `ff7a673`，解决了 `converting.py` 模块说明的冲突）：
+
+- R3-03：`extract.extract` 与 `_Cleaner` 加参数 `long_cells`（默认照旧），`convert.docx_file` 传 `False`：Word 的表格不因单元格超过 `LAYOUT_TEXT`（1000 个字符）当排版表格；只有一格的、单元格里有表格或标题的照旧拆成容器，网页照旧。DOCX 的正文整个在一个 `<article>` 里，第 3 步取它，不再经 `_part` 判断单元格。用例：带合并表头（`tblHeader`、`gridSpan`）与一个超过 1000 字符单元格的表格是一个表格块，表头与跨度照原文；只有一格的表格、单元格里有标题的表格拆开。
+- R3-02：合同改为照 T046 对网页代码块的规则（不间断空格当作空格，开头的空行与结尾的空白去掉，行首与行中的空白、中间的空行照旧）；代码本来就这样做（`code.text`）。用例：开头有空行、用四个不间断空格缩进、中间有空行、结尾有不间断空格与空行的 Word 代码，`raw_code` 是 `def f():\n    return 1\n\nf()`。
+
+在 `a886c89` 提交以前、改动相同的工作区上：`tests/security/test_convert_job.py`、`tests/unit/test_content_convert.py`、`test_content_tables_math.py`、`test_uploads.py` 302 个通过；`tests/unit` 1419 个通过；`ruff check`、`ruff format --check`、`mypy`（183 个文件）通过。都带 `-W error`，真实 PostgreSQL 17。
+
+变异测试：脚本同上，`convert-docs` 组 6 个变异体（Word 表格照网页的长单元格规则、哪里都不按长单元格认排版表格、Word 只有一格的表格当数据、Word 单元格里有标题的表格当数据、代码里的不间断空格不换、代码开头的空行与结尾的空白不去），在 `a886c89`（工作区干净）跑 `tests/security/test_convert_job.py` 与 `tests/unit/test_content_tables_math.py`（`-k "however_long or written_as_a_page or code_and_tables or tables_math" -x -W error`）；日志 `reports/runtime/t033-mutants/mutants-t033-r3-convert-docs.log`（SHA-256 `4ef603d660a3150ae7b954a4cb2d8f25f39dffd65b265b74ee9e3df348e00b5e`）：未变异 39 个通过，6 个全部被杀。
+
+## 合同审核第 4 轮以后的修改（第 2 片）
+
+合同第 4 轮审核（`reports/evidence/T033/review-contract.md`）的 R4-06 落在第 2 片：
+
+- 第 2a 片（`agent/T033-parse`，`35d323d`；先合并了合同片的第 4 轮修改 `81ab373`）：`uploads.sniff` 认定是文本以后，去掉 BOM，用 `_svg` 从头读一遍 XML 的序言（不再是开头 1024 字节里的正则 `SVG_START`）：跳过空白、处理指令（`<?…?>`，XML 声明是其中之一）、注释与 `<!doctype …>`（引号里的字面量整段跳过；内部子集 `[…]` 里的字面量、注释、处理指令也整段跳过，里面的 `>`、`]` 不会提前收尾），序言以后的第一个元素是 `svg`（可以带命名空间前缀，不分大小写，后面是空白、`/` 或 `>`）的，415（图片归 T048），不论文件名。序言多长都往后读，每个字节至多读一次，不解析实体；序言没有收尾的（注释、doctype、字面量、XML 声明没有结束）照旧是文本。用例（五种文件名各一次）：根元素前有超过 1024 字节的注释、700 个空白、一个处理指令、内部子集的注释里有 `>` 与 `]`、命名空间前缀 `svg:svg`、doctype 的字面量里有 `>[`、子集的字面量里有 `]` 加一个处理指令；对照仍是文本：长序言以后是别的根元素、不收尾的注释、不收尾的 doctype、不收尾的 XML 声明、`<svg:svgs/>`、不收尾的字面量。
+- 第 2b 片（`agent/T033-route`，`3ac1199`；先合并了第 2a 片 `3c79ade`）：根元素前有一段超过 1024 字节的注释的 SVG，与原来的 SVG 一样，以 `.svg`（`image/svg+xml`）、`.txt`、`.md` 上传都是 415（`unsupported_media_type`），库里没有行，对象存储里没有文件。
+
+在 `35d323d`（工作区干净）：`tests/unit/test_uploads.py` 200 个通过；`ruff check`、`ruff format --check`、`mypy`（176 个文件）通过。在 `3ac1199`（工作区干净）：`tests/security/test_uploads_api.py` 39 个通过；`ruff check`、`ruff format --check`、`mypy` 通过。都带 `-W error`，真实 PostgreSQL 17。检查由 `reports/runtime/t033-review/checks-r4/checks.sh`（SHA-256 `4fb57de5319d55c7f1f538e256df845a6cca454355d2ac5d424b3241568ebacc`）逐片切到各片的提交跑，输出在同一目录，`summary.txt` 的 SHA-256 是 `06887c27089f691abb9f12561e60679791a8c98cca4bb7551e21a9e553d48adf`。
+
+变异测试：脚本 `reports/runtime/t033-mutants/mutants-t033-r4.py`（SHA-256 `8dee37e0f80669e9fbcc66e6ee5bf4160ae1d20e7643c9404701a003d0743ee2`，按片分组）。`parse` 组 8 个变异体（只读开头 1024 字节、处理指令只跳过 XML 声明、内部子集不当一段读、doctype 的字面量不跳过、子集的字面量不跳过、子集的注释不跳过、根元素不认命名空间前缀、不收尾的序言当图片），在 `35d323d`（工作区干净）跑 `tests/unit/test_uploads.py -k svg`（`-x -W error`）；日志 `reports/runtime/t033-mutants/mutants-t033-r4-parse.log`（SHA-256 `3bdcefa740ac8f570d0c299c17017877bbce21b0958e93a4e8a437b6fe828b00`）：未变异 70 个通过，8 个全部被杀。`route` 组 1 个变异体（只读开头 1024 字节），在 `3ac1199`（工作区干净）跑 `tests/security/test_uploads_api.py -k svg`；日志 `mutants-t033-r4-route.log`（SHA-256 `76d09664b6a14139b1e123f1c533c9d258f0e4bd74d86e982536585df6848d1d`）：未变异 6 个通过，被杀。
+
+## 合同审核第 4 轮以后的修改（第 3 片）
+
+合同第 4 轮审核的 R4-02、R4-04 落在第 3 片（`agent/T033-save-files`，`9565b85`；先合并了第 2 片的修改 `8fa20b3`）：
+
+- R4-02：同样的字节拖进来几份，上传回的是同一个 id，命令栏把它写几次。`_files` 按去掉重复以后的 id 查，查到的比去掉重复以后的少才 422，合计的字节同一个文件只算一次；写了几次就是几项，次序照 `asset_ids`。预览里后面的项是 `repeated`（`resource_id` 是前一项合并进的文档，还没有的为空）；存入只建一份文档，后一项合并进去，那份文档还没有正文，后一项也排自己的转换任务（带 `merged`，R2-04）。用例：同样字节的 `a.md` 与 `copy of a.md` 预览是 `new`、`repeated`（标题都是 `a`），存入以后一份文档，两项都 `processing` 且指向它，转换任务是第 0 项不带 `merged`、第 1 项带；再预览是 `existing`、`repeated`，都指向那份文档。100 MiB 的用例加了一条：四个最大的文件再写一次第一个，预览 200。原来把写两次列为 422 的参数去掉。
+- R4-04：代码本来就收旧版 DOC（`uploads.TYPES` 是六种）；加了用例：一份旧版 DOC 预览是 `new`、`document`、标题是文件名，存入以后建成文档（`partial`，原件保留，不转换）。
+
+在 `9565b85`（工作区干净）：`tests/security/test_save_files.py`、`test_ingestion_preview.py`、`test_uploads_api.py` 82 个通过；`ruff check`、`ruff format --check`、`mypy` 通过。都带 `-W error`，真实 PostgreSQL 17。检查由 `reports/runtime/t033-review/checks-r4/checks.sh`（SHA-256 `4fb57de5319d55c7f1f538e256df845a6cca454355d2ac5d424b3241568ebacc`）逐片切到各片的提交跑，输出在同一目录，`summary.txt` 的 SHA-256 是 `06887c27089f691abb9f12561e60679791a8c98cca4bb7551e21a9e553d48adf`。
+
+变异测试：脚本同上，`save-files` 组 4 个变异体（写两次的仍 422、合计把重复的也算上、后一项预览成与前一项一样、存入不收旧版 DOC），在 `9565b85`（工作区干净）跑 `tests/security/test_save_files.py -k "same_bytes or old_word or at_most_100 or refused_by"`（`-x -W error`）；日志 `reports/runtime/t033-mutants/mutants-t033-r4-save-files.log`（SHA-256 `9996e05286c36d6043a8a82b0d6b343a0fa57e4323c10bb3ac5d612ed1707042`）：未变异 8 个通过，4 个全部被杀。
+
+## 合同审核第 4 轮以后的修改（第 4a 片）
+
+合同第 4 轮审核的 R4-02、R4-03、R4-04 在第 4a 片只加了用例，代码不用改（`agent/T033-convert`，`4989466`；先合并了第 3 片的修改 `2d316e0`）：
+
+- R4-03：合同的验收改为照 ADR-058 按各项汇总（管理员取消一个转换任务，回执里这一项 `cancelled`，存入不跟着 `cancelled`）。用例：两个文件的存入，第一个的转换任务被管理员取消，另一个还没转：存入 `processing`，项是 `cancelled`、`processing`；另一个转完：存入 `partial`，项是 `cancelled`、`succeeded`。原来只有一项的用例（存入 `partial`）照旧。
+- R4-02：同一个文件在一次存入里写两次，两个转换任务谁先转谁写版本，另一个看到版本已在：只有一个版本，文档 `ready`，项是 `succeeded`、`duplicate`，存入 `completed`。
+- R4-04：旧版 DOC 的用例加上下载原件：`getAsset` 200，字节与上传的相同。
+
+在 `4989466`（工作区干净）：`tests/security/test_convert_job.py`、`test_save_files.py` 75 个通过；`ruff check`、`ruff format --check`、`mypy` 通过。都带 `-W error`，真实 PostgreSQL 17。检查由 `reports/runtime/t033-review/checks-r4/checks.sh`（SHA-256 `4fb57de5319d55c7f1f538e256df845a6cca454355d2ac5d424b3241568ebacc`）逐片切到各片的提交跑，输出在同一目录，`summary.txt` 的 SHA-256 是 `06887c27089f691abb9f12561e60679791a8c98cca4bb7551e21a9e553d48adf`。
+
+变异测试：脚本同上，`convert` 组 1 个变异体（还有项在处理时存入也按结束的汇总），在 `4989466`（工作区干净）跑 `tests/security/test_convert_job.py -k "summed_up or same_bytes_twice"`（`-x -W error`）；日志 `reports/runtime/t033-mutants/mutants-t033-r4-convert.log`（SHA-256 `625eb86b54a779196f581f5f0dcfb6c14b1e2dc6f8824cc3a6ab2f5e1c94d15f`）：未变异 2 个通过，被杀。
+
+## 合同审核第 4 轮以后的修改（第 4b 片）
+
+合同第 4 轮审核的 R4-01 落在第 4b 片（`agent/T033-convert-docs`，`184a043`；先合并了第 4a 片的修改 `b851d2e`）：`extract.extract` 与 `_Cleaner` 的参数 `long_cells` 改名 `by_content`，管 ADR-057 第 2 条按单元格内容认排版表格的两条（超过 `LAYOUT_TEXT` 个字符、单元格里有标题）；`convert.docx_file` 传 `False`，Word 的表格不因单元格里有标题当排版表格，标题的文字成为单元格的文字。只有一格的、单元格里套着表格的照旧拆成容器；网页照旧两条都用。用例（替换原来的 `however_long` 用例）：表头一行用标题样式、带合并单元格（`gridSpan`），中间一行有超过 1000 字符的单元格，最后一行“小计”也用标题样式，是一个表格块，表头与跨度照原文；只有一格的表格成为段落；套着表格的表格拆开，里面的表格是表格块（`里左\t里右`），外面的单元格成为段落（`外右`）。
+
+在 `184a043`（工作区干净）：`tests/security/test_convert_job.py`、`tests/unit/test_content_convert.py`、`test_content_tables_math.py`、`test_uploads.py` 345 个通过；`ruff check`、`ruff format --check`、`mypy` 通过。都带 `-W error`，真实 PostgreSQL 17。检查由 `reports/runtime/t033-review/checks-r4/checks.sh`（SHA-256 `4fb57de5319d55c7f1f538e256df845a6cca454355d2ac5d424b3241568ebacc`）逐片切到各片的提交跑，输出在同一目录，`summary.txt` 的 SHA-256 是 `06887c27089f691abb9f12561e60679791a8c98cca4bb7551e21a9e553d48adf`。
+
+变异测试：脚本同上，`convert-docs` 组 5 个变异体（Word 的表格照网页的规则读、Word 单元格里的标题仍让表格当排版、网页单元格里的标题不再让表格当排版、Word 单元格里套着表格不再拆、Word 只有一格的表格当数据），在 `184a043`（工作区干净）跑 `tests/security/test_convert_job.py` 与 `tests/unit/test_content_tables_math.py`（`-k "whatever_its_cells_hold or tables_math" -x -W error`）；日志 `reports/runtime/t033-mutants/mutants-t033-r4-convert-docs.log`（SHA-256 `44be38e53c629554d920227318ab3e3e930886ab94a7670248d7011ead715aca`）：未变异 37 个通过，5 个全部被杀。
+
+## 合同审核第 4 轮以后的修改（第 5a 片）
+
+合同第 4 轮审核的 R4-02 在网页端落在第 5a 片（`agent/T033-upload`，`f595bab`；先合并了第 4b 片的修改 `70790cd`）：同样字节的几个附件上传回同一个 id，`asset_ids` 不再去掉重复，每个附件写一次、各是一项，草稿的 `itemFiles` 也按附件记，所以哪个附件的项失败了就放回哪个。用例：只有文件的存入发的 `asset_ids` 是同一个 id 两次；同样字节的两个附件的项都失败时，两个附件都放回命令栏。
+
+在 `f595bab`（工作区干净）：网页的测试（`npm test`，`frontend/apps/web`）899 个通过；`eslint`、`prettier --check`、`tsc --noEmit` 通过。检查由 `reports/runtime/t033-review/checks-r4/checks.sh`（SHA-256 `4fb57de5319d55c7f1f538e256df845a6cca454355d2ac5d424b3241568ebacc`）逐片切到各片的提交跑，输出在同一目录，`summary.txt` 的 SHA-256 是 `06887c27089f691abb9f12561e60679791a8c98cca4bb7551e21a9e553d48adf`。
+
+变异测试：脚本同上，`upload` 组 1 个变异体（同样的字节只发一次），在 `f595bab`（工作区干净）跑 `src/uploads.test.tsx`；日志 `reports/runtime/t033-mutants/mutants-t033-r4-upload.log`（SHA-256 `b200c02445343700d074544aee02f529fcc5f49b0bc9aed3e81247ddab4f32c8`）：未变异的通过，被杀。
+
+## 合同审核第 5 轮以后的修改（第 2 片）
+
+合同第 5 轮审核（`reports/evidence/T033/review-contract.md`）的 R5-04、R5-05 落在第 2 片：
+
+- 第 2a 片（`agent/T033-parse`，`93123d9`；先合并了合同片的第 5 轮修改 `16e4e0b`）：`uploads.sniff` 认定是文本以后，去掉 BOM，用 `_markup` 从头读一遍序言（原来的 `_svg` 并进来，HTML 与 SVG 共用）：跳过空白、处理指令（`<?…?>`，XHTML 开头的 XML 声明是其中之一）与注释，遇到 `<!doctype html` 或 `<html`（不分大小写）就是 `text/html`，不论文件名；遇到别的 `<!doctype …>` 照旧连同内部子集跳过，再看是不是 SVG。序言多长都往后读（不再只看开头 1024 字节），每个字节至多读一次；注释或处理指令没有结束的不是 HTML，照文件名。用例（`.txt`、`.md`、没有文件名各一次）：注释开头的整页、注释超过 1024 字节、BOM 加 XML 声明的 XHTML、两个注释加一个处理指令；对照：没有结束的注释（`.txt` 是文本，`.html` 照名字）、没有结束的处理指令（`.md` 是 Markdown）、注释以后只有片段、只是提到 `<html>` 的文字。
+- 第 2b 片（`agent/T033-route`，`58cccbe`、`f86c0c6`；先合并了第 2a 片 `8b431e6`）：注释开头的整页 HTML 以 `.txt`、`text/plain` 上传是 `text/html`（注释超过 1024 字节的也是）；`purpose` 为 `capture`、`generated` 与别的值都是 422（`body.purpose`），什么都不存，合同里请求的 `purpose` 只收 `upload`（用例按 `contracts/openapi.json` 的请求 schema 核对）；`schemas.Asset.purpose` 只有 `upload`，与合同的 `Asset` 相同。
+
+在 `93123d9`（工作区干净）：`tests/unit/test_uploads.py` 217 个通过；`ruff check`、`ruff format --check`、`mypy`（176 个文件）通过。在 `f86c0c6`（工作区干净）：`tests/security/test_uploads_api.py` 44 个通过；`ruff check`、`ruff format --check`、`mypy`（178 个文件）通过。都带 `-W error`，真实 PostgreSQL 17。检查由 `reports/runtime/t033-review/checks-r5/checks.sh`（SHA-256 `f64e096e46df7e291ab0f606af6f248fbe6f9fcc7bc8074abd2dfa62934a5854`）逐片切到各片的提交跑，输出在同一目录，`summary.txt` 的 SHA-256 是 `56f78b569676d99b5f8e1f21125b4f7bdcc9c7711db5b5cdc22a9ce5c89669d6`。
+
+变异测试：脚本 `reports/runtime/t033-mutants/mutants-t033-r5.py`（SHA-256 `19369be39a94996afa4ddfbdfcacd8d9308e265df57cc845f1da92fb2da49996`，按片分组）。`parse` 组 5 个变异体（HTML 只在文本开头认、处理指令不跳过、没有结束的注释当 HTML、只读开头 1024 字节、文件名先于内容），在 `93123d9`（工作区干净）跑 `tests/unit/test_uploads.py -k "html or svg or the_type_is_found"`（`-x -W error`）；日志 `reports/runtime/t033-mutants/mutants-t033-r5-parse.log`（SHA-256 `91a57eb95fdea1ae0905a673a132af21035c655326dc9c758956c91f81fe1a61`）：未变异 101 个通过，5 个全部被杀。`route` 组 3 个变异体（HTML 只在文本开头认、合同的请求又收 `capture`、别的用途也收下），在 `f86c0c6`（工作区干净）跑 `tests/security/test_uploads_api.py -k "kept_staged or purpose"`；日志 `mutants-t033-r5-route.log`（SHA-256 `cb6eeb75d68b128653a2a0aefe416888a7cc19b6c33e2ee63e82e937f35edd3d`）：未变异 13 个通过，3 个全部被杀。
+
+变异脚本不让被测的进程写字节码，每次改写、复原文件以后删掉它的缓存：第一次跑时，`parse` 组最后一个变异体与原文一样长，在同一秒内写入又复原，它的字节码对复原的源文件仍算有效，接着跑的 `route` 组的未变异运行因此失败（测到的是那个变异体）。修了脚本以后五组（`parse`、`route`、`convert`、`worker`、`upload`）都重跑了，上面与下面各节的日志都是重跑的。
+
+## 合同审核第 5 轮以后的修改（第 4a 片）
+
+合同第 5 轮审核（`reports/evidence/T033/review-contract.md`）的 R5-01、R5-02 落在第 4a 片（`agent/T033-convert`，`4f4b64b`；先合并了第 3 片 `5b21a80`）：
+
+- R5-02：写回发现文件不再是读到的那一个（隔离、删除，或哈希变了），原来让项失败、任务照样成功，管理员的重试（只收失败的任务）因此用不上。新加 `jobs.Refused(code)`：写回抛出它，事务回滚（写下的都不留），`worker._write` 改记 `jobs.fail(retryable=False)`，转换任务的 `when_failed`（`pipeline._convert_failed`）在记失败的同一个事务里让项 `failed`（`ITEM_FAILED`），存入的状态随之。`converting.held` 按情形抛出：不再 `available` 的 `original_unavailable`，哈希不是读到的 `original_corrupt`；转出来的写回（`_kept`）与旧版 DOC、“不支持”的写回（`_ended`）都先核对。用例：读完文件、写回以前文件被隔离或换了哈希，任务 `failed` 带对应的错误码，没有版本、没有结构任务，项 `failed`；文件放回以后管理员重试，转出一个版本，文档 `ready`，项 `succeeded`，存入 `completed`。旧版 DOC 的写回以前被隔离的，任务同样 `failed`（`original_unavailable`）。`tests/integration/test_worker.py` 加了通用的用例：写回先写一行再抛出 `Refused`，那一行不在，任务 `failed` 带它的错误码。
+- R5-01：带导航、以注释开头、名为 `.txt` 的整页 HTML：转出来是 HTML 的正文块（R5-04）；转换建的版本作者 `parser`、流水线 `rules/1`、来源 artifact 是文件、来源哈希是文件的；清洗记录的 `removed` 是 `tag:nav`、`html > body > nav` 与导航文字的字符数，记录里没有导航的文字；下载的原件与上传的字节相同。代码本来就这样，这是 D10 四层的验收。
+
+在 `1454492`（第 4a 片合并第 3 片以后的清单提交，工作区干净）：`tests/security/test_convert_job.py` 与 `tests/security/test_save_files.py` 76 个通过；`tests/integration/test_worker.py`（另一个 pytest 进程）59 个通过；`ruff check`、`ruff format --check`、`mypy`（183 个文件）通过。都带 `-W error`，真实 PostgreSQL 17。第 4b 片合并以后（`48245a7`，工作区干净）：`tests/security/test_convert_job.py`、`tests/unit/test_content_convert.py`、`tests/unit/test_content_tables_math.py`、`tests/unit/test_uploads.py` 363 个通过，`ruff`、`mypy` 通过。检查的脚本与输出同第 2 片一节（`checks-r5/`）。
+
+变异测试：同一个脚本。`convert` 组 6 个变异体（拒绝的写回改成再试、`Refused` 不接住（当处理器出错）、写回不再核对哈希、换了哈希说成不可用、旧版 DOC 的写回不核对、版本不带清洗记录），在 `1454492`（工作区干净）跑 `tests/security/test_convert_job.py -k "lost_while or quarantined_once_read or extraction_records"`（`-x -W error`）；日志 `reports/runtime/t033-mutants/mutants-t033-r5-convert.log`（SHA-256 `f7d8cfe5d0f668ec8a905de520edf69706592996a9dd44978feabf05273f846c`）：未变异 5 个通过，6 个全部被杀。`worker` 组 2 个变异体（再试、不接住），同一个提交，跑 `tests/integration/test_worker.py -k cannot_succeed`；日志 `mutants-t033-r5-worker.log`（SHA-256 `f2fe2f5595a88208aab267ef0f9f832dd38d9e87181e1cfa65af7967839e2d3c`）：未变异 1 个通过，2 个全部被杀。
+
+## 合同审核第 5 轮以后的修改（第 5a 片）
+
+合同第 5 轮审核（`reports/evidence/T033/review-contract.md`）的 R5-03 落在第 5a 片（`agent/T033-upload`，`0ccce02`、`2877d38`；先合并了第 4b 片 `aba6375`）：命令栏的合计与服务器对 `asset_ids` 的算法相同，同样的内容只算一次。`overFiles` 改为异步：先看个数；再把不超过 25 MiB 的附件的大小相加，不超过 100 MiB 就不再细算；超过时按大小分组，只有一个的照它的大小算，同样大小的几个逐个读出、用 WebCrypto 算 SHA-256（一次只读一个，不同时占着几个 25 MiB），每种内容算一次。检查挪到 `uploadThen` 开头（上传以前、同一个异步过程里）：输入或附件变了、再按回车、页面离开，就作罢；超过的照旧说明、什么都不发、输入与附件留着。用例：五个同样内容的 25 MiB 附件照常逐个上传，存入的 `asset_ids` 是同一个 id 五次；`overFiles` 的单元用例：五个同样的不超、四个同样加一个不同的不超、两个同样加四个不同的超过、三个同样加两个 1 字节加四个不同的超过；两组真实的 25 MiB 字节（五个相同的不超；五个只差最后一个字节的超过：整个文件都读、都算）。原来“附件超过上限”的页面用例改为等哈希算完再看提示。
+
+在 `55b01aa`（第 5a 片合并第 4b 片以后，工作区干净）：`npm test --workspace frontend/apps/web` 901 个通过；`npm run lint`、`npm run format:check`、`npm run typecheck` 通过。检查的脚本与输出同第 2 片一节（`checks-r5/`）。
+
+变异测试：同一个脚本。`upload` 组 6 个变异体（每个附件都算、同样大小的只算一次不看内容、只看大小相加、按文件名分不按字节、只算开头的字节、上传以前不检查），在 `55b01aa`（工作区干净）跑 `node --import tsx --test src/uploads.test.tsx`（在 `frontend/apps/web`）；日志 `reports/runtime/t033-mutants/mutants-t033-r5-upload.log`（SHA-256 `b28156f3aa12a1f699863e68a5008a647be229169664e884a6a1f2771ac7254e`）：未变异的运行通过（退出码 0，这个文件 19 个用例），6 个全部被杀。
+
+## 合同审核第 5 轮以后的修改（第 2 片，补）
+
+第 5 轮修改以后在端到端片（`6e8f09d`）跑的回归里，`tests/contract/test_auth_contract.py::test_body_models_accept_exactly_what_the_contract_schema_accepts[Asset]` 失败：合同把 `Asset.purpose` 写成只有一项的 `enum`，接口的模型 `Literal["upload"]` 生成的是 `const`，两者认的值相同、写法不同，这个用例按写法比。本合同只有一个值的字段都写成 `const`（如 `IngestionReceipt.status`），合同片改为请求的 `purpose` 与 `Asset.purpose` 都是 `const: upload`（`97bb9c7`）；第 2a、2b 片合并了它（`d45ca61`、`9d71cd2`）。上面一节的检查只跑了 `tests/security/test_uploads_api.py`，没有跑 `tests/contract`，所以没有发现。
+
+在 `d3d1094`（工作区干净）：`tests/unit` 与 `tests/contract` 1587 个通过；`tests/security/test_uploads_api.py`（另一个 pytest 进程）44 个通过。都带 `-W error`，真实 PostgreSQL 17。
+
+变异测试：`route` 组按 `const` 的写法重跑，脚本 `reports/runtime/t033-mutants/mutants-t033-r5b.py`（SHA-256 `17c7aa6dfedd0361a55df67bacdc4245cbcd27cde8ce59b2e3b505ac1716b462`；与 `mutants-t033-r5.py` 的 `route` 组相同，合同的变异体改成 `const` 的写法，另加 `Asset` 回答 `capture` 的一个；先跑 `tests/contract/test_auth_contract.py -k Asset`，再在另一个 pytest 进程跑 `tests/security/test_uploads_api.py -k "kept_staged or purpose"`），在 `d3d1094`（工作区干净）；日志 `reports/runtime/t033-mutants/mutants-t033-r5b-route.log`（SHA-256 `f2e54f38f6447e0c241b9ac5a65bbedc3fd9ea58a419d35090dbbcc876b4ace3`）：未变异的两个进程都通过，4 个全部被杀（合同的请求又收 `capture` 由接口的用例杀，`Asset` 回答 `capture` 由合同的用例杀）。
+
+## 合同审核第 6 轮以后的修改（第 3 片）
+
+合同第 6 轮审核（`reports/evidence/T033/review-contract.md`）的 R6-02、R6-03 落在第 3 片（`agent/T033-save-files`，`dba6c08`；先合并了合同片的第 6 轮修改 `a917518`）：
+
+- R6-02：`ingestions._files` 的合计对 `asset_ids` 的每一次都加上那个文件的大小（同一个文件写了几次就算几次：`batch_files_max_bytes` 是一次拖入的文件总字节上限，同样的字节拖进来几份就传了几份）；预览与存入用同一个检查。用例：同一个 25 MiB 的文件写 5 次、写 4 次再加一个 1 字节的文件、两次夹着别的文件再两次，预览与存入都是 422（`details` 是 `body.asset_ids` 与 `limit: batch_files_max_bytes`），之后什么都没写、文件仍是暂存；写 4 次（恰好 100 MiB）预览与存入都可以。原来“同一个文件写两次只算一次”的那一句去掉。
+- R6-03：`pipeline.CONVERT_VERSION`（1）与 `CONVERT_KEY_HEAD`、`CONVERT_KEY_TAIL`，`convert_key` 是 `convert:<项>:<文件的 SHA-256>:<转换的版本>`。用例：新建文档与合并进还没有正文的文档时排的转换任务的键都带 `:1`。
+
+在 `dba6c08`（工作区干净）：`tests/security/test_save_files.py`、`tests/security/test_ingestion_preview.py`、`tests/security/test_uploads_api.py` 88 个通过；`ruff check`、`ruff format --check`、`mypy`（179 个文件）通过。都带 `-W error`，真实 PostgreSQL 17。检查由 `reports/runtime/t033-review/checks-r6/checks.sh`（SHA-256 `a8bbbd05079ce6afaab78b87bcabb31a77ca082e0e2314e6a6a4b648d61a471b`）逐片切到各片的提交跑，输出在同一目录，`summary.txt` 的 SHA-256 是 `3443bf81046ab11ab3886a672edc4eefb562baae4ae7eafd040e735b9a266b33`。第 2a、2b 片只合并了合同片（ADR-083 与清单），没有代码的修改。
+
+变异测试：脚本 `reports/runtime/t033-mutants/mutants-t033-r6.py`（SHA-256 `977d1c17ab9b53c36d1fe53662ee46ec44da6121512817fe0601fc0856ba8d9c`，按片分组，不写字节码、每次改写与复原以后删掉缓存）。`save-files` 组 2 个变异体（同一个文件写几次只算一次、转换的键不带版本），在 `dba6c08`（工作区干净）跑 `tests/security/test_save_files.py -k "100_mib or named_again or files_are_items or merged_into_its_document_still"`（`-x -W error`）；日志 `reports/runtime/t033-mutants/mutants-t033-r6-save-files.log`（SHA-256 `4e769ba84715e0e5e1621e78e861d20e86fad420bca2d4c2692588010725e715`）：未变异 4 个通过，2 个全部被杀。
+
+## 合同审核第 6 轮以后的修改（第 4a 片）
+
+合同第 6 轮审核（`reports/evidence/T033/review-contract.md`）的 R6-03 落在第 4a 片（`agent/T033-convert`，`c62487f`；先合并了第 3 片 `c7ded26`）：转换器的生产者 `convert/<n>` 用 `pipeline.CONVERT_VERSION`，与任务的键是同一个数；回执（`getIngestion`）按同一个键（加上 `:convert_tail`）读转换任务。用例：旧的转换器读不出（子进程的回答不受信任，任务 `failed`，项 `FILE_UNREADABLE`）以后，以同一个版本再排（`jobs.enqueue` 用 `convert_key`）回的是原来那个任务，再跑什么都不变；以新的版本再排是新的任务，跑起来，文档转出一个版本、`ready`，新任务 `succeeded`，项 `succeeded`。原有的用例照旧盖住另外两处：Markdown 的版本生产者以 `convert/1` 开头；管理员取消排队中的转换任务，回执显示 `cancelled`（键不对就读不到任务）。第 4b 片只合并了第 4a 片（`5e4ad08`，测试的导入合在一起），没有别的修改。
+
+在 `c62487f`（工作区干净）：`tests/security/test_convert_job.py`、`tests/security/test_save_files.py`、`tests/security/test_ingestions_api.py` 175 个通过；`ruff check`、`ruff format --check`、`mypy`（183 个文件）通过。在 `5e4ad08`（第 4b 片，工作区干净）：`tests/security/test_convert_job.py`、`tests/security/test_save_files.py`、`tests/unit/test_content_convert.py`、`tests/unit/test_uploads.py` 356 个通过，`ruff`、`mypy` 通过。都带 `-W error`，真实 PostgreSQL 17。检查的脚本与输出同第 3 片一节（`checks-r6/`）。
+
+变异测试：同一个脚本。`convert` 组 3 个变异体（转换的键不带版本、回执按不带版本的键读任务、转换器的版本不是键的版本），在 `c62487f`（工作区干净）跑 `tests/security/test_convert_job.py -k "keyed_by_the_convert_version or cancel_of_a_queued or markdown_file_becomes"`；日志 `reports/runtime/t033-mutants/mutants-t033-r6-convert.log`（SHA-256 `b14fdf5ecdba2c1c41d3a0ba5d63a16db7f59917087b68a2f6c4a5fec3e37865`）：未变异 3 个通过，3 个全部被杀。
+
+## 合同审核第 6 轮以后的修改（第 5a 片）
+
+合同第 6 轮审核（`reports/evidence/T033/review-contract.md`）的 R6-02、R6-04 落在第 5a 片（`agent/T033-upload`，`d5cb4dd`；先合并了第 4b 片 `5fd7e4e`）：
+
+- R6-02：撤回第 5 轮的 `0ccce02`、`2877d38`（同样的内容只算一次）：`overFiles` 回到同步的逐个相加（不超过 25 MiB 的各个附件的大小），检查回到 `saveNow`（上传以前）。用例：同一个 `File` 四次不超、五次超过，五个同样字节的 25 MiB 附件超过；页面上五个同样字节的 25 MiB 附件说明合计超过上限，什么都不发，输入与附件留着。
+- R6-04：`ingest.backText` 放回失败的项时，前面加上草稿的命令词（`commandOf`：草稿选中了命令时，取到第一个空白为止的词，原样，加一个空格；没有选中命令的不加）。用例：页面上 `/待看 ` 带两个附件，第一次存入带 `command: later` 与 `options.read_later: true`，一个存成、一个失败，放回的是 `/待看 ` 与失败的附件，再按回车只上传、存入它，请求同样带 `command: later` 与 `options.read_later: true`；单元用例：只有文件失败时是 `/待看 `，链接与文件都失败时是 `/待看 ` 加失败的链接，别名 `/dk` 后面是换行的照输入的 `/dk` 加空格，没有选中命令的词（`/没有这个`）与开头有空格的不加。
+
+在 `d5cb4dd`（工作区干净）：`npm test --workspace frontend/apps/web` 900 个通过；`npm run lint`、`npm run format:check`、`npm run typecheck` 通过。检查的脚本与输出同第 3 片一节（`checks-r6/`）。
+
+变异测试：同一个脚本。`upload` 组 5 个变异体（同名同大小的只算一次、同一个附件只算一次、放回丢了命令词、没有选中命令的词也留、命令词后面没有空格），在 `d5cb4dd`（工作区干净）跑 `node --import tsx --test src/uploads.test.tsx`（在 `frontend/apps/web`）；日志 `reports/runtime/t033-mutants/mutants-t033-r6-upload.log`（SHA-256 `11f37aa78a08488f50fcffa179ee268815f49cdac5a8f3f6064074fc2fdf6e66`）：未变异的运行通过（退出码 0），5 个全部被杀。
+
+## 合同审核第 6 轮以后的修改（第 5b 片）
+
+合同第 6 轮审核（`reports/evidence/T033/review-contract.md`）的后续事项落在第 5b 片（`agent/T033-file-receipts`，`1094c96`；先合并了第 5a 片 `1f8f691`）：文档的图片从不去取（ADR-083 第 3 条，`refreshResource` 对文档的图片 409），阅读器对 `document` 不给图片的重试（`Retry` 是 null）。用例：文档的正文里两张缺的图片只说“这张图片没取到”（`reader.image_missing`），没有按钮，没有发 `refreshResource`。
+
+在 `1094c96`（工作区干净）：`npm test --workspace frontend/apps/web` 903 个通过；`npm run lint`、`npm run format:check`、`npm run typecheck` 通过。检查的脚本与输出同第 3 片一节（`checks-r6/`）。
+
+变异测试：同一个脚本。`file-receipts` 组 1 个变异体（文档也给图片的重试），在 `1094c96`（工作区干净）跑 `node --import tsx --test src/reader.test.tsx`（在 `frontend/apps/web`）；日志 `reports/runtime/t033-mutants/mutants-t033-r6-file-receipts.log`（SHA-256 `eb7a432f32e37cb0ba661111d781f731a248889316a650cf4bdbe8c501ce0ff9`）：未变异的运行通过（退出码 0），1 个被杀。

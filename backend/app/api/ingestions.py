@@ -34,7 +34,7 @@ gets its receipt whatever happened to them since, and a refusal rolls the whole 
 previewIngestion (T003, ADR-082) takes the same request, checks it as createIngestion does and refuses what it
 refuses, and writes nothing: it says what each item the save would make now is, new, merged into a resource there
 already (existing), or merged into an earlier item's (repeated). A file's item is a document: existing when one of the
-workspace's has that file as its source (ADR-083 point 2).
+workspace's has that file as its source (ADR-083 point 2), repeated when an earlier item names the same file (R4-02).
 """
 
 import hashlib
@@ -54,7 +54,8 @@ from app.errors import ApiError, error_response
 from app.extracting import EXTRACT, EXTRACT_KEY_HEAD, EXTRACT_KEY_TAIL
 from app.links import links_in
 from app.pipeline import (
-    CONVERT,
+    CONVERT_KEY_HEAD,
+    CONVERT_KEY_TAIL,
     FETCH,
     FETCH_BLOCKED,
     FETCH_KEY_HEAD,
@@ -166,18 +167,21 @@ SAVED_FILES = text(
 
 
 def _files(conn: Connection, ws: UUID, files: list[UUID]) -> None:
-    """The request's files are the workspace's uploads still there, each named once (one named twice is found fewer
-    times than named), together at most batch_files_max_bytes (ADR-083 point 2); else 422 naming body.asset_ids.
-    Which one is at fault goes unsaid, as for cited resources. One quarantined or deleted after this and before the
-    save's first job fails its item there (app.pipeline)."""
+    """The request's files are the workspace's uploads still there, of a type a save takes, together at most
+    batch_files_max_bytes (ADR-083 point 2), a file named more than once counted each time (the limit is on the bytes
+    of one drop, docs/31: the same bytes dropped twice were sent twice, though they are one upload and each naming an
+    item, R4-02, R6-02); else 422 naming body.asset_ids. Which one is at fault goes unsaid, as for cited resources. One
+    quarantined or deleted after this and before the save's first job fails its item there (app.pipeline)."""
     if not files:
         return
-    rows = conn.execute(FILES, {"ws": ws, "ids": files}).all()
-    if len(rows) != len(files) or any(
+    named = set(files)
+    rows = conn.execute(FILES, {"ws": ws, "ids": list(named)}).all()
+    if len(rows) != len(named) or any(
         row.state not in ("staged", "available") or row.media_type not in uploads.TYPES for row in rows
     ):
         raise ApiError("invalid_request", "文件须是本工作区上传的、还在的。", details={"fields": ["body.asset_ids"]})
-    if sum(row.size_bytes for row in rows) > uploads.BATCH_MAX_BYTES:
+    size = {row.id: row.size_bytes for row in rows}
+    if sum(size[file] for file in files) > uploads.BATCH_MAX_BYTES:
         raise ApiError(
             "invalid_request",
             "一次存入的文件合计至多 100 MiB。",
@@ -371,12 +375,16 @@ def preview_ingestion(
             )
         )
     documents = {row.file: row for row in ctx.conn.execute(DOCUMENTS, {"ws": ws, "ids": files})}
+    previewed: set[UUID] = set()
     for file in files:
         row = documents[file]
+        # a file named again is merged into the document its earlier item makes or merges into (R4-02)
+        status = "repeated" if file in previewed else "new" if row.id is None else "existing"
+        previewed.add(file)
         items.append(
             schemas.IngestionPreviewItem.model_validate(
                 {
-                    "status": "new" if row.id is None else "existing",
+                    "status": status,
                     "resource_id": row.id,
                     "resource_type": "document",
                     "resource_subtype": row.subtype,
@@ -439,7 +447,7 @@ READ_STATUS = """
                                                        FROM artifacts a
                                                        JOIN jobs j ON j.workspace_id = a.workspace_id
                                                         AND j.dedupe_key = :convert_head || i.id::text || ':'
-                                                                           || a.sha256
+                                                                           || a.sha256 || :convert_tail
                                                        WHERE a.workspace_id = i.workspace_id AND a.id = i.asset_id),
                                                       (SELECT json_build_array(f.original_filename, f.media_type)
                                                        FROM artifacts f
@@ -464,7 +472,8 @@ READ_STATUS = """
 
 # READ_STATUS's, around an item's (and its original's hash)
 KEY_ENDS = {"fetch_head": FETCH_KEY_HEAD, "fetch_tail": FETCH_KEY_TAIL, "extract_head": EXTRACT_KEY_HEAD,
-            "extract_tail": EXTRACT_KEY_TAIL, "convert_head": f"{CONVERT}:"}  # fmt: skip
+            "extract_tail": EXTRACT_KEY_TAIL, "convert_head": CONVERT_KEY_HEAD,
+            "convert_tail": CONVERT_KEY_TAIL}  # fmt: skip
 
 
 @router.get("/api/v1/ingestions/{id}", operation_id="getIngestion")

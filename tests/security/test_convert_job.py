@@ -5,6 +5,7 @@ file is kept and not read; what the child or the store cannot do is tried again 
 failed for good leaves the document its original alone, its item succeeded with FILE_UNREADABLE (failed, when the
 original can no longer be had). A document's images are never fetched."""
 
+import hashlib
 import io
 import random
 import threading
@@ -26,9 +27,9 @@ from test_ingestions_api import Saver
 from test_refresh_api import behind, code, refresh
 from test_save_files import app, documents, engine, save, saver, uploaded
 
-from app import converting, jobs, pipeline, structuring, uploads, worker
+from app import converting, fetching, jobs, pipeline, structuring, uploads, worker
 from app.config import AppConfig
-from app.content import canonical, sandbox
+from app.content import canonical, extract, sandbox
 
 __all__ = ["app", "engine", "saver"]  # fixtures
 MARKDOWN = "# 标题\n\n正文第一段。\n\n- 一\n- 二\n\n[相对](notes/a.md) 与 [绝对](https://example.org/x)\n"
@@ -186,6 +187,36 @@ def test_an_html_file_is_cleaned_with_no_address_of_its_own(saver: Saver, run: C
     assert document_of(saver)[1:5] == ("ready", made_id, revision + 1, "en")
 
 
+NAVIGATED = (
+    b"<!-- saved from the web -->\n<!DOCTYPE html><html><body><nav>Home | Archive | About</nav>"
+    b"<article><p>The body of the page, long enough to be all of it.</p></article></body></html>"
+)
+
+
+def test_an_html_file_s_extraction_records_what_its_cleaning_removed_and_its_original_holds_it(
+    saver: Saver, run: Callable[..., None]
+) -> None:
+    """ADR-083 point 3 (R5-01): D10's layers kept as the web extraction keeps them (ADR-056 point 4). The version the
+    conversion makes is the extraction, by the parser, from the file; its cleaning report lists the navigation removed
+    by its rule, its place in the file and its length, not its text, which stays in the original, downloaded as it was
+    uploaded. A page led by a comment, named .txt, is read as HTML, not as lines of markup (R5-04)."""
+    _, file = saved(saver, run, NAVIGATED, "page.txt")
+    run()
+    ((made_id, _, raw, made, _, source_hash, parser, pipe, status, author),) = versions(saver)
+    assert (raw, source_hash, parser, pipe, status, author) == (
+        uuid.UUID(file), hashlib.sha256(NAVIGATED).hexdigest(), converting.ENTRIES["text/html"][1], "rules/1",
+        "validated", "parser",
+    )  # fmt: skip
+    assert shape(made) == [("paragraph", "The body of the page, long enough to be all of it.")]
+    ((report,),) = saver.rows("SELECT cleaning_report FROM content_versions WHERE id = %s", made_id)
+    assert report["removed"] == [
+        {"rule": "tag:nav", "locator": "html > body > nav", "chars": len("Home | Archive | About")}
+    ]
+    assert "Archive" not in str(report)
+    downloaded = saver.page.get(f"/api/v1/assets/{file}")
+    assert (downloaded.status_code, downloaded.content) == (200, NAVIGATED)
+
+
 def test_a_text_file_s_lines_that_are_not_blank_are_its_paragraphs(saver: Saver, run: Callable[..., None]) -> None:
     saved(saver, run, "\ufefffirst line\r\n\r\n  second  line  \rthird\n \n".encode(), "notes.txt")  # a BOM first
     run()
@@ -214,6 +245,8 @@ def test_an_old_word_file_is_kept_and_not_read(
     assert item_of(saver, ingestion) == ("completed", "succeeded", [converting.DOC_LEGACY])
     shown = saver.page.get(f"/api/v1/resources/{document_of(saver)[0]}")
     assert saver.contract.check("getResource", shown)["original_asset_id"] == file  # its original still to be had
+    downloaded = saver.page.get(f"/api/v1/assets/{file}")
+    assert (downloaded.status_code, downloaded.content) == (200, compound_files.doc())  # R4-04
 
 
 @pytest.mark.parametrize(
@@ -247,16 +280,27 @@ def test_a_child_out_of_time_is_tried_again_then_ends_unreadable(
     unreadable(saver, ingestion, "PARSER_TIMEOUT", attempt=3)
 
 
-def test_a_store_that_cannot_be_read_is_tried_again_then_ends_unreadable(
+def test_a_store_that_cannot_be_read_is_tried_again_then_fails_its_item(
     saver: Saver, run: Callable[..., None], engine: Engine, config: AppConfig
 ) -> None:
+    """ADR-083 point 3 (R3-05): the store still unread once the tries are used up, the original cannot be downloaded
+    now, so the item does not say it was kept: failed (ITEM_FAILED), the document partial with no version, the save
+    failed. The store back, an administrator's retry converts the file and the item succeeds."""
     ingestion, _ = saved(saver, run, b"words", "a.txt")
     unstored = {converting.CONVERT: converting.handler(config.model_copy(update={"object_store_path": None}), engine)}
     for attempt in (1, 2, 3):
         assert worker.cycle(engine, unstored, timedelta(seconds=30))
         assert job_of(saver)[1:] == ("retry_wait" if attempt < 3 else "failed", attempt, "storage_unavailable")
+        if attempt < 3:
+            assert item_of(saver, ingestion) == ("processing", "processing", [])  # the item waits on
         due_now(saver)
-    unreadable(saver, ingestion, "storage_unavailable", attempt=3)
+    assert (document_of(saver)[1:3], versions(saver)) == (("partial", None), [])
+    assert item_of(saver, ingestion) == ("failed", "failed", [pipeline.ITEM_FAILED])
+    assert items_of(saver) == [("failed", pipeline.ITEM_FAILED, [])]
+    admin_job(saver, job_of(saver)[0], "retry")
+    run()
+    assert items_of(saver) == [("succeeded", None, [])]
+    assert (item_of(saver, ingestion)[0], document_of(saver)[1]) == ("completed", "ready")
 
 
 @pytest.mark.parametrize(
@@ -455,6 +499,44 @@ def test_an_administrator_s_retry_of_a_failed_conversion_makes_the_document_read
     assert item_of(saver, ingestion) == ("completed", "succeeded", [])
 
 
+def test_a_conversion_is_keyed_by_the_convert_version_and_a_newer_one_converts_again(
+    saver: Saver, run: Callable[..., None], engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ADR-083 point 3 (R6-03): the convert job's dedupe key is its item, its file's hash and the convert version
+    (docs/09 section 3). Queued again at the version it had, it is the job there, ended as it ended: nothing runs. At a
+    newer version it is a new job, and runs: the document a converter of the older one left without its body gets it."""
+    ingestion, _ = saved(saver, run, b"words", "a.txt")
+    monkeypatch.setattr(sandbox, "run", lambda entry, data, wall_s: [])  # the older converter could not read it
+    run()
+    unreadable(saver, ingestion, "PARSER_OUTPUT")
+    monkeypatch.undo()
+    first = job_of(saver)[0]
+    ((item,),) = saver.rows("SELECT id FROM ingestion_items WHERE workspace_id = %s", saver.account.workspace_id)
+    sha = hashlib.sha256(b"words").hexdigest()
+    assert saver.rows("SELECT dedupe_key FROM jobs WHERE id = %s", first) == [
+        (f"{converting.CONVERT}:{item}:{sha}:{pipeline.CONVERT_VERSION}",)
+    ]
+    (document, *_) = document_of(saver)
+    payload = {"resource_id": str(document), "item_id": str(item)}
+
+    def queue(key: str) -> uuid.UUID:
+        with engine.begin() as conn:
+            fetching._scope(conn, saver.account.workspace_id)
+            return jobs.enqueue(jobs.Writes(conn), saver.account.workspace_id, converting.CONVERT, payload,
+                                dedupe_key=key, ingestion_id=uuid.UUID(ingestion), item_id=item)  # fmt: skip
+
+    assert queue(pipeline.convert_key(item, sha)) == first  # the same version: that job, failed as it ended
+    run()
+    unreadable(saver, ingestion, "PARSER_OUTPUT")
+    newer = queue(f"{converting.CONVERT}:{item}:{sha}:{pipeline.CONVERT_VERSION + 1}")
+    assert newer != first
+    run()
+    ((made_id, *_),) = versions(saver)
+    assert document_of(saver)[1:3] == ("ready", made_id)
+    assert saver.rows("SELECT state FROM jobs WHERE id = %s", newer) == [("succeeded",)]
+    assert saver.status(ingestion)["items"][0]["status"] == "succeeded"
+
+
 def test_a_document_that_has_its_body_already_is_not_converted_again(saver: Saver, run: Callable[..., None]) -> None:
     ingestion, _ = saved(saver, run, b"words", "a.txt")
     run()
@@ -550,6 +632,42 @@ def test_the_write_back_takes_the_save_s_row_before_the_document_s(saver: Saver,
     assert document_of(saver)[1] == "ready"
 
 
+def waits_behind(saver: Saver, holder_pid: int, count: int, call: Background) -> None:
+    """Until `count` backends wait behind the holder's lock (the call among them, still running)."""
+    deadline = time.monotonic() + 30
+    while behind(saver, holder_pid) < count:
+        assert call.is_alive(), "it never waited"
+        assert time.monotonic() < deadline, "it never waited"
+        time.sleep(0.05)
+
+
+def test_a_write_back_and_another_save_of_its_file_never_wait_on_each_other(
+    saver: Saver, run: Callable[..., None], engine: Engine, config: AppConfig
+) -> None:
+    """ADR-083 point 3 (R3-01): the write-back takes its save's row, then the file's (FOR SHARE), then the document's:
+    the order another save's first job takes its save, the file (FOR UPDATE) and the document in. The write-back held
+    up at the document, holding the file, the other save waits for the file; both then commit, no deadlock: one
+    version, the other save's file merged into the document converted (duplicate, no job of its own)."""
+    first, file = saved(saver, run, b"words", "a.txt")
+    second = str(save(saver, [file]).json()["ingestion_id"])
+    converts = {converting.CONVERT: converting.handler(config, engine)}
+    with saver.db.admin() as holder:
+        holder.autocommit = False
+        holder.execute("SELECT 1 FROM resources WHERE id = %s FOR UPDATE", (document_of(saver)[0],))
+        (holder_pid,) = holder.execute("SELECT pg_backend_pid()").fetchone() or (0,)
+        writing = Background(lambda: worker.cycle(engine, converts, timedelta(seconds=30)))
+        waits_behind(saver, holder_pid, 1, writing)  # at the document, the file held
+        joining = Background(lambda: worker.cycle(engine, pipeline.HANDLERS, timedelta(seconds=30)))
+        waits_behind(saver, holder_pid, 2, joining)  # at the file, behind the write-back
+        holder.commit()
+    assert (writing.finish(), joining.finish()) == (True, True)
+    run()
+    assert len(versions(saver)) == 1
+    assert (job_of(saver)[1], document_of(saver)[1]) == ("succeeded", "ready")  # the one convert job: the first's
+    assert item_of(saver, first) == ("completed", "succeeded", [])
+    assert item_of(saver, second) == ("completed", "duplicate", [])
+
+
 def test_a_document_in_the_trash_is_converted(saver: Saver, run: Callable[..., None]) -> None:
     saved(saver, run, b"words", "a.txt")
     admin(
@@ -624,18 +742,20 @@ def structure_jobs(saver: Saver) -> int:
 
 
 @pytest.mark.parametrize(
-    "change",
+    ("change", "failed"),
     [
-        "UPDATE artifacts SET state = 'quarantined' WHERE id = %s",
-        "UPDATE artifacts SET sha256 = repeat('0', 64) WHERE id = %s",
+        ("UPDATE artifacts SET state = 'quarantined' WHERE id = %s", pipeline.ORIGINAL_UNAVAILABLE),
+        ("UPDATE artifacts SET sha256 = repeat('0', 64) WHERE id = %s", pipeline.ORIGINAL_CORRUPT),
     ],
     ids=["quarantined", "other bytes"],
 )  # fmt: skip
-def test_a_file_lost_while_it_was_converted_gives_no_version_and_fails_its_item(
-    saver: Saver, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch, change: str
+def test_a_file_lost_while_it_was_converted_fails_its_job_and_item_and_a_retry_once_it_is_back_converts_it(
+    saver: Saver, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch, change: str, failed: str
 ) -> None:
-    """ADR-083 point 3 (R2-03): the file is held and read again in the write-back; lost after the child read it, it
-    gives the document no version and no structure job, and its item fails as when the file could not be read."""
+    """ADR-083 point 3 (R2-03, R5-02): the file is held and read again in the write-back; lost after the child read
+    it, what the write-back wrote is rolled back (no version, no structure job) and the job fails for good as when the
+    file could not be read, its item failed with it: once the file is back, an administrator's retry (failed jobs
+    only) converts it, the item succeeded and the save completed."""
     ingestion, file = saved(saver, run, b"words", "a.txt")
     real = sandbox.run
 
@@ -646,9 +766,17 @@ def test_a_file_lost_while_it_was_converted_gives_no_version_and_fails_its_item(
 
     monkeypatch.setattr(sandbox, "run", meanwhile)
     run()
-    assert (job_of(saver)[1], versions(saver), document_of(saver)[1]) == ("succeeded", [], "partial")
+    job, state, _, error = job_of(saver)
+    assert (state, error, versions(saver), document_of(saver)[1]) == ("failed", failed, [], "partial")
     assert structure_jobs(saver) == 0
     assert item_of(saver, ingestion) == ("failed", "failed", [pipeline.ITEM_FAILED])
+    monkeypatch.setattr(sandbox, "run", real)
+    back = "UPDATE artifacts SET state = 'available', sha256 = %s WHERE id = %s"  # the file had again
+    admin(saver, back, hashlib.sha256(b"words").hexdigest(), uuid.UUID(file))
+    admin_job(saver, job, "retry")
+    run()
+    assert (job_of(saver)[1], len(versions(saver)), document_of(saver)[1]) == ("succeeded", 1, "ready")
+    assert item_of(saver, ingestion) == ("completed", "succeeded", [])
 
 
 def test_an_old_word_file_quarantined_once_read_is_not_said_kept(
@@ -665,6 +793,7 @@ def test_an_old_word_file_quarantined_once_read_is_not_said_kept(
 
     monkeypatch.setattr(converting, "_ended", meanwhile)
     run()
+    assert job_of(saver)[1:] == ("failed", 1, pipeline.ORIGINAL_UNAVAILABLE)  # to be retried once it is back (R5-02)
     assert item_of(saver, ingestion) == ("failed", "failed", [pipeline.ITEM_FAILED])
 
 
@@ -678,6 +807,34 @@ def test_an_administrator_s_cancel_of_a_queued_conversion_is_shown_cancelled(
     run()
     assert item_of(saver, ingestion) == ("partial", "cancelled", [])
     assert (versions(saver), document_of(saver)[1]) == ([], "partial")
+
+
+def test_an_administrator_s_cancel_of_one_conversion_is_summed_up_with_the_save_s_other_items(
+    saver: Saver, run: Callable[..., None]
+) -> None:
+    """ADR-083 point 3 (R4-03): the item shows cancelled; the save is summed up from its items as ADR-058's: processing
+    while another is still converted, partial once it is."""
+    files = [uploaded(saver, f"words {n}".encode(), f"{n}.txt") for n in range(2)]
+    ingestion = str(save(saver, files).json()["ingestion_id"])
+    run(converts_run=0)
+    admin_job(saver, convert_job_of(saver, files[0]), "cancel")
+    shown = saver.status(ingestion)
+    assert (shown["status"], [item["status"] for item in shown["items"]]) == ("processing", ["cancelled", "processing"])
+    run()
+    shown = saver.status(ingestion)
+    assert (shown["status"], [item["status"] for item in shown["items"]]) == ("partial", ["cancelled", "succeeded"])
+
+
+def test_the_same_bytes_twice_in_one_save_make_one_version(saver: Saver, run: Callable[..., None]) -> None:
+    """ADR-083 points 2 and 3 (R4-02): the second item, merged into the first's document, has a convert job of its own;
+    whichever converts the file first writes the one version, the other finds it there: the first item succeeded, the
+    second duplicate, the save completed."""
+    file = uploaded(saver, b"words", "a.txt")
+    ingestion = str(save(saver, [file, file]).json()["ingestion_id"])
+    run()
+    assert (len(versions(saver)), document_of(saver)[1]) == (1, "ready")
+    shown = saver.status(ingestion)
+    assert (shown["status"], [item["status"] for item in shown["items"]]) == ("completed", ["succeeded", "duplicate"])
 
 
 def test_an_administrator_s_cancel_while_the_file_is_converted_writes_nothing(
@@ -905,6 +1062,56 @@ def test_a_docx_file_s_code_and_tables_are_kept(saver: Saver, run: Callable[...,
         [{"text": "a", "header": False}, {"text": "b", "header": False}],
     ]
     assert item_of(saver, ingestion) == ("completed", "succeeded", [])
+
+
+def titled_cell(text: str, spans: str = "") -> str:
+    """A cell whose one paragraph is in Word's Heading 2 style."""
+    styled = '<w:pPr><w:pStyle w:val="Heading2"/></w:pPr>'
+    return f"<w:tc><w:tcPr>{spans}</w:tcPr><w:p>{styled}<w:r><w:t>{text}</w:t></w:r></w:p></w:tc>"
+
+
+def test_a_docx_table_is_data_whatever_its_cells_hold(saver: Saver, run: Callable[..., None]) -> None:
+    """ADR-083 point 3 (R3-03, R4-01): what a cell holds does not make a Word table one that lays out a page: a table
+    whose merged header is in a heading style and with a note longer than LAYOUT_TEXT is one table block, the heading's
+    text its cell's. A table of one cell, or with a table in a cell, is still read as containers."""
+    long = "说明文字" * (extract.LAYOUT_TEXT // 4 + 1)
+    header = "<w:trPr><w:tblHeader/></w:trPr>"
+    data = (
+        f"<w:tbl><w:tr>{header}" + titled_cell("项目", '<w:gridSpan w:val="2"/>') + "</w:tr>"
+        "<w:tr>" + cell("备注") + cell(long) + "</w:tr>"
+        "<w:tr>" + titled_cell("小计") + cell("3") + "</w:tr></w:tbl>"
+    )
+    alone = "<w:tbl><w:tr>" + cell("只有一格") + "</w:tr></w:tbl>"
+    inner = "<w:tbl><w:tr>" + cell("里左") + cell("里右") + "</w:tr></w:tbl>"
+    nested = f"<w:tbl><w:tr><w:tc><w:tcPr/>{inner}<w:p/></w:tc>" + cell("外右") + "</w:tr></w:tbl>"
+    saved(saver, run, docx(data + paragraph("之间") + alone + nested), "table.docx")
+    run()
+    ((*_, made, _, _, _, _, _, _),) = versions(saver)
+    blocks = list(canonical.walk(made["blocks"]))
+    assert [(block["type"], block["text"]) for block in blocks[1:]] == [
+        ("paragraph", "之间"), ("paragraph", "只有一格"), ("table", "里左\t里右"), ("paragraph", "外右")
+    ]  # fmt: skip
+    assert len(long) > extract.LAYOUT_TEXT
+    assert (blocks[0]["type"], blocks[0]["attrs"]["cells"]) == ("table", [
+        [{"text": "项目", "header": True, "colspan": 2}],
+        [{"text": "备注", "header": False}, {"text": long, "header": False}],
+        [{"text": "小计", "header": False}, {"text": "3", "header": False}],
+    ])  # fmt: skip
+
+
+def test_a_docx_file_s_code_is_written_as_a_page_s(saver: Saver, run: Callable[..., None]) -> None:
+    """ADR-083 point 3 (R3-02): Word's code is made raw_code by T046's rule for a page's: a no-break space is a space,
+    blank lines before it and white space after it are dropped, the indents and blank lines within it kept."""
+    code = (
+        paragraph("", "Code") + paragraph("def f():", "Code") + paragraph("\u00a0\u00a0\u00a0\u00a0return 1", "Code")
+        + paragraph("", "Code") + paragraph("f()\u00a0\u00a0", "Code") + paragraph("", "Code")
+    )  # fmt: skip
+    saved(saver, run, docx(paragraph("前言") + code), "code.docx")
+    run()
+    ((*_, made, _, _, _, _, _, _),) = versions(saver)
+    blocks = list(canonical.walk(made["blocks"]))
+    assert [block["type"] for block in blocks] == ["paragraph", "code"]
+    assert blocks[1]["attrs"]["raw_code"] == "def f():\n    return 1\n\nf()"
 
 
 def test_an_encrypted_pdf_quarantined_once_read_is_not_said_kept(

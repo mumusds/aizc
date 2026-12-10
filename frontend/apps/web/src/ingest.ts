@@ -30,6 +30,7 @@
 // does not wait for the user, and its draft is not offered back (Receipts.tsx: only failed items wait, and the remedy
 // is on the first of them): its links are saved.
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { parseCommand, SPACE } from '../../../packages/command-core/src/commands.ts';
 import { ApiFailure } from './api.ts';
 import { type Call, useApi, useSession } from './session.tsx';
 
@@ -73,7 +74,7 @@ export interface Draft {
   text: string;
   forced: 'save' | 'search' | 'memo' | null;
   files: File[];
-  // the file each of its file items came from, in asset_ids' order (the same bytes twice: the first file of them)
+  // the file each of its file items came from, in asset_ids' order (one item a file, the same bytes too: R4-02)
   itemFiles?: File[];
 }
 
@@ -437,12 +438,25 @@ export function setDropBar(drop: (() => void) | null) {
 /**
  * What putting a save's draft back puts into the bar (ADR-082 point 3, ADR-083 point 5): once an item of it was made
  * or merged and some failed, the links of the items that failed, one a line, in the save's order (the rest of the
- * text went with the items made), and the files of the file items that failed (backFiles); nothing made or merged, or
- * nothing failed, the draft as it was typed. What was made, merged or refused does not come back to be sent again.
+ * text went with the items made), and the files of the file items that failed (backFiles), after the command word the
+ * draft was typed with, if any (commandOf); nothing made or merged, or nothing failed, the draft as it was typed. What
+ * was made, merged or refused does not come back to be sent again.
  */
 export function backText(receipt: Receipt): string {
   const failed = failedOnes(receipt);
-  return failed === null ? receipt.draft.text : failed.links.join('\n');
+  return failed === null ? receipt.draft.text : commandOf(receipt.draft.text) + failed.links.join('\n');
+}
+
+/**
+ * The command word a draft was typed with, as typed, and a space (`/待看 `), when it chose a command; else nothing.
+ * What is put back saves as the draft did: Enter sends the command's hints and options again (R6-04: /待看's
+ * read_later). A word that chose no command was the text's own.
+ */
+function commandOf(text: string): string {
+  if (parseCommand(text).command === null) return '';
+  let end = 0;
+  while (end < text.length && !SPACE.includes(text.charAt(end))) end += 1;
+  return `${text.slice(0, end)} `;
 }
 
 /** The files putting a save's draft back puts into the bar: those of its failed file items, or all of them (backText). */
