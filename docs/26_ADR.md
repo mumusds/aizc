@@ -3095,3 +3095,70 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
 **影响的文件。**
 - 合同：`contracts/i18n/zh-CN.json`、`contracts/i18n/en.json`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。不新增接口、表、列、命令、类型、枚举值、令牌。
 - 实现：`frontend/apps/web/src/` 下的阅读页（`Reader.tsx`、`Prose.tsx`、`reader.css` 与新的批注、版本组件）及其测试，`tests/e2e/`。
+
+## ADR-080｜T023：外观偏好的设置、保存与生效｜接受
+
+**背景。**
+- T023（R023）：主题、字号、列表视图的选择被记住；只用系统字体，没有对外部字体服务的请求。步骤：偏好本地保存并同步到服务器；网络面板断言无第三方字体请求。
+- 合同已有：`Preferences.appearance`（`theme`：`system`、`light`、`dark`；`reader_font_size`：14 到 24 的整数；`list_density`：`comfortable`、`compact`；都可不填），`setPreferences` 只写给出的字段，`appearance` 整个替换；没存过的键不返回，界面用自己的默认（`backend/app/api/preferences.py`）。
+- docs/14 第 7 节：主题（跟随系统、浅色、深色）、阅读字号、列表密度，保存在本机并同步到服务器；只用系统字体，页面不向任何第三方请求字体、统计脚本或其他资源。docs/39 第 3 节：字号七级 12、13、14、16、20、28、40，阅读正文 17 像素、行高 1.85。
+- 原型 `w18-settings` 的“偏好”分区：界面语言之后有“主题”（跟随系统、浅色、深色）与“阅读字号”（小、中、大，16、17、19 像素），没有列表密度。
+- 界面源码不写 `style`（docs/39 第 4 节，ESLint 的 `noStyleInSource`），字号只取令牌。
+
+**决定。**
+
+1. **位置。** 设置的“偏好”分区，“界面语言”之后依次三行，都是分段按钮（原型的 `segs`，按下的那个 `aria-pressed`）：
+   - 主题：跟随系统、浅色、深色。
+   - 阅读字号：小、中、大。
+   - 列表密度：宽松、紧凑。
+2. **取值。**
+   - 阅读字号的三档是 16、17、20 像素：docs/39 字号级里的 16（`--fs-lg`）、20（`--fs-xl`）与阅读正文的 17（`--fs-read`）。原型的 19 不在字号级里，也没有令牌，不用。
+   - 没存过的：跟随系统、17、宽松。
+   - 服务器存着别的字号（合同允许 14 到 24 的整数，别的客户端可能写）：按最近的一档显示与阅读，一样近取小的；不改写服务器的值，直到用户在这里选一档。
+3. **生效。** 都在 `<html>` 上，样式写在 CSS 里：
+   - 主题：`data-theme="light"` 或 `"dark"`；跟随系统时不设（`design/tokens.css` 按系统的明暗）。
+   - 阅读字号：`data-reading="16"`、`"17"`、`"20"`；阅读页正文 `.prose` 的字号取对应的令牌，行高不变。
+   - 列表密度：紧凑时 `data-density="compact"`；行列表（`.row`）上下的内边距从 12 像素（`--s-3`）减到 8 像素（`--s-2`），摘要只显示一行。宽松时不设。
+4. **本机与同步。**
+   - 本机：浏览器的 `localStorage`，键 `tv.appearance`，只存这三项（JSON）。页面一打开就照它生效，登录页也一样；读不出或不合合同的项按没存过处理。
+   - 登录以后（会话读到时）读 `getPreferences`：服务器存过的项为准，写回本机；服务器没存过的项照本机。读失败：照本机。
+   - 选一项：立刻生效，写本机，再发 `setPreferences`，`appearance` 是三项合在一起的整个对象（合同整个替换，未选过的项也带上当前值）。失败：提示“没能保存到服务器，这台设备上照样生效。”，本机的照旧。
+   - 同一浏览器的别的标签页：`storage` 事件到了就照新值生效。
+   - 退出登录不清本机的外观：它是这台设备的选择。
+5. **登录页的“切换主题”。** 照旧在浅色、深色之间切换这一页；现在也写进本机（登录以后按第 4 条与服务器对齐）。
+6. **不向第三方请求。** 字体栈只有系统字体（`design/tokens.css` 已是），页面不加载任何字体文件。端到端测试打开登录页、首页、阅读页与设置页，记下页面发出的每个请求：都发往应用自己的源，没有字体类的请求。
+7. **文案键**（`contracts/i18n/zh-CN.json` 与 `en.json`，12 个）：
+
+   | 键 | 中文 | 英文 |
+   |---|---|---|
+   | `settings.appearance.theme` | 主题 | Theme |
+   | `settings.appearance.theme.system` | 跟随系统 | System |
+   | `settings.appearance.theme.light` | 浅色 | Light |
+   | `settings.appearance.theme.dark` | 深色 | Dark |
+   | `settings.appearance.reading` | 阅读字号 | Reading size |
+   | `settings.appearance.reading.small` | 小 | S |
+   | `settings.appearance.reading.medium` | 中 | M |
+   | `settings.appearance.reading.large` | 大 | L |
+   | `settings.appearance.density` | 列表密度 | List density |
+   | `settings.appearance.density.comfortable` | 宽松 | Comfortable |
+   | `settings.appearance.density.compact` | 紧凑 | Compact |
+   | `settings.appearance.failed` | 没能保存到服务器，这台设备上照样生效。 | Not saved to the server. It still applies on this device. |
+
+   原型里有的（主题三项、阅读字号三项），中英文照原型。
+8. **分片。** 第 1 片：本条与文案键（合同）。第 2 片：外观的读、存、生效与设置页的三行。第 3 片：端到端测试（选了以后刷新、换一个浏览器上下文登录仍是那样；没有第三方请求）。
+
+**代价。**
+- 阅读字号只有三档，合同允许的别的值只能按最近的一档读。
+- 两台设备同时改外观，后保存的整个覆盖先保存的（合同没有 revision）。
+- 本机存的外观在退出登录以后还在，下一个在这台设备上登录的人会先看到它，直到读到自己的。
+
+**验收。**
+- 页面（jsdom）：三行的按钮与按下状态；选了立刻改 `<html>` 的属性、写本机、发 `setPreferences`（整个 `appearance`）；失败的提示；登录以后服务器的为准、没存过的照本机；别的字号按最近的一档；`storage` 事件；登录页的切换写本机；本机读不出时的默认。
+- 样式：三档字号各取对应的令牌；紧凑时行的内边距与摘要行数。
+- 端到端：选了深色、大、紧凑，刷新以后还是；另开一个浏览器上下文登录同一账号，也是；登录页、首页、阅读页、设置页没有发往别处的请求，没有字体请求。
+
+变更测试：去掉上面每一条规则，都有测试失败。
+
+**影响的文件。**
+- 合同：`contracts/i18n/zh-CN.json`、`contracts/i18n/en.json`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。不新增接口、表、列、命令、类型、枚举值、令牌。
+- 实现：`frontend/apps/web/src/` 下的外观（新）、`Settings.tsx`、`theme.ts`、`SignIn.tsx`、`App.tsx`、`reader.css`、`ui/ui.css` 及其测试，`tests/e2e/`。
