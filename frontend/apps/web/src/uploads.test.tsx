@@ -73,6 +73,7 @@ interface Uploaded {
 /**
  * The home page signed in. Each upload is answered by `uploaded` (its n-th; 201 with asset(n) by default), each
  * preview by `previewed`, each save by `saved` (202 by default), each read of the save by `status` (503 by default).
+ * A sign-in on the sign-in page is the next of `logins` (the same user by default).
  */
 async function home(
   t: TestContext,
@@ -81,11 +82,13 @@ async function home(
     previewed = () => assert.fail('no preview'),
     saved = () => json(202, RECEIPT),
     status = () => json(503, { error: { code: 'unavailable' } }),
+    logins = [],
   }: {
     uploaded?: (file: Uploaded, n: number) => Answer | Promise<Answer>;
     previewed?: (body: Record<string, unknown>) => Answer | Promise<Answer>;
     saved?: () => Response;
     status?: () => Response;
+    logins?: string[];
   } = {},
 ) {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.UTC(2026, 11, 10) });
@@ -94,6 +97,8 @@ async function home(
   const saves: Record<string, unknown>[] = [];
   let open = 0; // uploads sent and not answered nor given up
   users += 1;
+  let me = `u-${users}`; // who is signed in
+  const signedIn = () => ({ id: me, workspace_id: 'w-1', username: 'lin', csrf_token: 't', locale: 'zh-CN' });
   globalThis.fetch = (async (url: string, init?: RequestInit) => {
     const path = url.replace('/api/v1', '');
     const method = init?.method ?? 'GET';
@@ -101,8 +106,10 @@ async function home(
       new Promise<never>((_, reject) =>
         init?.signal?.addEventListener('abort', () => reject(new DOMException('given up', 'AbortError'))),
       );
-    if (path === '/auth/me') {
-      return json(200, { id: `u-${users}`, workspace_id: 'w-1', username: 'lin', csrf_token: 't', locale: 'zh-CN' });
+    if (path === '/auth/me') return json(200, signedIn());
+    if (path === '/auth/login' && method === 'POST') {
+      me = logins.shift() ?? me;
+      return json(200, signedIn());
     }
     if (path === '/settings/preferences') return json(200, PREFERENCES);
     if (path === '/assets' && method === 'POST') {
@@ -190,6 +197,24 @@ async function home(
     await settle();
   };
   const hint = () => container.querySelector('.cmd__hint')?.textContent ?? null;
+  /** The command bar on the page now (a new one after a sign-in), or null on the sign-in page. */
+  const bar = () => container.querySelector('textarea');
+  /** Signs in on the sign-in page the page is on. */
+  const signIn = async () => {
+    const [user, secret] = [...container.querySelectorAll('input')];
+    assert.ok(user && secret, 'the sign-in page');
+    const set = (input: HTMLInputElement, value: string) => {
+      Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, 'value')?.set?.call(input, value);
+      input.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+    };
+    await act(async () => {
+      set(user, 'lin');
+      set(secret, 'password');
+    });
+    await act(async () => container.querySelector<HTMLButtonElement>('button[type="submit"]')?.click());
+    await settle();
+    await settle();
+  };
   const receipts = () =>
     [...container.querySelectorAll('section.receipts .row .row__title')].map((title) => title.textContent);
   const wait = async (ms: number) => {
@@ -216,6 +241,8 @@ async function home(
     dialog,
     press,
     hint,
+    bar,
+    signIn,
     receipts,
     wait,
     restore,
@@ -341,6 +368,35 @@ test('an upload not answered: the hint says so, everything stays, Enter again up
   assert.deepEqual(page.saves, [
     { input_text: '说明', asset_ids: [asset(3), asset(4)], source_kind: 'manual', client: 'web' },
   ]);
+});
+
+test('a session ended while files go up: the draft waits for the same user to sign in again (R7-01)', async (t) => {
+  const answers: Answer[] = [stored(1), json(401, { error: { code: 'not_authenticated' } })];
+  const page = await home(t, { uploaded: (_, n) => answers[n - 1] ?? stored(n), logins: [] });
+  await page.type('两份资料 #工作');
+  await page.attach(fileOf('a.md'), fileOf('b.md'));
+  await page.enter();
+  assert.equal(page.bar(), null, 'the sign-in page');
+  assert.equal(page.uploads.length, 2);
+  await page.signIn(); // the same user, in the same workspace
+  assert.equal(page.bar()?.value, '两份资料 #工作', 'back in the empty bar');
+  assert.deepEqual(page.held(), ['a.md', 'b.md']);
+  assert.deepEqual(page.receipts(), ['两份资料 #工作'], 'its receipt says it was not saved');
+  assert.deepEqual([page.saves.length, page.uploads.length], [0, 2], 'nothing sent by itself');
+});
+
+test('a session ended while files go up, another user signs in: the draft is not theirs (R7-01)', async (t) => {
+  const page = await home(t, {
+    uploaded: () => json(401, { error: { code: 'not_authenticated' } }),
+    logins: ['someone-else'],
+  });
+  await page.type('私人资料');
+  await page.attach(fileOf('a.md'));
+  await page.enter();
+  assert.equal(page.bar(), null, 'the sign-in page');
+  await page.signIn();
+  assert.equal(page.bar()?.value, '');
+  assert.deepEqual([page.held(), page.receipts()], [[], []]);
 });
 
 test('a change to the bar while files go up gives the rest up; Enter again on the same files sends nothing more', async (t) => {

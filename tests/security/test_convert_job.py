@@ -376,7 +376,8 @@ def convert_job_of(saver: Saver, file: str, ingestion: str | None = None) -> Any
 def test_a_cancelled_save_s_item_failed_for_its_original_stays_failed_when_converted_after(
     saver: Saver, run: Callable[..., None]
 ) -> None:
-    """Its save cancelled while its other item waited: the retried job's conversion changes neither."""
+    """Its save cancelled while its other item waited: the job an administrator retries once the file is back converts
+    nothing (R7-03: no version, no structure job) and changes neither item."""
     lost, other = uploaded(saver, b"words 0", "0.txt"), uploaded(saver, b"words 1", "1.txt")
     ingestion = str(save(saver, [lost, other]).json()["ingestion_id"])
     run(converts_run=0)
@@ -390,6 +391,27 @@ def test_a_cancelled_save_s_item_failed_for_its_original_stays_failed_when_conve
     run()
     assert [row[:2] for row in items_of(saver)] == [("failed", pipeline.ITEM_FAILED), ("cancelled", None)]
     assert saver.status(ingestion)["status"] == "cancelled"
+    assert (versions(saver), structure_jobs(saver)) == ([], 0)
+    assert saver.rows("SELECT state FROM jobs WHERE id = %s", convert_job_of(saver, lost)) == [("succeeded",)]
+
+
+def test_a_save_cancelled_while_its_file_was_converted_gets_nothing_written(
+    saver: Saver, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ADR-083 point 3 (R7-03): the write-back looks at the save again under its lock; cancelled since the job began
+    (its lease still held here, so only that look stops it), no version, no structure job."""
+    ingestion, _ = saved(saver, run, b"words", "a.txt")
+    real = sandbox.run
+
+    def meanwhile(entry: str, data: bytes, wall_s: float) -> Any:
+        found = real(entry, data, wall_s)
+        admin(saver, "UPDATE ingestions SET state = 'cancelled' WHERE id = %s", uuid.UUID(ingestion))
+        return found
+
+    monkeypatch.setattr(sandbox, "run", meanwhile)
+    run()
+    assert (job_of(saver)[1], versions(saver), structure_jobs(saver)) == ("succeeded", [], 0)
+    assert document_of(saver)[1:3] == ("partial", None)
 
 
 def test_a_merged_item_whose_conversion_finds_its_original_lost_fails(saver: Saver, run: Callable[..., None]) -> None:
@@ -798,15 +820,23 @@ def test_an_old_word_file_quarantined_once_read_is_not_said_kept(
 
 
 def test_an_administrator_s_cancel_of_a_queued_conversion_is_shown_cancelled(
-    saver: Saver, run: Callable[..., None]
+    saver: Saver, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """ADR-083 point 3 (R2-07): admin_job_action cancels the job and leaves the item; the receipt shows the item as the
-    job has it, as for a fetch or an extraction (ADR-058), and the save as its items show."""
+    job has it, as for a fetch or an extraction (ADR-058), and the save as its items show. The service upgraded to a
+    newer convert version, nothing queued again, the job is still found (R7-04). cancelIngestion sees the save as
+    getIngestion shows it: ended (partial), so 409, and the document stays where it is."""
     ingestion, file = saved(saver, run, b"words", "a.txt")
     admin_job(saver, convert_job_of(saver, file), "cancel")
     run()
     assert item_of(saver, ingestion) == ("partial", "cancelled", [])
     assert (versions(saver), document_of(saver)[1]) == ([], "partial")
+    monkeypatch.setattr(pipeline, "CONVERT_VERSION", pipeline.CONVERT_VERSION + 1)
+    assert item_of(saver, ingestion) == ("partial", "cancelled", [])
+    refused = cancel(saver, ingestion)
+    assert refused.status_code == 409
+    assert saver.contract.check("cancelIngestion", refused)["error"]["code"] == "invalid_state"
+    assert documents(saver)[0][6] is False  # not in the trash
 
 
 def test_an_administrator_s_cancel_of_one_conversion_is_summed_up_with_the_save_s_other_items(
