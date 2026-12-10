@@ -62,6 +62,11 @@ const settle = () =>
   act(async () => {
     for (let i = 0; i < 20; i += 1) await Promise.resolve();
   });
+/** Turns of the event loop until `done` (files read and hashed off the microtask queue: R5-03), a bounded number. */
+const until = async (done: () => boolean) => {
+  for (let i = 0; i < 1000 && !done(); i += 1) await act(() => new Promise<void>((resolve) => setImmediate(resolve)));
+  assert.ok(done(), 'it came to pass');
+};
 
 type Answer = Response | 'hang';
 interface Uploaded {
@@ -229,16 +234,28 @@ async function home(
 const progress = (n: number, total: number) =>
   zh['command.upload.progress'].replace('{n}', String(n)).replace('{total}', String(total));
 
-test('the files are checked in the bar first: too many, too much together (one too big is refused alone)', () => {
+test('the files are checked in the bar first: too many, too much together (one too big is refused alone)', async () => {
   const each = (n: number, size: number) => Array.from({ length: n }, (_, i) => fileOf(`${i}.txt`, size));
-  assert.equal(overFiles(each(FILES_MAX, 1)), null);
-  assert.equal(overFiles(each(FILES_MAX + 1, 1)), 'too_many');
-  assert.equal(overFiles([fileOf('a.txt', FILE_MAX_BYTES)]), null);
-  assert.equal(overFiles([fileOf('a.txt', FILE_MAX_BYTES + 1)]), null, 'refused alone, in the preview (R2-06)');
-  assert.equal(overFiles([...each(4, FILE_MAX_BYTES), fileOf('big', FILE_MAX_BYTES + 1)]), null, 'not counted');
-  assert.equal(overFiles([...each(4, FILE_MAX_BYTES)]), null); // 100 MiB exactly
-  assert.equal(overFiles([...each(4, FILE_MAX_BYTES), fileOf('one more byte', 1)]), 'too_much');
-  assert.equal(overFiles([...each(FILES_MAX + 1, FILE_MAX_BYTES)]), 'too_many'); // the first limit passed, in order
+  assert.equal(await overFiles(each(FILES_MAX, 1)), null);
+  assert.equal(await overFiles(each(FILES_MAX + 1, 1)), 'too_many');
+  assert.equal(await overFiles([fileOf('a.txt', FILE_MAX_BYTES)]), null);
+  assert.equal(await overFiles([fileOf('a.txt', FILE_MAX_BYTES + 1)]), null, 'refused alone, in the preview (R2-06)');
+  assert.equal(await overFiles([...each(4, FILE_MAX_BYTES), fileOf('big', FILE_MAX_BYTES + 1)]), null, 'not counted');
+  assert.equal(await overFiles([...each(4, FILE_MAX_BYTES)]), null); // 100 MiB exactly
+  assert.equal(await overFiles([...each(4, FILE_MAX_BYTES), fileOf('one more byte', 1)]), 'too_much');
+  assert.equal(await overFiles([...each(FILES_MAX + 1, FILE_MAX_BYTES)]), 'too_many'); // the first limit, in order
+});
+
+test('together, the same contents count once, as the server counts them; different ones of a size each (R5-03)', async () => {
+  const same = (n: number, size: number) => Array.from({ length: n }, () => fileOf('same.pdf', size));
+  assert.equal(await overFiles(same(5, FILE_MAX_BYTES)), null, 'five of the same bytes: one file of 25 MiB');
+  assert.equal(await overFiles([...same(4, FILE_MAX_BYTES), fileOf('other.pdf', FILE_MAX_BYTES)]), null);
+  const others = Array.from({ length: 4 }, (_, i) => fileOf(`${i}.pdf`, FILE_MAX_BYTES));
+  assert.equal(await overFiles([...same(2, FILE_MAX_BYTES), ...others]), 'too_much', 'five contents of 25 MiB');
+  assert.equal(await overFiles([...same(3, FILE_MAX_BYTES), fileOf('a', 1), fileOf('b', 1), ...others]), 'too_much');
+  const real = (byte: number) => new File([new Uint8Array(FILE_MAX_BYTES).fill(byte)], 'real.bin');
+  assert.equal(await overFiles([real(1), real(1), real(1), real(1), real(1)]), null, 'read and hashed whole');
+  assert.equal(await overFiles([real(1), real(2), real(3), real(4), real(5)]), 'too_much');
 });
 
 test('files over a limit: the hint says which, nothing is sent, the text and the files stay', async (t) => {
@@ -258,7 +275,7 @@ test('files over a limit: the hint says which, nothing is sent, the text and the
     await page.attach(...files);
     assert.equal(page.held().length, files.length, 'every file the bar was given is in it');
     await page.enter();
-    assert.equal(page.hint(), says);
+    await until(() => page.hint() === says);
     assert.equal(page.field.value, '附件说明');
     assert.equal(page.held().length, files.length);
     for (let i = files.length - 1; i >= 0; i -= 1) await page.removeFile(i);
@@ -308,6 +325,15 @@ test('files alone: no text is sent, the receipt is titled by the first file; the
   // an item each, the second merged into the first's document by the server (R4-02)
   assert.deepEqual(page.saves, [{ asset_ids: [asset(1), asset(1)], source_kind: 'manual', client: 'web' }]);
   assert.deepEqual(page.receipts(), ['a.txt']);
+});
+
+test('five attachments of the same 25 MiB are within the limit: uploaded, an item each (R5-03)', async (t) => {
+  const page = await home(t, { uploaded: () => stored(1) }); // the same bytes: the same asset
+  await page.attach(...Array.from({ length: 5 }, () => fileOf('scan.pdf', FILE_MAX_BYTES)));
+  await page.enter();
+  await until(() => page.saves.length > 0);
+  assert.equal(page.uploads.length, 5);
+  assert.deepEqual(page.saves, [{ asset_ids: Array(5).fill(asset(1)), source_kind: 'manual', client: 'web' }]);
 });
 
 test('an upload not answered: the hint says so, everything stays, Enter again uploads them again', async (t) => {
