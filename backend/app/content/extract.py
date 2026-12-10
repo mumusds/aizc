@@ -246,14 +246,15 @@ def _rows(table: Tag) -> tuple[list[list[Tag]], list[PageElement]]:
     return [row for row in rows if row], stray
 
 
-def _laid_out(table: Tag, rows: list[list[Tag]]) -> bool:
+def _laid_out(table: Tag, rows: list[list[Tag]], long_cells: bool = True) -> bool:
     """Whether a table lays out the page rather than holding data: it says so (role), it has one cell, or a cell holds
-    a table, a heading or more text than a datum."""
+    a table, a heading or (`long_cells`) more text than a datum."""
     if str(table.get("role", "")).strip().lower() in ("presentation", "none"):
         return True
     cells = [cell for row in rows for cell in row]
     return len(cells) == 1 or any(
-        cell.find(["table", *HEADINGS]) is not None or len(_collapsed(cell.get_text())) > LAYOUT_TEXT for cell in cells
+        cell.find(["table", *HEADINGS]) is not None or (long_cells and len(_collapsed(cell.get_text())) > LAYOUT_TEXT)
+        for cell in cells
     )
 
 
@@ -408,8 +409,8 @@ class _Inline:
 
 
 class _Cleaner:
-    def __init__(self, soup: BeautifulSoup, base: str) -> None:
-        self.soup, self.base = soup, base
+    def __init__(self, soup: BeautifulSoup, base: str, long_cells: bool = True) -> None:
+        self.soup, self.base, self.long_cells = soup, base, long_cells
         self.steps = _steps(soup)
         self.count = 0
         self.removed: list[dict[str, Any]] = []
@@ -638,7 +639,7 @@ class _Cleaner:
         between cells and a line between rows. What is in it but in no cell comes first, as a browser shows it. A table
         that lays out the page (_laid_out) is read as containers."""
         rows, stray = _rows(table)
-        if _laid_out(table, rows):
+        if _laid_out(table, rows, self.long_cells):
             return self.blocks_of(table.children, table)
         before = self.blocks_of(stray, table)
         if not rows:
@@ -727,9 +728,11 @@ def _published(value: str) -> str | None:
     return value
 
 
-def extract(html: str, url: str) -> dict[str, Any]:
+def extract(html: str, url: str, long_cells: bool = True) -> dict[str, Any]:
     """The page at `url` as blocks, with its title, language, author, publication time, own description (ADR-081) and
-    what cleaning removed and folded (see the module's docstring)."""
+    what cleaning removed and folded (see the module's docstring). Not `long_cells`: a cell's length does not make its
+    table one that lays out the page (a Word file's tables, ADR-083 point 3: they lay out no page; the file's body is
+    one <article>, so step 3 takes it and reads no table cell as part of a block)."""
     sys.setrecursionlimit(max(sys.getrecursionlimit(), 4 * DOM_DEPTH + 1000))  # a block per element, nested
     # U+0000 left out: a browser ignores it in a page's body, and a version's jsonb cannot hold it (ADR-058 point 4)
     soup = BeautifulSoup(html.replace("\x00", ""), "html.parser")
@@ -744,7 +747,7 @@ def extract(html: str, url: str) -> dict[str, Any]:
     description = _description(soup)
     title = _collapsed(title_tag.get_text()) if title_tag else ""
     _unnest(soup)
-    cleaner = _Cleaner(soup, base)
+    cleaner = _Cleaner(soup, base, long_cells)
     cleaner.code_first()
     cleaner.formulas()
     cleaner.drop()
