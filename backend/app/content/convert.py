@@ -73,9 +73,9 @@ def _text(data: bytes) -> str:
         raise Invalid(UNREADABLE) from None
 
 
-def _cleaned(page: str, long_cells: bool = True) -> dict[str, Any]:
+def _cleaned(page: str, by_content: bool = True) -> dict[str, Any]:
     """What extract.extract gives a page with no address, as an entry's answer: no title, no description."""
-    found = extract.extract(page, "", long_cells)
+    found = extract.extract(page, "", by_content)
     return {"language": found["language"], "author": found["author"], "published_at": found["published_at"],
             "blocks": found["blocks"], "report": found["report"], "warnings": []}  # fmt: skip
 
@@ -145,8 +145,9 @@ def docx_file(data: bytes) -> dict[str, Any]:
         )  # fmt: skip
     except Exception:  # whatever Mammoth raises for a file it cannot read: answered with a fixed code, no content
         raise Invalid(UNREADABLE) from None
-    # a Word table is data however long a cell (R3-03); one cell, or a table or heading in one, still lays it out
-    found = _cleaned(f"<html><body><article>{made.value}</article></body></html>", long_cells=False)
+    # a Word table is data whatever its cells hold, long text or a heading (R3-03, R4-01); one cell, or a table in one,
+    # still lays it out
+    found = _cleaned(f"<html><body><article>{made.value}</article></body></html>", by_content=False)
     found["warnings"] = [PARTIAL_MEDIA] if images else []
     return found
 

@@ -329,12 +329,30 @@
   {
     "name": "command_open_source_with_link_file",
     "schema": "IngestionRequest",
-    "valid": true,
+    "valid": false,
     "value": {
       "source_kind": "manual",
       "asset_ids": [
         "00000001-0000-4000-8000-000000000000"
       ],
+      "command": "open_source",
+      "client": "web",
+      "hints": {
+        "type_hint": "project"
+      },
+      "options": {
+        "discovery_policy": "save",
+        "link_extract": "github"
+      }
+    }
+  },
+  {
+    "name": "command_open_source_link_list_in_text",
+    "schema": "IngestionRequest",
+    "valid": true,
+    "value": {
+      "source_kind": "manual",
+      "input_text": "https://github.com/example-org/vector-db 向量库\nhttps://github.com/example-org/tool",
       "command": "open_source",
       "client": "web",
       "hints": {
