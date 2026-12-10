@@ -210,6 +210,8 @@ def test_an_old_word_file_is_kept_and_not_read(
     assert item_of(saver, ingestion) == ("completed", "succeeded", [converting.DOC_LEGACY])
     shown = saver.page.get(f"/api/v1/resources/{document_of(saver)[0]}")
     assert saver.contract.check("getResource", shown)["original_asset_id"] == file  # its original still to be had
+    downloaded = saver.page.get(f"/api/v1/assets/{file}")
+    assert (downloaded.status_code, downloaded.content) == (200, compound_files.doc())  # R4-04
 
 
 @pytest.mark.parametrize(
@@ -721,6 +723,34 @@ def test_an_administrator_s_cancel_of_a_queued_conversion_is_shown_cancelled(
     run()
     assert item_of(saver, ingestion) == ("partial", "cancelled", [])
     assert (versions(saver), document_of(saver)[1]) == ([], "partial")
+
+
+def test_an_administrator_s_cancel_of_one_conversion_is_summed_up_with_the_save_s_other_items(
+    saver: Saver, run: Callable[..., None]
+) -> None:
+    """ADR-083 point 3 (R4-03): the item shows cancelled; the save is summed up from its items as ADR-058's: processing
+    while another is still converted, partial once it is."""
+    files = [uploaded(saver, f"words {n}".encode(), f"{n}.txt") for n in range(2)]
+    ingestion = str(save(saver, files).json()["ingestion_id"])
+    run(converts_run=0)
+    admin_job(saver, convert_job_of(saver, files[0]), "cancel")
+    shown = saver.status(ingestion)
+    assert (shown["status"], [item["status"] for item in shown["items"]]) == ("processing", ["cancelled", "processing"])
+    run()
+    shown = saver.status(ingestion)
+    assert (shown["status"], [item["status"] for item in shown["items"]]) == ("partial", ["cancelled", "succeeded"])
+
+
+def test_the_same_bytes_twice_in_one_save_make_one_version(saver: Saver, run: Callable[..., None]) -> None:
+    """ADR-083 points 2 and 3 (R4-02): the second item, merged into the first's document, has a convert job of its own;
+    whichever converts the file first writes the one version, the other finds it there: the first item succeeded, the
+    second duplicate, the save completed."""
+    file = uploaded(saver, b"words", "a.txt")
+    ingestion = str(save(saver, [file, file]).json()["ingestion_id"])
+    run()
+    assert (len(versions(saver)), document_of(saver)[1]) == (1, "ready")
+    shown = saver.status(ingestion)
+    assert (shown["status"], [item["status"] for item in shown["items"]]) == ("completed", ["succeeded", "duplicate"])
 
 
 def test_an_administrator_s_cancel_while_the_file_is_converted_writes_nothing(
