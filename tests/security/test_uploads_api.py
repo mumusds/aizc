@@ -87,6 +87,9 @@ def kept(live_db: LiveDatabase, account: Account) -> list[tuple[Any, ...]]:
         ).fetchall()
 
 
+LONG_COMMENT_PAGE = b"<!-- " + b"(c) a notice before the page " * 60 + b"-->\n<html><p>page</p></html>"
+
+
 @pytest.mark.parametrize(
     ("data", "filename", "declared", "found"),
     [
@@ -94,6 +97,8 @@ def kept(live_db: LiveDatabase, account: Account) -> list[tuple[Any, ...]]:
         (docx(), "report.docx", "application/zip", uploads.DOCX),
         (compound_files.doc(), "old.doc", "application/msword", uploads.DOC),
         (b"<!DOCTYPE html><p>page</p>", "page.md", "text/markdown", uploads.HTML),
+        (b"<!-- saved from the web -->\n<!DOCTYPE html><p>page</p>", "page.txt", "text/plain", uploads.HTML),  # R5-04
+        (LONG_COMMENT_PAGE, "page.txt", "text/plain", uploads.HTML),  # its comment past the first 1024 bytes
         ("# 标题\n\n正文".encode(), "C:\\notes\\笔记.md", "application/pdf", uploads.MARKDOWN),
         (b"plain words", "words.txt", "image/png", uploads.TEXT),
     ],
@@ -193,6 +198,23 @@ def test_a_body_that_is_not_the_form_is_invalid_naming_its_field(
     assert response.status_code == 422
     error = contract.check("uploadAsset", response)["error"]
     assert (error["code"], error["details"]["fields"]) == ("invalid_request", [field])
+    assert kept(live_db, user.account) == []
+
+
+@pytest.mark.parametrize("purpose", ["capture", "generated", "other"])
+def test_a_purpose_other_than_upload_is_invalid_and_not_offered_by_the_contract(
+    user: User, live_db: LiveDatabase, contract: Contract, purpose: str
+) -> None:
+    """ADR-083 point 1 (R5-05): upload alone is taken, and the request's schema lists it alone: a client made from the
+    contract offers no purpose that is always refused."""
+    _, _, operation = contract.operations["uploadAsset"]
+    form = operation["requestBody"]["content"]["multipart/form-data"]["schema"]
+    offered = contract.validator(form["properties"]["purpose"])
+    assert (offered.is_valid("upload"), offered.is_valid(purpose)) == (True, False)
+    response = upload(user, b"words", "a.txt", "text/plain", purpose=purpose)
+    assert response.status_code == 422
+    error = contract.check("uploadAsset", response)["error"]
+    assert (error["code"], error["details"]["fields"]) == ("invalid_request", ["body.purpose"])
     assert kept(live_db, user.account) == []
 
 

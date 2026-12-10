@@ -340,6 +340,39 @@ def test_text_that_only_mentions_svg_keeps_its_type(data: bytes, found: str) -> 
     assert uploads.sniff(data, "notes.txt") == found
 
 
+@pytest.mark.parametrize(
+    "data",
+    [
+        b"<!-- saved from the web -->\n<!DOCTYPE html><html><body><p>words</p></body></html>",
+        b"<!-- " + b"(c) a long notice " * 120 + b"-->\n<html lang=zh><p>words</p></html>",  # past the first 1024 bytes
+        b'\xef\xbb\xbf<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN">'
+        b'\n<html xmlns="http://www.w3.org/1999/xhtml"><body><p>words</p></body></html>',  # an XHTML page
+        b"<!--a--><!--b-->\r\n<?php echo 1; ?>\n<HTML><p>words</p></HTML>",
+    ],
+)
+@pytest.mark.parametrize("filename", ["page.txt", "notes.md", None])
+def test_an_html_page_past_comments_and_processing_instructions_is_html_whatever_its_name(
+    data: bytes, filename: str | None
+) -> None:
+    """ADR-083 point 1 (R5-04): white space, comments and processing instructions are skipped, however long, before
+    the doctype or html element that makes text a page."""
+    assert uploads.sniff(data, filename) == uploads.HTML
+
+
+@pytest.mark.parametrize(
+    ("data", "filename", "found"),
+    [
+        (b"<!-- a comment that never ends <html><p>words</p></html>", "notes.txt", uploads.TEXT),
+        (b"<!-- a comment that never ends <html><p>words</p></html>", "page.html", uploads.HTML),
+        (b"<?php echo 1; <html><p>words</p></html>", "notes.md", uploads.MARKDOWN),  # an instruction never ended
+        (b"<!-- a fragment -->\n<p>words</p>", "notes.txt", uploads.TEXT),  # no doctype, no html element
+        (b"Notes on <html> and <!-- comments -->", None, uploads.TEXT),
+    ],
+)
+def test_text_that_is_no_html_page_keeps_the_type_its_name_gives(data: bytes, filename: str | None, found: str) -> None:
+    assert uploads.sniff(data, filename) == found
+
+
 def test_text_whose_character_spans_two_pieces_read_is_text() -> None:
     data = b"a" * (1024 * 1024 - 1) + "藏".encode()
     assert uploads.sniff(data, None) == uploads.TEXT
