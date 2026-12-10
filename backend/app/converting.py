@@ -11,11 +11,14 @@ processing until it ends. An attempt:
 3. makes the document of the child's answer, titled as the resource is (its file's name: ADR-083 point 2), its source
    the resource's kind with no address, the file's arrival as the time it was captured, and checks it whole
    (canonical.checked): the child's answer is not trusted;
-4. ends. Under the save's lock, then the document's (the order a cancel takes), while the document still wants its
-   body: the version written (validated, by the parser, the file its source artifact, its hash the source hash, the
-   converter and its version the parser's) and made current, the document ready, its revision one more, its language
-   the file's, and its structure job queued (app.structuring, ADR-062). The item ends succeeded with the answer's
-   warnings.
+4. ends. Under the save's lock, then the file's (FOR SHARE: the order the first job takes a file's row and then its
+   document's), then the document's (the order a cancel takes): a file no longer available or no longer these bytes
+   (quarantined, deleted or changed since it was read) gives no version and fails the item as below (R2-03). While the
+   document still wants its body: the version written (validated, by the parser, the file its source artifact, its
+   hash the source hash, the converter and its version the parser's) and made current, the document ready, its
+   revision one more, its language the file's, and its structure job queued (app.structuring, ADR-062). The item
+   ends succeeded with the answer's warnings; an item whose file was merged into its document (the job marked merged:
+   pipeline._join) ends duplicate with them (R2-04), here and below.
 
 A file it does not take (DOC_LEGACY) leaves the document partial, its original alone, and the item succeeded with that
 warning: nothing is left for the user to do. A child out of time (PARSER_TIMEOUT) and a store that cannot be read are
@@ -23,7 +26,8 @@ tried again; any other failure fails the job with its code (pipeline._convert_fa
 corrupt (ORIGINAL_UNAVAILABLE, ORIGINAL_CORRUPT) fails its item (ITEM_FAILED): its original can no longer be
 downloaded. Otherwise (a child that refuses the file, an answer that is not the entry's or not a document, attempts
 used up) the item ends with FILE_UNREADABLE, the document partial, its original kept. Run again by an administrator
-and converted, an item ended either way succeeds with that run's warnings (pipeline.end_file).
+and converted, an item ended either way succeeds with that run's warnings (pipeline.end_file). A file kept and not
+read is checked under its lock in its write-back too: the item says its original is kept only while it is.
 """
 
 import json
@@ -80,6 +84,8 @@ SAME_VERSION = text(
        WHERE workspace_id = :ws AND resource_id = :resource AND source_hash = :source
          AND parser_version = :parser AND pipeline_version = :pipeline"""
 )
+# The file the attempt read, held in the write-back: still available, still these bytes (R2-03).
+HELD = text("SELECT state, sha256 FROM artifacts WHERE workspace_id = :ws AND id = :id FOR SHARE")
 ADD_SOURCE = text(
     """INSERT INTO version_artifacts(workspace_id, version_id, artifact_id, role)
        VALUES (:ws, :version, :artifact, 'source') ON CONFLICT DO NOTHING"""
@@ -144,21 +150,43 @@ def _scope(conn: Connection, ws: UUID) -> None:
     conn.execute(text("SELECT set_config(:name, :ws, true)"), {"name": WORKSPACE_SETTING, "ws": str(ws)})
 
 
-def _ended(ws: UUID, item: UUID, warnings: Sequence[str] = ()) -> jobs.WriteBack:
-    """The item ended with no version written: succeeded, with these warnings."""
-    return lambda w: pipeline.end_file(w, ws, item, warnings)
+def held(w: jobs.Writes, ws: UUID, original: storage.Stored) -> bool:
+    """Whether the file read is still there to be its document's original, its row held (HELD)."""
+    row = w.execute(HELD, {"ws": ws, "id": original.id}).one_or_none()
+    return row is not None and row.state == "available" and row.sha256 == original.sha256
 
 
-def _kept(ws: UUID, item: UUID, resource: UUID, original: storage.Stored, converted: Converted) -> jobs.WriteBack:
-    """The version written and made the document's current one, when it still wants its body (wanted); the item ends
-    either way."""
+def _ended(
+    ws: UUID, item: UUID, merged: bool, warnings: Sequence[str] = (), original: storage.Stored | None = None
+) -> jobs.WriteBack:
+    """The item ended with no version written, with these warnings; when the file was read (`original`), only while it
+    is still there (held), else the item fails for it (pipeline.fail_file)."""
 
     def write(w: jobs.Writes) -> None:
         pipeline.lock_save(w, ws, item)
+        if original is not None and not held(w, ws, original):
+            pipeline.fail_file(w, ws, item)
+        else:
+            pipeline.end_file(w, ws, item, warnings, merged=merged)
+
+    return write
+
+
+def _kept(
+    ws: UUID, item: UUID, resource: UUID, original: storage.Stored, converted: Converted, merged: bool
+) -> jobs.WriteBack:
+    """The version written and made the document's current one, when its file is still there (held) and it still
+    wants its body (wanted); the item ends either way, failed for its file when that is gone."""
+
+    def write(w: jobs.Writes) -> None:
+        pipeline.lock_save(w, ws, item)
+        if not held(w, ws, original):  # quarantined, deleted or changed since it was read: no body from it (R2-03)
+            pipeline.fail_file(w, ws, item)
+            return
         made = wanted(w.execute(LOCK_RESOURCE, {"ws": ws, "id": resource}).one_or_none(), original.id)
         if made:
             _version(w, ws, resource, original, converted)
-        pipeline.end_file(w, ws, item, converted.warnings, converted=made)
+        pipeline.end_file(w, ws, item, converted.warnings, converted=made, merged=merged)
 
     return write
 
@@ -183,11 +211,12 @@ def _version(w: jobs.Writes, ws: UUID, resource: UUID, original: storage.Stored,
 def run(engine: Engine, config: AppConfig, job: jobs.Claimed, lost: threading.Event) -> worker.Outcome:
     ws = job.workspace_id
     resource, item = UUID(str(job.payload["resource_id"])), UUID(str(job.payload["item_id"]))
+    merged = job.payload.get("merged") == pipeline.MERGED
     with engine.begin() as conn:
         _scope(conn, ws)
         row = conn.execute(READ, {"ws": ws, "id": resource}).one_or_none()
         if row is None or not wanted(row):
-            return worker.Done(write=_ended(ws, item))
+            return worker.Done(write=_ended(ws, item, merged))
         saver = conn.execute(SAVER, {"ws": ws, "id": item}).scalar_one_or_none()
         try:
             original, data = storage.read(conn, config, ws, row.source_artifact_id)
@@ -198,7 +227,7 @@ def run(engine: Engine, config: AppConfig, job: jobs.Claimed, lost: threading.Ev
         except storage.Corrupt:
             return worker.Fail(ORIGINAL_CORRUPT)
     if original.media_type == uploads.DOC:
-        return worker.Done(write=_ended(ws, item, [DOC_LEGACY]))
+        return worker.Done(write=_ended(ws, item, merged, [DOC_LEGACY], original))
     entry, parser = ENTRIES.get(original.media_type, (None, ""))
     if entry is None:  # no converter for its kind
         return worker.Fail(pipeline.FILE_UNREADABLE)
@@ -213,7 +242,7 @@ def run(engine: Engine, config: AppConfig, job: jobs.Claimed, lost: threading.Ev
     except Invalid as wrong:
         return worker.Fail(wrong.code)
     converted = Converted(made, report, parser, warnings, None if saver is None else UUID(str(saver)))
-    return worker.Done(write=_kept(ws, item, resource, original, converted))
+    return worker.Done(write=_kept(ws, item, resource, original, converted, merged))
 
 
 def handler(config: AppConfig, engine: Engine | None = None) -> worker.Handler:
