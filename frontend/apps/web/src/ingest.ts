@@ -73,7 +73,7 @@ export interface Draft {
   text: string;
   forced: 'save' | 'search' | 'memo' | null;
   files: File[];
-  // the file each of its file items came from, in asset_ids' order (the same bytes twice: the first file of them)
+  // the file each of its file items came from, in asset_ids' order (one item a file, the same bytes too: R4-02)
   itemFiles?: File[];
 }
 

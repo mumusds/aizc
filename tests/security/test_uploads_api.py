@@ -135,17 +135,20 @@ def test_bytes_of_no_kind_taken_are_unsupported_whatever_the_name_says(
 
 
 SVG = b'<?xml version="1.0"?>\n<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'
+NOTICED = b"<!-- " + b"(c) a notice before the image " * 60 + b"-->\n" + SVG  # its root past the first 1024 bytes
 
 
+@pytest.mark.parametrize("data", [SVG, NOTICED], ids=["svg", "svg after a long comment"])
 @pytest.mark.parametrize(
     ("filename", "declared"),
     [("drawing.svg", "image/svg+xml"), ("notes.txt", "text/plain"), ("notes.md", "text/markdown")],
 )
 def test_an_svg_image_is_unsupported_whatever_its_name_and_declared_type(
-    user: User, live_db: LiveDatabase, store: Path, contract: Contract, filename: str, declared: str
+    user: User, live_db: LiveDatabase, store: Path, contract: Contract, filename: str, declared: str, data: bytes
 ) -> None:
-    """ADR-083 (R3-06): an SVG is an image, T048's; uploaded as text it would be saved and shown as text."""
-    response = upload(user, SVG, filename, declared)
+    """ADR-083 (R3-06, R4-06): an SVG is an image, T048's, however long its prolog; uploaded as text it would be saved
+    and shown as text."""
+    response = upload(user, data, filename, declared)
     assert response.status_code == 415
     assert contract.check("uploadAsset", response)["error"]["code"] == "unsupported_media_type"
     assert kept(live_db, user.account) == []
