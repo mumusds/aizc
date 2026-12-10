@@ -105,7 +105,8 @@ test('dark, large and compact are kept after a reload and on another device; not
   browser,
   baseURL,
 }) => {
-  const origin = new URL(baseURL ?? '').origin;
+  if (baseURL === undefined) throw new Error('tests/e2e/playwright.config.ts sets baseURL');
+  const origin = new URL(baseURL).origin;
   const sent = record(page.context());
   await page.goto('/login');
   expect(await html(page)).toEqual(NOTHING);
