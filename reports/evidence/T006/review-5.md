@@ -42,3 +42,20 @@
 变异测试：脚本 `reports/runtime/t006-mutants/mutants-s5-r1.py`（SHA-256 `230e5181f4839b95561bc98d166fb6e28e24b785833fd924cac3734bfe453d59`），在 `0b80ce9`、工作区干净时，每个变异体放回一条发现所说的旧行为（不听断开、发出或核对时握着上一块、404/503/500 不带 `no-store`、查询不写工作区、200 只声明 `application/octet-stream`），各跑一次 `tests/security/test_assets_api.py` 与 `tests/integration/test_storage.py`（`-x -W error`，真实 PostgreSQL）。未变异 76 个通过；8 个全部被杀，日志 `s5-r1-mutants-0b80ce9.log`（SHA-256 `85560d11881e56f090c286a81f50f639f98332543fa0d781604a98e9a1bf8213`）。第一次运行“查询不写工作区”没有套上（那一句在 `storage.py` 里出现两次），把替换的文字加长到只出现一次以后重跑全部 8 个。
 
 第 2 轮审核修复的提交 `47d6c92`、`fcbaa8d`、`0b80ce9`。
+
+
+## 第 2 轮（2026-12-10，审核到 `b4de513`）
+
+`reports/runtime/codex-review-20261210T080553Z-r2.NOjPDb/review.json`（SHA-256 `832c184496967b5bc70c1bec2de0f0532b1e9427f01cf65b9bbe6d79c02a8389`）：要修改，0 高 3 中（第 1 轮 1 高 4 中），逐条核实都成立。
+
+- **R2-01（中）读一块期间断开，读完的那一块仍会发出。** 线程里的读取不会被取消打断，读完以后 `_send` 直接调用 `send`，中间没有取消检查点；`send` 立刻返回时这一块照样交给服务器。修复：读完以后先 `anyio.lowlevel.checkpoint_if_cancelled()` 再发。用例 `test_a_client_gone_while_a_piece_is_read_is_sent_nothing_more`：第二块的读取在途时客户端断开（读取按线程的样子屏蔽取消），断开以后没有任何消息发出、不再读第三块、文件关闭。
+- **R2-02（中）一次一块的用例绕过了应用的中间件。** `errors.install` 用 `@app.middleware("http")`（Starlette 的 `BaseHTTPMiddleware`）设追踪号：它经自己的内存流转交回复，外层向慢客户端发第一块时，内层已经读了第二块，内存里有两块；它还把服务器的 `receive` 换成自己的。修复：改为直接透传 `receive` 与 `send` 的 ASGI 中间件（`errors.TraceId`），追踪号照样放在 `scope["state"]`。用例 `test_a_slow_client_has_one_piece_in_memory_through_the_whole_application`：从 `create_app` 的 ASGI 入口带令牌下载四块的原件，第一块的 `send` 停 0.5 秒，这期间 Python 持有的内存（`tracemalloc` 的峰值）增长不到半块。
+- **R2-03（中）部署的 Caddy 会压缩原件的下载，去掉 `Content-Length`。** `ops/Caddyfile` 对整个站点 `encode zstd gzip`。修复：用命名匹配器 `@compressible not path /api/v1/assets/*` 只压缩别的回复。用例 `test_the_proxy_does_not_compress_originals` 核对模板里唯一的 `encode` 带这个匹配器。另在本机用真实的 `caddy:2` 镜像各跑一次修改前后的模板（下一段）。
+
+代理的核对（R2-03）：`reports/runtime/t006-caddy/check.sh`（SHA-256 `41214c0caa6a039460b340b546082eb922d95d8aa30d1426e00cd8d906732fcb`）在本机的 `caddy:2` 镜像里跑给定的模板，上游是 `upstream.py`（每个 GET 回 2 MiB 的文本与它的 `Content-Length`），客户端带 `Accept-Encoding: gzip` 请求一个原件的路径与 `/api/v1/resources`。修改前的模板（`Caddyfile.before`，即 `b4de513` 的 `ops/Caddyfile`）：两个路径都是 200、`gzip`、没有 `Content-Length`；修改后（`Caddyfile.after`，与提交的 `ops/Caddyfile` 同为 SHA-256 `505d92ad114717235bcad689f65ad8e4bbe223311e0d4e7eefeda788184b458d`）：原件的路径 200、不压缩、`Content-Length: 2097144`、收到 2097144 字节，`/api/v1/resources` 照样 `gzip`。结果 `result.txt`（SHA-256 `70acf1856ce758f1adca1e9cb398fbcdd60eff32c5f92f081ac59b8d9d0a8e2c`）。第一次核对没有清掉容器的出口代理环境变量，Caddy 经本机的出口代理去连上游，两个模板拿到的都是代理的 403 错误页；脚本改为在容器里清空 `HTTP_PROXY` 等变量、并打印状态码以后重跑，上面是重跑的结果。
+
+检查（`48feeb3`）：`tests/security/test_assets_api.py`、`tests/integration/test_storage.py` 与 `tests/contract` 共 211 个通过；追踪号的中间件对每个请求都生效，另跑 `tests/security/test_log_redaction.py` 与 `tests/security/test_ingestions_api.py`（createIngestion 的请求体上限也是 ASGI 中间件，在追踪号之外）共 113 个通过；都是 `-W error`、真实 PostgreSQL 17，输出 `reports/runtime/t006-mutants/s5-r2-related.out`（SHA-256 `5cb8e17f0ed5abc7d99099634743a132e9ddae1af1f9c1a9d27ad52aef1807ce`）。`ruff check`、`ruff format --check`、`mypy`（120 个文件）通过；`verify.py --write-manifest`，`gen_docs.py --check`，docs（551）、reference（413）、design（50）、manifest（288 个文件）、db（31）五档 PASS。
+
+变异测试：脚本 `reports/runtime/t006-mutants/mutants-s5-r2.py`（SHA-256 `10df93103093471c094726e845ce5e4d225666c6f12e27ae85c1bb5485d0e57b`）在 `48feeb3`、工作区干净时逐条放回旧行为（读完不看取消、追踪号改回 `@app.middleware("http")`、模板对全站 `encode`），各跑一次 `tests/security/test_assets_api.py` 与 `tests/integration/test_storage.py`：不变异时 79 个通过，3 个变异都被对应的新用例抓到。日志 `s5-r2-mutants-48feeb3.log`（SHA-256 `fff911b1a86cbf5070e27ac2abc8f418486b7e9b0e02f8e2e28bd7dcd952a71a`）。
+
+第 2 轮：高、中级 3 条（第 1 轮 5 条），误报 0，在减少。修复在 `4257bcd`（ADR-051 第 2 条、验收、影响的文件）、`16805af`（代码、用例、`ops/Caddyfile`）、`48feeb3`（清单）。`ops/Caddyfile` 是部署模板，这一片因此连同第 5 条的合同改动一起由人合并。
