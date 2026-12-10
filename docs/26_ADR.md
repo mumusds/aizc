@@ -3232,7 +3232,7 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
      - 查找时：类型的标记，标题，副行是结果的摘录，脚注是域名，右边是类型名。
      - 点一行打开它的阅读页。
    - 什么都没有：`links.empty` 与 `links.empty_hint`。读失败：`links.failed` 与“重试”（`error.retry`）。
-   - `/网址`：命令栏里打 `/网址` 加词按回车，打开 `/links?q=<词>`；只有 `/网址` 按回车，打开 `/links`（原型 `submit` 的做法）。打字时首页的实时搜索照旧（`scope=urls`）。
+   - `/网址`：命令栏里打 `/网址` 加词按回车，打开 `/links?q=<词>`；只有 `/网址` 按回车，打开 `/links`（原型 `submit` 的做法）。首页不再在原处按 `scope=urls` 搜：打字时有命令就不做实时搜索（照旧，原型 `core.js` 的 `!found.command`），回车去网址页，在那里找。
 6. **文案键**（`contracts/i18n/zh-CN.json` 与 `en.json`，7 个，中英文照原型）：
 
    | 键 | 中文 | 英文 |
