@@ -738,7 +738,8 @@ def extract(html: str, url: str) -> dict[str, Any]:
     html_tag = soup.find("html")
     language = str(html_tag.get("lang") or "").strip() if isinstance(html_tag, Tag) else ""
     base_tag = soup.find("base", href=True)
-    base = (_url(url, base_tag.get("href"), ("http", "https")) if isinstance(base_tag, Tag) else None) or url
+    # a page with no address (an uploaded file's, a Markdown text's) takes none from its <base> either (ADR-083)
+    base = (_url(url, base_tag.get("href"), ("http", "https")) if url and isinstance(base_tag, Tag) else None) or url
     author = _meta(soup, "name", "author")
     published = _published(_meta(soup, "property", "article:published_time"))
     description = _description(soup)

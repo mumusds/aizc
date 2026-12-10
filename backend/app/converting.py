@@ -107,15 +107,25 @@ SAVER = text(
 )  # who saved the item (the structure job's caller) and whether the save was cancelled
 
 
-def wanted(row: Any, artifact: UUID | None = None) -> bool:
-    """Whether the resource is there, still a document from a file (this one, when given), with no version yet."""
+def _of_file(row: Any, artifact: UUID | None) -> bool:
+    """Whether the resource is there, still a document from a file (this one, when given)."""
     return (
         row is not None
         and row.type == "document"
         and row.source_artifact_id is not None
         and (artifact is None or row.source_artifact_id == artifact)
-        and row.current_version_id is None
     )
+
+
+def wanted(row: Any, artifact: UUID | None = None) -> bool:
+    """Whether the resource is there, still a document from a file (this one, when given), with no version yet."""
+    return _of_file(row, artifact) and row.current_version_id is None
+
+
+def bodied(row: Any, artifact: UUID | None = None) -> bool:
+    """Whether the resource is there, still a document from a file (this one, when given), with its body already
+    (another job of its file's made it)."""
+    return _of_file(row, artifact) and row.current_version_id is not None
 
 
 @dataclass(frozen=True)
@@ -167,16 +177,22 @@ def held(w: jobs.Writes, ws: UUID, original: storage.Stored) -> None:
 
 
 def _ended(
-    ws: UUID, item: UUID, merged: bool, warnings: Sequence[str] = (), original: storage.Stored | None = None
+    ws: UUID,
+    item: UUID,
+    merged: bool,
+    warnings: Sequence[str] = (),
+    original: storage.Stored | None = None,
+    converted: bool = False,
 ) -> jobs.WriteBack:
     """The item ended with no version written, with these warnings; when the file was read (`original`), only while it
-    is still there (held), else the job fails for it."""
+    is still there (held), else the job fails for it. `converted`: its document has its body (another job made it), so
+    an item that failed for its original, or ended unreadable, ends as converted (pipeline.end_file)."""
 
     def write(w: jobs.Writes) -> None:
         pipeline.lock_save(w, ws, item)
         if original is not None:
             held(w, ws, original)
-        pipeline.end_file(w, ws, item, warnings, merged=merged)
+        pipeline.end_file(w, ws, item, warnings, converted=converted, merged=merged)
 
     return write
 
@@ -193,10 +209,12 @@ def _kept(
         if save is not None and save.state == "cancelled":  # cancelled since the job began: nothing written (R7-03)
             return
         held(w, ws, original)  # quarantined, deleted or changed since it was read: no body from it (R2-03, R5-02)
-        made = wanted(w.execute(LOCK_RESOURCE, {"ws": ws, "id": resource}).one_or_none(), original.id)
+        document = w.execute(LOCK_RESOURCE, {"ws": ws, "id": resource}).one_or_none()
+        made = wanted(document, original.id)
         if made:
             _version(w, ws, resource, original, converted)
-        pipeline.end_file(w, ws, item, converted.warnings, converted=made, merged=merged)
+        done = made or bodied(document, original.id)  # its body made here, or by another job meanwhile
+        pipeline.end_file(w, ws, item, converted.warnings, converted=done, merged=merged)
 
     return write
 
@@ -228,7 +246,9 @@ def run(engine: Engine, config: AppConfig, job: jobs.Claimed, lost: threading.Ev
         save = conn.execute(SAVER, {"ws": ws, "id": item}).one_or_none()
         cancelled = save is not None and save.state == "cancelled"  # the item's save: nothing converted (R7-03)
         if row is None or not wanted(row) or cancelled:
-            return worker.Done(write=_ended(ws, item, merged))
+            # its body there already (another job of its file's made it): the item ends as converted, so a job an
+            # administrator retried never succeeds with its item failed (R5-02)
+            return worker.Done(write=_ended(ws, item, merged, converted=not cancelled and bodied(row)))
         saver = None if save is None else save.created_by
         try:
             original, data = storage.read(conn, config, ws, row.source_artifact_id)
