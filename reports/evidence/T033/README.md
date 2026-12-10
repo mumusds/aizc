@@ -128,3 +128,11 @@ T033 按 ADR-083 分片做，每片一个分支，叠在前一片上：
 变异测试：脚本 `reports/runtime/t033-mutants/mutants-t033-r5.py`（SHA-256 `19369be39a94996afa4ddfbdfcacd8d9308e265df57cc845f1da92fb2da49996`，按片分组）。`parse` 组 5 个变异体（HTML 只在文本开头认、处理指令不跳过、没有结束的注释当 HTML、只读开头 1024 字节、文件名先于内容），在 `93123d9`（工作区干净）跑 `tests/unit/test_uploads.py -k "html or svg or the_type_is_found"`（`-x -W error`）；日志 `reports/runtime/t033-mutants/mutants-t033-r5-parse.log`（SHA-256 `91a57eb95fdea1ae0905a673a132af21035c655326dc9c758956c91f81fe1a61`）：未变异 101 个通过，5 个全部被杀。`route` 组 3 个变异体（HTML 只在文本开头认、合同的请求又收 `capture`、别的用途也收下），在 `f86c0c6`（工作区干净）跑 `tests/security/test_uploads_api.py -k "kept_staged or purpose"`；日志 `mutants-t033-r5-route.log`（SHA-256 `cb6eeb75d68b128653a2a0aefe416888a7cc19b6c33e2ee63e82e937f35edd3d`）：未变异 13 个通过，3 个全部被杀。
 
 变异脚本不让被测的进程写字节码，每次改写、复原文件以后删掉它的缓存：第一次跑时，`parse` 组最后一个变异体与原文一样长，在同一秒内写入又复原，它的字节码对复原的源文件仍算有效，接着跑的 `route` 组的未变异运行因此失败（测到的是那个变异体）。修了脚本以后五组（`parse`、`route`、`convert`、`worker`、`upload`）都重跑了，上面与下面各节的日志都是重跑的。
+
+## 合同审核第 5 轮以后的修改（第 2 片，补）
+
+第 5 轮修改以后在端到端片（`6e8f09d`）跑的回归里，`tests/contract/test_auth_contract.py::test_body_models_accept_exactly_what_the_contract_schema_accepts[Asset]` 失败：合同把 `Asset.purpose` 写成只有一项的 `enum`，接口的模型 `Literal["upload"]` 生成的是 `const`，两者认的值相同、写法不同，这个用例按写法比。本合同只有一个值的字段都写成 `const`（如 `IngestionReceipt.status`），合同片改为请求的 `purpose` 与 `Asset.purpose` 都是 `const: upload`（`97bb9c7`）；第 2a、2b 片合并了它（`d45ca61`、`9d71cd2`）。上面一节的检查只跑了 `tests/security/test_uploads_api.py`，没有跑 `tests/contract`，所以没有发现。
+
+在 `d3d1094`（工作区干净）：`tests/unit` 与 `tests/contract` 1587 个通过；`tests/security/test_uploads_api.py`（另一个 pytest 进程）44 个通过。都带 `-W error`，真实 PostgreSQL 17。
+
+变异测试：`route` 组按 `const` 的写法重跑，脚本 `reports/runtime/t033-mutants/mutants-t033-r5b.py`（SHA-256 `17c7aa6dfedd0361a55df67bacdc4245cbcd27cde8ce59b2e3b505ac1716b462`；与 `mutants-t033-r5.py` 的 `route` 组相同，合同的变异体改成 `const` 的写法，另加 `Asset` 回答 `capture` 的一个；先跑 `tests/contract/test_auth_contract.py -k Asset`，再在另一个 pytest 进程跑 `tests/security/test_uploads_api.py -k "kept_staged or purpose"`），在 `d3d1094`（工作区干净）；日志 `reports/runtime/t033-mutants/mutants-t033-r5b-route.log`（SHA-256 `f2e54f38f6447e0c241b9ac5a65bbedc3fd9ea58a419d35090dbbcc876b4ace3`）：未变异的两个进程都通过，4 个全部被杀（合同的请求又收 `capture` 由接口的用例杀，`Asset` 回答 `capture` 由合同的用例杀）。
