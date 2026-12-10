@@ -147,7 +147,7 @@ def _counted(engine: Engine, job: jobs.Claimed, item: UUID, resource: UUID) -> b
     return True
 
 
-def _wait(job: jobs.Claimed, retry_after: float | None) -> timedelta:
+def wait(job: jobs.Claimed, retry_after: float | None) -> timedelta:
     """The wait before the next attempt: the job's backoff, spread (SPREAD), at least what Retry-After asks."""
     waited = jobs.backoff(job.attempt) * (1 + SPREAD * spread())
     return waited if retry_after is None else max(waited, timedelta(seconds=retry_after))
@@ -203,7 +203,7 @@ def run(
             failed.reason == "http_status" and failed.status in TRANSIENT_STATUSES
         )
         if transient and job.attempt < job.max_attempts:
-            return worker.Retry(code, _wait(job, failed.retry_after))
+            return worker.Retry(code, wait(job, failed.retry_after))
         return _blocked(ws, item, resource, code)
     if lost.is_set():
         return worker.Drop("lease lost while fetching")

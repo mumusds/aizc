@@ -8,6 +8,8 @@ An item with a link becomes a resource of the link's kind (classify_url; a type 
 - a video page: website, subtype video (D09: the link, title and summary only);
 - a site's root: website, subtype bookmark;
 - anything else: article, to be fetched by T006 and T007; until then it is the link.
+A website made from a link has its page's title and description read by a metadata job (METADATA, app.metadata runs
+it; ADR-081 point 1), queued with it; the job makes it ready, whatever comes of the read.
 Its title is the link until a later stage reads the real one (docs/31 section 5: "the link first, then the title");
 its note is the text written around the links and its #tags (app.intent, ADR-044), with hints.note after it. Its
 processing state is partial: the link is saved, what the later stages make of it is not yet there.
@@ -41,7 +43,7 @@ from typing import Any
 from urllib.parse import unquote, urlsplit, urlunsplit
 from uuid import UUID
 
-from sqlalchemy import text
+from sqlalchemy import Connection, text
 from sqlalchemy.exc import DataError, IntegrityError
 
 from app import intent, jobs, links, markdowning, worker
@@ -128,6 +130,15 @@ jobs.register(
 FETCH = "fetch"
 FETCH_VERSION = 1  # the dedupe key's pipeline version (docs/09 section 3)
 FETCH_BLOCKED = "FETCH_BLOCKED"  # the item's error code when the page could not be had (docs/09 section 6)
+# A website's page read for its title and description, not kept (ADR-081 point 1; app.metadata runs it). The save's
+# receipt does not wait for it: the item is done when the resource is made.
+METADATA = "metadata"
+# What the metadata job gives a website when it reads nothing (not HTML, a video, a fetch or a read that failed for
+# good): ready, its revision one more, its title still the link and no description (ADR-081 point 1).
+READY = text(
+    """UPDATE resources SET processing_state = 'ready', revision = revision + 1, updated_at = now()
+       WHERE workspace_id = :ws AND id = :id AND type = 'website'"""
+)
 # The ingestion's state from its items (ADR-050 point 1): processing while any has work left; then completed when every
 # one was made or merged, failed when every one failed, and partial otherwise (needs_action among them). A cancelled
 # ingestion keeps its state: what ended it is the cancel's.
@@ -250,6 +261,26 @@ FETCH_KEY_HEAD, FETCH_KEY_TAIL = f"{FETCH}:", f":{FETCH_VERSION}"
 
 def fetch_key(item: UUID, link: str) -> str:
     return f"{FETCH_KEY_HEAD}{item}:{hashlib.sha256(link.encode()).hexdigest()}{FETCH_KEY_TAIL}"
+
+
+def _metadata_failed(w: jobs.Writes, ws: UUID, payload: Mapping[str, Any], code: str) -> None:
+    """A metadata job failed for good (the fetch's reason, the read's code, its handler raising each time): the website
+    is ready all the same, in the transaction it fails in, its title still the link (ADR-081 point 1)."""
+    w.execute(READY, {"ws": ws, "id": UUID(str(payload["resource_id"]))})
+
+
+jobs.register(jobs.JobType(METADATA, {"resource_id": "uuid"}, frozenset({"resource_id"}), when_failed=_metadata_failed))
+
+
+def metadata_key(resource: UUID, link: str) -> str:
+    """A metadata job's dedupe key: the resource and the hash of its original link (ADR-081 point 1)."""
+    return f"{METADATA}:{resource}:{hashlib.sha256(link.encode()).hexdigest()}"
+
+
+def queue_metadata(w: jobs.Writes | Connection, ws: UUID, resource: UUID, link: str) -> None:
+    """The metadata job of a website with this original link, in the caller's transaction (the save's, or migration
+    0003's); the same key again queues nothing more."""
+    jobs.enqueue(w, ws, METADATA, {"resource_id": str(resource)}, dedupe_key=metadata_key(resource, link))
 
 
 TITLE_MAX = 500  # resources.title's CHECK
@@ -479,6 +510,8 @@ def _claim(
             w, ws, FETCH, {"resource_id": str(resource), "item_id": str(item.id)},
             dedupe_key=fetch_key(item.id, item.input_url), ingestion_id=ingestion, item_id=item.id,
         )  # fmt: skip
+    elif made["type"] == "website" and made["url"] is not None:
+        queue_metadata(w, ws, resource, made["url"])  # its title and description read (ADR-081 point 1)
     return resource
 
 

@@ -59,7 +59,7 @@ import uvicorn
 from conftest import LiveDatabase, build_database, page_double
 from sqlalchemy import Engine
 
-from app import extracting, fetch, fetching, jobs, markdowning, pipeline, structuring, worker
+from app import extracting, fetch, fetching, jobs, markdowning, metadata, pipeline, structuring, worker
 from app.ai import probe, suggest
 from app.ai.fake import Fake, Request
 from app.config import AppConfig, HostModel
@@ -243,6 +243,13 @@ def marked(config: AppConfig, url: str, **how: Any) -> fetch.Page:
     return dataclasses.replace(page_double(config, url, **how), body=MARKED_PAGE)
 
 
+def unread(config: AppConfig, url: str, **how: Any) -> fetch.Page:
+    """A website's page as the metadata job gets it (ADR-081): page_double's, but not HTML, so nothing is read and the
+    website's title stays its link, as the specs that show a save's rows as it left them expect, however soon the job
+    runs after the save."""
+    return dataclasses.replace(page_double(config, url, **how), media_type="text/plain")
+
+
 class Structuring(Fake):
     """The fake model (ADR-036 point 10), but a structure request about a version whose paragraphs hold OPENING and
     then REPEATED is answered with their merge: a reply of the contract's (contracts/structure_ops.schema.json) about
@@ -282,8 +289,9 @@ def handlers(
     engine: Engine,
     fake: Fake,
 ) -> Mapping[str, worker.Handler]:
-    """The pipeline's handlers, the fetch job's (with the page stand-in), the extract job's, the probes', the intent
-    job's and the structure job's (with the fake), as the worker process has them, but a save's job (ingest) in a
+    """The pipeline's handlers, the fetch job's (with the page stand-in), the extract job's, the metadata job's (its
+    pages not read: unread), the probes', the intent job's and the structure job's (with the fake), as the worker
+    process has them, but a save's job (ingest) in a
     failing account's workspace fails for good, and a fetch in a blocking account's is refused, until its test lets it
     go (released); then each runs as the pipeline's own does. A fetch in an annotating account's has MARKED_PAGE."""
     ingest = pipeline.HANDLERS[pipeline.INGEST]
@@ -310,6 +318,7 @@ def handlers(
         pipeline.INGEST: worker.Handler(run, ingest.step),
         pipeline.FETCH: worker.Handler(page, fetched.step),
         extracting.EXTRACT: extracting.handler(config, engine),
+        pipeline.METADATA: metadata.handler(config, engine, fake=unread),
         probe.AI_PROBE: probe.handler(config, engine, fake=fake),
         pipeline.INTENT: suggest.handler(config, engine, fake=fake),
         structuring.STRUCTURE: structuring.handler(config, engine, fake=fake),

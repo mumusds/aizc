@@ -1136,7 +1136,7 @@ def test_an_item_shows_before_the_worker_the_type_and_title_the_worker_gives_it(
     expected: list[tuple[str, str | None, str]],
 ) -> None:
     """getIngestion before the first job ran, and after: the same type, subtype and title (ADR-037); once its page is
-    read, an article is titled by it (ADR-059)."""
+    read, an article is titled by it (ADR-059), and so is a website (its metadata job, ADR-081)."""
     receipt = saver.save(body.pop("input_text"), **body)
 
     def shown() -> list[tuple[str, str | None, str]]:
@@ -1153,7 +1153,8 @@ def test_an_item_shows_before_the_worker_the_type_and_title_the_worker_gives_it(
     ]
     assert made == expected
     run_jobs()
-    assert shown() == [(kind, sub, PAGE_TITLE if kind == "article" else title) for kind, sub, title in expected]
+    read = ("article", "website")
+    assert shown() == [(kind, sub, PAGE_TITLE if kind in read else title) for kind, sub, title in expected]
 
 
 def test_an_item_that_failed_before_its_resource_was_made_keeps_its_type(saver: Saver, live_db: LiveDatabase) -> None:

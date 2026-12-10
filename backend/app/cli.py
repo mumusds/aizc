@@ -38,10 +38,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         migrate.upgrade(url)
         log.info("database schema at revision %s", migrate.current(url))
         return 0
-    from app import extracting, fetching, imaging, markdowning, structuring
+    from app import extracting, fetching, imaging, markdowning, metadata, structuring
     from app.ai import probe, suggest
     from app.config import load_app_config
-    from app.pipeline import FETCH, HANDLERS, INTENT
+    from app.pipeline import FETCH, HANDLERS, INTENT, METADATA
     from app.worker import run
 
     config = load_app_config()  # a configuration error ends the process here, as it does for serve and migrate
@@ -51,6 +51,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         INTENT: suggest.handler(config),
         FETCH: fetching.handler(config),
         extracting.EXTRACT: extracting.handler(config),
+        METADATA: metadata.handler(config),
         structuring.STRUCTURE: structuring.handler(config),
         markdowning.MARKDOWN: markdowning.handler(config),
         imaging.IMAGES: imaging.handler(config),
