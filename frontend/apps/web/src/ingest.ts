@@ -73,6 +73,8 @@ export interface Draft {
   text: string;
   forced: 'save' | 'search' | 'memo' | null;
   files: File[];
+  // the file each of its file items came from, in asset_ids' order (the same bytes twice: the first file of them)
+  itemFiles?: File[];
 }
 
 export type Phase = 'sending' | 'saved' | 'offline' | 'refused' | 'unknown';
@@ -433,26 +435,35 @@ export function setDropBar(drop: (() => void) | null) {
 }
 
 /**
- * What putting a save's draft back puts into the bar (ADR-082 point 3): once an item of it was made or merged, the
- * links of the items that failed, one a line, in the save's order (the rest of the text went with the items made);
- * else, or when no failed item has a link, the draft as it was typed.
+ * What putting a save's draft back puts into the bar (ADR-082 point 3, ADR-083 point 5): once an item of it was made
+ * or merged and some failed, the links of the items that failed, one a line, in the save's order (the rest of the
+ * text went with the items made), and the files of the file items that failed (backFiles); nothing made or merged, or
+ * nothing failed, the draft as it was typed. What was made, merged or refused does not come back to be sent again.
  */
 export function backText(receipt: Receipt): string {
-  const failed = failedLinks(receipt);
-  return failed === null ? receipt.draft.text : failed.join('\n');
+  const failed = failedOnes(receipt);
+  return failed === null ? receipt.draft.text : failed.links.join('\n');
 }
 
-/** The files putting a save's draft back puts into the bar: its files when its text goes back as it was typed. */
+/** The files putting a save's draft back puts into the bar: those of its failed file items, or all of them (backText). */
 export function backFiles(receipt: Receipt): File[] {
-  return failedLinks(receipt) === null ? receipt.draft.files : [];
+  const failed = failedOnes(receipt);
+  return failed === null ? receipt.draft.files : failed.files;
 }
 
-/** The links of a save's failed items once an item of it was made or merged and some failed item has one; or null. */
-function failedLinks(receipt: Receipt): string[] | null {
+/**
+ * A save's failed links and failed files once an item of it was made or merged and some item failed; or null. Its
+ * items are its links' first, then its files' in asset_ids' order (ADR-083 point 2), the files the draft's itemFiles.
+ */
+function failedOnes(receipt: Receipt): { links: string[]; files: File[] } | null {
   const items = receipt.status?.items ?? [];
-  if (!items.some((item) => item.resource_id !== null)) return null;
-  const failed = items.flatMap((item) => (item.status === 'failed' && item.link !== null ? [item.link] : []));
-  return failed.length > 0 ? failed : null;
+  const itemFiles = receipt.draft.itemFiles ?? [];
+  const firstFile = items.length - itemFiles.length;
+  if (firstFile < 0 || !items.some((item) => item.resource_id !== null)) return null;
+  const failed = (item: { status: string } | undefined) => item?.status === 'failed';
+  const links = items.slice(0, firstFile).flatMap((item) => (failed(item) && item.link !== null ? [item.link] : []));
+  const files = itemFiles.filter((_, at) => failed(items[firstFile + at]));
+  return links.length + files.length > 0 ? { links, files } : null;
 }
 
 /** The first line that is not blank, read only as far as it, once over (a draft may be 2 MiB). */

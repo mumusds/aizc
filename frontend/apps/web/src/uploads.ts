@@ -9,14 +9,22 @@ export const FILE_MAX_BYTES = enums.limits.file_max_bytes; // each
 export const FILES_MAX_BYTES = enums.limits.batch_files_max_bytes; // all of them together
 export const UPLOAD_WAIT_MS = 5 * 60 * 1000; // a file with no answer by then has failed (25 MiB at about 85 KB/s)
 
-/** The limit the files pass, as the bar says it: too many of them, one too big, or too much together. */
-export type Over = 'too_many' | 'too_big' | 'too_much';
+/** The limit the files pass, as the bar says it: too many of them, or too much together. */
+export type Over = 'too_many' | 'too_much';
 
-/** The first limit the files pass, in this order, or null. */
+/**
+ * The first limit the files pass, in this order, or null. Together counts the files within FILE_MAX_BYTES only: one
+ * over it is not uploaded but refused alone, in the preview (tooBig; ADR-083 point 5, R2-06).
+ */
 export function overFiles(files: readonly File[]): Over | null {
   if (files.length > FILES_MAX) return 'too_many';
-  if (files.some((file) => file.size > FILE_MAX_BYTES)) return 'too_big';
-  return files.reduce((sum, file) => sum + file.size, 0) > FILES_MAX_BYTES ? 'too_much' : null;
+  const together = files.reduce((sum, file) => sum + (tooBig(file) ? 0 : file.size), 0);
+  return together > FILES_MAX_BYTES ? 'too_much' : null;
+}
+
+/** A file the server would refuse for its size (413): not sent, refused as that file's. */
+export function tooBig(file: File): boolean {
+  return file.size > FILE_MAX_BYTES;
 }
 
 /**

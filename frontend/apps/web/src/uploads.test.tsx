@@ -72,7 +72,7 @@ interface Uploaded {
 
 /**
  * The home page signed in. Each upload is answered by `uploaded` (its n-th; 201 with asset(n) by default), each
- * preview by `previewed`, each save by `saved` (202 by default).
+ * preview by `previewed`, each save by `saved` (202 by default), each read of the save by `status` (503 by default).
  */
 async function home(
   t: TestContext,
@@ -80,10 +80,12 @@ async function home(
     uploaded = (_, n) => stored(n),
     previewed = () => assert.fail('no preview'),
     saved = () => json(202, RECEIPT),
+    status = () => json(503, { error: { code: 'unavailable' } }),
   }: {
     uploaded?: (file: Uploaded, n: number) => Answer | Promise<Answer>;
     previewed?: (body: Record<string, unknown>) => Answer | Promise<Answer>;
     saved?: () => Response;
+    status?: () => Response;
   } = {},
 ) {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.UTC(2026, 11, 10) });
@@ -131,7 +133,7 @@ async function home(
       saves.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
       return saved();
     }
-    if (path === `/ingestions/${ID}` && method === 'GET') return json(503, { error: { code: 'unavailable' } });
+    if (path === `/ingestions/${ID}` && method === 'GET') return status();
     throw new Error(`unexpected ${method} ${url}`);
   }) as typeof fetch;
   dom.window.history.replaceState(null, '', '/');
@@ -194,6 +196,16 @@ async function home(
     await act(async () => t.mock.timers.tick(ms));
     await settle();
   };
+  /** The receipt's button that puts its draft back into the bar, pressed. */
+  const restore = async () => {
+    const button = [...container.querySelectorAll<HTMLButtonElement>('section.receipts button')].find(
+      (b) => b.textContent === zh['receipt.restore'],
+    );
+    assert.ok(button && !button.disabled, "the receipt's put-back, the bar empty");
+    await act(async () => button.click());
+    await settle();
+    await settle();
+  };
   return {
     field,
     type,
@@ -206,6 +218,7 @@ async function home(
     hint,
     receipts,
     wait,
+    restore,
     uploads,
     previews,
     saves,
@@ -216,12 +229,13 @@ async function home(
 const progress = (n: number, total: number) =>
   zh['command.upload.progress'].replace('{n}', String(n)).replace('{total}', String(total));
 
-test('the files are checked in the bar first: too many, one too big, too much together', () => {
+test('the files are checked in the bar first: too many, too much together (one too big is refused alone)', () => {
   const each = (n: number, size: number) => Array.from({ length: n }, (_, i) => fileOf(`${i}.txt`, size));
   assert.equal(overFiles(each(FILES_MAX, 1)), null);
   assert.equal(overFiles(each(FILES_MAX + 1, 1)), 'too_many');
   assert.equal(overFiles([fileOf('a.txt', FILE_MAX_BYTES)]), null);
-  assert.equal(overFiles([fileOf('a.txt', FILE_MAX_BYTES + 1)]), 'too_big');
+  assert.equal(overFiles([fileOf('a.txt', FILE_MAX_BYTES + 1)]), null, 'refused alone, in the preview (R2-06)');
+  assert.equal(overFiles([...each(4, FILE_MAX_BYTES), fileOf('big', FILE_MAX_BYTES + 1)]), null, 'not counted');
   assert.equal(overFiles([...each(4, FILE_MAX_BYTES)]), null); // 100 MiB exactly
   assert.equal(overFiles([...each(4, FILE_MAX_BYTES), fileOf('one more byte', 1)]), 'too_much');
   assert.equal(overFiles([...each(FILES_MAX + 1, FILE_MAX_BYTES)]), 'too_many'); // the first limit passed, in order
@@ -235,7 +249,6 @@ test('files over a limit: the hint says which, nothing is sent, the text and the
       Array.from({ length: FILES_MAX + 1 }, (_, i) => fileOf(`${i}.md`)),
       zh['command.upload.too_many'].replace('{max}', String(FILES_MAX)),
     ],
-    [[fileOf('big.pdf', FILE_MAX_BYTES + 1)], zh['command.upload.too_big'].replace('{limit}', bytes(FILE_MAX_BYTES))],
     [
       Array.from({ length: 5 }, (_, i) => fileOf(`${i}.pdf`, FILE_MAX_BYTES - 1)),
       zh['command.upload.too_much'].replace('{limit}', bytes(FILES_MAX_BYTES)),
@@ -442,6 +455,115 @@ test('a file quarantined (409) or empty (422) is not supported either; too many 
   await page.enter();
   assert.equal(page.uploads.length, 3);
   assert.equal(page.hint(), zh['command.upload.failed']);
+});
+
+test('one file over 25 MiB is not uploaded: the preview lists it, the others are uploaded and saved', async (t) => {
+  const page = await home(t, { previewed: () => json(200, { items: [documentItem('small')] }) });
+  await page.attach(fileOf('huge.pdf', FILE_MAX_BYTES + 1), fileOf('small.md'));
+  await page.enter();
+  assert.deepEqual(
+    page.uploads.map((u) => u.name),
+    ['small.md'],
+    'the big one is not sent',
+  );
+  assert.deepEqual(page.previews, [{ asset_ids: [asset(1)], source_kind: 'manual', client: 'web' }]);
+  const rows = [...(page.dialog()?.querySelectorAll('.row') ?? [])].map((row) => [
+    row.querySelector('.row__title')?.textContent,
+    row.querySelector('.row__sub')?.textContent ?? null,
+  ]);
+  assert.deepEqual(rows, [
+    ['small', null],
+    ['huge.pdf', zh['batch.unsupported.size'].replace('{limit}', bytes(FILE_MAX_BYTES))],
+  ]);
+  await page.press(zh['batch.preview.confirm'].replace('{count}', '1'));
+  assert.deepEqual(page.saves, [{ asset_ids: [asset(1)], source_kind: 'manual', client: 'web' }]);
+});
+
+/**
+ * A save of `files` (a.md and b.md taken, any other refused) whose a.md was made and b.md failed: what putting its
+ * draft back puts into the bar (ADR-082 point 3, ADR-083 point 5).
+ */
+async function partlyMade(t: TestContext, files: File[], previewed?: () => Response) {
+  const fileItem = (status: IngestionItem['status'], title: string) =>
+    ({
+      id: `${ID.slice(0, -1)}${title === 'a' ? 'a' : 'b'}`,
+      status,
+      resource_id: status === 'failed' ? null : 'r',
+      warnings: [],
+      resource_type: 'document',
+      resource_subtype: null,
+      title,
+      link: null,
+      tags: null,
+    }) as IngestionItem;
+  const page = await home(t, {
+    uploaded: (file, n) => (file.name.endsWith('.md') ? stored(n) : refused(415, 'unsupported_media_type')),
+    ...(previewed && { previewed }),
+    status: () =>
+      json(200, { id: ID, status: 'partial', items: [fileItem('succeeded', 'a'), fileItem('failed', 'b')], total: 2 }),
+  });
+  await page.attach(...files);
+  await page.enter();
+  if (previewed) await page.press(zh['batch.preview.confirm'].replace('{count}', '2'));
+  assert.equal(page.saves.length, 1);
+  assert.deepEqual(page.held(), [], 'the bar emptied once saved');
+  await page.wait(0);
+  await page.wait(1000); // the receipt read
+  await page.restore();
+  return page;
+}
+
+test("a partly made save's put-back holds the file of its failed item only, not the one made (R2-05)", async (t) => {
+  const page = await partlyMade(t, [fileOf('a.md'), fileOf('b.md')]);
+  assert.deepEqual(page.saves[0]?.asset_ids, [asset(1), asset(2)]);
+  assert.deepEqual(page.held(), ['b.md']);
+  assert.equal(page.field.value, '');
+});
+
+test('a partly made save, previewed for a refused file: the put-back holds neither the refused nor the made', async (t) => {
+  const page = await partlyMade(t, [fileOf('a.md'), fileOf('photo.png'), fileOf('b.md')], () =>
+    json(200, { items: [documentItem('a'), documentItem('b')] }),
+  );
+  assert.deepEqual(page.saves[0]?.asset_ids, [asset(1), asset(3)]);
+  assert.deepEqual(page.held(), ['b.md']);
+  assert.equal(page.field.value, '');
+});
+
+test('a partly made save puts back its failed links and the files of its failed items only (R2-05)', () => {
+  const a = fileOf('a.md');
+  const b = fileOf('b.md');
+  const photo = fileOf('photo.png'); // refused at upload: no item of it
+  const files = [a, photo, b];
+  const item = (status: IngestionItem['status'], itemLink: string | null) =>
+    ({ status, link: itemLink, resource_id: status === 'failed' ? null : 'r' }) as IngestionItem;
+  const receipt = (items: IngestionItem[] | null) =>
+    ({
+      draft: { text: `${link(1)} ${link(2)} 说明`, forced: null, files, itemFiles: [a, b] },
+      status: items === null ? null : { items },
+    }) as unknown as Receipt;
+  const back = (items: IngestionItem[] | null) => {
+    const r = receipt(items);
+    return [backText(r), backFiles(r)];
+  };
+  assert.deepEqual(back(null), [`${link(1)} ${link(2)} 说明`, files], 'nothing known: the draft as it was');
+  const none = [item('failed', link(1)), item('failed', link(2)), item('failed', null), item('failed', null)];
+  assert.deepEqual(back(none), [`${link(1)} ${link(2)} 说明`, files], 'nothing made: the draft as it was');
+  const all = [
+    item('succeeded', link(1)),
+    item('duplicate', link(2)),
+    item('succeeded', null),
+    item('duplicate', null),
+  ];
+  assert.deepEqual(back(all), [`${link(1)} ${link(2)} 说明`, files], 'nothing failed: the draft as it was');
+  const fileFailed = [
+    item('succeeded', link(1)),
+    item('succeeded', link(2)),
+    item('succeeded', null),
+    item('failed', null),
+  ];
+  assert.deepEqual(back(fileFailed), ['', [b]], 'a file failed alone: that file, no text, no link made again');
+  const both = [item('succeeded', link(1)), item('failed', link(2)), item('failed', null), item('duplicate', null)];
+  assert.deepEqual(back(both), [link(2), [a]], 'a link and a file failed: both, and nothing else');
 });
 
 test("a draft's files come back with its text as typed; not with the failed links of a save that made items", () => {
