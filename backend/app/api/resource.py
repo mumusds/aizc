@@ -28,29 +28,30 @@ router = APIRouter()
 
 READ = policy("getResource", scopes=("resource:read",))
 HEADERS = {"Cache-Control": "private, no-store"}
-RESOURCE = text(
-    """WITH has AS (SELECT a.tag_id, a.assignment_source IN ('user', 'rule') AS users FROM resource_tags a
-                    WHERE a.workspace_id = :ws AND a.resource_id = :id)
-       SELECT r.id, r.type, r.title, r.source_kind, r.original_url, r.library_state, r.processing_state, r.read_state,
+# A resource's fields as the contract names them (Resource), over `resources r` joined to its GitHub repository `g`;
+# listResources reads the same (app.api.resource_list).
+USERS = "a.assignment_source IN ('user', 'rule')"  # a tag its user gave it, or a rule of theirs
+TAGS = """(SELECT a.tag_id FROM resource_tags a
+           WHERE a.workspace_id = r.workspace_id AND a.resource_id = r.id AND {which})"""
+COLUMNS = f"""r.id, r.type, r.title, r.source_kind, r.original_url, r.library_state, r.processing_state, r.read_state,
               r.is_favorite, r.user_note, r.ai_summary AS summary, r.page_description AS description,
               r.current_version_id, r.revision, r.created_at,
               r.updated_at, r.ai_policy, r.subtype, r.content_language, r.read_later_at, r.read_later_done_at,
               r.type = 'secret' AS is_encrypted, g.stars, g.metadata_fetched_at,
               COALESCE((SELECT json_agg(t.name ORDER BY t.normalized_name COLLATE "C", t.id) FROM tags t
-                        WHERE t.workspace_id = r.workspace_id
-                          AND t.id IN (SELECT tag_id FROM has WHERE users)), '[]') AS user_tags,
+                        WHERE t.workspace_id = r.workspace_id AND t.id IN {TAGS.format(which=USERS)}), '[]')
+                AS user_tags,
               COALESCE((SELECT json_agg(t.name ORDER BY t.normalized_name COLLATE "C", t.id) FROM tags t
-                        WHERE t.workspace_id = r.workspace_id AND t.id IN (SELECT tag_id FROM has WHERE NOT users)
-                          AND t.id NOT IN (SELECT tag_id FROM has WHERE users)), '[]') AS ai_tags,
+                        WHERE t.workspace_id = r.workspace_id AND t.id IN {TAGS.format(which=f"NOT {USERS}")}
+                          AND t.id NOT IN {TAGS.format(which=USERS)}), '[]') AS ai_tags,
               COALESCE((SELECT json_agg(c.name ORDER BY c.normalized_name COLLATE "C", c.id) FROM categories c
                         WHERE c.workspace_id = r.workspace_id
                           AND c.id IN (SELECT a.category_id FROM resource_categories a
                                        WHERE a.workspace_id = r.workspace_id AND a.resource_id = r.id)), '[]')
-                AS categories
-       FROM resources r
-       LEFT JOIN github_repositories g ON g.workspace_id = r.workspace_id AND g.resource_id = r.id
-       WHERE r.workspace_id = :ws AND r.id = :id"""
-)
+                AS categories"""  # noqa: S608  # only the constants above are put in
+FROM = """FROM resources r
+          LEFT JOIN github_repositories g ON g.workspace_id = r.workspace_id AND g.resource_id = r.id"""
+RESOURCE = text(f"SELECT {COLUMNS} {FROM} WHERE r.workspace_id = :ws AND r.id = :id")  # constants
 
 
 class Resource(schemas.Body):

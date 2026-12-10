@@ -28,20 +28,22 @@ SERVED = (
     "R029",
     "R006",
     "R027",
+    "R039",
 )  # requirements whose operations are implemented so far
 # Operations served before the rest of their requirement: the process's liveness came with the scaffold (T000), R036's
-# readiness comes with its own task; getResource came with the reader's first slice (T008, ADR-073), R004's
-# listResources comes with T004. (R027's annotations came with T027's first slice, ADR-078, ahead of its versions;
+# readiness comes with its own task. (R027's annotations came with T027's first slice, ADR-078, ahead of its versions;
 # R037's searchKnowledge came with T037, its createIngestion with T001; R006's getAsset with T006's fifth slice,
-# ADR-051, ahead of its getContent, ADR-069.)
+# ADR-051, ahead of its getContent, ADR-069; R004's getResource with the reader's first slice, T008, ADR-073, ahead of
+# its listResources, which came with T039, ADR-081.)
 SERVED_AHEAD: dict[str, str] = {
     "liveness": "R036",
-    "getResource": "R004",
 }
 # Operations served for part of what they take before their requirement's task, which serves the rest: refreshResource's
 # content target, for an article whose fetch was blocked, came with T006's sixth slice (ADR-052); its other targets, and
 # R017's metadata refresh, come with T017. R017 has no other operation, so it is served whole by operation, not by task.
-SERVED_IN_PART: dict[str, str] = {"refreshResource": "R017"}
+# R004's getResource and listResources are both served (T008, T039), its GitHub numbers not yet (stars and
+# metadata_fetched_at come from samples T004 takes): R004 is served whole by operation, not by task (ADR-081 point 4).
+SERVED_IN_PART: dict[str, str] = {"refreshResource": "R017", "getResource": "R004"}
 MODELS: dict[str, type[BaseModel]] = {
     name: getattr(schemas, name)
     for name in (
