@@ -4,6 +4,8 @@ file saved before merged into its document), the receipt and the preview of a fi
 take is refused by its field before anything is written."""
 
 import functools
+import hashlib
+import json
 import threading
 import time
 import uuid
@@ -13,10 +15,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from conftest import Account, Contract, LiveDatabase, browser, sign_in, writes
+from conftest import ROOT, Account, Contract, LiveDatabase, browser, sign_in, writes
 from fastapi import FastAPI
 from sqlalchemy import Engine, text
-from test_cancel_retry_api import Background, blockers, issue, waiting
+from test_cancel_retry_api import Background, blockers, cancel, issue, waiting
 from test_ingestion_preview import preview
 from test_ingestions_api import Saver
 
@@ -162,9 +164,104 @@ def test_a_file_saved_before_is_merged_into_its_document_wherever_it_is(saver: S
     (item,) = saver.status(again)["items"]
     assert (item["status"], item["resource_id"]) == ("duplicate", str(document))
     assert [row[4:] for row in documents(saver)] == [("第一次\n\n第二次", "inherit", False)]  # back from the trash
-    assert saver.rows("SELECT count(*) FROM jobs WHERE type = 'convert' AND ingestion_id = %s", uuid.UUID(again)) == [
-        (0,)
+
+
+def converts(saver: Saver) -> list[tuple[Any, ...]]:
+    """The workspace's convert jobs, oldest first: save, item, payload, dedupe key, state."""
+    return saver.rows(
+        """SELECT ingestion_id, item_id, payload, dedupe_key, state FROM jobs
+           WHERE workspace_id = %s AND type = 'convert' ORDER BY created_at, id""",
+        saver.account.workspace_id,
+    )
+
+
+def item_ids(saver: Saver, ingestion: str) -> list[uuid.UUID]:
+    return [row[0] for row in saver.rows(
+        "SELECT id FROM ingestion_items WHERE ingestion_id = %s ORDER BY ordinal", uuid.UUID(ingestion)
+    )]  # fmt: skip
+
+
+def test_a_file_merged_into_its_document_still_without_a_body_queues_its_own_conversion(
+    saver: Saver, run: Callable[[], None]
+) -> None:
+    """ADR-083 point 2: the save that made the document may be cancelled, its convert job with it (ADR-040, R1-01);
+    the later save's item has its own job, so the document still gets its body. The item stays duplicate."""
+    data = b"# shared"
+    file = uploaded(saver, data, "a.md")
+    first = save(saver, [file], "第一次").json()["ingestion_id"]
+    run()
+    second = save(saver, [file], "第二次").json()["ingestion_id"]
+    run()
+    ((document, *_),) = documents(saver)
+    (mine,), (theirs,) = item_ids(saver, first), item_ids(saver, second)
+    sha = hashlib.sha256(data).hexdigest()
+    assert [row[:4] for row in converts(saver)] == [
+        (uuid.UUID(first), mine, {"resource_id": str(document), "item_id": str(mine)}, f"convert:{mine}:{sha}"),
+        (uuid.UUID(second), theirs, {"resource_id": str(document), "item_id": str(theirs)}, f"convert:{theirs}:{sha}"),
     ]
+    (item,) = saver.status(second)["items"]
+    assert (item["status"], item["resource_id"]) == ("duplicate", str(document))
+    assert cancel(saver, first).status_code == 200
+    assert [row[4] for row in converts(saver)] == ["cancelled", "queued"]  # the second's job stays
+    assert [row[0] for row in documents(saver)] == [document]  # kept: the second save has it (ADR-040)
+
+
+def test_a_file_merged_into_its_document_with_a_body_queues_no_conversion(
+    saver: Saver, run: Callable[[], None], app: FastAPI
+) -> None:
+    file = uploaded(saver, b"# shared", "a.md")
+    save(saver, [file])
+    run()
+    ((document, *_),) = documents(saver)
+    with_body(saver, app, document)
+    again = save(saver, [file]).json()["ingestion_id"]
+    run()
+    assert [row[0] for row in converts(saver)] == [uuid.UUID(save_of(saver, document))]
+    (item,) = saver.status(again)["items"]
+    assert item["status"] == "duplicate"
+
+
+def save_of(saver: Saver, document: uuid.UUID) -> str:
+    ((ingestion,),) = saver.rows(
+        "SELECT ingestion_id FROM resource_sources WHERE resource_id = %s ORDER BY captured_at, id LIMIT 1", document
+    )
+    return str(ingestion)
+
+
+def with_body(saver: Saver, app: FastAPI, document: uuid.UUID) -> None:
+    """The document given a current content version, as the convert job gives it one (a later slice's)."""
+    with saver.db.admin() as su:
+        su.execute(
+            """WITH made AS (
+                   INSERT INTO content_versions(workspace_id, resource_id, canonical_ast, content_hash, source_hash,
+                                                parser_version, pipeline_version, status, author_kind)
+                   SELECT workspace_id, id, '{}'::jsonb, repeat('a', 64), repeat('b', 64), 'test', 'rules/1',
+                          'validated', 'parser'
+                   FROM resources WHERE id = %s RETURNING id, resource_id)
+               UPDATE resources r SET current_version_id = made.id FROM made WHERE r.id = made.resource_id""",
+            (document,),
+        )
+
+
+@pytest.mark.parametrize(
+    ("first", "then", "kept"),
+    [
+        ("remote_allowed", "local_only", "local_only"),  # this save's content private: the document no looser
+        ("local_only", "remote_allowed", "local_only"),
+        ("remote_allowed", "disabled", "disabled"),
+    ],
+)
+def test_a_file_merged_into_its_document_takes_the_stricter_ai_policy(
+    saver: Saver, run: Callable[[], None], first: str, then: str, kept: str
+) -> None:
+    """ADR-083 point 2: a file's merge follows a link's (pipeline.merged_policy, R1-05): the content this save brings
+    (its note) is no less private than it asked, nor the document's less than it was."""
+    file = uploaded(saver, b"# shared", "a.md")
+    save(saver, [file], "公开的说明", options={"ai_policy": first})
+    run()
+    save(saver, [file], "私人的说明", options={"ai_policy": then})
+    run()
+    assert [row[4:6] for row in documents(saver)] == [("公开的说明\n\n私人的说明", kept)]
 
 
 def test_a_new_file_is_previewed_as_its_document_titled_for_a_browser_session_only(saver: Saver) -> None:
@@ -210,6 +307,49 @@ def test_a_file_the_save_does_not_take_is_refused_by_its_field_and_nothing_is_wr
         assert answered.json()["error"]["details"] == {"fields": ["body.asset_ids"]}
     assert saver.counts() == (0, 0, 0)
     assert file_state(saver, mine) == ("staged" if which not in ("quarantined", "deleted") else which)
+
+
+@pytest.mark.parametrize(("links", "files"), [(199, 1), (200, 1), (180, 20), (181, 20)])
+def test_links_and_files_are_counted_together_at_most_200_items(saver: Saver, links: int, files: int) -> None:
+    """ADR-083 point 2 (R1-04): the text's links and the files are the items, at most batch_max_items; one more is 422
+    naming the fields written and the limit, before anything is written or a file made available."""
+    named = [uploaded(saver, f"file {n}".encode(), f"{n}.txt") for n in range(files)]
+    text = "\n".join(f"https://example.org/{n}" for n in range(links))
+    asked = {"input_text": text, "asset_ids": named, "source_kind": "manual"}
+    taken = links + files <= 200
+    for answered in (preview(saver, asked), save(saver, named, text)):
+        if taken:
+            assert answered.status_code in (200, 202), answered.text
+            continue
+        assert answered.status_code == 422
+        details = answered.json()["error"]["details"]
+        assert details == {"fields": ["body.asset_ids", "body.input_text"], "limit": "batch_max_items"}
+    if taken:
+        assert saver.rows(
+            "SELECT count(*) FROM ingestion_items WHERE workspace_id = %s", saver.account.workspace_id
+        ) == [(links + files,)]
+    else:
+        assert saver.counts() == (0, 0, 0)
+        assert {file_state(saver, file) for file in named} == {"staged"}
+
+
+@pytest.mark.parametrize("extract", ["github", "any"])
+def test_files_with_a_link_list_are_refused_until_t049(saver: Saver, extract: str) -> None:
+    """ADR-083 point 2 (R1-07): /开源 and /网页 with a file read its lines as links (T049, ADR-082); until then the
+    file is not saved as a note: 422 naming body.asset_ids, nothing written. contracts/examples.json's own request."""
+    (example,) = [
+        each["value"] for each in json.loads((ROOT / "contracts/examples.json").read_text(encoding="utf-8"))
+        if each["name"] == "command_open_source_with_link_file"
+    ]  # fmt: skip
+    file = uploaded(saver, b"https://github.com/acme/tool a tool\n", "links.txt")
+    asked = {**example, "asset_ids": [file], "options": {**example["options"], "link_extract": extract}}
+    for answered in (preview(saver, asked), saver.post(asked)):
+        assert answered.status_code == 422
+        assert answered.json()["error"]["details"] == {"fields": ["body.asset_ids"]}
+    assert saver.counts() == (0, 0, 0)
+    assert file_state(saver, file) == "staged"
+    plain = {**asked, "options": {**asked["options"], "link_extract": "none"}}
+    assert saver.post(plain).status_code == 202
 
 
 def test_files_together_at_most_100_mib(saver: Saver) -> None:
