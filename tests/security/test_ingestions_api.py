@@ -678,8 +678,8 @@ def test_the_body_limit_stops_reading_where_the_body_passes_2_mib(path: str) -> 
     assert run(None, [b"{}", b"  "]) == (202, 2, [b"{}  "])  # the route gets the body as one message (R3-08)
     many = [b"x"] * 10_000  # ten thousand one-byte chunks: one buffer, one message
     assert run(None, [*many[:-1], b"{}"]) == (202, 10_000, [b"x" * 9_999 + b"{}"])
-    # a route it does not bound, however near the name, gets the body as it comes, unread
-    for other in (f"{path}/more", f"/x{path}", "/api/v1/search"):
+    # a path only near a route it bounds (no route of the contract) gets the body as it comes: the match is exact
+    for other in (f"{path}/more", f"/x{path}"):
         assert run(None, [half, half, half], other) == (202, 3, [half, half, half])
 
 
