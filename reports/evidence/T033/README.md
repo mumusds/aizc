@@ -12,8 +12,9 @@ T033 按 ADR-083 分片做，每片一个分支，叠在前一片上：
 | `agent/T033-convert` | 第 4a 片：转换任务（第 3 条）的 Markdown、HTML、TXT 与旧版 DOC；文档的图片不去取 | 代理 |
 | `agent/T033-convert-docs` | 第 4b 片：转换任务的 DOCX 与 PDF；依赖 `mammoth`、`pypdf` | 代理 |
 | `agent/T033-upload` | 第 5a 片：命令栏存文件（本地检查、逐个上传与进度、被拒绝的文件进预览、草稿带着附件）；两个文案目录删去 `command.hint.files` | 人合并（文案目录） |
+| `agent/T033-file-receipts` | 第 5b 片：回执里文件项的警告文案、阅读器“原文”视图下载原文件 | 代理 |
 
-以后的片：回执的警告与阅读器的下载（第 5b 片）、端到端。
+以后的片：端到端。
 
 ## 第 2 片（2a、2b）审核以前的检查
 
@@ -57,3 +58,10 @@ T033 按 ADR-083 分片做，每片一个分支，叠在前一片上：
 
 - 在 `3fb2b09`（工作区干净）：网页的全部用例 894 个通过，退出码 0，输出 `reports/runtime/t033-mutants/t033s5a-web.out`（SHA-256 `1ad669b0a191efefac79cd6b6cef36e9a97a0ffad33f3290c4f235e268ac9f15`）。改动以前的两个用例照新行为改写：`home.test.tsx` 拖入文件回车以后提示没能上传（那里的替身不收上传）；`receipts.test.tsx` 偏好未到时带附件回车立即上传、移除附件就放弃。原来“带附件回车什么都不发”的用例删去（行为按 ADR-083 改了，`uploads.test.tsx` 验新的行为）。`tsc`、`eslint`、`prettier --check` 通过；`tests/contract` 146 个、`tests/unit` 1330 个通过；`verify.py --write-manifest`、`gen_docs.py --check`，docs、reference、design、manifest PASS。
 - 变异测试：脚本 `reports/runtime/t033-mutants/mutants-t033s5a.py`（SHA-256 `19de5e5afc4d2464412bb4a42ed4259b8cd5ac95712e3be44d9c098add98802b`）有 24 个变异体，每个去掉一条规则（三个上限各一、命令栏截到 20 个；同时发全部上传、不显示进度、`purpose`、表单按 JSON 的类型发、没有时限、413 的原因、409 与 422、没回答不说、没回答当成不支持、同样的字节存两次、只有文件时发空文字、栏变了不放弃、再按回车重新开始；被拒绝的直接存入、文件不计入项数、没有可存的也去预览、确认按钮可用、“不支持”的数；草稿的附件不回来、只有文件的回执没有标题），每个只跑 `uploads.test.tsx`。在 `3fb2b09`（工作区干净）：未变异全部通过；24 个全部被杀。日志 `reports/runtime/t033-mutants/t033s5a-mutants-3fb2b098.log`（SHA-256 `e04970d35fbe274d869ffcc14a3f50eee6d34c4be5e845e72d594469400343b3`）。
+
+## 第 5b 片（回执的警告、阅读器的下载）审核以前的检查
+
+`agent/T033-file-receipts`：ADR-083 第 5 条补写回执与阅读器（`817fbe8`），实现与用例（`f37f9dd`），清单（`ad9d6aa`）。
+
+- 在 `ad9d6aa`（工作区干净）：网页的全部用例 896 个通过，退出码 0，输出 `reports/runtime/t033-mutants/t033s5b-web.out`（SHA-256 `300b8f330f35698ca5b9ede35f0250ecf0d9d9ae283e1b7436a28f1a9a73c1a5`）。`tsc`、`eslint`、`prettier --check` 通过；`verify.py --write-manifest`、`gen_docs.py --check`，docs、reference、design、manifest PASS。
+- 变异测试：脚本 `reports/runtime/t033-mutants/mutants-t033s5b.py`（SHA-256 `00504a659baf69fac302a4de723b0b591b22dc90de636afaa4b053acd1d2230a`）有 6 个变异体（不说警告、只看第一个警告；上传的文档说没有原文、没有下载链接、链接打开而不是下载、有地址时只给下载），每个只跑对应的用例文件。在 `ad9d6aa`（工作区干净）：未变异全部通过；6 个全部被杀。日志 `reports/runtime/t033-mutants/t033s5b-mutants-ad9d6aae.log`（SHA-256 `a4685e6e8d307ff470364b84a2bf2f2aa82f4d509e3d458b56fbbf460d92f494`）。
