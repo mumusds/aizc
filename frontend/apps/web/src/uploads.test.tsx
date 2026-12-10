@@ -62,11 +62,6 @@ const settle = () =>
   act(async () => {
     for (let i = 0; i < 20; i += 1) await Promise.resolve();
   });
-/** Turns of the event loop until `done` (files read and hashed off the microtask queue: R5-03), a bounded number. */
-const until = async (done: () => boolean) => {
-  for (let i = 0; i < 1000 && !done(); i += 1) await act(() => new Promise<void>((resolve) => setImmediate(resolve)));
-  assert.ok(done(), 'it came to pass');
-};
 
 type Answer = Response | 'hang';
 interface Uploaded {
@@ -234,32 +229,21 @@ async function home(
 const progress = (n: number, total: number) =>
   zh['command.upload.progress'].replace('{n}', String(n)).replace('{total}', String(total));
 
-test('the files are checked in the bar first: too many, too much together (one too big is refused alone)', async () => {
+test('the files are checked in the bar first: too many, too much together (one too big is refused alone)', () => {
   const each = (n: number, size: number) => Array.from({ length: n }, (_, i) => fileOf(`${i}.txt`, size));
-  assert.equal(await overFiles(each(FILES_MAX, 1)), null);
-  assert.equal(await overFiles(each(FILES_MAX + 1, 1)), 'too_many');
-  assert.equal(await overFiles([fileOf('a.txt', FILE_MAX_BYTES)]), null);
-  assert.equal(await overFiles([fileOf('a.txt', FILE_MAX_BYTES + 1)]), null, 'refused alone, in the preview (R2-06)');
-  assert.equal(await overFiles([...each(4, FILE_MAX_BYTES), fileOf('big', FILE_MAX_BYTES + 1)]), null, 'not counted');
-  assert.equal(await overFiles([...each(4, FILE_MAX_BYTES)]), null); // 100 MiB exactly
-  assert.equal(await overFiles([...each(4, FILE_MAX_BYTES), fileOf('one more byte', 1)]), 'too_much');
-  assert.equal(await overFiles([...each(FILES_MAX + 1, FILE_MAX_BYTES)]), 'too_many'); // the first limit, in order
-});
-
-test('together, the same contents count once, as the server counts them; different ones of a size each (R5-03)', async () => {
-  const same = (n: number, size: number) => Array.from({ length: n }, () => fileOf('same.pdf', size));
-  assert.equal(await overFiles(same(5, FILE_MAX_BYTES)), null, 'five of the same bytes: one file of 25 MiB');
-  assert.equal(await overFiles([...same(4, FILE_MAX_BYTES), fileOf('other.pdf', FILE_MAX_BYTES)]), null);
-  const others = Array.from({ length: 4 }, (_, i) => fileOf(`${i}.pdf`, FILE_MAX_BYTES));
-  assert.equal(await overFiles([...same(2, FILE_MAX_BYTES), ...others]), 'too_much', 'five contents of 25 MiB');
-  assert.equal(await overFiles([...same(3, FILE_MAX_BYTES), fileOf('a', 1), fileOf('b', 1), ...others]), 'too_much');
-  const real = (last: number) => {
-    const bytes = new Uint8Array(FILE_MAX_BYTES);
-    bytes[FILE_MAX_BYTES - 1] = last; // told apart by their last byte only: read and hashed whole
-    return new File([bytes], 'real.bin');
-  };
-  assert.equal(await overFiles([real(1), real(1), real(1), real(1), real(1)]), null);
-  assert.equal(await overFiles([real(1), real(2), real(3), real(4), real(5)]), 'too_much');
+  assert.equal(overFiles(each(FILES_MAX, 1)), null);
+  assert.equal(overFiles(each(FILES_MAX + 1, 1)), 'too_many');
+  assert.equal(overFiles([fileOf('a.txt', FILE_MAX_BYTES)]), null);
+  assert.equal(overFiles([fileOf('a.txt', FILE_MAX_BYTES + 1)]), null, 'refused alone, in the preview (R2-06)');
+  assert.equal(overFiles([...each(4, FILE_MAX_BYTES), fileOf('big', FILE_MAX_BYTES + 1)]), null, 'not counted');
+  assert.equal(overFiles([...each(4, FILE_MAX_BYTES)]), null); // 100 MiB exactly
+  assert.equal(overFiles([...each(4, FILE_MAX_BYTES), fileOf('one more byte', 1)]), 'too_much');
+  assert.equal(overFiles([...each(FILES_MAX + 1, FILE_MAX_BYTES)]), 'too_many'); // the first limit passed, in order
+  // Each attachment counts, the same bytes too: each is sent (R6-02)
+  const scan = fileOf('scan.pdf', FILE_MAX_BYTES);
+  assert.equal(overFiles([scan, scan, scan, scan]), null);
+  assert.equal(overFiles([scan, scan, scan, scan, scan]), 'too_much');
+  assert.equal(overFiles(Array.from({ length: 5 }, () => fileOf('scan.pdf', FILE_MAX_BYTES))), 'too_much');
 });
 
 test('files over a limit: the hint says which, nothing is sent, the text and the files stay', async (t) => {
@@ -274,12 +258,16 @@ test('files over a limit: the hint says which, nothing is sent, the text and the
       Array.from({ length: 5 }, (_, i) => fileOf(`${i}.pdf`, FILE_MAX_BYTES - 1)),
       zh['command.upload.too_much'].replace('{limit}', bytes(FILES_MAX_BYTES)),
     ],
+    [
+      Array.from({ length: 5 }, () => fileOf('scan.pdf', FILE_MAX_BYTES)), // the same bytes, each sent (R6-02)
+      zh['command.upload.too_much'].replace('{limit}', bytes(FILES_MAX_BYTES)),
+    ],
   ];
   for (const [files, says] of cases) {
     await page.attach(...files);
     assert.equal(page.held().length, files.length, 'every file the bar was given is in it');
     await page.enter();
-    await until(() => page.hint() === says);
+    assert.equal(page.hint(), says);
     assert.equal(page.field.value, '附件说明');
     assert.equal(page.held().length, files.length);
     for (let i = files.length - 1; i >= 0; i -= 1) await page.removeFile(i);
@@ -329,15 +317,6 @@ test('files alone: no text is sent, the receipt is titled by the first file; the
   // an item each, the second merged into the first's document by the server (R4-02)
   assert.deepEqual(page.saves, [{ asset_ids: [asset(1), asset(1)], source_kind: 'manual', client: 'web' }]);
   assert.deepEqual(page.receipts(), ['a.txt']);
-});
-
-test('five attachments of the same 25 MiB are within the limit: uploaded, an item each (R5-03)', async (t) => {
-  const page = await home(t, { uploaded: () => stored(1) }); // the same bytes: the same asset
-  await page.attach(...Array.from({ length: 5 }, () => fileOf('scan.pdf', FILE_MAX_BYTES)));
-  await page.enter();
-  await until(() => page.saves.length > 0);
-  assert.equal(page.uploads.length, 5);
-  assert.deepEqual(page.saves, [{ asset_ids: Array(5).fill(asset(1)), source_kind: 'manual', client: 'web' }]);
 });
 
 test('an upload not answered: the hint says so, everything stays, Enter again uploads them again', async (t) => {
@@ -514,7 +493,7 @@ test('one file over 25 MiB is not uploaded: the preview lists it, the others are
  * A save of `files` (a.md and b.md taken, any other refused) whose a.md was made and b.md failed: what putting its
  * draft back puts into the bar (ADR-082 point 3, ADR-083 point 5).
  */
-async function partlyMade(t: TestContext, files: File[], previewed?: () => Response) {
+async function partlyMade(t: TestContext, files: File[], previewed?: () => Response, typed = '') {
   const fileItem = (status: IngestionItem['status'], title: string) =>
     ({
       id: `${ID.slice(0, -1)}${title === 'a' ? 'a' : 'b'}`,
@@ -533,6 +512,7 @@ async function partlyMade(t: TestContext, files: File[], previewed?: () => Respo
     status: () =>
       json(200, { id: ID, status: 'partial', items: [fileItem('succeeded', 'a'), fileItem('failed', 'b')], total: 2 }),
   });
+  if (typed !== '') await page.type(typed);
   await page.attach(...files);
   await page.enter();
   if (previewed) await page.press(zh['batch.preview.confirm'].replace('{count}', '2'));
@@ -549,6 +529,16 @@ test("a partly made save's put-back holds the file of its failed item only, not 
   assert.deepEqual(page.saves[0]?.asset_ids, [asset(1), asset(2)]);
   assert.deepEqual(page.held(), ['b.md']);
   assert.equal(page.field.value, '');
+});
+
+test("a partly made save's put-back keeps its command word: Enter again asks what the command asks (R6-04)", async (t) => {
+  const later = { source_kind: 'manual', client: 'web', command: 'later', options: { read_later: true } };
+  const page = await partlyMade(t, [fileOf('a.md'), fileOf('b.md')], undefined, '/待看 ');
+  assert.deepEqual(page.saves, [{ ...later, asset_ids: [asset(1), asset(2)] }]);
+  assert.equal(page.field.value, '/待看 ');
+  assert.deepEqual(page.held(), ['b.md']);
+  await page.enter();
+  assert.deepEqual(page.saves.slice(1), [{ ...later, asset_ids: [asset(3)] }], 'the failed file alone, to Later');
 });
 
 test('a partly made save, previewed for a refused file: the put-back holds neither the refused nor the made', async (t) => {
@@ -595,6 +585,16 @@ test('a partly made save puts back its failed links and the files of its failed 
   assert.deepEqual(back(fileFailed), ['', [b]], 'a file failed alone: that file, no text, no link made again');
   const both = [item('succeeded', link(1)), item('failed', link(2)), item('failed', null), item('duplicate', null)];
   assert.deepEqual(back(both), [link(2), [a]], 'a link and a file failed: both, and nothing else');
+  // A draft typed with a command: its word as typed comes back first, so Enter asks what it asked (R6-04)
+  const typed = (text: string, items: IngestionItem[]) => {
+    const r = { ...receipt(items), draft: { ...receipt(items).draft, text } } as Receipt;
+    return backText(r);
+  };
+  assert.equal(typed(`/待看 ${link(1)} ${link(2)} 说明`, fileFailed), '/待看 ');
+  assert.equal(typed(`/待看 ${link(1)} ${link(2)} 说明`, both), `/待看 ${link(2)}`);
+  assert.equal(typed(`/dk\n${link(1)} ${link(2)}`, both), `/dk ${link(2)}`, 'an alias, as typed');
+  assert.equal(typed(`/没有这个 ${link(1)} ${link(2)}`, both), link(2), 'a word that chose no command is text');
+  assert.equal(typed(` /待看 ${link(1)} ${link(2)}`, both), link(2), 'a command only at the start');
 });
 
 test('two attachments of the same bytes are an item each: both come back when both failed (R4-02)', () => {
