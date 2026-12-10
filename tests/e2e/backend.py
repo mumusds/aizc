@@ -23,7 +23,8 @@ here, not in the product's code (backend/app).
 
 The blocked test's accounts (BLOCKING) cannot have their articles' pages (T006, ADR-053): in their workspaces every
 fetch is refused as an address the fetcher does not reach (FETCH_BLOCKED), nothing sent, until the test lets them go
-the same way; then their pages come from the stand-in as anywhere.
+the same way; then their pages come from the stand-in as anywhere. The batch test's accounts (BATCHING, T003) are
+refused so only for links on PAGELESS: some items of a batch have their pages, some do not.
 
 The annotation test's accounts (ANNOTATING, T027) have AI on and generation for public content routed to the remote
 fake entry; every article's page is MARKED_PAGE, and the fake (Structuring) answers the structure request about its
@@ -72,6 +73,7 @@ ACCOUNTS = (
     "signin", "shell", "account", "language", "throttled", "commands", "search", "search_prompt", "search_memo",
     "ingest", "ingest_en", "tags", "retry", "blocked", "reader", "tokens", "devices", "models", "model_saves",
     "routing", "unsaved", "unsaved_other", "unsaved_again", "unsaved_moved", "annotations", "appearance", "links",
+    "batch",
 )  # fmt: skip
 LOCALES = {"ingest_en": "en"}  # an account whose interface is in English from the start (the save tests)
 # What the search tests find (T037, tests/e2e/search.spec.ts): one resource by its title alone and one by the raw
@@ -109,6 +111,10 @@ FAILING = ("retry",)  # accounts whose saves' jobs fail until their test lets th
 FAILED = "handler_error"  # the code their jobs fail with
 BLOCKING = ("blocked",)  # accounts whose articles' pages are refused until their test lets them go (T006, ADR-053)
 ANNOTATING = ("annotations",)  # accounts whose articles have two versions, for highlights to move (T027)
+# Accounts whose links on PAGELESS have no page until their test lets them go (T003's batch, J04); any other link's page
+# comes from the stand-in as anywhere.
+BATCHING = ("batch",)
+PAGELESS = "pageless.example.org"
 # MARKED_PAGE's paragraphs (tests/e2e/annotations.spec.ts): the first two are merged by the structure, the second is
 # said again after the filler, which makes the page long enough to be an article (ADR-060: 500 characters at least).
 OPENING, REPEATED, ONCE = "开头的一句。", "重复的句子在这里。", "只出现一次的句子，写在最后。"
@@ -245,6 +251,13 @@ def unreachable(config: AppConfig, url: str, **_how: Any) -> fetch.Page:
     raise fetch.Refused("address_not_allowed")
 
 
+def pageless(config: AppConfig, url: str, **how: Any) -> fetch.Page:
+    """A batch account's page: refused, nothing sent, on PAGELESS (as unreachable); any other link's, page_double's."""
+    if urlsplit(url).hostname == PAGELESS:
+        raise fetch.Refused("address_not_allowed")
+    return page_double(config, url, **how)
+
+
 def marked(config: AppConfig, url: str, **how: Any) -> fetch.Page:
     """An annotation account's page: MARKED_PAGE, for any link the stand-in takes (refused as page_double refuses)."""
     return dataclasses.replace(page_double(config, url, **how), body=MARKED_PAGE)
@@ -298,6 +311,7 @@ def handlers(
     failing: Mapping[UUID, str],
     blocking: Mapping[UUID, str],
     annotating: Mapping[UUID, str],
+    batching: Mapping[UUID, str],
     holds: Path | None,
     config: AppConfig,
     engine: Engine,
@@ -306,12 +320,13 @@ def handlers(
     """The pipeline's handlers, the fetch job's (with the page stand-in), the extract job's, the metadata job's (only
     J18's tool sites have pages it reads: described), the probes', the intent job's and the structure job's (with the
     fake), as the worker process has them, but a save's job (ingest) in a failing account's workspace fails for good,
-    and a fetch in a blocking account's is refused, until its test lets it go (released); then each runs as the
-    pipeline's own does. A fetch in an annotating account's has MARKED_PAGE."""
+    and a fetch in a blocking account's is refused, as one on PAGELESS in a batch account's, until its test lets it go
+    (released); then each runs as the pipeline's own does. A fetch in an annotating account's has MARKED_PAGE."""
     ingest = pipeline.HANDLERS[pipeline.INGEST]
     fetched = fetching.handler(config, engine, fake=page_double)
     refused = fetching.handler(config, engine, fake=unreachable)
     marking = fetching.handler(config, engine, fake=marked)
+    partly = fetching.handler(config, engine, fake=pageless)
 
     def run(job: jobs.Claimed, lost: threading.Event) -> worker.Outcome:
         username = failing.get(job.workspace_id)
@@ -323,6 +338,9 @@ def handlers(
         username = blocking.get(job.workspace_id)
         if username is not None and not released(holds, username):
             return refused.run(job, lost)
+        username = batching.get(job.workspace_id)
+        if username is not None and not released(holds, username):
+            return partly.run(job, lost)
         if job.workspace_id in annotating:
             return marking.run(job, lost)
         return fetched.run(job, lost)
@@ -346,20 +364,21 @@ def work(
     failing: Mapping[UUID, str],
     blocking: Mapping[UUID, str],
     annotating: Mapping[UUID, str],
+    batching: Mapping[UUID, str],
     stop: threading.Event,
     ready: threading.Event,
     failed: list[BaseException],
 ) -> None:
     """The worker for the save and model tests: the pipeline's jobs and the probes (with `fake`), a cycle at a time, as
     the worker process runs them, until the API stops (before its database is dropped); the failing accounts' saves
-    fail, and the blocking accounts' pages are refused, until let go, and the annotating accounts' pages are
-    MARKED_PAGE (handlers). `ready`
+    fail, and the blocking accounts' pages are refused (the batch accounts' on PAGELESS), until let go, and the
+    annotating accounts' pages are MARKED_PAGE (handlers). `ready`
     once a first cycle is done; a failure goes into `failed` and stops the process (SIGTERM: the API shuts down, the
     database is dropped, the exit is not 0)."""
     holds = Path(os.environ["TV_E2E_WORKER_PAUSE"]) if os.environ.get("TV_E2E_WORKER_PAUSE") else None
     try:
         engine = worker.worker_engine(config.database_url, jobs.LEASE)
-        run = handlers(failing, blocking, annotating, holds, config, engine, fake)
+        run = handlers(failing, blocking, annotating, batching, holds, config, engine, fake)
         try:
             while not stop.is_set():
                 if ready.is_set() and holds and holding(holds):
@@ -399,6 +418,7 @@ def serve(db: LiveDatabase, port: int, origin: str, accounts_file: Path, failed:
     annotating = workspaces_of(
         db, [accounts[f"{engine}:{name}"]["username"] for engine in ENGINES for name in ANNOTATING]
     )
+    batching = workspaces_of(db, [accounts[f"{engine}:{name}"]["username"] for engine in ENGINES for name in BATCHING])
 
     def workspaces(names: tuple[str, ...]) -> list[UUID]:
         return list(workspaces_of(db, [accounts[f"{e}:{name}"]["username"] for e in ENGINES for name in names]))
@@ -419,7 +439,7 @@ def serve(db: LiveDatabase, port: int, origin: str, accounts_file: Path, failed:
         stop, ready = threading.Event(), threading.Event()
         thread = threading.Thread(
             target=work,
-            args=(config, fake, failing, blocking, annotating, stop, ready, failed),
+            args=(config, fake, failing, blocking, annotating, batching, stop, ready, failed),
             daemon=True,
             name="worker",
         )
