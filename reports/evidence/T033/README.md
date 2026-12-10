@@ -320,3 +320,11 @@ T033 按 ADR-083 分片做，每片一个分支，叠在前一片上：
 在 `55b01aa`（第 5a 片合并第 4b 片以后，工作区干净）：`npm test --workspace frontend/apps/web` 901 个通过；`npm run lint`、`npm run format:check`、`npm run typecheck` 通过。检查的脚本与输出同第 2 片一节（`checks-r5/`）。
 
 变异测试：同一个脚本。`upload` 组 6 个变异体（每个附件都算、同样大小的只算一次不看内容、只看大小相加、按文件名分不按字节、只算开头的字节、上传以前不检查），在 `55b01aa`（工作区干净）跑 `node --import tsx --test src/uploads.test.tsx`（在 `frontend/apps/web`）；日志 `reports/runtime/t033-mutants/mutants-t033-r5-upload.log`（SHA-256 `b28156f3aa12a1f699863e68a5008a647be229169664e884a6a1f2771ac7254e`）：未变异的运行通过（退出码 0，这个文件 19 个用例），6 个全部被杀。
+
+## 合同审核第 5 轮以后的修改（第 2 片，补）
+
+第 5 轮修改以后在端到端片（`6e8f09d`）跑的回归里，`tests/contract/test_auth_contract.py::test_body_models_accept_exactly_what_the_contract_schema_accepts[Asset]` 失败：合同把 `Asset.purpose` 写成只有一项的 `enum`，接口的模型 `Literal["upload"]` 生成的是 `const`，两者认的值相同、写法不同，这个用例按写法比。本合同只有一个值的字段都写成 `const`（如 `IngestionReceipt.status`），合同片改为请求的 `purpose` 与 `Asset.purpose` 都是 `const: upload`（`97bb9c7`）；第 2a、2b 片合并了它（`d45ca61`、`9d71cd2`）。上面一节的检查只跑了 `tests/security/test_uploads_api.py`，没有跑 `tests/contract`，所以没有发现。
+
+在 `d3d1094`（工作区干净）：`tests/unit` 与 `tests/contract` 1587 个通过；`tests/security/test_uploads_api.py`（另一个 pytest 进程）44 个通过。都带 `-W error`，真实 PostgreSQL 17。
+
+变异测试：`route` 组按 `const` 的写法重跑，脚本 `reports/runtime/t033-mutants/mutants-t033-r5b.py`（SHA-256 `17c7aa6dfedd0361a55df67bacdc4245cbcd27cde8ce59b2e3b505ac1716b462`；与 `mutants-t033-r5.py` 的 `route` 组相同，合同的变异体改成 `const` 的写法，另加 `Asset` 回答 `capture` 的一个；先跑 `tests/contract/test_auth_contract.py -k Asset`，再在另一个 pytest 进程跑 `tests/security/test_uploads_api.py -k "kept_staged or purpose"`），在 `d3d1094`（工作区干净）；日志 `reports/runtime/t033-mutants/mutants-t033-r5b-route.log`（SHA-256 `f2e54f38f6447e0c241b9ac5a65bbedc3fd9ea58a419d35090dbbcc876b4ace3`）：未变异的两个进程都通过，4 个全部被杀（合同的请求又收 `capture` 由接口的用例杀，`Asset` 回答 `capture` 由合同的用例杀）。
