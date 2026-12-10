@@ -114,11 +114,27 @@ def classify_url(url: str) -> Kind:
         segments = [s for s in path.split("/") if s]
         if len(segments) >= 2 and segments[0].lower() not in FORGE_RESERVED:
             return "project"
-    if any(h.search(host) and p.search(path) for h, p in VIDEO_PAGES):
+    if _video(host, path):
         return "video"
     if path in ("", "/") and not parts.query:
         return "website"
     return "article"
+
+
+def _video(host: str, path: str) -> bool:
+    return any(h.search(host) and p.search(path) for h, p in VIDEO_PAGES)
+
+
+def video_page(url: str) -> bool:
+    """A video site's page by its host and path (url_kind.json's video rule), whatever else the link holds: classify_url
+    reads a git@host:path anywhere in it (a query's, a fragment's) as a project first, but the page asked for is the
+    video's all the same (D09: a video keeps its link only)."""
+    try:
+        parts = urlsplit(url)
+        hostname, path = parts.hostname or "", parts.path or "/"
+    except ValueError:  # as classify_url: an address urlsplit cannot read is no video site's
+        return False
+    return _video((_host(hostname) or hostname.lower()).rstrip("."), path)
 
 
 # A link as typed: http(s), its scheme in any case, up to the first space (any the command bar reads as one: the

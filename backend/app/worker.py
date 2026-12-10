@@ -56,9 +56,10 @@ Stop signals (SIGTERM, SIGINT) are blocked before any thread starts and never ca
 that logs can interrupt a log write and fail; see tests/unit/test_cli.py). The worker checks for one before each
 claim, after reaping, and waits for one between cycles: a stop request lets the running job finish within its step
 time, then the worker stops without claiming another. An unreachable database is waited out. A role that could
-bypass row-level security ends the worker, wherever a new connection finds it: in the loop, the heartbeat or the
-write-back. Once a thread has found it, no write-back of the running job goes through: one about to start is
-skipped, one under way rolls back at its check before COMMIT (the same check as the step time's).
+bypass row-level security ends the worker, wherever a new connection finds it: in the loop, the heartbeat, the
+handler (whatever became of its lease or step time meanwhile) or the write-back. Once a thread has found it, no
+write-back of the running job goes through: one about to start is skipped, one under way rolls back at its check
+before COMMIT (the same check as the step time's).
 """
 
 import logging
@@ -449,6 +450,9 @@ def run_job(
             return
         try:
             outcome: Outcome | Exception = handler.run(job, beat.lost)
+        except RuntimeRoleError:  # the handler's own new connection found it: the worker stops, whatever became of
+            _Fatal.found.set()  # the lease or the step time meanwhile; nothing is written back
+            return
         except Exception as exc:  # written back as a failed attempt
             outcome = exc
         if time.monotonic() > deadline:

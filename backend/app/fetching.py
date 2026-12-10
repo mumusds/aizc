@@ -166,9 +166,10 @@ def _counted(engine: Engine, job: jobs.Claimed, item: UUID, resource: UUID) -> b
 
 
 def _a_video_page(url: str) -> bool:
-    """A video site's page (url_kind.json): not asked for, nor its name looked up, when a redirect leads there; the
-    fetch ends as for a reply that is a video (D09: a video keeps its link only)."""
-    return links.classify_url(url) == "video"
+    """A video site's page (url_kind.json; links.video_page, whatever its query or fragment holds): not asked for, nor
+    its name looked up, when a redirect leads there; the fetch ends as for a reply that is a video (D09: a video keeps
+    its link only)."""
+    return links.video_page(url)
 
 
 @contextlib.contextmanager
@@ -177,8 +178,13 @@ def _leased(engine: Engine, job: jobs.Claimed, lost: threading.Event, url: str, 
     it) and its lease checked after it, the row held until the request is out. LeaseLost, nothing written, when the
     lease is gone, or the worker has found it lost (`lost`: on its own clock, which may be before the database's). The
     wait for the row counts against the fetch's deadline (`end`, time.monotonic's): one that outlasts it (a cancel
-    holding the row while it waits for the save's resources) is the fetch timing out."""
+    holding the row while it waits for the save's resources) is the fetch timing out; so is one with no time left
+    before it would connect. Connecting itself (the pool's connection, or a new one when the database must be reached
+    again) waits up to the worker's CONNECT_TIMEOUT, outside the deadline; a database not reached is the worker's
+    failure, not the site's (handler_error, ADR-050 point 2)."""
     row = {"ws": job.workspace_id, "id": job.id}
+    if end - time.monotonic() <= 0:
+        raise fetch.Failed("timed_out")
     with engine.begin() as conn:
         _scope(conn, job.workspace_id)
         left = end - time.monotonic()

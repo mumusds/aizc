@@ -389,10 +389,15 @@ def test_a_save_that_keeps_the_link_only_fetches_nothing(
     assert resource_of(saver, url)[2] is None
 
 
-def test_a_video_site_s_link_named_a_web_page_is_not_fetched(saver: Saver, run: Callable[..., None]) -> None:
+@pytest.mark.parametrize(
+    "url",
+    ["https://www.youtube.com/watch?v=abc", "https://www.youtube.com/watch?v=abc#git@example.org:notes/tutorial"],
+    ids=["as it is", "a git@ address in its fragment"],
+)
+def test_a_video_site_s_link_named_a_web_page_is_not_fetched(saver: Saver, run: Callable[..., None], url: str) -> None:
     """D09: a link url_kind.json reads as a video's page keeps its link only, though the request names it an article
-    (the command bar's /网页 does): no fetch job, nothing kept, the item done."""
-    receipt = saver.save("https://www.youtube.com/watch?v=abc", hints={"type_hint": "article"})
+    (the command bar's /网页 does), and whatever its fragment holds: no fetch job, nothing kept, the item done."""
+    receipt = saver.save(url, hints={"type_hint": "article"})
     run()
     assert fetch_jobs(saver) == []
     status = saver.status(receipt["ingestion_id"])
@@ -401,7 +406,7 @@ def test_a_video_site_s_link_named_a_web_page_is_not_fetched(saver: Saver, run: 
         "succeeded",
         "article",
     )
-    assert resource_of(saver, "https://www.youtube.com/watch?v=abc")[2] is None
+    assert resource_of(saver, url)[2] is None
 
 
 @pytest.mark.parametrize("path", ["/clip", "/to-clip", "/short"])
@@ -1310,6 +1315,32 @@ def test_a_request_waits_for_its_job_s_row_no_longer_than_the_fetch_has_left(
     assert waits[1][1] < 4000
 
 
+def test_a_request_with_no_time_left_times_out_before_it_would_connect(
+    saver: Saver, site: Site, engine: Engine, run: Callable[..., None]
+) -> None:
+    """ADR-050 point 2: the wait for the job's row counts against the fetch's deadline, and so does reaching the
+    database for it: a request with none of the deadline left times out without taking a connection (one that had to
+    be made again could otherwise wait past the deadline)."""
+    site.routes["/a"] = reply(200, PAGE, HTML)
+    saver.save(link(site, "/a"))
+    run(fetches=0)
+    claimed = jobs.claim(engine, saver.account.workspace_id, [pipeline.FETCH])
+    assert claimed is not None
+    taken: list[object] = []
+
+    def checked_out(*args: object) -> None:
+        taken.append(args[0])
+
+    event.listen(engine, "checkout", checked_out)
+    try:
+        with pytest.raises(fetch.Failed) as failed, fetching._leased(engine, claimed, threading.Event(), "/a", 0.0):
+            pass
+    finally:
+        event.remove(engine, "checkout", checked_out)
+    assert (failed.value.reason, taken) == ("timed_out", [])
+    assert site.requests == []
+
+
 def test_a_lease_the_worker_finds_lost_while_a_redirect_is_held_back_sends_nothing_to_where_it_points(
     saver: Saver, site: Site, engine: Engine, config: AppConfig, run: Callable[..., None]
 ) -> None:
@@ -1334,6 +1365,9 @@ def test_a_lease_the_worker_finds_lost_while_a_redirect_is_held_back_sends_nothi
     assert [path for _, path, _ in site.requests] == ["/a"]
 
 
+@pytest.mark.parametrize(
+    "fragment", ["", "#git@example.org:notes/tutorial"], ids=["as it is", "a git@ address in its fragment"]
+)
 @pytest.mark.parametrize("answered", [True, False], ids=["its name answered", "its name not found"])
 def test_a_redirect_to_a_video_site_s_page_is_not_followed(
     saver: Saver,
@@ -1345,10 +1379,12 @@ def test_a_redirect_to_a_video_site_s_page_is_not_followed(
     run: Callable[..., None],
     monkeypatch: pytest.MonkeyPatch,
     answered: bool,
+    fragment: str,
 ) -> None:
     """D09: a link that redirects to a video site's page (url_kind.json; a short link, say) keeps its link only, as a
-    video's own link does: the page it points at is not asked for, nor its name looked up (a name not found would
-    otherwise be a retry, then a blocked fetch), nothing is kept, the item is done at the first attempt."""
+    video's own link does, whatever the redirect's fragment holds: the page it points at is not asked for, nor its
+    name looked up (a name not found would otherwise be a retry, then a blocked fetch), nothing is kept, the item is
+    done at the first attempt."""
     other = sites()
     if answered:
         dns["www.youtube.com"] = [["127.0.0.1"]]
@@ -1362,7 +1398,7 @@ def test_a_redirect_to_a_video_site_s_page_is_not_followed(
     monkeypatch.setattr(outbound, "resolve", recorded)
     listed = (*config.fetch_test_allow, RecordingEndpoint(ip="127.0.0.1", port=other.port))  # type: ignore[arg-type]
     both = config.model_copy(update={"fetch_test_allow": listed})
-    site.routes["/s"] = reply(302, b"", ("Location", f"http://www.youtube.com:{other.port}/watch?v=abc"))
+    site.routes["/s"] = reply(302, b"", ("Location", f"http://www.youtube.com:{other.port}/watch?v=abc{fragment}"))
     other.routes["/watch?v=abc"] = reply(200, PAGE, HTML)
     url = link(site, "/s")
     receipt = saver.save(url)
