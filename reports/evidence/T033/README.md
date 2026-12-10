@@ -4,8 +4,8 @@ T033 按 ADR-083 分片做，每片一个分支，叠在前一片上：
 
 | 分支 | 内容 | 合并 |
 | --- | --- | --- |
-| `agent/T033-contract` | ADR-083 与合同（`Resource.original_asset_id`、15 条文案、依赖 `python-multipart`、`mammoth`、`pypdf`） | 人合并（合同） |
-| `agent/T033-original` | 第 1 片：`getResource` 的 `original_asset_id`（第 4 条） | 代理 |
+| `agent/T033-contract` | ADR-083 与合同（`Resource.original_asset_id`、14 条文案、依赖 `python-multipart`、`mammoth`、`pypdf`）；第 1 片并在这里（合同第 2 轮 R2-01） | 人合并（合同） |
+| `agent/T033-original` | 第 1 片：`getResource` 的 `original_asset_id`（第 4 条）；已并进合同片（`2779e26`），不再单独合并 | 不合并 |
 | `agent/T033-parse` | 第 2a 片：`app/uploads.py`（流式读多部分请求体、按内容认类型）、`storage.stage`（暂存，第 1 条） | 代理 |
 | `agent/T033-route` | 第 2b 片：`uploadAsset` 路由（先认证、读请求体期间不占数据库连接、两种 413、422 的字段、415、409、503） | 代理 |
 | `agent/T033-save-files` | 第 3 片：`createIngestion` 与 `previewIngestion` 的 `asset_ids`，文件项建文档、排转换任务（第 2 条） | 代理 |
@@ -53,3 +53,13 @@ T033 按 ADR-083 分片做，每片一个分支，叠在前一片上：
 在 `91cf5fe`（工作区干净）：`tests/unit` 与 `tests/contract` 1510 个通过；`tests/security/test_save_files.py` 24 个通过；`ruff check`、`ruff format --check` 通过。在 `b525d12`（只差 `91cf5fe` 加的一条断言）：`test_ingestions_api.py`、`test_ingestion_preview.py`、`test_generated_content_api.py`、`test_cancel_retry_api.py` 226 个通过，`mypy`（179 个文件）通过。都带 `-W error`，真实 PostgreSQL 17。
 
 变异测试：脚本 `reports/runtime/t033-mutants/mutants-t033s3-r1.py`（SHA-256 `abc45efbcb528978b81b506a4438db1dfacee33d7f483eb07a39583627907db4`）有 7 个变异体（文件不算进项数、限额的字段只写文字、带文件的链接清单照收、没有文件的链接清单也拒、合并进没有正文的文档不排任务、有正文的也排、合并不改 AI 策略）。第一次在 `b525d12` 跑（日志 `t033s3-r1-mutants-b525d12.log`，SHA-256 `d030d3cfa13382e8ddaad0ad43611dbb43dea1446d6d8d77e33d993f2777132b`），“没有文件的链接清单也拒”活下来：没有用例说只有文字的链接清单照收，`91cf5fe` 补上。在 `91cf5fe`（工作区干净）：未变异 121 个通过，7 个全部被杀，日志 `reports/runtime/t033-mutants/t033s3-r1-mutants-91cf5fe.log`（SHA-256 `142fcb0347345176423b8a20b8d8396b54f8e0f44aac7437297c530f942929fb`）。
+
+## 合同审核第 2 轮以后的修改（第 2b 片）
+
+合同第 2 轮审核（`reports/evidence/T033/review-contract.md`）的 R2-08 落在第 2b 片（`agent/T033-route`，`aaafdda`）：同样的字节已作为别的类型存过（抓取保存网页时的 WARC，`application/warc`）时，`storage.stage` 按 R1-08 保留第一次的类型，这一行不是能存入的上传；上传 415（`unsupported_media_type`），行照旧（类型、状态、文件名不变）。用例：先以 WARC 的类型存下一份字节，再把同样的字节当 Markdown 上传。
+
+第 1 片（`getResource` 的 `original_asset_id`）按 R2-01 并进了合同片（`2779e26`）：合同要求的字段与填它的代码一起进 main。`agent/T033-original` 不再单独合并，第 2a 片直接叠在合同片上。
+
+在 `d17f002`（合并了合同片的第二部分 `d1dfa30` 以后，工作区干净）：`tests/unit` 与 `tests/contract` 1500 个通过；`tests/security/test_uploads_api.py`、`test_assets_api.py`、`test_resource_api.py` 79 个通过（都带 `-W error`，真实 PostgreSQL 17）；`ruff check`、`ruff format --check`、`mypy`（178 个文件）通过。
+
+变异测试：脚本 `reports/runtime/t033-mutants/mutants-t033s2b-r2.py`（SHA-256 `d1168b1fd0f87ba767e6d3719b174ff57e565c6e8f881350c218af85c52970b9`）有 1 个变异体（已存为别的类型的字节当上传收下），在 `d17f002`（工作区干净）跑 `tests/security/test_uploads_api.py`（`-x -W error`）。日志 `reports/runtime/t033-mutants/t033s2b-r2-mutants-d17f002.log`（SHA-256 `1438a213b72c01b0b517387696b6791fd200578c028e3dd506ec55109071fe5e`）：未变异 33 个通过；1 个被杀。

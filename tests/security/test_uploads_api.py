@@ -18,10 +18,12 @@ import compound_files
 import pytest
 from conftest import Account, Contract, LiveDatabase, browser, writes
 from fastapi import FastAPI
+from sqlalchemy import text
 from test_assets_api import User
 
-from app import uploads
+from app import storage, uploads
 from app.config import AppConfig
+from app.db import WORKSPACE_SETTING
 from app.main import create_app
 
 PATH = "/api/v1/assets"
@@ -254,6 +256,24 @@ def test_the_same_bytes_uploaded_again_are_the_same_file_its_first_name_and_type
     assert second == first
     assert first["media_type"] == uploads.MARKDOWN
     assert kept(live_db, user.account) == [(uuid_of(first), "staged", uploads.MARKDOWN, "first.md", 10)]
+
+
+def test_the_bytes_of_a_fetched_page_s_original_sent_back_are_unsupported_the_row_as_it_was(
+    user: User, app: FastAPI, live_db: LiveDatabase, store: Path, contract: Contract
+) -> None:
+    """ADR-083 point 1 (R2-08): a page's WARC the fetch kept, downloaded and uploaded again, is UTF-8 text with no NUL,
+    so its bytes alone would pass as plain text; they are that WARC's already, a kind no save takes: 415, not an id a
+    save would refuse. The row is as the fetch left it."""
+    warc = b"WARC/1.1\r\nWARC-Type: response\r\nContent-Length: 2\r\n\r\nok\r\n\r\n"
+    ws = user.account.workspace_id
+    with app.state.engine.begin() as conn:
+        conn.execute(text("SELECT set_config(:name, :ws, true)"), {"name": WORKSPACE_SETTING, "ws": str(ws)})
+        kept_page = storage.put(conn, app.state.config, ws, warc, "application/warc")
+    response = upload(user, warc, "page.warc.txt", "text/plain")
+    assert response.status_code == 415
+    assert contract.check("uploadAsset", response)["error"]["code"] == "unsupported_media_type"
+    assert kept(live_db, user.account) == [(kept_page.id, "available", "application/warc", None, len(warc))]
+    assert upload(user, b"plain words", "words.txt").status_code == 201  # an upload of text is taken as before
 
 
 def test_quarantined_bytes_are_refused(user: User, live_db: LiveDatabase, contract: Contract) -> None:
