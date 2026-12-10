@@ -9,11 +9,16 @@ from typing import Any
 
 import httpx2 as httpx
 from conftest import Contract, bearer, writes
+from sqlalchemy import Engine, text
 from test_content_api import made, other
 from test_fetch_job import alone, config, dns, engine, saver, site, sites
 from test_generated_content_api import Agent
 from test_ingestions_api import Saver
 from test_markdown_job import admin, agent, run
+
+from app import storage
+from app.config import AppConfig
+from app.db import WORKSPACE_SETTING
 
 __all__ = ["agent", "alone", "config", "dns", "engine", "other", "run", "saver", "site", "sites"]  # fixtures
 
@@ -58,6 +63,7 @@ def test_a_resource_comes_back_as_the_contract_s_resource_not_cached(
         "summary": None,
         "description": None,
         "current_version_id": str(current),
+        "original_asset_id": None,
         "stars": None,
         "metadata_fetched_at": None,
         "revision": revision,
@@ -179,3 +185,29 @@ def test_none_but_the_caller_s_own_resource_is_found_and_all_else_is_the_same_40
     malformed = resource_of(saver, "not-a-uuid")
     assert malformed.status_code == 422
     assert contract.check("getResource", malformed)["error"]["details"] == {"fields": ["path.id"]}
+
+
+def test_a_resource_names_its_original_while_it_is_available(
+    saver: Saver,
+    agent: Agent,
+    run: Callable[..., None],
+    contract: Contract,
+    engine: Engine,
+    config: AppConfig,
+) -> None:
+    """original_asset_id (ADR-083 point 4): the resource's original (source_artifact_id) while it is available, the
+    file getAsset gives; null with none, and null once it is not available (quarantined, deleted)."""
+    resource, _ = made(agent, run)
+    assert contract.check("getResource", resource_of(saver, resource))["original_asset_id"] is None
+    data = b"WARC/1.1\r\nWARC-Type: resource\r\nContent-Length: 2\r\n\r\nok\r\n\r\n"
+    with engine.begin() as conn:
+        conn.execute(
+            text("SELECT set_config(:name, :ws, true)"),
+            {"name": WORKSPACE_SETTING, "ws": str(saver.account.workspace_id)},
+        )
+        stored = storage.put(conn, config, saver.account.workspace_id, data, "application/warc")
+    admin(saver, "UPDATE resources SET source_artifact_id = %s WHERE id = %s", stored.id, resource)
+    assert contract.check("getResource", resource_of(saver, resource))["original_asset_id"] == str(stored.id)
+    for state in ("quarantined", "deleted"):
+        admin(saver, "UPDATE artifacts SET state = %s WHERE id = %s", state, stored.id)
+        assert contract.check("getResource", resource_of(saver, resource))["original_asset_id"] is None
