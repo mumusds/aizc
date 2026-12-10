@@ -1,23 +1,33 @@
-// The preview of a save of more than batch_preview_threshold items (T003, ADR-082 point 2): how many are new, already
-// saved, repeated, then each item in the save's order. Saving sends what was previewed; cancelling sends nothing and
-// leaves the bar as it was.
-import { counted, type PreviewItem } from './batch.ts';
+// The preview of a save of more than batch_preview_threshold items (T003, ADR-082 point 2), or of one with files the
+// server did not take (T033, ADR-083 point 5): how many are new, already saved, repeated (and not supported, when
+// some are), then each item in the save's order, then each file not taken and why. Saving sends what was previewed
+// (nothing when there is nothing to save); cancelling sends nothing and leaves the bar as it was.
+import { bytes, counted, type PreviewItem } from './batch.ts';
 import { useText } from './I18nProvider.tsx';
 import { Button } from './ui/Button.tsx';
 import { Dialog } from './ui/Dialog.tsx';
 import { Pill, type PillTone } from './ui/Pill.tsx';
 import { Row, RowList } from './ui/RowList.tsx';
 import { markFor, TypeMark } from './ui/TypeMark.tsx';
+import { FILE_MAX_BYTES } from './uploads.ts';
+
+/** A file the server did not take: its name, and whether for its size or for anything else of it. */
+export interface Unsupported {
+  name: string;
+  why: 'type' | 'size';
+}
 
 const ORDER = ['new', 'existing', 'repeated'] as const;
 const TONE: Record<PreviewItem['status'], PillTone> = { new: 'ok', existing: 'info', repeated: 'plain' };
 
 export function BatchPreview({
   items,
+  unsupported = [],
   onSave,
   onCancel,
 }: {
   items: PreviewItem[];
+  unsupported?: Unsupported[];
   onSave: () => void;
   onCancel: () => void;
 }) {
@@ -32,7 +42,7 @@ export function BatchPreview({
       actions={
         <>
           <Button onClick={onCancel}>{text('common.cancel')}</Button>
-          <Button variant="primary" onClick={onSave}>
+          <Button variant="primary" onClick={onSave} disabled={items.length === 0}>
             {text('batch.preview.confirm', { count: items.length })}
           </Button>
         </>
@@ -46,6 +56,12 @@ export function BatchPreview({
             <dd className="num">{counts[status]}</dd>
           </div>
         ))}
+        {unsupported.length > 0 && (
+          <div className="stat">
+            <dt className="stat__label">{text('batch.preview.unsupported')}</dt>
+            <dd className="num">{unsupported.length}</dd>
+          </div>
+        )}
       </dl>
       <RowList flush>
         {items.map((item, at) => {
@@ -60,6 +76,19 @@ export function BatchPreview({
             />
           );
         })}
+        {unsupported.map((file, at) => (
+          <Row
+            // after the items, in the bar's order: two files can share a name
+            key={`unsupported-${at}`}
+            title={file.name}
+            sub={
+              file.why === 'size'
+                ? text('batch.unsupported.size', { limit: bytes(FILE_MAX_BYTES) })
+                : text('batch.unsupported.type')
+            }
+            meta={<Pill tone="warn">{text('batch.preview.unsupported')}</Pill>}
+          />
+        ))}
       </RowList>
     </Dialog>
   );

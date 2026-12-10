@@ -1163,23 +1163,35 @@ test('a draft put back stays in the bar through another page and back, every lin
   assert.equal(page.bar()?.value, '第一行\n第二行\nhttps://e.org/a');
 });
 
-test('an Enter with attachments before the preferences came is not done once they are removed', async (t) => {
+test('an Enter with attachments before the preferences came uploads at once; removing them gives it up', async (t) => {
   let answer: () => void = () => {};
   const page = await home(t, { preferences: new Promise<void>((resolve) => (answer = resolve)) });
+  const answered = globalThis.fetch;
+  let uploads = 0;
+  globalThis.fetch = (async (url: string, init?: RequestInit) => {
+    if (!url.endsWith('/assets')) return answered(url, init);
+    uploads += 1; // never answered: given up when the bar changes
+    return new Promise<Response>((_, reject) =>
+      init?.signal?.addEventListener('abort', () => reject(new DOMException('given up', 'AbortError'))),
+    );
+  }) as typeof fetch;
   await page.type('https://e.org/with-file');
-  const file = new dom.window.File(['x'], 'a.png', { type: 'image/png' });
+  const file = new File(['x'], 'a.md', { type: 'text/markdown' }); // a Blob the page's FormData takes
   await act(async () => {
     const event = new dom.window.Event('paste', { bubbles: true, cancelable: true });
     Object.assign(event, { clipboardData: { files: [file], items: [], types: ['Files'], getData: () => '' } });
     page.field.dispatchEvent(event);
   });
   await page.enter();
+  assert.equal(uploads, 1, 'a save with files is a save whatever the preferences say (ADR-083 point 5)');
   const remove = page.container.querySelector<HTMLButtonElement>('.cmd__files button');
   assert.ok(remove);
   await act(async () => remove.click());
   await act(async () => answer());
   await settle();
-  assert.equal(page.posts.length, 0, 'the one Enter was while the bar said attachments cannot be saved');
+  assert.equal(uploads, 1);
+  assert.equal(page.posts.length, 0, 'the files went: what the Enter was for is not saved');
+  assert.equal(page.hint(), null);
 });
 
 test('after a 401, a short text put back keeps the save mode Tab chose for it', async (t) => {
@@ -1842,22 +1854,6 @@ test('leaving the page while the check is out gives the check up', async (t) => 
   await act(async () => navigate('/settings'));
   await settle();
   assert.equal(page.checksOut(), 0, 'not left open');
-});
-
-test('with attachments Enter sends nothing and the bar says why, keeping the text', async (t) => {
-  const page = await home(t);
-  await page.type('附件说明');
-  const file = new dom.window.File(['x'], 'a.png', { type: 'image/png' });
-  await act(async () => {
-    const event = new dom.window.Event('paste', { bubbles: true, cancelable: true });
-    Object.assign(event, { clipboardData: { files: [file], items: [], types: ['Files'], getData: () => '' } });
-    page.field.dispatchEvent(event);
-  });
-  await settle();
-  assert.equal(page.hint(), zh['command.hint.files']);
-  await page.enter();
-  assert.equal(page.posts.length, 0);
-  assert.equal(page.field.value, '附件说明');
 });
 
 test('a save command sends what follows it with the command and its hints and options from the registry', async (t) => {

@@ -28,7 +28,8 @@ export const rememberCsrfToken = (token: string) => {
  * `signal` gives the request up (the answer's body included): it then fails as unreachable, or, when the answer's
  * status had come and was a yes, as `incomplete` with that status (its cookies have taken effect). `extra` adds headers
  * of the operation's own (createIngestion's Idempotency-Key). `expect`, given, is the one success status the operation
- * answers (createIngestion's 202): any other 2xx fails as `unexpected_status`.
+ * answers (createIngestion's 202): any other 2xx fails as `unexpected_status`. A body is sent as JSON, or, a FormData,
+ * as multipart/form-data (uploadAsset), its boundary the browser's.
  */
 export async function api<T>(
   method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
@@ -39,7 +40,8 @@ export async function api<T>(
   expect?: number,
 ): Promise<T> {
   const headers: Record<string, string> = { ...extra };
-  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  const form = body instanceof FormData;
+  if (body !== undefined && !form) headers['Content-Type'] = 'application/json';
   if (method !== 'GET') headers['X-CSRF-Token'] = csrfToken;
   let response: Response;
   try {
@@ -50,7 +52,7 @@ export async function api<T>(
       // elsewhere and the status read is the operation's own. It fails as no answer.
       redirect: 'error',
       headers,
-      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      ...(body === undefined ? {} : { body: form ? body : JSON.stringify(body) }),
       ...(signal ? { signal } : {}),
     });
   } catch {

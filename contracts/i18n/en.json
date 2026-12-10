@@ -47,7 +47,6 @@
   "command.menu.none": "No matching command. Press Enter to treat this as plain text.",
   "command.hint.secret": "Looks sensitive. It will be encrypted on this device before it is saved; search-as-you-type is paused.",
   "command.hint.weak": "Contains an IP or email address. Encrypt it?",
-  "command.hint.files": "Attachments cannot be saved yet. Remove them to save the text.",
   "command.upload.progress": "Uploading {n} of {total}",
   "command.upload.failed": "The upload failed. Your input and files are still here; press Enter to try again.",
   "command.upload.too_many": "At most {max} files can be saved at once.",

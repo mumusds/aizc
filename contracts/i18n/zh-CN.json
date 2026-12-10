@@ -47,7 +47,6 @@
   "command.menu.none": "没有匹配的命令，回车将按普通文字处理。",
   "command.hint.secret": "看起来是敏感内容：将在本机加密后存入保险箱，边输边搜已暂停。",
   "command.hint.weak": "看起来包含 IP 或邮箱，要加密吗？",
-  "command.hint.files": "附件暂时不能存入。移除附件后可以存文字。",
   "command.upload.progress": "正在上传 第 {n} / {total} 个",
   "command.upload.failed": "没能上传，你的输入与附件还在，可以再按回车。",
   "command.upload.too_many": "一次最多存 {max} 个文件。",

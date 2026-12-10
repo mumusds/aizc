@@ -54,9 +54,10 @@ export interface IngestionStatus {
   total: number;
 }
 
-/** What a save sends: the contract's IngestionRequest, as the command bar fills it. */
+/** What a save sends: the contract's IngestionRequest, as the command bar fills it (no text with files alone). */
 export interface Sent {
-  input_text: string;
+  input_text?: string;
+  asset_ids?: string[]; // its files, uploaded (uploadAsset), in the bar's order (T033)
   source_kind: 'manual';
   client: 'web';
   command?: string;
@@ -64,10 +65,14 @@ export interface Sent {
   options?: Record<string, unknown>;
 }
 
-/** What the bar held when Enter saved it: its text as typed (a command included) and the mode Tab chose, if any. */
+/**
+ * What the bar held when Enter saved it: its text as typed (a command included), the mode Tab chose, if any, and its
+ * files (those the server did not take included: they are the user's to remove).
+ */
 export interface Draft {
   text: string;
   forced: 'save' | 'search' | 'memo' | null;
+  files: File[];
 }
 
 export type Phase = 'sending' | 'saved' | 'offline' | 'refused' | 'unknown';
@@ -433,10 +438,21 @@ export function setDropBar(drop: (() => void) | null) {
  * else, or when no failed item has a link, the draft as it was typed.
  */
 export function backText(receipt: Receipt): string {
+  const failed = failedLinks(receipt);
+  return failed === null ? receipt.draft.text : failed.join('\n');
+}
+
+/** The files putting a save's draft back puts into the bar: its files when its text goes back as it was typed. */
+export function backFiles(receipt: Receipt): File[] {
+  return failedLinks(receipt) === null ? receipt.draft.files : [];
+}
+
+/** The links of a save's failed items once an item of it was made or merged and some failed item has one; or null. */
+function failedLinks(receipt: Receipt): string[] | null {
   const items = receipt.status?.items ?? [];
-  if (!items.some((item) => item.resource_id !== null)) return receipt.draft.text;
+  if (!items.some((item) => item.resource_id !== null)) return null;
   const failed = items.flatMap((item) => (item.status === 'failed' && item.link !== null ? [item.link] : []));
-  return failed.length > 0 ? failed.join('\n') : receipt.draft.text;
+  return failed.length > 0 ? failed : null;
 }
 
 /** The first line that is not blank, read only as far as it, once over (a draft may be 2 MiB). */
@@ -639,7 +655,7 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
         id: numbered,
         visit,
         draft,
-        label: firstLine(draft.text) || '…',
+        label: firstLine(draft.text) || (draft.files[0]?.name ?? '') || '…',
         sent,
         key: newKey(),
         first: Date.now(),

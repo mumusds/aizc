@@ -77,7 +77,7 @@ async function home(t: TestContext, preferences: Record<string, unknown> = {}, h
   const asked: Asked[] = [];
   globalThis.fetch = (async (url: string, init?: RequestInit) => {
     const path = url.replace('/api/v1', '');
-    const body: unknown = init?.body ? JSON.parse(String(init.body)) : undefined;
+    const body: unknown = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined; // an upload's is a form
     const request = { method: init?.method ?? 'GET', path, body };
     asked.push(request);
     if (path === '/auth/me') return json(200, { username: 'lin', csrf_token: 't', locale: 'zh-CN' });
@@ -89,6 +89,7 @@ async function home(t: TestContext, preferences: Record<string, unknown> = {}, h
     }
     if (path === '/settings/preferences') return json(200, { ...preferences, ...(body as object) });
     if (path === '/ingestions') return json(503, { error: { code: 'unavailable' } }); // a save is asked, not kept
+    if (path === '/assets') return json(503, { error: { code: 'unavailable' } }); // so is an upload
     if (path.startsWith('/resources?')) return json(200, { items: [], next_cursor: null }); // the links page's list
     if (path === '/search') {
       searches.push(request);
@@ -634,13 +635,14 @@ test('a pasted or dropped file waits under the field and makes the mode save; re
   await act(async () => remove?.click());
   assert.equal(page.label(), zh['command.mode.search']);
   const bar = page.container.querySelector('.cmd');
-  const notes = new dom.window.File(['# 笔记'], 'notes.md', { type: 'text/markdown' });
+  const notes = new File(['# 笔记'], 'notes.md', { type: 'text/markdown' }); // a Blob the page's FormData takes
   assert.equal(bar?.dispatchEvent(carrying('dragover', [notes])), false, 'the bar takes files dragged over it');
   await act(async () => bar?.dispatchEvent(carrying('drop', [notes])));
   assert.equal(page.label(), zh['command.mode.save']);
   await page.press('Enter');
   await page.wait(LIVE_SEARCH_DEBOUNCE_MS * 2);
   assert.equal(page.searches.length, 0, 'saving is T001’s: nothing is searched');
+  assert.equal(page.hint(), zh['command.upload.failed'], 'its file was asked to be uploaded (T033)');
 });
 
 test('a file added while a live search waits stops it: the text is now for saving', async (t) => {

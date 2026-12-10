@@ -6,7 +6,6 @@ import {
   detectSecret,
   liveSearchAllowed,
 } from '../../../packages/command-core/src/detect.ts';
-import enums from '../../../../contracts/enums.json' with { type: 'json' };
 import {
   BATCH_MAX,
   BODY_MAX_BYTES,
@@ -18,9 +17,9 @@ import {
   type PreviewItem,
   preview,
 } from './batch.ts';
-import { BatchPreview } from './BatchPreview.tsx';
+import { BatchPreview, type Unsupported } from './BatchPreview.tsx';
 import { useText } from './I18nProvider.tsx';
-import { backText, type Draft, reopen, type Sent, setDropBar, useReceipts } from './ingest.ts';
+import { backFiles, backText, type Draft, reopen, type Sent, setDropBar, useReceipts } from './ingest.ts';
 import { LanguageSwitcher } from './LanguageSwitcher.tsx';
 import { LINKS } from './Links.tsx';
 import { ReceiptList } from './Receipts.tsx';
@@ -30,6 +29,7 @@ import { useApi, useSession } from './session.tsx';
 import { CommandBar } from './ui/CommandBar.tsx';
 import { Row, RowList } from './ui/RowList.tsx';
 import { markFor, TypeMark } from './ui/TypeMark.tsx';
+import { FILE_MAX_BYTES, FILES_MAX, FILES_MAX_BYTES, type Over, overFiles, upload } from './uploads.ts';
 
 interface Preferences {
   auto_encrypt_weak: 'encrypt' | 'prompt';
@@ -38,11 +38,11 @@ interface Preferences {
 
 const SWITCHES: readonly string[] = ['save', 'search', 'memo']; // the modes Tab moves between (docs/31 §1)
 export const SEARCH_QUERY_MAX = 4000; // SearchRequest.query's maxLength (contracts/openapi.yaml), in characters
-const FILES_PER_BATCH = enums.limits.files_per_batch;
 // How long the bar waits for the preferences before it takes the defaults (a request that never ends sends nothing).
 const PREFERENCES_WAIT_MS = 5000;
 /** More characters (code points, as the API counts) than a search may send: the bar says so and sends nothing. */
 const tooLong = (query: string) => query.length > SEARCH_QUERY_MAX && Array.from(query).length > SEARCH_QUERY_MAX;
+const ID_SIZED = '00000000-0000-0000-0000-000000000000'; // as long as an asset's id: what each file adds to the body
 
 /** What Enter would do with the text, and why (docs/31 §3, D06): the detected mode, or the one Tab chose instead. */
 function modeOf(value: string, preferences: Preferences, forced: AutoMode | null, hasFiles = false) {
@@ -61,14 +61,15 @@ function modeOf(value: string, preferences: Preferences, forced: AutoMode | null
 
 /**
  * What Enter in save mode sends (T001): the text as written, or what follows a save command (/开源 …) with the
- * command's own hints and options from the registry (contracts/commands.json); null when there is nothing to save.
+ * command's own hints and options from the registry (contracts/commands.json); no text with files alone (T033); null
+ * when there is nothing to save.
  */
-function saveOf(value: string, command: string | null): Sent | null {
+function saveOf(value: string, command: string | null, withFiles = false): Sent | null {
   const entry = command === null ? undefined : COMMANDS.find((c) => c.id === command);
   const input = entry ? parseCommand(value).rest : value;
-  if (trim(input) === '') return null;
+  if (trim(input) === '' && !withFiles) return null;
   return {
-    input_text: input,
+    ...(trim(input) !== '' && { input_text: input }),
     source_kind: 'manual',
     client: 'web',
     ...(entry && { command: entry.id }),
@@ -88,7 +89,7 @@ function searchOf(value: string, command: string | null): { query: string; scope
  * the user's preferences for weak signals and short text. Tab moves between save (or memo) and search. In search
  * mode the text is searched as it is typed, once it rests, unless it holds something sensitive or looks like a
  * credential being typed (D13); Enter searches now. Enter in save mode saves (T001): the bar is free at once and the
- * save is a receipt under it; with attachments it sends nothing until uploads come (T048) and says so. Enter in
+ * save is a receipt under it; its files are uploaded first, the bar holding them till then (T033). Enter in
  * secret mode sends nothing and keeps the text (the vault is T045's); memos and asking are T043's and T014's. `/` or
  * Ctrl/⌘+K anywhere on the page goes to the bar.
  */
@@ -101,7 +102,7 @@ export function App() {
   const owner =
     typeof user?.id === 'string' && typeof user.workspace_id === 'string' ? `${user.id}:${user.workspace_id}` : '';
   const [typed, setTyped] = useState('');
-  // pasted or dropped: they wait for uploads (T048)
+  // pasted or dropped: uploaded when Enter saves them (T033)
   const [files, setFiles] = useState<File[]>([]);
   // Tab's choice, while the text stays switchable
   const [forced, setForced] = useState<AutoMode | null>(null);
@@ -111,30 +112,52 @@ export function App() {
   // A save that may make more than PREVIEW_OVER items (ADR-082 point 2): its preview asked (the request, given up when
   // another Enter asks again or the page goes), then shown when it has more; what the bar held and would send then.
   const asking = useRef<AbortController | null>(null);
+  // A save with files: they are uploaded first, one at a time, while the bar holds what Enter saved (ADR-083 point 5);
+  // a change to the bar, another Enter or the page going gives the rest up. Which file of how many is on its way.
+  const uploading = useRef<{ value: string; files: File[]; controller: AbortController } | null>(null);
+  const [progress, setProgress] = useState<{ n: number; total: number } | null>(null);
   const [previewed, setPreviewed] = useState<{
     value: string;
+    files: File[];
     chosen: AutoMode | null;
     sent: Sent;
     items: PreviewItem[];
+    unsupported: Unsupported[];
   } | null>(null);
-  // What the hint says of the text's last Enter that sent nothing (too many items, too long, refused, no preview):
-  // until the text changes.
-  const [notice, setNotice] = useState<{ value: string; says: 'too_many' | 'too_long' | 'refused' | 'failed' } | null>(
-    null,
+  // What the hint says of the bar's last Enter that sent nothing (too many items, too long, refused, no preview; too
+  // many files, one too big, too much together, an upload not answered): until the text or the files change.
+  const [notice, setNotice] = useState<{
+    value: string;
+    files: File[];
+    says: 'too_many' | 'too_long' | 'refused' | 'failed' | 'upload_failed' | `files_${Over}`;
+  } | null>(null);
+  useEffect(
+    () => () => {
+      asking.current?.abort();
+      uploading.current?.controller.abort();
+    },
+    [],
   );
-  useEffect(() => () => asking.current?.abort(), []);
   const composingNow = useRef(false); // an input method composing anywhere on the page: its keys are its own
   const [composing, setComposing] = useState(false); // the same, for live search: text being composed is not sent
   const search = useKeywordSearch();
   // A draft that was not saved comes back into the bar only when the bar is empty, no text and no attachments
   // (ADR-037): before or after another draft it would change what Enter does with it. It comes back as it was typed,
   // with Tab's choice.
-  const barNow = useRef({ typed, files: files.length });
-  barNow.current = { typed, files: files.length };
+  const barNow = useRef({ typed, files });
+  barNow.current = { typed, files };
+  // Uploads for what the bar no longer holds are given up (another Enter on what it holds now starts them again).
+  useEffect(() => {
+    const going = uploading.current;
+    if (going === null || (going.value === typed && going.files === files)) return;
+    going.controller.abort();
+    uploading.current = null;
+    setProgress(null);
+  }, [typed, files]);
   // Another account's browser now (found by a retry): the bar and what the page keeps of it go with its receipts.
   useEffect(() => {
     setDropBar(() => {
-      barNow.current = { typed: '', files: 0 };
+      barNow.current = { typed: '', files: [] };
       setTyped('');
       setForced(null);
       setFiles([]);
@@ -144,14 +167,17 @@ export function App() {
   // The receipt whose draft was put back into the bar. Its receipt offers the draft again (nothing of it is lost) once
   // the draft leaves the bar any way but saved anew as it was: the page goes (the bar is not kept across pages), another
   // draft takes the emptied bar, or something else is saved from it.
-  const fromReceipt = useRef<{ id: number; text: string } | null>(null);
+  const fromReceipt = useRef<{ id: number; text: string; files: File[] } | null>(null);
   const receipts = useReceipts(owner, (receipt) => {
-    if (barNow.current.typed !== '' || barNow.current.files > 0) return false; // a space or a line break is a draft
+    // a space or a line break is a draft
+    if (barNow.current.typed !== '' || barNow.current.files.length > 0) return false;
     const back = backText(receipt); // the draft, or only its failed links once some of its items were made (ADR-082)
-    barNow.current = { typed: back, files: 0 };
+    const backWith = backFiles(receipt); // its files with the draft as it was typed
+    barNow.current = { typed: back, files: backWith };
     if (fromReceipt.current !== null) reopen(fromReceipt.current.id);
-    fromReceipt.current = { id: receipt.id, text: back };
+    fromReceipt.current = { id: receipt.id, text: back, files: backWith };
     setTyped(back);
+    setFiles(backWith);
     setForced(receipt.draft.forced);
     return true;
   });
@@ -253,53 +279,122 @@ export function App() {
     setTyped(next);
   };
   /**
-   * Saves what the bar holds (T001), unless it has attachments (uploads are T048's) or holds a strong secret, which is
-   * never sent in plain text whatever command asks (docs/32 §4.3): both keep the bar as it is, its hint saying why. So
-   * does a body over what the API takes. A save that may make more than PREVIEW_OVER items is previewed first (ADR-082).
+   * Saves what the bar holds (T001), unless it holds a strong secret, which is never sent in plain text whatever
+   * command asks (docs/32 §4.3), or passes a limit: a body over what the API takes, files over theirs (ADR-083 point
+   * 5). Each keeps the bar as it is, its hint saying why. Files are uploaded first. A save that may make more than
+   * PREVIEW_OVER items is previewed first (ADR-082).
    */
   const saveNow = (value: string, command: string | null, chosen: AutoMode | null) => {
-    const sent = files.length > 0 ? null : saveOf(value, command);
-    if (!sent || detectSecret(sent.input_text).strength === 'strong') return;
-    if (overBody(sent)) {
-      setNotice({ value, says: 'too_long' }); // the API would refuse it (docs/09 §5): not sent, the bar as it is
+    const held = files;
+    const sent = saveOf(value, command, held.length > 0);
+    if (!sent || detectSecret(sent.input_text ?? '').strength === 'strong') return;
+    const over = overFiles(held);
+    if (over !== null) {
+      setNotice({ value, files: held, says: `files_${over}` }); // nothing sent, the bar as it is
+      return;
+    }
+    // the API would refuse it (docs/09 §5): not sent, the bar as it is; counted with an id for each file
+    if (overBody({ ...sent, ...(held.length > 0 && { asset_ids: held.map(() => ID_SIZED) }) })) {
+      setNotice({ value, files: held, says: 'too_long' });
+      return;
+    }
+    if (held.length > 0) {
+      uploadThen(value, chosen, sent, held);
       return;
     }
     // ADR-082 point 2: every link the save makes begins where one may, so a save of more items is always previewed
-    if (linkStarts(sent.input_text) > PREVIEW_OVER) {
-      ask(value, chosen, sent);
+    if (linkStarts(sent.input_text ?? '') > PREVIEW_OVER) {
+      ask(value, chosen, sent, held);
       return;
     }
-    send(value, chosen, sent);
+    send(value, chosen, sent, held);
   };
   /**
-   * Previews a save (previewIngestion), and, when the bar still holds what was previewed, nothing attached: shows the
-   * preview if it has more than PREVIEW_OVER items, else saves at once; or says why nothing was sent.
+   * Uploads the files one at a time (ADR-083 point 5), then, the bar still holding them: saves at once when the server
+   * took each and the save makes no more than PREVIEW_OVER items, else previews it, those not taken listed. An upload
+   * with no answer that says ends it, the bar as it is, its hint saying so. Enter again on what is on its way already
+   * changes nothing.
    */
-  const ask = (value: string, chosen: AutoMode | null, sent: Sent) => {
+  const uploadThen = (value: string, chosen: AutoMode | null, sent: Sent, held: File[]) => {
+    const now = uploading.current;
+    if (now && now.value === value && now.files === held) return;
+    now?.controller.abort();
     asking.current?.abort();
+    asking.current = null;
+    const going = { value, files: held, controller: new AbortController() };
+    uploading.current = going;
+    setNotice(null);
+    void (async () => {
+      const stored: string[] = [];
+      const unsupported: Unsupported[] = [];
+      for (const [at, file] of held.entries()) {
+        setProgress({ n: at + 1, total: held.length });
+        const answer = await upload(call, file, going.controller.signal);
+        if (uploading.current !== going) return; // given up: the bar changed, Enter again, or the page went
+        if (answer.kind === 'failed') {
+          uploading.current = null;
+          setProgress(null);
+          setNotice({ value, files: held, says: 'upload_failed' });
+          return;
+        }
+        if (answer.kind === 'unsupported') unsupported.push({ name: file.name, why: answer.why });
+        else if (!stored.includes(answer.id)) stored.push(answer.id); // the same bytes twice are one file
+      }
+      uploading.current = null;
+      setProgress(null);
+      const saved: Sent = { ...sent, ...(stored.length > 0 && { asset_ids: stored }) };
+      if (unsupported.length === 0 && linkStarts(sent.input_text ?? '') + stored.length <= PREVIEW_OVER) {
+        send(value, chosen, saved, held);
+      } else {
+        ask(value, chosen, saved, held, unsupported);
+      }
+    })();
+  };
+  /**
+   * Previews a save (previewIngestion), and, when the bar still holds what was previewed: shows the preview if it has
+   * more than PREVIEW_OVER items or files the server did not take, else saves at once; or says why nothing was sent.
+   * With nothing left to save (no text, no file taken) there is nothing to ask: the files not taken are shown.
+   */
+  const ask = (
+    value: string,
+    chosen: AutoMode | null,
+    sent: Sent,
+    held: File[] = [],
+    unsupported: Unsupported[] = [],
+  ) => {
+    asking.current?.abort();
+    asking.current = null;
+    setNotice(null);
+    if (sent.input_text === undefined && sent.asset_ids === undefined) {
+      setPreviewed({ value, files: held, chosen, sent, items: [], unsupported });
+      return;
+    }
     const controller = new AbortController();
     asking.current = controller;
-    setNotice(null);
     const timer = setTimeout(() => controller.abort(), PREVIEW_WAIT_MS);
     void preview(sent, controller.signal).then((answer) => {
       clearTimeout(timer);
       if (asking.current !== controller) return; // asked again since, or the page went
       asking.current = null;
-      if (barNow.current.typed !== value || barNow.current.files > 0) return; // the answer is for another text
-      if (answer.kind !== 'items') setNotice({ value, says: answer.kind });
-      else if (answer.items.length > PREVIEW_OVER) setPreviewed({ value, chosen, sent, items: answer.items });
-      else send(value, chosen, sent);
+      if (barNow.current.typed !== value || barNow.current.files !== held) return; // the answer is for another bar
+      if (answer.kind !== 'items') setNotice({ value, files: held, says: answer.kind });
+      else if (answer.items.length > PREVIEW_OVER || unsupported.length > 0) {
+        setPreviewed({ value, files: held, chosen, sent, items: answer.items, unsupported });
+      } else send(value, chosen, sent, held);
     });
   };
-  const send = (value: string, chosen: AutoMode | null, sent: Sent) => {
+  const send = (value: string, chosen: AutoMode | null, sent: Sent, held: File[] = []) => {
     const draft: Draft = {
       text: value,
       forced: chosen === 'save' || chosen === 'search' || chosen === 'memo' ? chosen : null,
+      files: held,
     };
-    barNow.current = { typed: '', files: 0 }; // first: a draft that is not saved comes back after this (ADR-037)
-    if (fromReceipt.current !== null && fromReceipt.current.text !== value) reopen(fromReceipt.current.id);
+    barNow.current = { typed: '', files: [] }; // first: a draft that is not saved comes back after this (ADR-037)
+    const from = fromReceipt.current;
+    if (from !== null && (from.text !== value || from.files !== held)) reopen(from.id);
     fromReceipt.current = null;
     setTyped('');
+    setFiles([]);
     setForced(null);
     receipts.save(draft, sent);
   };
@@ -321,9 +416,9 @@ export function App() {
       return;
     }
     if (!preferences) {
-      // A save whatever the preferences say (a link, a save command, long text) is saved now: the bar is free at once
-      // and nothing is lost to what is typed next. Anything else is done once the preferences come, if it is still
-      // what Enter does then (a save with attachments never is, and a change of attachments drops what waits).
+      // A save whatever the preferences say (a link, a save command, long text, files) is saved now: the bar is free
+      // at once (its files once uploaded) and nothing is lost to what is typed next. Anything else is done once the
+      // preferences come, if it is still what Enter does then (a change of attachments drops what waits).
       const always = PREFERENCE_CHOICES.every(
         (choice) => modeOf(value, choice, forced, files.length > 0).mode === 'save',
       );
@@ -398,21 +493,32 @@ export function App() {
     setForced(next === found.mode ? null : next); // back to what was detected: no choice left standing
     return true;
   };
-  const noticed =
-    notice === null || notice.value !== typed
-      ? null
-      : notice.says === 'too_many'
-        ? text('batch.too_many', { max: BATCH_MAX })
-        : notice.says === 'too_long'
-          ? text('batch.too_long', { limit: bytes(BODY_MAX_BYTES) })
-          : notice.says === 'refused'
-            ? text('receipt.error')
-            : text('batch.preview.failed');
+  const noticeText = (says: NonNullable<typeof notice>['says']) => {
+    switch (says) {
+      case 'too_many':
+        return text('batch.too_many', { max: BATCH_MAX });
+      case 'too_long':
+        return text('batch.too_long', { limit: bytes(BODY_MAX_BYTES) });
+      case 'refused':
+        return text('receipt.error');
+      case 'failed':
+        return text('batch.preview.failed');
+      case 'upload_failed':
+        return text('command.upload.failed');
+      case 'files_too_many':
+        return text('command.upload.too_many', { max: FILES_MAX });
+      case 'files_too_big':
+        return text('command.upload.too_big', { limit: bytes(FILE_MAX_BYTES) });
+      case 'files_too_much':
+        return text('command.upload.too_much', { limit: bytes(FILES_MAX_BYTES) });
+    }
+  };
+  const noticed = notice === null || notice.value !== typed || notice.files !== files ? null : noticeText(notice.says);
   const hint =
     noticed !== null
       ? noticed
-      : mode === 'save' && files.length > 0
-        ? text('command.hint.files')
+      : progress !== null
+        ? text('command.upload.progress', progress)
         : (mode === 'secret' && found.command === null) ||
             (mode === 'save' && detectSecret(saveOf(typed, found.command)?.input_text ?? '').strength === 'strong')
           ? text('command.hint.secret')
@@ -440,7 +546,7 @@ export function App() {
         onFiles={(added) => {
           setForced(null); // attachments change what the text is for: the mode is detected anew
           setWaiting(null); // and an Enter waiting for the preferences was for what the bar held then
-          setFiles((held) => [...held, ...added].slice(0, FILES_PER_BATCH));
+          setFiles((held) => [...held, ...added]); // more than FILES_MAX: Enter says so (ADR-083 point 5)
         }}
         onRemoveFile={(index) => {
           setWaiting(null);
@@ -456,11 +562,12 @@ export function App() {
       {previewed && (
         <BatchPreview
           items={previewed.items}
+          unsupported={previewed.unsupported}
           onCancel={() => setPreviewed(null)}
           onSave={() => {
             setPreviewed(null);
-            const { value, chosen, sent } = previewed;
-            if (barNow.current.typed === value && barNow.current.files === 0) send(value, chosen, sent);
+            const { value, files: held, chosen, sent } = previewed;
+            if (barNow.current.typed === value && barNow.current.files === held) send(value, chosen, sent, held);
           }}
         />
       )}
