@@ -609,7 +609,8 @@
                       "upload",
                       "capture",
                       "generated"
-                    ]
+                    ],
+                    "description": "目前只收 upload（ADR-083）；capture 归 T005、T028，generated 没有用到它的地方，都回 422（字段 body.purpose）。"
                   }
                 },
                 "required": [
@@ -13159,7 +13160,7 @@
       },
       "IngestionPreviewItem": {
         "type": "object",
-        "description": "createIngestion 这时会建的一项，次序相同（每个链接一项；没有链接的文字一项；生成的内容一项）。",
+        "description": "createIngestion 这时会建的一项，次序相同（每个链接一项，然后每个文件一项；没有链接也没有文件的文字一项；生成的内容一项）。",
         "properties": {
           "status": {
             "type": "string",
@@ -13168,7 +13169,7 @@
               "existing",
               "repeated"
             ],
-            "description": "repeated：同一次请求里前面已有身份相同的项；否则 existing：链接的身份在工作区已有资源（不论在资料库、归档、回收站还是只是发现的，存入会合并进它）；否则 new。没有身份的链接、没有链接的项总是 new。"
+            "description": "repeated：同一次请求里前面已有身份相同的项；否则 existing：链接的身份在工作区已有资源（不论在资料库、归档、回收站还是只是发现的，存入会合并进它），文件项的文件在工作区已是一份笔记（document）的原件（ADR-083）；否则 new。没有身份的链接、没有链接也没有文件的项（文字、生成的内容）总是 new。"
           },
           "resource_id": {
             "type": [
