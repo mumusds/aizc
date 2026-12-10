@@ -98,3 +98,20 @@ ADR-052 的验收照此补写（`08f3f4a`）。
 变异测试：脚本 `reports/runtime/t006-mutants/mutants-s6-r5.py`（SHA-256 `694b1e2978cae1c0d9c2910eb13eb7d46845ebc5ea8542423efecc6923729128`）在 `741c3db`、工作区干净时：未变异 2 passed；把会话的检查挪到锁任务行以前的变异被杀死，整个脚本 14 秒结束（以前会挂起），日志 `s6-r5-mutants-741c3dbc.log`（SHA-256 `eee541f87fb3049c2b4c7cdbdef16d8cd39415f6b6808730537e4e84fb7fca93`）。
 
 第 5 轮：高、中级 1 条（第 1 至 4 轮 2、2、1、2 条），误报 0，比上一轮少。修复在 `741c3db`（用例）。
+
+## 第 6 轮
+
+审核 `agent/T006-assets` 到 `5ce9d7b`，重点是第 5 轮的修复 `7a5ce3a..5ce9d7b`。`reports/runtime/codex-review-20261210T121026Z-r6.mkGJ2U/review.json`（SHA-256 `f7614c8535d9a36209019fc573f500d46df4e192745d23d8dbeab82c1d912014`）：要修改，2 中，另有 1 条跟进。两条都核实成立。
+
+- **R6-01（中）刷新接口接受超过 2 MiB 的 JSON 请求体。** docs/07 写明 JSON 与文本请求至多 2 MiB（`contracts/enums.json` 的 `request_text_max_bytes`），而 `BodyLimit` 只匹配 `createIngestion` 的路径，`refreshResource` 的请求体由 FastAPI 整个读进来再校验：`{"target": "content"}` 后面补空白到超过 2 MiB 照样 202。修复：`BodyLimit` 按 `LIMITED`（`createIngestion` 与 `refreshResource` 的路径）匹配，`refreshResource` 的请求体同样按字节在读成 JSON 以前数，超过就 413 `payload_too_large`，多出的部分不读。用例 `test_a_body_over_2_mib_is_refused_before_it_is_read`：多 1 字节 413、任务仍是 `blocked`，恰好 2 MiB 的 202、任务排队。ADR-052 第 2 条、验收与影响的文件照此补写。
+- **R6-02（中）拒绝地址的重试用例看的是另一个地址的监听。** `elsewhere.test` 解析到 127.0.0.2，`site` 只监听 127.0.0.1，`site.requests == []` 看不到发往 127.0.0.2 的请求：抓取器若先发请求再按 `address_not_allowed` 拒绝，用例照样通过。修复：`test_fetch_job.unlisted` 在 127.0.0.2 上、登记站点的同一个端口另起一个站点（端口登记过，拒绝它的只能是地址），两个用例看它的请求记录，最后直接向它发一个请求，确认它的监听记得到（`reached`），断言不是空的。跟进里说的 `test_fetch_job.py::test_an_address_the_fetcher_refuses_is_blocked_without_a_request` 一并改用它。
+
+其余：别的 JSON 接口（M1 以来的）同样没有经 `BodyLimit`，早于本片，不在本片改，记为跟进（见下）。
+
+检查（`a734cd8`，工作区干净）：`tests/security/test_refresh_api.py`、`tests/security/test_fetch_job.py`、`tests/security/test_ingestions_api.py`、`tests/contract`、`tests/unit` 1054 passed，退出码 0，输出 `reports/runtime/t006-mutants/s6-r6-related.out`（SHA-256 `0916c47060263e1f2b7dd2ba1a43ca809f0c3fbe7a87513aafa8027fb3d9acda`）；`ruff check`、`ruff format --check`、`mypy`（122 个文件）通过；`verify.py --write-manifest`，`gen_docs.py --check`，docs、reference、design、manifest PASS。
+
+变异测试：脚本 `reports/runtime/t006-mutants/mutants-s6-r6.py`（SHA-256 `208993f80f234adfac4d247760fc588dc7421e74954974c1314983884a51e43f`）在 `a734cd8`、工作区干净时：未变异 3 passed；4 个变异（`refreshResource` 的请求体不受上限；抓取器先向被拒绝的地址发出请求、再照样按 `address_not_allowed` 拒绝，对重新抓取与抓取任务的用例各一次；没有登记的本机地址放行）都被杀死，日志 `s6-r6-mutants-a734cd8a.log`（SHA-256 `248a3c893caa447300e0f45cf306740a98de1470938843ac77285561a247522d`）。对照：同一个“先发请求”的变异放在修复以前的 `5ce9d7b` 上（临时检出，跑完已删），两个旧用例都通过（2 passed），即第 6 轮说的漏洞确实存在。
+
+第 6 轮：高、中级 2 条（第 1 至 5 轮 2、2、1、2、1 条），误报 0，比上一轮多，没有减少（第 4 轮也没有减少，但第 5 轮减少了，所以这是新的一次，不是连续第二次）。修复在 `cb39b14`（ADR-052）、`1f2f17f`（代码与用例）、`a734cd8`（清单）。下一轮（第 7 轮）不比 2 条少就是连续两轮没有减少：停审、做收口复核。
+
+**跟进（不计入本轮）。** docs/07 的 2 MiB 对所有 JSON 请求，M1 以来别的 JSON 接口（`patchResource`、搜索等）的请求体仍由 FastAPI 整个读进来、只受 Caddy 的 26 MiB 约束；要 `BodyLimit` 按“除了文件上传的路径，所有带请求体的请求”匹配，影响全部接口，单开一个修复（不属于 T006）。
