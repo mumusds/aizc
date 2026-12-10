@@ -86,3 +86,15 @@ ADR-052 的验收照此补写（`08f3f4a`）。
 变异测试：脚本 `reports/runtime/t006-mutants/mutants-s6-r4.py`（SHA-256 `f1bb6185d1d11a0230265b018c92b0a900ac404630e7811811cb6a432138278a`）在 `5d8fcef`、工作区干净时：未变异 3 passed；2 个变异（读资源时加 `FOR UPDATE`；会话的检查挪到任务状态的判断之后）都被杀死，日志 `s6-r4-mutants-5d8fcef4.log`（SHA-256 `5fb5d4fdc07874a6e9c56b05738d4e017b7381824d0691f4d38e50ebb2d7e9b6`）。
 
 第 4 轮：高、中级 2 条（第 1 至 3 轮 2、2、1 条），误报 0，没有减少（第一次是第 2 轮，第 3 轮减少了，所以这是不减少的第一轮）。下一轮仍不减少就停审、做收口复核。修复在 `08f3f4a`（ADR-052 的验收）、`a0e3a00`（用例）、`5d8fcef`（清单）。
+
+## 第 5 轮
+
+审核 `agent/T006-assets` 到 `7a5ce3a`，重点是第 4 轮的修复 `7f421f5..7a5ce3a`。`reports/runtime/codex-review-20261210T120214Z-r5.VjOVYI/review.json`（SHA-256 `460f7f0a59e4ce812303b44d4c41d7d6aecd1035226eb8fd3f42c05db18cbf2a`）：要修改，1 中，另有 1 条跟进。核实成立。
+
+- **R5-01（中）凭据失效的用例遇到锁的次序回归时会一直等。** 主线程拿着任务行锁时同步调用 `end()`，它另开连接改凭据，没有锁等待的上限；若 `still_signed_in` 被挪到锁任务行以前，重新抓取先锁住凭据再等任务行，`end()` 等凭据，主线程走不到 `holder.commit()`；最后一段等待在 Python 里，PostgreSQL 看不到环，用例挂起而不是失败。修复（只改用例）：共用的 `test_cancel_retry_api.end` 在改凭据以前设 `lock_timeout = '10s'`，等不到就 `LockNotAvailable`、用例失败；跟进里说的 `test_cancel_retry_api.py` 里同样的等锁用例一并受它约束。
+
+检查（`741c3db`，工作区干净）：`tests/security/test_refresh_api.py`、`tests/security/test_cancel_retry_api.py`、`tests/contract`、`tests/unit` 953 passed，退出码 0，输出 `reports/runtime/t006-mutants/s6-r5-related.out`（SHA-256 `f1388ed6901b27a25214ce7293806f2507ad857bb772bd25803f3f27ce148730`）；`ruff check`、`ruff format --check`、`mypy`（122 个文件）通过；清单不变（manifest PASS）。
+
+变异测试：脚本 `reports/runtime/t006-mutants/mutants-s6-r5.py`（SHA-256 `694b1e2978cae1c0d9c2910eb13eb7d46845ebc5ea8542423efecc6923729128`）在 `741c3db`、工作区干净时：未变异 2 passed；把会话的检查挪到锁任务行以前的变异被杀死，整个脚本 14 秒结束（以前会挂起），日志 `s6-r5-mutants-741c3dbc.log`（SHA-256 `eee541f87fb3049c2b4c7cdbdef16d8cd39415f6b6808730537e4e84fb7fca93`）。
+
+第 5 轮：高、中级 1 条（第 1 至 4 轮 2、2、1、2 条），误报 0，比上一轮少。修复在 `741c3db`（用例）。
