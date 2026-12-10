@@ -204,3 +204,14 @@ T033 按 ADR-083 分片做，每片一个分支，叠在前一片上：
 在 `d3d1094`（工作区干净）：`tests/unit` 与 `tests/contract` 1587 个通过；`tests/security/test_uploads_api.py`（另一个 pytest 进程）44 个通过。都带 `-W error`，真实 PostgreSQL 17。
 
 变异测试：`route` 组按 `const` 的写法重跑，脚本 `reports/runtime/t033-mutants/mutants-t033-r5b.py`（SHA-256 `17c7aa6dfedd0361a55df67bacdc4245cbcd27cde8ce59b2e3b505ac1716b462`；与 `mutants-t033-r5.py` 的 `route` 组相同，合同的变异体改成 `const` 的写法，另加 `Asset` 回答 `capture` 的一个；先跑 `tests/contract/test_auth_contract.py -k Asset`，再在另一个 pytest 进程跑 `tests/security/test_uploads_api.py -k "kept_staged or purpose"`），在 `d3d1094`（工作区干净）；日志 `reports/runtime/t033-mutants/mutants-t033-r5b-route.log`（SHA-256 `f2e54f38f6447e0c241b9ac5a65bbedc3fd9ea58a419d35090dbbcc876b4ace3`）：未变异的两个进程都通过，4 个全部被杀（合同的请求又收 `capture` 由接口的用例杀，`Asset` 回答 `capture` 由合同的用例杀）。
+
+## 合同审核第 6 轮以后的修改（第 3 片）
+
+合同第 6 轮审核（`reports/evidence/T033/review-contract.md`）的 R6-02、R6-03 落在第 3 片（`agent/T033-save-files`，`dba6c08`；先合并了合同片的第 6 轮修改 `a917518`）：
+
+- R6-02：`ingestions._files` 的合计对 `asset_ids` 的每一次都加上那个文件的大小（同一个文件写了几次就算几次：`batch_files_max_bytes` 是一次拖入的文件总字节上限，同样的字节拖进来几份就传了几份）；预览与存入用同一个检查。用例：同一个 25 MiB 的文件写 5 次、写 4 次再加一个 1 字节的文件、两次夹着别的文件再两次，预览与存入都是 422（`details` 是 `body.asset_ids` 与 `limit: batch_files_max_bytes`），之后什么都没写、文件仍是暂存；写 4 次（恰好 100 MiB）预览与存入都可以。原来“同一个文件写两次只算一次”的那一句去掉。
+- R6-03：`pipeline.CONVERT_VERSION`（1）与 `CONVERT_KEY_HEAD`、`CONVERT_KEY_TAIL`，`convert_key` 是 `convert:<项>:<文件的 SHA-256>:<转换的版本>`。用例：新建文档与合并进还没有正文的文档时排的转换任务的键都带 `:1`。
+
+在 `dba6c08`（工作区干净）：`tests/security/test_save_files.py`、`tests/security/test_ingestion_preview.py`、`tests/security/test_uploads_api.py` 88 个通过；`ruff check`、`ruff format --check`、`mypy`（179 个文件）通过。都带 `-W error`，真实 PostgreSQL 17。检查由 `reports/runtime/t033-review/checks-r6/checks.sh`（SHA-256 `a8bbbd05079ce6afaab78b87bcabb31a77ca082e0e2314e6a6a4b648d61a471b`）逐片切到各片的提交跑，输出在同一目录，`summary.txt` 的 SHA-256 是 `3443bf81046ab11ab3886a672edc4eefb562baae4ae7eafd040e735b9a266b33`。第 2a、2b 片只合并了合同片（ADR-083 与清单），没有代码的修改。
+
+变异测试：脚本 `reports/runtime/t033-mutants/mutants-t033-r6.py`（SHA-256 `977d1c17ab9b53c36d1fe53662ee46ec44da6121512817fe0601fc0856ba8d9c`，按片分组，不写字节码、每次改写与复原以后删掉缓存）。`save-files` 组 2 个变异体（同一个文件写几次只算一次、转换的键不带版本），在 `dba6c08`（工作区干净）跑 `tests/security/test_save_files.py -k "100_mib or named_again or files_are_items or merged_into_its_document_still"`（`-x -W error`）；日志 `reports/runtime/t033-mutants/mutants-t033-r6-save-files.log`（SHA-256 `4e769ba84715e0e5e1621e78e861d20e86fad420bca2d4c2692588010725e715`）：未变异 4 个通过，2 个全部被杀。
