@@ -7,7 +7,9 @@
   rest not read; both name file_max_bytes. Anything but the form (exactly a file with a name and a purpose; a client
   gone before the body ended too) is 422 with the field at fault.
 - The purpose must be upload (capture and generated are other tasks'): else 422 body.purpose.
-- The type is found from the bytes (app.uploads.sniff): no type taken is 415.
+- The type is found from the bytes (app.uploads.sniff): no type taken is 415. The same bytes kept already as a kind no
+  upload is (a fetched page's WARC, downloaded and sent back: it is UTF-8 text) are 415 too, their row as it was: a
+  save would refuse that id (R2-08).
 - The bytes are stored (storage.stage) in a second transaction, once the credential is found still valid (the body
   may have taken a while: still_signed_in): staged; the same bytes are the same file; quarantined content is 409
   invalid_state; a store that cannot be written 503.
@@ -93,4 +95,6 @@ async def upload_asset(request: Request) -> schemas.Asset:
     except storage.Corrupt:
         log.error("uploadAsset: the store's row of the content contradicts it")
         raise ApiError("internal_error") from None
+    if stored.media_type not in uploads.TYPES:  # the same bytes kept as another kind first: no upload to save
+        raise ApiError("unsupported_media_type")
     return schemas.Asset(id=stored.id, size_bytes=stored.size_bytes, media_type=stored.media_type, purpose="upload")
