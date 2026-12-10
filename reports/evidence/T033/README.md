@@ -146,3 +146,14 @@ T033 按 ADR-083 分片做，每片一个分支，叠在前一片上：
 在 `a5faf24`（工作区干净）：`tests/security/test_convert_job.py` 67 个通过；`test_save_files.py` 与 `test_uploads_api.py` 59 个通过；`tests/unit` 与 `tests/contract` 1537 个通过；`mypy`（183 个文件）、`ruff check`、`ruff format --check` 通过。都带 `-W error`，真实 PostgreSQL 17。`9393c50` 只改了一个用例，改后 `test_convert_job.py` 67 个通过（变异测试的未变异一次）。
 
 变异测试：脚本 `reports/runtime/t033-mutants/mutants-t033s4b-r2.py`（SHA-256 `2fda71538cfdcc4b695c18799f7807cfb5f982bd9d40262c9c8ac5d4f2ddc75b`）有 9 个变异体（不给代码样式映射、等宽字体的段落不算代码、只按样式名认、只按样式 ID 认、丢掉代码里的空行、字体按写法比较、有一段等宽字体就算代码、不支持的 PDF 的写回不给文件、不支持的 PDF 的合并项记 `succeeded`），每个跑 `tests/security/test_convert_job.py`（`-x -W error`）。第一次在 `a5faf24` 跑（日志 `t033s4b-r2-mutants-a5faf24.log`，SHA-256 `2b4a7ad5a6759c65056af5f5a3b9666878f4a9794cb3e2b4abcd7817962f91f9`），“有一段等宽字体就算代码”活下来：用例里没有夹着代码的普通段落，`9393c50` 补上。在 `9393c50`（工作区干净）：未变异 67 个通过；9 个全部被杀，日志 `reports/runtime/t033-mutants/t033s4b-r2-mutants-9393c50.log`（SHA-256 `351af4e9ab8b70a5aaaf2d2acc2f42e4934f6e1c7e7161ce739dc70968abc47c`）。
+
+## 合同审核第 2 轮以后的修改（第 5a 片）
+
+合同第 2 轮审核的 R2-05、R2-06 落在第 5a 片（`agent/T033-upload`，`f5350e3`，然后合并了第 4b 片 `9986fb1`）：
+
+- R2-06：命令栏的本地检查只剩文件数（至多 20）与合计（至多 100 MiB，不算单个超过 25 MiB 的）；单个超过 25 MiB 的文件不上传，在预览里列为那个文件的“不支持”（`batch.unsupported.size`），其余照常上传、存入。合同里的 `command.upload.too_big` 随之去掉（合同片 CONTRACT_B）。用例：一个超大文件加一个小文件，只上传小的，预览列出两项，确认后只存小的。
+- R2-05：草稿记下每个文件项来自哪个文件（`itemFiles`，按 `asset_ids` 的顺序；同样的字节两次是第一个文件）。做出或合并了一部分、又有失败的存入，放回失败的链接与失败的文件项的文件；做出的、合并的、上传时被拒的都不放回；都没做出或都没失败的照旧放回原样。用例：回执已知前、都失败、都成功、只有文件失败、链接与文件各失败一个；首页上两个存入（不经预览、经预览且有一个被拒的文件），一个文件做出、一个失败，放回以后命令栏只有失败的那个。
+
+在 `9986fb1`（工作区干净）：网页的测试（`npm test`，`frontend/apps/web`）898 个通过；`eslint`、`prettier --check`、`tsc --noEmit` 通过。
+
+变异测试：脚本 `reports/runtime/t033-mutants/mutants-t033s5a-r2.py`（SHA-256 `69818580258dce76b2b96b4f5acbd631027abccf7f20e0728b0336e74befc0ec`）有 10 个变异体（超大的文件算进合计、超大的文件也上传、超大的文件不进预览、不放回失败的文件、按全部附件的位置取文件、做出的链接也放回、草稿不记文件项的文件、上传时不记文件项的文件、不经预览存入时不带、经预览存入时不带），在 `9986fb1`（工作区干净）每个跑 `src/uploads.test.tsx`。日志 `reports/runtime/t033-mutants/t033s5a-r2-mutants-9986fb1.log`（SHA-256 `bcf3bb2d905116ce7774f08fc52668d176bece2c49ec7d225df02fc00d3f2c2d`）：未变异的通过；10 个全部被杀。
