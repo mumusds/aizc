@@ -56,3 +56,18 @@ ADR-052 的验收按上面补写。
 变异测试：脚本 `reports/runtime/t006-mutants/mutants-s6-r2.py`（SHA-256 `bd892a27f75a235e9336c0b4027210d49022431ffd5d113f58f8daf617e25ba4`；每个变异是对一个文件的一组改动）在 `9677897`、工作区干净时：未变异 2 passed；3 个变异都被杀死（去掉存入状态的检查，分别对串行与等锁的用例；存入状态与任务在同一条语句里读、锁在等以前取到的快照上：`FOR UPDATE OF j` 以后重新检查的只有任务行，连接的存入行仍是等锁以前的）。日志 `s6-r2-mutants-9677897.log`（SHA-256 `8a49c0289cb5131ebfdaa0e8b991115c457f4b049c13c4d440bc4a93bc5cb455`）。另把第三个变异单独跑了一次核对失败的原因：重新抓取回 `202`，用例要 `409`，正是这条发现说的回归。
 
 第 2 轮：高、中级 2 条（第 1 轮 2 条），误报 0，第一次没有减少。修复在 `fb94632`（ADR-052 的验收）、`943a045`（用例）、`9677897`（清单）。
+
+## 第 3 轮
+
+审核 `agent/T006-assets` 到 `a5a9f5e`，重点是第 2 轮的修复 `547aadf..a5a9f5e`。`reports/runtime/codex-review-20261210T105506Z-r3.FDeCTU/review.json`（SHA-256 `171b10bf39eb917c25e106ff4cbdb0bb17b0a62f85f5115ea5c6d8aff8f524a1`）：要修改，1 中 1 低，另有 1 条跟进。两条都核实成立。
+
+- **R3-01（中）没有用例守住“读存入的状态不加锁”。** 第 2 轮的用例让重新抓取等撤销提交以后才取得任务行，那时撤销已经放开存入行，给 `SAVE_OF_JOB` 加上 `FOR UPDATE` 照样 409、照样通过；而反过来的次序（撤销先拿着存入行、再等任务行，重新抓取先拿着任务行、再读存入）加锁就互等，PostgreSQL 回滚其中一个。修复（只加用例）：`test_a_refresh_reads_its_save_s_state_without_waiting_for_a_cancel_that_holds_the_save`：另一个连接照撤销的 `LOCK_SAVE` 锁住存入行不放，重新抓取要么结束、要么排在它后面等；断言没有等（`pg_locks` 里排在它后面的为 0），202、任务改回排队，之后撤销照样把任务取消。
+- **R3-02（低）ADR-052 的验收写错了夹具。** 写的是 `conftest.stages` 与 `page_double`，用例实际用 `test_fetch_job` 的 `site` 与 `run`：真实的抓取器向本机受控站点发请求。验收照实改写，并加上 R3-01 的情形（`21f14ce`）。
+
+跟进（不计入）：现在每篇文章只排一次抓取。以后同一项有几个抓取任务时，`refreshResource`（按建立时间取最新的）、`getIngestion`（按去重键）与 `cancelIngestion`（按 id 的次序）选任务的规则要统一，那时验证重新抓取 202 以后回执立刻显示处理中、可以撤销。
+
+检查（`c83901c`，工作区干净）：`tests/security/test_refresh_api.py`、`tests/contract`、`tests/unit` 875 passed，退出码 0，输出 `reports/runtime/t006-mutants/s6-r3-related.out`（SHA-256 `192666a6d5f9dd853d3cc84d94690e8dff1cf686b5289e258111a2b967427567`）；`ruff check`、`ruff format --check`、`mypy`（122 个文件）通过；`verify.py --write-manifest`，`gen_docs.py --check`，docs、reference、design、manifest PASS。
+
+变异测试：脚本 `reports/runtime/t006-mutants/mutants-s6-r3.py`（SHA-256 `adb1353d82a5d84e8ab2852ed07995d5c33c99f192b850dbf043e1e79453c203`）在 `c83901c`、工作区干净时：未变异 1 passed；4 个变异（读存入时加 `FOR UPDATE`、`FOR NO KEY UPDATE`、`FOR SHARE`、`FOR KEY SHARE`）都被杀死，日志 `s6-r3-mutants-c83901c6.log`（SHA-256 `df578d53baba5033b857f9ddba2a8950b16498343c1c366cfd7d1d842aeeb26b`）。
+
+第 3 轮：高、中级 1 条（第 1、2 轮 2、2 条），误报 0，比上一轮少。修复在 `21f14ce`（ADR-052 的验收）、`696743b`（用例）、`c83901c`（清单）。
