@@ -115,3 +115,15 @@ ADR-052 的验收照此补写（`08f3f4a`）。
 第 6 轮：高、中级 2 条（第 1 至 5 轮 2、2、1、2、1 条），误报 0，比上一轮多，没有减少（第 4 轮也没有减少，但第 5 轮减少了，所以这是新的一次，不是连续第二次）。修复在 `cb39b14`（ADR-052）、`1f2f17f`（代码与用例）、`a734cd8`（清单）。下一轮（第 7 轮）不比 2 条少就是连续两轮没有减少：停审、做收口复核。
 
 **跟进（不计入本轮）。** docs/07 的 2 MiB 对所有 JSON 请求，M1 以来别的 JSON 接口（`patchResource`、搜索等）的请求体仍由 FastAPI 整个读进来、只受 Caddy 的 26 MiB 约束；要 `BodyLimit` 按“除了文件上传的路径，所有带请求体的请求”匹配，影响全部接口，单开一个修复（不属于 T006）。
+
+## 第 7 轮
+
+审核 `agent/T006-assets` 到 `332d277`，重点是第 6 轮的修复 `5ce9d7b..332d277`。`reports/runtime/codex-review-20261210T125236Z-r7.ozZT0y/review.json`（SHA-256 `b0b93130ce18ec92ff4edcf3954f068f4e0c815d597fa268b2dc4cc628a1cbd1`）：要修改，1 中，另有 1 条跟进（与第 6 轮记下的相同：M1 以来别的 JSON 接口的 2 MiB）。核实成立，只缺用例。
+
+- **R7-01（中）刷新接口的用例验不出分块请求超限后照样读完。** 第 6 轮的用例两次都带 `Content-Length` 发整块的请求体，只看回答与任务；中间件按块读、到上限就停的用例只走 `createIngestion` 的路径。若以后 `refreshResource` 的路径只查声明的长度，没有 `Content-Length` 的请求体会被整个读进来，用例照样通过。另外用例用实现里的常量 `REQUEST_BYTES_MAX` 定边界：实现把上限改小一个字节，恰好 2 MiB 的合法请求会被 413，用例也照样通过。修复（只改用例）：中间件的用例 `test_the_body_limit_stops_reading_where_the_body_passes_2_mib` 按两个路径（`createIngestion`、`refreshResource`）参数化，先断言上限是 docs/07 的 2 MiB，再加名字相近的别的路径（多一段、前面多一段、搜索）原样交给路由、不受限制；路由的用例用写明的 2 MiB（`MIB_2`），不取实现的常量。ADR-052 的验收与影响的文件照此补写（`10302f5`）。
+
+检查（`cbec990`，工作区干净）：`tests/security/test_refresh_api.py`、`tests/security/test_ingestions_api.py`、`tests/contract`、`tests/unit` 977 passed，退出码 0，输出 `reports/runtime/t006-mutants/s6-r7-related.out`（SHA-256 `af88e0370c815cbf8b86dd8bc2e939bb4efc0b23f0374241f18103ddb2d5ee85`）；`ruff check`、`ruff format --check`、`mypy`（122 个文件）通过；`verify.py --write-manifest`，`gen_docs.py --check`，docs、reference、design、manifest PASS。
+
+变异测试：脚本 `reports/runtime/t006-mutants/mutants-s6-r7.py`（SHA-256 `4fbe63b7a1c06e2f38de9ecb02608981274799b2741cf5d33e5799085a075560`）在 `cbec990`、工作区干净时：未变异 3 passed；4 个变异（`refreshResource` 的路径只查声明的长度、分块的照样读完；上限小一个字节；路径只按开头匹配；路径任意位置匹配）都被杀死，日志 `s6-r7-mutants-cbec9908.log`（SHA-256 `d0e0ad51dadca54306b1219f20717f8d85800740fe3302a4685c33698d571e7b`）。
+
+第 7 轮：高、中级 1 条（第 1 至 6 轮 2、2、1、2、1、2 条），误报 0，比上一轮少。修复在 `10302f5`（ADR-052 的验收）、`1b2b9ca`（用例）、`cbec990`（清单）。下一轮是第 8 轮（上限）：没有高、中级就通过；仍有就停审、做收口复核。
