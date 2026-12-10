@@ -138,6 +138,7 @@ async function reader(path = `/item/${ID}`, answers: Answers = {}) {
     if (at === `/resources/${ID}`) return answers.resource?.() ?? json(200, RESOURCE);
     if (at === `/resources/${ID}/content`) return answers.content?.() ?? json(200, CONTENT);
     if (at === `/resources/${ID}/annotations`) return json(200, { items: [] }); // the notes' own tests: highlights.test.tsx, notes.test.tsx
+    if (at === `/resources/${ID}/versions`) return json(200, { items: [] }); // the versions' own tests: versions.test.tsx
     if (at === `/resources/${ID}/refresh` && answers.refresh) return answers.refresh();
     if (at === `/jobs/${JOB}` && answers.job) return answers.job();
     throw new Error(`unexpected ${url}`);
@@ -177,7 +178,12 @@ test('the item comes with its title, type, source and the model summary, its tex
   const { container, asked } = await reader();
   assert.deepEqual(
     asked.filter((each) => each.includes('/resources/')),
-    [`GET /resources/${ID}`, `GET /resources/${ID}/content`, `GET /resources/${ID}/annotations`],
+    [
+      `GET /resources/${ID}`,
+      `GET /resources/${ID}/content`,
+      `GET /resources/${ID}/annotations`,
+      `GET /resources/${ID}/versions`,
+    ],
   );
   assert.equal(container.querySelector('h1.article__title')?.textContent, '向量检索入门');
   const meta = container.querySelector('.article__meta') as HTMLElement;

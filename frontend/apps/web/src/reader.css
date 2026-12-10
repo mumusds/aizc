@@ -451,6 +451,23 @@ mark.hl {
 .toolbar__color .swatch-dot {
   margin-top: 0;
 }
+/* An old version shown (ADR-079 point 6): the prototype's .banner, in the warning tone, above the text. */
+.version-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s-3);
+  margin-top: var(--s-4);
+  padding: var(--s-2) var(--s-4);
+  background: var(--warn-soft);
+  color: var(--text);
+  font-size: var(--fs-sm);
+  border: 1px solid var(--line);
+  border-radius: var(--r-panel);
+}
+.version-bar > span {
+  flex: 1;
+}
 @media (max-width: 1100px) {
   .reader {
     grid-template-columns: minmax(0, var(--reader-max));

@@ -9,11 +9,16 @@ import { rules, rulesOf, tokenBlocks } from './css.testing.ts';
 
 afterEach(unmount);
 
-test('the notes are read with the item and its text; an item without text asks for none', async () => {
+test('the notes are read with the item and its text, then its versions; an item without text asks for none', async () => {
   const { asked } = await reader([]);
   assert.deepEqual(
     asked.filter((each) => each.includes('/resources/')),
-    [`GET /resources/${ID}`, `GET /resources/${ID}/content`, `GET /resources/${ID}/annotations`],
+    [
+      `GET /resources/${ID}`,
+      `GET /resources/${ID}/content`,
+      `GET /resources/${ID}/annotations`,
+      `GET /resources/${ID}/versions`, // the side column's versions (versions.test.tsx)
+    ],
   );
   await unmount();
   const bare = await reader([], undefined, { ...RESOURCE, current_version_id: null, processing_state: 'queued' });

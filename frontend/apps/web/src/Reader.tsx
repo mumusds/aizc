@@ -11,6 +11,7 @@ import { navigate } from './router.ts';
 import { type Selected, selected } from './selected.ts';
 import { SessionEnded, useApi } from './session.tsx';
 import { Toolbar } from './Toolbar.tsx';
+import { type VersionInfo, Versions, useWhen } from './Versions.tsx';
 import { Button } from './ui/Button.tsx';
 import { classes } from './ui/classes.ts';
 import { markFor, TypeMark } from './ui/TypeMark.tsx';
@@ -27,6 +28,7 @@ interface Resource {
   summary: string | null;
   current_version_id: string | null;
   is_encrypted: boolean;
+  revision: number;
 }
 
 interface Content {
@@ -86,6 +88,10 @@ export function Reader({ id }: { id: string }) {
   const [editing, setEditing] = useState<string | null>(null); // the note whose dialog is open
   const [saving, setSaving] = useState<'idle' | 'busy' | 'failed'>('idle'); // the open dialog's save
   const [adding, setAdding] = useState<Selected | null>(null); // the selection a note is being written for
+  // An old version shown, read only: its id, when it was made, its text.
+  const [viewing, setViewing] = useState<{ id: string; at: string; content: Content } | null>(null);
+  const [versions, setVersions] = useState<VersionInfo[] | null>(null);
+  const when = useWhen();
   const left = useRef<AbortController | null>(null); // aborted when the page goes: a retry under way stops there
   useEffect(() => {
     const over = new AbortController();
@@ -130,7 +136,7 @@ export function Reader({ id }: { id: string }) {
   const [current, setCurrent] = useState<string | null>(null);
   const listed =
     loaded.state === 'ready' && view === 'clean' && loaded.content
-      ? headings(loaded.content.blocks)
+      ? headings((viewing?.content ?? loaded.content).blocks)
           .map((heading) => heading.id)
           .join(' ')
       : '';
@@ -183,7 +189,7 @@ export function Reader({ id }: { id: string }) {
   // user tabbed to it from the selection), it stays.
   const [chosen, setChosen] = useState<Selected | null>(null);
   const [placing, setPlacing] = useState<string | null>(null); // the note to place again (ADR-079 point 5)
-  const selectable = loaded.state === 'ready' && view === 'clean' ? loaded.content : null;
+  const selectable = loaded.state === 'ready' && view === 'clean' && viewing === null ? loaded.content : null;
   useEffect(() => {
     if (selectable === null) return;
     const texts = anchoredTexts(selectable.blocks);
@@ -207,6 +213,20 @@ export function Reader({ id }: { id: string }) {
     document.addEventListener('keydown', press);
     return () => document.removeEventListener('keydown', press);
   }, []);
+
+  // ADR-079 point 6: the item's versions, read again when its current version changes.
+  const listing = loaded.state === 'ready' && loaded.content ? loaded.resource.current_version_id : null;
+  useEffect(() => {
+    if (listing === null) return;
+    const stop = new AbortController();
+    call<{ items: VersionInfo[] }>('GET', `/resources/${id}/versions`, undefined, { signal: stop.signal }).then(
+      (list) => setVersions(list.items),
+      () => {
+        if (!stop.signal.aborted) setVersions(null); // the section has its heading only
+      },
+    );
+    return () => stop.abort();
+  }, [call, id, listing]);
 
   const back = (
     <a
@@ -293,7 +313,10 @@ export function Reader({ id }: { id: string }) {
     if (!over) return;
     try {
       const fresh = await item(over.signal);
-      if (!over.signal.aborted) setLoaded(fresh);
+      if (over.signal.aborted) return;
+      setLoaded(fresh);
+      // An old version shown that is now the current one (made current elsewhere) is no longer old.
+      setViewing((now) => (now?.id === fresh.resource.current_version_id ? null : now));
     } catch {
       // the page shows what it had
     }
@@ -355,6 +378,48 @@ export function Reader({ id }: { id: string }) {
       }
     }
   };
+  // ADR-079 point 6: an old version's text, read only (with the list, when it lacks that version: the notice says
+  // when the version was made); made current under the resource's revision.
+  const viewVersion = async (to: string) => {
+    const over = left.current;
+    if (!over) return;
+    try {
+      const options = { signal: over.signal };
+      const path = `/resources/${id}/content?version_id=${encodeURIComponent(to)}`;
+      const [old, list] = await Promise.all([
+        call<Content>('GET', path, undefined, options),
+        versions?.some((each) => each.id === to)
+          ? versions
+          : call<{ items: VersionInfo[] }>('GET', `/resources/${id}/versions`, undefined, options).then(
+              (read) => read.items,
+            ),
+      ]);
+      const info = list.find((each) => each.id === to);
+      if (info === undefined) throw new Error('not listed');
+      if (list !== versions) setVersions(list);
+      setViewing({ id: to, at: info.created_at, content: old });
+    } catch (failure) {
+      if (failure instanceof SessionEnded || over.signal.aborted) return;
+      notify('reader.failed', 'danger');
+    }
+  };
+  const restore = async (to: string) => {
+    const over = left.current;
+    if (!over) return;
+    try {
+      const options = { headers: { 'If-Match': `"${resource.revision}"` }, signal: over.signal };
+      await call('POST', `/resources/${id}/versions/${encodeURIComponent(to)}/activate`, undefined, options);
+      setViewing(null);
+      await reread();
+      notify('reader.version.restored');
+    } catch (failure) {
+      if (failure instanceof SessionEnded || over.signal.aborted) return;
+      if (failure instanceof ApiFailure && failure.status === 412) {
+        void reread();
+        notify('reader.version.changed', 'warn');
+      } else notify('reader.version.failed', 'danger');
+    }
+  };
   const save = async (note: Annotation, written: string, color: Color) => {
     const over = left.current;
     if (!over) return;
@@ -390,7 +455,9 @@ export function Reader({ id }: { id: string }) {
   };
   // ADR-079 point 2: the notes on the version shown, painted where their quotes are (the clean text only: the side
   // column's quotes go to them).
-  const paint = view === 'clean' && content ? painted(content.blocks, notes, version) : new Map<string, Painted[]>();
+  const shown = viewing ?? (content ? { id: version, content } : null); // the version whose text is shown
+  const paint =
+    view === 'clean' && shown ? painted(shown.content.blocks, notes, shown.id) : new Map<string, Painted[]>();
   const shownNotes = new Set([...paint.values()].flat().map((each) => each.id));
   const go = (note: string) =>
     document.querySelector(`mark[data-annotation="${note}"]`)?.scrollIntoView({
@@ -413,7 +480,7 @@ export function Reader({ id }: { id: string }) {
             />
           ),
         };
-  const toc = view === 'clean' && content ? headings(content.blocks) : [];
+  const toc = view === 'clean' && shown ? headings(shown.content.blocks) : [];
   const mark = markFor(resource.type, resource.subtype);
   return (
     <main className={classes('reader', content && 'reader--aside')}>
@@ -462,6 +529,17 @@ export function Reader({ id }: { id: string }) {
             <b>{text('reader.ai_summary')}</b> {resource.summary}
           </div>
         )}
+        {viewing && view === 'clean' && (
+          <div className="version-bar">
+            <span>{text('reader.version.old', { time: when(viewing.at) })}</span>
+            <Button small variant="primary" onClick={() => void restore(viewing.id)}>
+              {text('reader.version.restore')}
+            </Button>
+            <Button small onClick={() => setViewing(null)}>
+              {text('reader.version.back')}
+            </Button>
+          </div>
+        )}
         <div className="prose">
           {view === 'summary' ? (
             <p>{resource.summary ?? text('reader.summary.none')}</p>
@@ -475,12 +553,14 @@ export function Reader({ id }: { id: string }) {
                 </a>
               </p>
             )
-          ) : content ? (
+          ) : shown ? (
             <Retry.Provider
-              value={{ busy: images === 'busy', tried: images === 'tried', retry: () => void retryImages() }}
+              value={
+                viewing ? null : { busy: images === 'busy', tried: images === 'tried', retry: () => void retryImages() }
+              }
             >
               <Highlights.Provider value={{ byBlock: paint, open: setEditing, under: toolbar }}>
-                <Blocks blocks={content.blocks} />
+                <Blocks blocks={shown.content.blocks} />
               </Highlights.Provider>
             </Retry.Provider>
           ) : (
@@ -503,7 +583,9 @@ export function Reader({ id }: { id: string }) {
             onDelete={(note) => void remove(note)}
             placing={placing}
             onPlace={(note) => setPlacing((now) => (now === note ? null : note))}
+            onViewVersion={(to) => void viewVersion(to)}
           />
+          <Versions versions={versions} shown={shown?.id ?? version} onView={(to) => void viewVersion(to)} />
         </aside>
       )}
       {open && (

@@ -257,7 +257,7 @@ test('the notes waiting to be placed again are listed apart; Place again, then a
   assert.equal(aside.querySelector('.aside__sub')?.textContent, zh['reader.annotation.needs_action']);
   const hint = () => aside.querySelector('.aside__sub + .aside__hint')?.textContent;
   assert.equal(hint(), zh['reader.annotation.needs_action_help']);
-  const rows = [...aside.querySelectorAll('.mini')];
+  const rows = [...aside.querySelectorAll('.mini')].filter((row) => row.closest('.aside__versions') === null);
   assert.deepEqual(
     rows.map((row) => [row.querySelector('q')?.textContent, row.querySelector('small')?.textContent ?? null]),
     [
@@ -299,7 +299,7 @@ test('the notes waiting to be placed again are listed apart; Place again, then a
   ]);
   none(aside.querySelector('.aside__sub'), 'none waiting');
   assert.deepEqual(
-    [...aside.querySelectorAll('.mini q')].map((each) => each.textContent),
+    [...aside.querySelectorAll('.mini q')].map((each) => each.textContent), // the versions have no quotes
     ['查询', 'HNSW'],
   );
   assert.deepEqual(marks(page.container)[0], ['n7', 'hl hl--blue hl--noted', 'HNSW']);

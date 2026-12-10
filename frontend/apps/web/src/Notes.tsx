@@ -22,6 +22,7 @@ interface Props {
   onDelete: (note: Annotation) => void;
   placing: string | null; // the note waiting to be placed where the selection is
   onPlace: (id: string) => void;
+  onViewVersion: (version: string) => void; // a waiting note's own version, read only
 }
 
 /** A note's colour, as its highlight is painted. */
@@ -40,11 +41,12 @@ function Remove({ onClick }: { onClick: () => void }) {
 }
 
 /**
- * The side column's notes (T027, ADR-079 points 3, 5; the prototype's “批注”): those anchored on the version shown, in
- * the order they were made, each with its colour, its quote (which goes to it in the text), its note, Edit and Delete;
- * then those waiting to be placed again, each with Place again and Delete.
+ * The side column's notes (T027, ADR-079 points 3, 5, 6; the prototype's “批注”): those anchored on the current
+ * version, in the order they were made, each with its colour, its quote (which goes to it in the text shown), its note,
+ * Edit and Delete; then those waiting to be placed again, each with Place again, the version it was on (read only) and
+ * Delete.
  */
-export function Notes({ notes, version, painted, onGo, onEdit, onDelete, placing, onPlace }: Props) {
+export function Notes({ notes, version, painted, onGo, onEdit, onDelete, placing, onPlace, onViewVersion }: Props) {
   const text = useText();
   // A note waiting to be placed again (needs_action) stays on the version it was on (ADR-078): never this one.
   const here = notes.filter((note) => note.anchor.version_id === version);
@@ -88,6 +90,9 @@ export function Notes({ notes, version, painted, onGo, onEdit, onDelete, placing
               </div>
               <Button small variant="ghost" aria-pressed={note.id === placing} onClick={() => onPlace(note.id)}>
                 {text('reader.annotation.place')}
+              </Button>
+              <Button small variant="ghost" onClick={() => onViewVersion(note.anchor.version_id)}>
+                {text('reader.annotation.view_version')}
               </Button>
               <Remove onClick={() => onDelete(note)} />
             </div>

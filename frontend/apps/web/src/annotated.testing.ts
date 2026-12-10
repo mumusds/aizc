@@ -29,6 +29,7 @@ export const RESOURCE = {
   summary: null,
   current_version_id: VERSION,
   is_encrypted: false,
+  revision: 3,
 };
 const block = (id: string, type: string, text = '', attrs: Record<string, unknown> = {}, children: unknown[] = []) => ({
   id,
@@ -59,6 +60,28 @@ export const CONTENT = {
     block('b_f', 'footnote', '脚注里的话'),
   ],
 };
+/** The item's versions (listContentVersions): the current one, then an older one. */
+export const VERSIONS = [
+  {
+    id: VERSION,
+    created_at: '2026-12-09T08:00:00Z',
+    parser_version: 'readability-0.6',
+    content_hash: '1'.repeat(64),
+    is_current: true,
+  },
+  {
+    id: OLD,
+    created_at: '2026-12-01T08:30:00Z',
+    parser_version: 'readability-0.5',
+    content_hash: '2'.repeat(64),
+    is_current: false,
+  },
+];
+/** The older version's text. */
+export const OLD_CONTENT = {
+  ...CONTENT,
+  blocks: [block('b_h', 'heading', '旧的一节', { level: 1 }), block('b_q', 'paragraph', '旧的原文还在这里。')],
+};
 /** A note on the current version's paragraph, unless `more` says otherwise. */
 export const note = (
   id: string,
@@ -86,11 +109,22 @@ export async function settle() {
   for (let i = 0; i < 5; i++) await act(async () => new Promise((done) => setTimeout(done, 0)));
 }
 
-/** The answer to a write of a note: a new one (POST /resources/<id>/annotations) or a change (/annotations/<id>). */
+/**
+ * The answer to a write: a new note (POST /resources/<id>/annotations), a change (/annotations/<id>), or a version made
+ * current (POST /resources/<id>/versions/<version>/activate).
+ */
 export type Answer = (method: string, body: string | undefined, headers: Headers, at: string) => Response;
 
-/** The reader of the item with these notes; the writes of notes answered by `write` (none: 500). */
-export async function reader(notes: unknown[], write?: Answer, resource: object = RESOURCE) {
+/**
+ * The reader of the item with these notes; the writes answered by `write` (none: 500); a read answered by `read` when
+ * it answers (else: the item, its text, VERSIONS, OLD_CONTENT).
+ */
+export async function reader(
+  notes: unknown[],
+  write?: Answer,
+  resource: object = RESOURCE,
+  read?: (at: string) => Response | undefined,
+) {
   const asked: string[] = [];
   let listed = notes;
   globalThis.fetch = (async (url: string, init?: RequestInit) => {
@@ -99,9 +133,14 @@ export async function reader(notes: unknown[], write?: Answer, resource: object 
     asked.push(`${method} ${at}`);
     if (at === '/auth/me') return json(200, { username: 'lin', csrf_token: 't', locale: 'zh-CN' });
     if (at === '/settings/preferences') return json(200, {});
+    const answered = method === 'GET' ? read?.(at) : undefined;
+    if (answered) return answered;
     if (at === `/resources/${ID}`) return json(200, resource);
     if (at === `/resources/${ID}/content`) return json(200, CONTENT);
-    if (method !== 'GET' && (at === `/resources/${ID}/annotations` || at.startsWith('/annotations/'))) {
+    if (at === `/resources/${ID}/content?version_id=${OLD}`) return json(200, OLD_CONTENT);
+    if (at === `/resources/${ID}/versions`) return json(200, { items: VERSIONS });
+    const versionWrite = at.startsWith(`/resources/${ID}/versions/`);
+    if (method !== 'GET' && (at === `/resources/${ID}/annotations` || at.startsWith('/annotations/') || versionWrite)) {
       const body = typeof init?.body === 'string' ? init.body : undefined;
       return write?.(method, body, new Headers(init?.headers), at) ?? failure(500, 'internal');
     }

@@ -32,6 +32,7 @@ afterEach(async () => {
 const rows = (container: HTMLElement) =>
   [...container.querySelectorAll('.aside .mini')]
     .filter((row) => row.closest('.aside__waiting') === null) // those waiting to be placed again: toolbar.test.tsx
+    .filter((row) => row.closest('.aside__versions') === null) // the versions: versions.test.tsx
     .map((row) => [
       row.querySelector('.mini__quote')?.textContent,
       row.querySelector('small')?.textContent ?? null,
