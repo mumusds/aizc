@@ -10,9 +10,10 @@
   central directory, read entry by entry within bounds, names [Content_Types].xml and word/document.xml, the first
   of which, the one entry inflated, makes the second Word's main document), an old Word file (an OLE2 compound file
   whose directory holds a WordDocument stream), a PDF (%PDF- first, or within its first 1024 bytes of a file that is
-  no text), text (UTF-8, a BOM allowed, no NUL): HTML when it begins so, else by its name's extension HTML or
-  Markdown, else plain text; but text that is an SVG image (past its XML prolog, however long, its first element is
-  svg: _svg) is an image, T048's (R3-06, R4-06), whatever its name.
+  no text), text (UTF-8, a BOM allowed, no NUL): HTML when it begins so past white space, comments and processing
+  instructions, however long (R5-04), else by its name's extension HTML or Markdown, else plain text; but text that
+  is an SVG image (past its XML prolog, however long, its first element is svg) is an image, T048's (R3-06, R4-06),
+  whatever its name; both read once by _markup.
   Anything else is no type taken (None).
 - A file name is kept as the part gave it, less any path and control characters, at most 255 characters
   (clean_name).
@@ -53,7 +54,8 @@ ATTRIBUTE = re.compile(rb"""([\w.:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')""")
 END_OF_CHAIN = 0xFFFFFFFE
 STREAM = 2  # a directory entry's type: a stream
 WORD_STREAM = "WordDocument\x00".encode("utf-16-le")  # its name as the entry has it, the NUL counted
-HTML_STARTS = (b"<!doctype html", b"<html")
+HTML_STARTS = (b"<!doctype html", b"<html")  # what makes text an HTML page, any case, past its prolog (R5-04)
+SVG_IMAGE = "image/svg+xml"  # what _markup calls an SVG image: never a type taken (T048's)
 XML_SPACE = frozenset(b" \t\r\n\f")
 DOCTYPE_MARK = re.compile(rb"[\[>\"']")  # what a doctype's end is looked for past: its subset, its literals
 SUBSET_MARK = re.compile(rb"[\]\"']|<!--|<\?")  # what an internal subset's end is looked for past
@@ -184,10 +186,11 @@ def clean_name(raw: str) -> str | None:
     return kept[:NAME_MAX] or None
 
 
-def _svg(text: bytes) -> bool:
-    """Whether text is an SVG image: past its XML prolog (white space, the XML declaration, processing instructions,
-    comments, a doctype with its internal subset), however long, its first element is svg (SVG_ROOT). Read once from
-    the start, no entity resolved; a prolog that does not end is no image."""
+def _markup(text: bytes) -> str | None:
+    """What text's markup makes it, read once from the start however long its prolog is, no entity resolved: past
+    white space, processing instructions (the XML declaration among them) and comments, a doctype html or an html
+    element (HTML_STARTS) is an HTML page (R5-04); past a doctype too (with its internal subset), a first element svg
+    (SVG_ROOT) is an SVG image (R4-06); anything else, or a prolog that does not end, is neither (None)."""
     at, end = 0, len(text)
     while True:
         while at < end and text[at] in XML_SPACE:
@@ -196,12 +199,14 @@ def _svg(text: bytes) -> bool:
             at = _past(text, b"?>", at + 2)
         elif text.startswith(b"<!--", at):
             at = _past(text, b"-->", at + 4)
+        elif text[at : at + len(HTML_STARTS[0])].lower().startswith(HTML_STARTS):
+            return HTML
         elif text[at : at + 9].lower() == b"<!doctype":
             at = _doctype_end(text, at + 9)
         else:
-            return SVG_ROOT.match(text, at) is not None
+            return SVG_IMAGE if SVG_ROOT.match(text, at) is not None else None
         if at < 0:
-            return False
+            return None
 
 
 def _doctype_end(text: bytes, at: int) -> int:
@@ -248,12 +253,10 @@ def sniff(data: bytes, filename: str | None) -> str | None:
     if data.startswith(OLE2):
         return DOC if _word_document(data) else None
     if _text(data):
-        head = data.removeprefix(codecs.BOM_UTF8)[:1024].lstrip(b" \t\r\n\f").lower()
-        if head.startswith(HTML_STARTS):
-            return HTML
-        if _svg(data.removeprefix(codecs.BOM_UTF8)):  # an image, not text (T048's)
+        found = _markup(data.removeprefix(codecs.BOM_UTF8))
+        if found == SVG_IMAGE:  # an image, not text (T048's)
             return None
-        return EXTENSIONS.get(Path(filename or "").suffix.lower(), TEXT)
+        return found or EXTENSIONS.get(Path(filename or "").suffix.lower(), TEXT)
     if PDF_HEAD in data[:1024]:  # a PDF reader takes a header anywhere in the first 1024 bytes
         return PDF
     return None

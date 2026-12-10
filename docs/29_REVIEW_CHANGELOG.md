@@ -6,7 +6,7 @@
 
 按 [ADR-083](26_ADR.md)（T033 上传 MD、HTML、TXT、DOCX、文本型 PDF）：
 
-- `uploadAsset` 实现：只按内容认类型（PDF、DOCX、旧版 DOC、UTF-8 的 HTML、Markdown、纯文本），别的 415；25 MiB 上限、请求体太大不读完就 413；同样的字节是同一个文件。
+- `uploadAsset` 实现：只按内容认类型（PDF、DOCX、旧版 DOC、UTF-8 的 HTML、Markdown、纯文本），别的 415；25 MiB 上限、请求体太大不读完就 413；同样的字节是同一个文件；`purpose` 只收 `upload`。
 - `createIngestion` 与 `previewIngestion` 接受 `asset_ids`：每个文件一项，存成笔记（`document`），已经存过的文件合并进原来的笔记。
 - 新的转换任务在受限的子进程里把文件转成规范块，建正文版本；扫描件、加密的 PDF、旧版 DOC 与读不出的文件只留原件，回执说明原因。
 - `Resource` 加 `original_asset_id`，阅读器可以下载原文件。命令栏带附件回车时逐个上传，被拒绝的文件在预览里标“不支持”。文案目录加 14 个键；`command.hint.files` 在网页那一片不再用时删去。
