@@ -11,7 +11,8 @@
   of which, the one entry inflated, makes the second Word's main document), an old Word file (an OLE2 compound file
   whose directory holds a WordDocument stream), a PDF (%PDF- first, or within its first 1024 bytes of a file that is
   no text), text (UTF-8, a BOM allowed, no NUL): HTML when it begins so, else by its name's extension HTML or
-  Markdown, else plain text; but text that begins as an SVG image is an image, T048's (R3-06), whatever its name.
+  Markdown, else plain text; but text that is an SVG image (past its XML prolog, however long, its first element is
+  svg: _svg) is an image, T048's (R3-06, R4-06), whatever its name.
   Anything else is no type taken (None).
 - A file name is kept as the part gave it, less any path and control characters, at most 255 characters
   (clean_name).
@@ -56,8 +57,10 @@ END_OF_CHAIN = 0xFFFFFFFE
 STREAM = 2  # a directory entry's type: a stream
 WORD_STREAM = "WordDocument\x00".encode("utf-16-le")  # its name as the entry has it, the NUL counted
 HTML_STARTS = (b"<!doctype html", b"<html")
-# An SVG image's beginning, in lower case: an XML declaration, comments and an SVG doctype, then its root element.
-SVG_START = re.compile(rb"(?:<\?xml[^>]*>\s*)?(?:(?:<!--.*?-->|<!doctype\s+svg[^>]*>)\s*)*<svg[\s/>]", re.DOTALL)
+XML_SPACE = frozenset(b" \t\r\n\f")
+DOCTYPE_MARK = re.compile(rb"[\[>\"']")  # what a doctype's end is looked for past: its subset, its literals
+SUBSET_MARK = re.compile(rb"[\]\"']|<!--|<\?")  # what an internal subset's end is looked for past
+SVG_ROOT = re.compile(rb"<(?:[A-Za-z_][\w.-]*:)?svg[\s/>]", re.IGNORECASE)  # svg, any namespace prefix, any case
 EXTENSIONS = {".html": HTML, ".htm": HTML, ".md": MARKDOWN, ".markdown": MARKDOWN}
 
 
@@ -184,6 +187,60 @@ def clean_name(raw: str) -> str | None:
     return kept[:NAME_MAX] or None
 
 
+def _svg(text: bytes) -> bool:
+    """Whether text is an SVG image: past its XML prolog (white space, the XML declaration, processing instructions,
+    comments, a doctype with its internal subset), however long, its first element is svg (SVG_ROOT). Read once from
+    the start, no entity resolved; a prolog that does not end is no image."""
+    at, end = 0, len(text)
+    while True:
+        while at < end and text[at] in XML_SPACE:
+            at += 1
+        if text.startswith(b"<?", at):
+            at = _past(text, b"?>", at + 2)
+        elif text.startswith(b"<!--", at):
+            at = _past(text, b"-->", at + 4)
+        elif text[at : at + 9].lower() == b"<!doctype":
+            at = _doctype_end(text, at + 9)
+        else:
+            return SVG_ROOT.match(text, at) is not None
+        if at < 0:
+            return False
+
+
+def _doctype_end(text: bytes, at: int) -> int:
+    """Where text goes on past a doctype whose name starts at `at`: past its first > outside its quoted literals and
+    its internal subset; -1 when it does not end."""
+    while at >= 0:
+        found = DOCTYPE_MARK.search(text, at)
+        if found is None:
+            return -1
+        mark = found.group()
+        if mark == b">":
+            return found.end()
+        at = _subset_end(text, found.end()) if mark == b"[" else _past(text, mark, found.end())
+    return -1
+
+
+def _subset_end(text: bytes, at: int) -> int:
+    """Where text goes on past an internal subset that starts at `at`: past its ], its quoted literals, comments and
+    processing instructions skipped whole; -1 when it does not end."""
+    while at >= 0:
+        found = SUBSET_MARK.search(text, at)
+        if found is None:
+            return -1
+        mark = found.group()
+        if mark == b"]":
+            return found.end()
+        at = _past(text, {b"<!--": b"-->", b"<?": b"?>"}.get(mark, mark), found.end())
+    return -1
+
+
+def _past(text: bytes, mark: bytes, start: int) -> int:
+    """Where text goes on past the next `mark` from `start`; -1 when there is none (or start is -1)."""
+    found = -1 if start < 0 else text.find(mark, start)
+    return -1 if found < 0 else found + len(mark)
+
+
 def sniff(data: bytes, filename: str | None) -> str | None:
     """The upload's type from its bytes (the name only tells HTML, Markdown and plain text apart once it is text);
     None for any other kind of file."""
@@ -197,7 +254,7 @@ def sniff(data: bytes, filename: str | None) -> str | None:
         head = data.removeprefix(codecs.BOM_UTF8)[:1024].lstrip(b" \t\r\n\f").lower()
         if head.startswith(HTML_STARTS):
             return HTML
-        if SVG_START.match(head):  # an image, not text (T048's)
+        if _svg(data.removeprefix(codecs.BOM_UTF8)):  # an image, not text (T048's)
             return None
         return EXTENSIONS.get(Path(filename or "").suffix.lower(), TEXT)
     if PDF_HEAD in data[:1024]:  # a PDF reader takes a header anywhere in the first 1024 bytes
