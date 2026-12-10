@@ -272,3 +272,11 @@ T033 按 ADR-083 分片做，每片一个分支，叠在前一片上：
 在 `1454492`（第 4a 片合并第 3 片以后的清单提交，工作区干净）：`tests/security/test_convert_job.py` 与 `tests/security/test_save_files.py` 76 个通过；`tests/integration/test_worker.py`（另一个 pytest 进程）59 个通过；`ruff check`、`ruff format --check`、`mypy`（183 个文件）通过。都带 `-W error`，真实 PostgreSQL 17。第 4b 片合并以后（`48245a7`，工作区干净）：`tests/security/test_convert_job.py`、`tests/unit/test_content_convert.py`、`tests/unit/test_content_tables_math.py`、`tests/unit/test_uploads.py` 363 个通过，`ruff`、`mypy` 通过。检查的脚本与输出同第 2 片一节（`checks-r5/`）。
 
 变异测试：同一个脚本。`convert` 组 6 个变异体（拒绝的写回改成再试、`Refused` 不接住（当处理器出错）、写回不再核对哈希、换了哈希说成不可用、旧版 DOC 的写回不核对、版本不带清洗记录），在 `1454492`（工作区干净）跑 `tests/security/test_convert_job.py -k "lost_while or quarantined_once_read or extraction_records"`（`-x -W error`）；日志 `reports/runtime/t033-mutants/mutants-t033-r5-convert.log`（SHA-256 `f7d8cfe5d0f668ec8a905de520edf69706592996a9dd44978feabf05273f846c`）：未变异 5 个通过，6 个全部被杀。`worker` 组 2 个变异体（再试、不接住），同一个提交，跑 `tests/integration/test_worker.py -k cannot_succeed`；日志 `mutants-t033-r5-worker.log`（SHA-256 `f2fe2f5595a88208aab267ef0f9f832dd38d9e87181e1cfa65af7967839e2d3c`）：未变异 1 个通过，2 个全部被杀。
+
+## 合同审核第 5 轮以后的修改（第 5a 片）
+
+合同第 5 轮审核（`reports/evidence/T033/review-contract.md`）的 R5-03 落在第 5a 片（`agent/T033-upload`，`0ccce02`、`2877d38`；先合并了第 4b 片 `aba6375`）：命令栏的合计与服务器对 `asset_ids` 的算法相同，同样的内容只算一次。`overFiles` 改为异步：先看个数；再把不超过 25 MiB 的附件的大小相加，不超过 100 MiB 就不再细算；超过时按大小分组，只有一个的照它的大小算，同样大小的几个逐个读出、用 WebCrypto 算 SHA-256（一次只读一个，不同时占着几个 25 MiB），每种内容算一次。检查挪到 `uploadThen` 开头（上传以前、同一个异步过程里）：输入或附件变了、再按回车、页面离开，就作罢；超过的照旧说明、什么都不发、输入与附件留着。用例：五个同样内容的 25 MiB 附件照常逐个上传，存入的 `asset_ids` 是同一个 id 五次；`overFiles` 的单元用例：五个同样的不超、四个同样加一个不同的不超、两个同样加四个不同的超过、三个同样加两个 1 字节加四个不同的超过；两组真实的 25 MiB 字节（五个相同的不超；五个只差最后一个字节的超过：整个文件都读、都算）。原来“附件超过上限”的页面用例改为等哈希算完再看提示。
+
+在 `55b01aa`（第 5a 片合并第 4b 片以后，工作区干净）：`npm test --workspace frontend/apps/web` 901 个通过；`npm run lint`、`npm run format:check`、`npm run typecheck` 通过。检查的脚本与输出同第 2 片一节（`checks-r5/`）。
+
+变异测试：同一个脚本。`upload` 组 6 个变异体（每个附件都算、同样大小的只算一次不看内容、只看大小相加、按文件名分不按字节、只算开头的字节、上传以前不检查），在 `55b01aa`（工作区干净）跑 `node --import tsx --test src/uploads.test.tsx`（在 `frontend/apps/web`）；日志 `reports/runtime/t033-mutants/mutants-t033-r5-upload.log`（SHA-256 `b28156f3aa12a1f699863e68a5008a647be229169664e884a6a1f2771ac7254e`）：未变异的运行通过（退出码 0，这个文件 19 个用例），6 个全部被杀。
