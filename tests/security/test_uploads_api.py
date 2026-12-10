@@ -1,8 +1,8 @@
 """uploadAsset (T033, ADR-083 point 1) against the live database and an object store in the test's own directory: each
 kind of file is taken by its bytes, whatever its name and declared type say, and kept staged; anything else is 415;
 the limits are 413 without the rest being read; a body that is not the form is 422 with the field at fault; the same
-bytes are the same file; nothing is written to a temporary file; a credential revoked while the body came writes
-nothing."""
+bytes are the same file, its first upload's name and type kept; the body is parsed with no temporary file written; a
+credential revoked while the body came writes nothing."""
 
 import asyncio
 import io
@@ -14,6 +14,7 @@ from collections.abc import Callable, Iterator, MutableMapping
 from pathlib import Path
 from typing import Any
 
+import compound_files
 import pytest
 from conftest import Account, Contract, LiveDatabase, browser, writes
 from fastapi import FastAPI
@@ -45,12 +46,25 @@ def user(app: FastAPI, make_account: Callable[..., Account]) -> User:
     return User(app, make_account())
 
 
-def docx() -> bytes:
+TYPES = "http://schemas.openxmlformats.org/package/2006/content-types"
+WORD_MAIN = "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"
+
+
+def package(main: str, content_type: str) -> bytes:
+    """An Office package (a ZIP) whose [Content_Types].xml names its main part and that part's type."""
     buffer = io.BytesIO()
-    with zipfile.ZipFile(buffer, "w") as archive:
-        archive.writestr("[Content_Types].xml", "<Types/>")
-        archive.writestr("word/document.xml", "<w:document/>")
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr(
+            "[Content_Types].xml",
+            f'<?xml version="1.0" encoding="UTF-8"?><Types xmlns="{TYPES}">'
+            f'<Override PartName="/{main}" ContentType="{content_type}"/></Types>',
+        )
+        archive.writestr(main, "<document/>")
     return buffer.getvalue()
+
+
+def docx() -> bytes:
+    return package("word/document.xml", WORD_MAIN)
 
 
 def upload(user: User, data: bytes, filename: str = "file.bin", declared: str = "application/octet-stream",
@@ -76,7 +90,7 @@ def kept(live_db: LiveDatabase, account: Account) -> list[tuple[Any, ...]]:
     [
         (b"%PDF-1.7\n1 0 obj", "scan.txt", "text/plain", uploads.PDF),  # a PDF named as text
         (docx(), "report.docx", "application/zip", uploads.DOCX),
-        (uploads.OLE2 + b"\0" * 504, "old.doc", "application/msword", uploads.DOC),
+        (compound_files.doc(), "old.doc", "application/msword", uploads.DOC),
         (b"<!DOCTYPE html><p>page</p>", "page.md", "text/markdown", uploads.HTML),
         ("# 标题\n\n正文".encode(), "C:\\notes\\笔记.md", "application/pdf", uploads.MARKDOWN),
         (b"plain words", "words.txt", "image/png", uploads.TEXT),
@@ -102,7 +116,12 @@ def uuid_of(asset: dict[str, Any]) -> uuid.UUID:
 @pytest.mark.parametrize(
     "data",
     [b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR", b"\x7fELF\x02\x01\x01\0", b"MZ\x90\0\x03\0\0\0", b"text\0with a NUL",
-     b"\xc3\x28 not UTF-8"],
+     b"\xc3\x28 not UTF-8",
+     package("word/document.xml", "application/vnd.ms-word.document.macroEnabled.main+xml"),  # a .docm
+     package("xl/workbook.xml", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"),
+     compound_files.compound([("Workbook", compound_files.STREAM)]),  # old Excel
+     compound_files.compound([("PowerPoint Document", compound_files.STREAM)]),  # old PowerPoint
+     compound_files.OLE2 + b"\0" * 504],  # a compound file's signature, no directory behind it
 )  # fmt: skip
 def test_bytes_of_no_kind_taken_are_unsupported_whatever_the_name_says(
     user: User, live_db: LiveDatabase, contract: Contract, data: bytes
@@ -225,14 +244,16 @@ def test_a_client_gone_before_the_body_ended_stores_nothing(user: User, app: Fas
     assert kept(live_db, user.account) == []
 
 
-def test_the_same_bytes_uploaded_again_are_the_same_file_named_as_the_last_upload(
+def test_the_same_bytes_uploaded_again_are_the_same_file_its_first_name_and_type_kept(
     user: User, live_db: LiveDatabase
 ) -> None:
+    """ADR-083 point 1 (R1-08): an id an upload was given keeps what it was given it for; another tab's upload of the
+    same bytes under another name gets the same id and changes nothing of it."""
     first = upload(user, b"# the same", "first.md").json()
     second = upload(user, b"# the same", "second.txt").json()
-    assert second["id"] == first["id"]
-    assert (first["media_type"], second["media_type"]) == (uploads.MARKDOWN, uploads.TEXT)
-    assert kept(live_db, user.account) == [(uuid_of(first), "staged", uploads.TEXT, "second.txt", 10)]
+    assert second == first
+    assert first["media_type"] == uploads.MARKDOWN
+    assert kept(live_db, user.account) == [(uuid_of(first), "staged", uploads.MARKDOWN, "first.md", 10)]
 
 
 def test_quarantined_bytes_are_refused(user: User, live_db: LiveDatabase, contract: Contract) -> None:
@@ -256,7 +277,7 @@ def test_no_object_store_is_unavailable(
     assert contract.check("uploadAsset", response)["error"]["code"] == "unavailable"
 
 
-def test_nothing_is_written_to_a_temporary_file(user: User, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_body_is_parsed_with_no_temporary_file(user: User, monkeypatch: pytest.MonkeyPatch) -> None:
     def refused(*_: Any, **__: Any) -> Any:
         raise AssertionError("a temporary file")
 

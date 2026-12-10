@@ -14,8 +14,10 @@ the items become is the worker's (app.pipeline).
 - Files (asset_ids, uploads: T033, ADR-083 point 2) are checked with the rest, by the request whose creation holds the
   key (as cited resources are, below), before anything is written: each the workspace's own, staged or available, of a
   type an upload is (a fetched page's original is not), none twice, together at most batch_files_max_bytes; else 422
-  naming body.asset_ids (and the limit, for the total). The save makes them available. A link list longer than a
-  batch may hold (200 links, docs/09 section 5) is 422, its details naming the limit (ADR-082).
+  naming body.asset_ids (and the limit, for the total). The save makes them available. A request of more items than
+  a batch may hold (200, the text's links and the files together: docs/09 section 5, ADR-082, ADR-083 point 2) is
+  422, its details naming the limit, before any other check of the files. Files with a link list (link_extract other
+  than none: a text file's lines as links, T049's) are 422 naming body.asset_ids: not saved as notes meanwhile.
 
 Items: each link in the text is an item, in the order written, then each file, in the order of asset_ids; text with
 no link and no file is one item. The text around the links is kept as the note of each, a file's too (docs/02 section
@@ -102,13 +104,17 @@ def _check(body: schemas.IngestionRequest) -> list[str]:
         # a subtype goes with its type (resources' CHECK), and needs it named (F03): a rule across two fields the
         # contract's schema does not write, so it comes after the secret, naming the subtype (ADR-039)
         raise ApiError("invalid_request", "子类型要与它的类型一起给出。", details={"fields": ["body.hints.subtype"]})
-    links = links_in(text_in, LINKS_MAX)  # stops looking at the 201st (R4-04)
-    if len(links) > LINKS_MAX:
+    files = len(body.asset_ids) if "asset_ids" in given else 0
+    links = links_in(text_in, LINKS_MAX - files)  # stops looking at the first one past the batch (R4-04)
+    if len(links) + files > LINKS_MAX:  # the text's links and the files: the items (ADR-083 point 2)
+        written = [field for field, there in (("body.asset_ids", files > 0), ("body.input_text", bool(links))) if there]
         raise ApiError(
             "invalid_request",
-            f"一次至多存 {LINKS_MAX} 个链接。",
-            details={"fields": ["body.input_text"], "limit": "batch_max_items"},  # contracts/enums.json (ADR-082)
+            f"一次至多存 {LINKS_MAX} 项（链接与文件一起算）。",
+            details={"fields": written, "limit": "batch_max_items"},  # contracts/enums.json (ADR-082)
         )
+    if files and body.options.link_extract != "none":  # a text file's lines as links are T049's (ADR-082)
+        raise ApiError("invalid_request", "按行拆链接的命令还不能带文件。", details={"fields": ["body.asset_ids"]})
     return links
 
 

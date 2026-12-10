@@ -16,10 +16,10 @@ and the warnings its item takes (`warnings`):
   cleaned as an HTML file is. Its images are not kept: none is opened, and the item is warned PARTIAL_MEDIA when it
   had any.
 - PDF (`file_pdf`): pypdf reads it (its own bounds on inflating and on objects). An encrypted one is PDF_ENCRYPTED;
-  one whose pages hold fewer than PDF_CHARS_PER_PAGE characters that are not white space each, on average, is
-  PDF_NO_TEXT (a scan, most likely). Else each page's text (extract_text) is split into paragraphs at blank lines,
-  the lines of one joined (directly where both sides are CJK, with a space otherwise), each paragraph's origin its
-  page (`page:<n>`, from 1). Its layout is guessed: the item is warned CONTENT_REVIEW_REQUIRED.
+  one none of whose pages holds a character that is neither white space nor NUL (one of no pages too) is PDF_NO_TEXT
+  (a scan, most likely): any text at all is read, however little. Else each page's text (extract_text) is split into
+  paragraphs at blank lines, the lines of one joined (directly where both sides are CJK, with a space otherwise), each
+  paragraph's origin its page (`page:<n>`, from 1). Its layout is guessed: the item is warned CONTENT_REVIEW_REQUIRED.
 
 The input is UTF-8, a BOM allowed (the upload took nothing else as text); anything else, or past the AST's bounds (a
 block's text, the blocks in all), is refused with a fixed code and no content.
@@ -39,7 +39,6 @@ PARTIAL_MEDIA, REVIEW = "PARTIAL_MEDIA", "CONTENT_REVIEW_REQUIRED"  # the item's
 ZIP_ENTRIES_MAX = 10_000
 ZIP_TOTAL_MAX = 50 * 1024 * 1024
 ZIP_RATIO_MAX = 100
-PDF_CHARS_PER_PAGE = 20
 # CJK: the radicals, symbols and punctuation, kana, bopomofo, Hangul, the unified ideographs and their extensions,
 # compatibility ideographs and forms, full-width forms. Lines of a paragraph meet with no space between two of these.
 CJK = re.compile(
@@ -156,7 +155,7 @@ def pdf_file(data: bytes) -> dict[str, Any]:
         raise
     except Exception:  # whatever pypdf raises for a file it cannot read: answered with a fixed code, no content
         raise Invalid(UNREADABLE) from None
-    if sum(len("".join(text.split())) for text in pages) < PDF_CHARS_PER_PAGE * max(len(pages), 1):
+    if not any(text.replace("\x00", "").strip() for text in pages):  # nothing but white space (NUL is dropped)
         raise Invalid(PDF_NO_TEXT)
     blocks: list[dict[str, Any]] = []
     for n, page in enumerate(pages, start=1):
