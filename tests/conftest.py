@@ -73,6 +73,15 @@ class Contract:
         self.validator({"$ref": "urn:techvault:openapi" + ref}).validate(body)
         return body
 
+    def media(self, operation_id: str, response: httpx.Response) -> str:
+        """The status is declared for the operation (or falls under default), and the reply's media type is one it
+        declares for that status, or falls in a range it declares (type/*, */*); the type, without parameters."""
+        _, _, op = self.operations[operation_id]
+        declared = op["responses"].get(str(response.status_code)) or op["responses"]["default"]
+        sent = response.headers["content-type"].split(";")[0].strip().lower()
+        assert any(media in (sent, f"{sent.split('/')[0]}/*", "*/*") for media in declared["content"]), sent
+        return sent
+
 
 @pytest.fixture(scope="session")
 def contract() -> Contract:

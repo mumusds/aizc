@@ -1,7 +1,9 @@
 # 知藏的反向代理模板。把 {$TECHVAULT_DOMAIN} 设为你的域名；Caddy 会自动申请与续期证书。
 # 2026-11-29 在本机用真实的 Caddy 容器验证过（非 root、只读根文件系统、静态页的 CSP）；完整部署演练属于任务 T036。
 {$TECHVAULT_DOMAIN} {
-	encode zstd gzip
+	# 原件的下载（getAsset，ADR-051）不压缩：动态压缩会去掉它的 Content-Length（原件的字节数）
+	@compressible not path /api/v1/assets/*
+	encode @compressible zstd gzip
 
 	header {
 		Strict-Transport-Security "max-age=31536000; includeSubDomains"
