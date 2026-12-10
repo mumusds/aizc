@@ -168,3 +168,14 @@ T033 按 ADR-083 分片做，每片一个分支，叠在前一片上：
 在 `76062f7` 提交以前、改动相同的工作区上：`tests/security/test_convert_job.py`、`test_save_files.py` 72 个通过；`ruff check`、`ruff format --check`、`mypy`（183 个文件）通过。都带 `-W error`，真实 PostgreSQL 17。
 
 变异测试：脚本同上，`convert` 组 2 个变异体（存储读不了到底时项仍是 `FILE_UNREADABLE`、写回先锁文档再锁文件），在 `76062f7`（工作区干净）跑 `tests/security/test_convert_job.py -k "store or never_wait_on_each_other"`（`-x -W error`）；日志 `reports/runtime/t033-mutants/mutants-t033-r3-convert.log`（SHA-256 `3bfb4d9ac91f4bbe720f4c49e9ea05fb947e9a4929d8d67e7b1c792051c8dafa`）：未变异 2 个通过，2 个全部被杀。
+
+## 合同审核第 3 轮以后的修改（第 4b 片）
+
+合同第 3 轮审核的 R3-02、R3-03 落在第 4b 片（`agent/T033-convert-docs`，`a886c89`；先合并了第 4a 片的修改 `ff7a673`，解决了 `converting.py` 模块说明的冲突）：
+
+- R3-03：`extract.extract` 与 `_Cleaner` 加参数 `long_cells`（默认照旧），`convert.docx_file` 传 `False`：Word 的表格不因单元格超过 `LAYOUT_TEXT`（1000 个字符）当排版表格；只有一格的、单元格里有表格或标题的照旧拆成容器，网页照旧。DOCX 的正文整个在一个 `<article>` 里，第 3 步取它，不再经 `_part` 判断单元格。用例：带合并表头（`tblHeader`、`gridSpan`）与一个超过 1000 字符单元格的表格是一个表格块，表头与跨度照原文；只有一格的表格、单元格里有标题的表格拆开。
+- R3-02：合同改为照 T046 对网页代码块的规则（不间断空格当作空格，开头的空行与结尾的空白去掉，行首与行中的空白、中间的空行照旧）；代码本来就这样做（`code.text`）。用例：开头有空行、用四个不间断空格缩进、中间有空行、结尾有不间断空格与空行的 Word 代码，`raw_code` 是 `def f():\n    return 1\n\nf()`。
+
+在 `a886c89` 提交以前、改动相同的工作区上：`tests/security/test_convert_job.py`、`tests/unit/test_content_convert.py`、`test_content_tables_math.py`、`test_uploads.py` 302 个通过；`tests/unit` 1419 个通过；`ruff check`、`ruff format --check`、`mypy`（183 个文件）通过。都带 `-W error`，真实 PostgreSQL 17。
+
+变异测试：脚本同上，`convert-docs` 组 6 个变异体（Word 表格照网页的长单元格规则、哪里都不按长单元格认排版表格、Word 只有一格的表格当数据、Word 单元格里有标题的表格当数据、代码里的不间断空格不换、代码开头的空行与结尾的空白不去），在 `a886c89`（工作区干净）跑 `tests/security/test_convert_job.py` 与 `tests/unit/test_content_tables_math.py`（`-k "however_long or written_as_a_page or code_and_tables or tables_math" -x -W error`）；日志 `reports/runtime/t033-mutants/mutants-t033-r3-convert-docs.log`（SHA-256 `4ef603d660a3150ae7b954a4cb2d8f25f39dffd65b265b74ee9e3df348e00b5e`）：未变异 39 个通过，6 个全部被杀。
