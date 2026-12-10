@@ -19,3 +19,14 @@ T033 按 ADR-083 分片做，每片一个分支，叠在前一片上：
 - `ruff check`、`ruff format --check`、`mypy`（177 个文件）通过；`verify.py --write-manifest`、`gen_docs.py --check`，docs、reference、design、manifest PASS。
 - 解析速度：25 MiB 的文件部分按 64 KiB 一块喂给解析器，随机字节、`\r\n-` 与 `\r\n--` 反复的内容、全是同一个字节的内容，整体都在 0.05 秒以内，最慢的一块 6.6 毫秒：在事件循环里解析，不另开线程。
 - 变异测试：脚本 `reports/runtime/t033-mutants/mutants-t033s2.py`（SHA-256 `3cbddf16dbf4b82c8f536862acf8cbf6c9e7885e175f8deeb7dde31c1dd8c68c`）有 27 个变异体，每个去掉一条规则（路由：声明长度过大不读、存以前再确认凭据、只认 `upload`、认不出的类型 415、隔离的 409、客户端断开、413 的 `details`、认证事务在读请求体以前结束；解析：请求体按收到的字节计、文件的上限、最后的边界、重复的部分、文件名、空文件、`purpose` 的长度、文件名的路径与控制字符；类型：PDF 不信文件名、NUL 不是文本、HTML 看内容、PDF 头在前 1024 字节、DOCX 的条目数、ZIP64 的条目数、只有 ZIP 不是 DOCX；暂存：已有 `available` 的不改、`deleted` 的按这次的名字、新行是 `staged`），每个只跑对应的测试文件（`-x -W error`）。日志 `reports/runtime/t033-mutants/t033s2-mutants-940d98f.log`（SHA-256 `10b347ff7748a02b67a7568871e030a45f3192efd92e88434e813f2b0c4b1eff`）：未变异 136 个通过；27 个全部被杀。
+
+## 合同审核第 1 轮以后的修改（第 2 片）
+
+合同第 1 轮审核（`reports/evidence/T033/review-contract.md`）的 R1-02、R1-08、R1-09 落在第 2 片：
+
+- `agent/T033-parse`（`ac2bb4c`、`d121e3a`、`7c7a278`）：DOCX 的中央目录按结尾记录（或 ZIP64 记录）写的位置与长度逐条读，每条只读头与名字，不再交给 `zipfile`；条数多于 10,000 的不读，读到的与结尾记录不一致就停（多一条、少一条、目录占的字节不同、目录在结尾记录之后、条目的签名不对、超出文件）。只解压 `[Content_Types].xml`（目录写的大小与解出的都至多 1 MiB，解压按上限截断），它要写明 `/word/document.xml` 是 Word 的主文档（`Override`，部件名与类型都不分大小写，与 OPC 相同）；`.docm` 等别的包类型 415。旧版 DOC 要是复合文档、目录里有名为 `WordDocument` 的流：文件头、DIFAT、FAT、目录扇区链按格式读，列出的 FAT 扇区都要在文件里、不重复，FAT 够用以后不再读，链有环、越界的停下；旧版 Excel、PowerPoint 与只有签名的 415。`storage.stage`：已有 `staged` 或 `available` 的行保留第一次上传的文件名与类型，只有 `deleted` 的行按这次的改写。测试里的复合文档由 `tests/compound_files.py` 现做。
+- `agent/T033-route`（`9846f7d`）：`uploadAsset` 的用例改用真正的 DOCX 与 DOC；`.docm`、XLSX、旧版 Excel、PowerPoint、只有签名的复合文档 415；同样的字节以别的名字再上传，回同一个 id，文件名与类型是第一次的。
+
+在 `9846f7d`（工作区干净）：`tests/unit` 与 `tests/contract` 1500 个通过；`tests/integration/test_storage.py` 39 个通过；`tests/security/test_assets_api.py` 与 `test_uploads_api.py` 72 个通过（都带 `-W error`，真实 PostgreSQL 17）；`ruff check`、`ruff format --check`、`mypy`（178 个文件）通过。
+
+变异测试：脚本 `reports/runtime/t033-mutants/mutants-t033s2a-r1.py`（SHA-256 `676725c532b31186daa8912900a51774ae5eaafadc6353a6fcccb2a2a7735576`）有 30 个变异体，每个去掉这次加的一条规则（DOCX 的目录：条数上限、目录在结尾记录之后、读过条数、条目签名、条目超出目录、少于条数、ZIP64 的条数、指向不存在的 ZIP64 记录；`[Content_Types].xml`：加密、1 MiB、解压不设上限、本地头的签名、压缩方法、解出的大小、坏的压缩流、主文档的类型、部件名与类型的大小写、不读它、`word/document.xml` 必须有；DOC：任何 OLE2 都算、扇区大小、DIFAT 链的环与越界、不读 DIFAT、FAT 扇区越界或重复、目录链的环、目录链越界、`WordDocument` 是存储不是流；暂存：`staged` 的行被改写、`deleted` 的行不回到 `staged`），在 `7c7a278`（工作区干净）每个只跑对应的测试文件（`-x -W error`，目录链有环的那个靠 180 秒超时杀掉）。日志 `reports/runtime/t033-mutants/t033s2a-r1-mutants-7c7a278.log`（SHA-256 `2d7b1448d211c688a62e9106439e7486cbfd5979a0fdd3b00e2c3320e20b98e8`）：未变异 169 个通过；30 个全部被杀。第一次跑（`d121e3a`）有两个活下来：本地头签名的用例把签名改在了整个文件的开头（文件因此不再以 `PK` 开头，不是这条规则拦下的），改成在不是第一个的条目上改；FAT 扇区数的检查在 FAT 读法改严以后已经多余（列出的扇区越界或重复就停），删掉。
