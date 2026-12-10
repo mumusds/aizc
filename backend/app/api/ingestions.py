@@ -21,6 +21,13 @@ the items become is the worker's (app.pipeline).
   which the command bar sends as its command, not as link_extract: a text file's lines as links, T049's) are 422
   naming body.asset_ids: not saved as notes meanwhile (R1-07, R2-02).
 
+A capture (T005, ADR-084 point 2): source_url written with exactly one file, an HTML one (purpose capture). Then
+source_url must be one http(s) link as the text's are read (links_in), else 422 naming body.source_url; the save is one
+item, the page at source_url, its file the page as captured; the text gives #tags only, as generated content's does,
+its links neither items nor counted, its note hints.note alone. Its file is left staged: the first job makes it
+available when the capture is used (app.pipeline). Whether a request is one is known once its file is read, with the
+key held, so a request that may be one (_capturing) has its items counted there, when it is not.
+
 Items: each link in the text is an item, in the order written, then each file, in the order of asset_ids; text with
 no link and no file is one item. The text around the links is kept as the note of each, a file's too (docs/02 section
 2.2, ADR-083 point 2).
@@ -39,7 +46,7 @@ workspace's has that file as its source (ADR-083 point 2).
 
 import hashlib
 import json
-from typing import Annotated
+from typing import Annotated, Any
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Path, Request
@@ -110,17 +117,51 @@ def _check(body: schemas.IngestionRequest) -> list[str]:
         raise ApiError("invalid_request", "子类型要与它的类型一起给出。", details={"fields": ["body.hints.subtype"]})
     files = len(body.asset_ids) if "asset_ids" in given else 0
     links = links_in(text_in, LINKS_MAX - files)  # stops looking at the first one past the batch (R4-04)
-    if len(links) + files > LINKS_MAX:  # the text's links and the files: the items (ADR-083 point 2)
+    if not _capturing(body):  # a capture's text makes no item: counted once its file is known (_page)
+        _counted(links, files)
+    listed = body.options.link_extract != "none" or ("command" in given and body.command in LINK_LISTS)
+    if files and listed:  # a text file's lines as links are T049's (ADR-082)
+        raise ApiError("invalid_request", "按行拆链接的命令还不能带文件。", details={"fields": ["body.asset_ids"]})
+    return links
+
+
+def _counted(links: list[str], files: int) -> None:
+    """The text's links and the files are the items: at most LINKS_MAX (ADR-083 point 2), else 422 naming the fields
+    written and the limit."""
+    if len(links) + files > LINKS_MAX:
         written = [field for field, there in (("body.asset_ids", files > 0), ("body.input_text", bool(links))) if there]
         raise ApiError(
             "invalid_request",
             f"一次至多存 {LINKS_MAX} 项（链接与文件一起算）。",
             details={"fields": written, "limit": "batch_max_items"},  # contracts/enums.json (ADR-082)
         )
-    listed = body.options.link_extract != "none" or ("command" in given and body.command in LINK_LISTS)
-    if files and listed:  # a text file's lines as links are T049's (ADR-082)
-        raise ApiError("invalid_request", "按行拆链接的命令还不能带文件。", details={"fields": ["body.asset_ids"]})
-    return links
+
+
+def _capturing(body: schemas.IngestionRequest) -> bool:
+    """Whether the request may be a capture (ADR-084 point 2): source_url written, exactly one file, no generated
+    content. It is one when that file is HTML (_page)."""
+    given = body.model_fields_set
+    return (
+        "generated_content" not in given
+        and body.source_url is not None
+        and "asset_ids" in given
+        and len(body.asset_ids) == 1
+    )
+
+
+def _page(body: schemas.IngestionRequest, files: list[Any], links: list[str]) -> str | None:
+    """The page a capture is of, once its file is read (`files`, _files' rows): source_url, one http(s) link as the
+    text's are read, else 422 naming body.source_url (ADR-084 point 2). None for a request that is no capture, its
+    items counted then (_counted)."""
+    if not _capturing(body):
+        return None
+    if files[0].media_type != uploads.HTML:  # one file, not a page: a note, as any (ADR-083)
+        _counted(links, 1)
+        return None
+    url = str(body.source_url)
+    if links_in(url, 1) != [url]:
+        raise ApiError("invalid_request", "捕获的页面地址须是一个链接。", details={"fields": ["body.source_url"]})
+    return url
 
 
 def _not_one_article(body: schemas.IngestionRequest) -> list[str]:
@@ -165,13 +206,13 @@ SAVED_FILES = text(
 )
 
 
-def _files(conn: Connection, ws: UUID, files: list[UUID]) -> None:
+def _files(conn: Connection, ws: UUID, files: list[UUID]) -> list[Any]:
     """The request's files are the workspace's uploads still there, each named once (one named twice is found fewer
     times than named), together at most batch_files_max_bytes (ADR-083 point 2); else 422 naming body.asset_ids.
     Which one is at fault goes unsaid, as for cited resources. One quarantined or deleted after this and before the
-    save's first job fails its item there (app.pipeline)."""
+    save's first job fails its item there (app.pipeline). Gives their rows, in the order named."""
     if not files:
-        return
+        return []
     rows = conn.execute(FILES, {"ws": ws, "ids": files}).all()
     if len(rows) != len(files) or any(
         row.state not in ("staged", "available") or row.media_type not in uploads.TYPES for row in rows
@@ -183,6 +224,8 @@ def _files(conn: Connection, ws: UUID, files: list[UUID]) -> None:
             "一次存入的文件合计至多 100 MiB。",
             details={"fields": ["body.asset_ids"], "limit": "batch_files_max_bytes"},
         )
+    by_id = {row.id: row for row in rows}
+    return [by_id[file] for file in files]
 
 
 def _create(conn: Connection, ctx: AuthContext, key: str, body: schemas.IngestionRequest, links: list[str]) -> UUID:
@@ -191,7 +234,7 @@ def _create(conn: Connection, ctx: AuthContext, key: str, body: schemas.Ingestio
     files = body.asset_ids if "asset_ids" in body.model_fields_set else []
 
     def create(payload_hash: str) -> UUID:
-        _files(conn, ws, files)  # only now, with the key held, as for cited resources
+        page = _page(body, _files(conn, ws, files), links)  # only now, with the key held, as for cited resources
         ingestion: UUID = conn.execute(
             text(
                 """INSERT INTO ingestions(workspace_id, idempotency_key, payload_hash, raw_payload, created_by)
@@ -209,7 +252,9 @@ def _create(conn: Connection, ctx: AuthContext, key: str, body: schemas.Ingestio
             # only now, with the key held: a request waiting on it replays this one's receipt once it commits, or, if
             # this refusal rolls it back, creates (and checks) for itself (ADR-039)
             _cited(conn, ws, body.generated_content.source_resource_ids)
-        items: list[tuple[str | None, UUID | None]] = [*((link, None) for link in links), *((None, f) for f in files)]
+        items: list[tuple[str | None, UUID | None]] = (
+            [(page, files[0])] if page is not None else [*((link, None) for link in links), *((None, f) for f in files)]
+        )
         for ordinal, (link, file) in enumerate(items or [(None, None)]):
             conn.execute(
                 text(
@@ -218,7 +263,8 @@ def _create(conn: Connection, ctx: AuthContext, key: str, body: schemas.Ingestio
                 ),
                 {"ws": ws, "ingestion": ingestion, "ordinal": ordinal, "url": link, "file": file},
             )
-        conn.execute(SAVED_FILES, {"ws": ws, "ids": files})  # saved: no longer uploads waiting (ADR-083 point 2)
+        if page is None:  # saved: no longer uploads waiting (ADR-083 point 2); a capture's when it is used (ADR-084)
+            conn.execute(SAVED_FILES, {"ws": ws, "ids": files})
         jobs.enqueue(
             conn,
             ws,
@@ -340,7 +386,9 @@ def preview_ingestion(
     if "generated_content" in body.model_fields_set:
         _cited(ctx.conn, ws, body.generated_content.source_resource_ids)
     files = body.asset_ids if "asset_ids" in body.model_fields_set else []
-    _files(ctx.conn, ws, files)
+    page = _page(body, _files(ctx.conn, ws, files), links)
+    if page is not None:  # a capture: one item, the page's, previewed as a link's (ADR-084 point 3)
+        links, files = [page], []
     raw = body.model_dump(mode="json", exclude_unset=True)
     # text without a link or a file, and generated content, is one item
     asked: list[str | None] = [*links] or ([] if files else [None])
@@ -443,8 +491,8 @@ READ_STATUS = """
                                                        WHERE a.workspace_id = i.workspace_id AND a.id = i.asset_id),
                                                       (SELECT json_build_array(f.original_filename, f.media_type)
                                                        FROM artifacts f
-                                                       WHERE i.resource_id IS NULL AND f.workspace_id = i.workspace_id
-                                                         AND f.id = i.asset_id),
+                                                       WHERE i.resource_id IS NULL AND i.input_url IS NULL
+                                                         AND f.workspace_id = i.workspace_id AND f.id = i.asset_id),
                                                       r.type, r.subtype, r.title, CASE WHEN :titles THEN
                                                           (SELECT COALESCE(json_agg(t.name ORDER BY
                                                                    t.normalized_name COLLATE "C"), '[]')
@@ -529,7 +577,7 @@ def get_ingestion(
         shown_states.append(state)
         if resource_id is not None:
             kind, shown = (made_type, made_subtype), made_title
-        elif file is not None:  # a file's, its document not made yet (ADR-083 point 2)
+        elif file is not None:  # a file's, its document not made yet (ADR-083 point 2); a capture's is a link's
             kind, shown = ("document", None), uploads.title_of(*file)
         else:
             kind, shown = kind_of(row.asked, link), title_of(row.asked, row.input_text or "", link)

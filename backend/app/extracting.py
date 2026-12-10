@@ -119,7 +119,8 @@ def _failed(w: jobs.Writes, ws: UUID, payload: Mapping[str, Any], code: str) -> 
 
 jobs.register(
     jobs.JobType(
-        EXTRACT, {"resource_id": "uuid", "item_id": "uuid", "artifact_id": "uuid"},
+        EXTRACT,
+        {"resource_id": "uuid", "item_id": "uuid", "artifact_id": "uuid", "merged": frozenset({pipeline.MERGED})},
         frozenset({"resource_id", "item_id", "artifact_id"}), when_failed=_failed,
     )
 )  # fmt: skip
@@ -134,12 +135,23 @@ def extract_key(item: UUID, sha256: str) -> str:
     return f"{EXTRACT_KEY_HEAD}{item}:{sha256}{EXTRACT_KEY_TAIL}"
 
 
-def queue(w: jobs.Writes, ws: UUID, ingestion: UUID, item: UUID, resource: UUID, original: storage.Stored) -> None:
-    """The extract job of an original just kept, in the write-back that keeps it (docs/16 section 3); the item waits
-    for it."""
+def queue(
+    w: jobs.Writes,
+    ws: UUID,
+    ingestion: UUID,
+    item: UUID,
+    resource: UUID,
+    artifact: UUID,
+    sha256: str,
+    merged: bool = False,
+) -> None:
+    """The extract job of an original just kept (a fetched page's, or a captured page's: ADR-084), in the write-back
+    that keeps it (docs/16 section 3); the item waits for it, unless it was merged into an article that was there
+    (marked merged: the item is duplicate already)."""
+    payload = {"resource_id": str(resource), "item_id": str(item), "artifact_id": str(artifact)}
     jobs.enqueue(
-        w, ws, EXTRACT, {"resource_id": str(resource), "item_id": str(item), "artifact_id": str(original.id)},
-        dedupe_key=extract_key(item, original.sha256), ingestion_id=ingestion, item_id=item,
+        w, ws, EXTRACT, payload | ({"merged": pipeline.MERGED} if merged else {}),
+        dedupe_key=extract_key(item, sha256), ingestion_id=ingestion, item_id=item,
     )  # fmt: skip
 
 

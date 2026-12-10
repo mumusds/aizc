@@ -162,7 +162,8 @@ def _kept(config: AppConfig, ws: UUID, item: UUID, resource: UUID, record: bytes
         if saved is not None and fetchable(w.execute(LOCK_RESOURCE, {"ws": ws, "id": resource}).one_or_none()):
             stored = storage.put(w, config, ws, record, WARC)
             w.execute(ATTACH, {"ws": ws, "id": resource, "artifact": stored.id})
-            extracting.queue(w, ws, saved, item, resource, stored)  # the next stage, which ends the item (ADR-058)
+            # the next stage, which ends the item (ADR-058)
+            extracting.queue(w, ws, saved, item, resource, stored.id, stored.sha256)
             return
         pipeline.end_fetch(w, ws, item, resource, blocked=False)
 
