@@ -41,3 +41,18 @@ ADR-052 第 2 条（存入已撤销的 409，与读存入状态的方式）与�
 变异测试：脚本 `reports/runtime/t006-mutants/mutants-s6-r1.py`（SHA-256 `20e130aec4defecab887c7a7021d7d84b236246e2144b98ff704c1273e2e3e93`）在 `00c3402`、工作区干净时：未变异 2 passed；2 个变异都被杀死（S6-1、S6-2），没有存活，日志 `s6-r1-mutants-00c3402.log`（SHA-256 `8962a5071396604cb172c395ff605fa8c9293690e3b0033e4f4203e07e8940cd`）。
 
 第 1 轮：高、中级 2 条，误报 0。修复在 `89d8a23`（ADR-052）、`f106094`（代码与用例）、`00c3402`（清单）。
+
+## 第 2 轮
+
+审核 `agent/T006-assets` 到 `547aadf`，重点是第 1 轮的修复 `b2a5ce4..547aadf`。`reports/runtime/codex-review-20261210T101346Z-r2.nWHUtk/review.json`（SHA-256 `8483cbdcca2dbb8689d7ddb7e5b836ec00a8c8c666cbc7b2639fae8e7fb7f68b`）：要修改，0 高 2 中（第 1 轮 1 高 1 中）。两条都核实成立，都在用例里，实现不改。
+
+- **R2-01（中）撤销的用例按建立时刻认任务。** 两篇文章的任务在同一事务里建，`created_at` 相同，`fetch_rows` 只按它排序分不出先后；用例把“第一个”任务改为失败、却固定重新抓取 `/a`。轮到 `/b` 在前时，撤销把 `/a` 的排队任务改成 `cancelled`，即使去掉存入状态的检查，重新抓取 `/a` 也是 409，用例照样通过。修复：新的 `one_failed_of_two` 先按链接找到两篇的资源，再按任务载荷里的资源认各自的任务（推迟 `/b` 的，领到的必须是 `/a` 的）；`fetch_rows` 再按 `id` 排出确定的次序；断言按任务 id 取行。
+- **R2-02（中）没有用例覆盖撤销在重新抓取等任务行期间提交。** 原来的用例等撤销返回以后才重新抓取；把读存入状态挪到取任务行锁以前，这个串行的用例照样 409。修复（只加用例）：`test_a_cancel_committed_while_a_refresh_waited_for_the_job_s_row_is_seen`：管理员连接锁住这次存入按 id 排在最后的任务行，撤销（只有 `ingest:write` 的令牌）锁完别的任务行、等在那一行；重新抓取随后也等（在撤销后面，或等撤销拿着的失败任务）；放开以后撤销 200、重新抓取 409，失败的任务仍是 `failed`、次数与错误码不变，之后跑 worker 不发请求。
+
+ADR-052 的验收按上面补写。
+
+检查（`9677897`）：`tests/security/test_refresh_api.py`、`tests/contract`、`tests/unit` 874 passed，退出码 0，输出 `reports/runtime/t006-mutants/s6-r2-related.out`（SHA-256 `b3c435b1267a7ee23c144a7033617573bf24ad9849429a1cc843193fe4623943`）；`ruff check`、`ruff format --check`、`mypy`（122 个文件）通过；`verify.py --write-manifest`，`gen_docs.py --check`，docs、reference、design、manifest PASS。
+
+变异测试：脚本 `reports/runtime/t006-mutants/mutants-s6-r2.py`（SHA-256 `bd892a27f75a235e9336c0b4027210d49022431ffd5d113f58f8daf617e25ba4`；每个变异是对一个文件的一组改动）在 `9677897`、工作区干净时：未变异 2 passed；3 个变异都被杀死（去掉存入状态的检查，分别对串行与等锁的用例；存入状态与任务在同一条语句里读、锁在等以前取到的快照上：`FOR UPDATE OF j` 以后重新检查的只有任务行，连接的存入行仍是等锁以前的）。日志 `s6-r2-mutants-9677897.log`（SHA-256 `8a49c0289cb5131ebfdaa0e8b991115c457f4b049c13c4d440bc4a93bc5cb455`）。另把第三个变异单独跑了一次核对失败的原因：重新抓取回 `202`，用例要 `409`，正是这条发现说的回归。
+
+第 2 轮：高、中级 2 条（第 1 轮 2 条），误报 0，第一次没有减少。修复在 `fb94632`（ADR-052 的验收）、`943a045`（用例）、`9677897`（清单）。
