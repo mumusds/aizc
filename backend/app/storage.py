@@ -232,8 +232,8 @@ def stage(
     conn: Executes, config: AppConfig, workspace_id: UUID, data: bytes, media_type: str, original_filename: str | None
 ) -> Stored:
     """Stores an upload's bytes for the workspace, as `put` does, and returns their artifact: staged when it is new,
-    or was staged or deleted (then with this media type and file name), as it is when it is available. Raises as `put`
-    does."""
+    or was deleted (then with this media type and file name); as it is when it is staged or available, its first
+    upload's type and name kept (an id an upload was given keeps what it was given it for). Raises as `put` does."""
     return _saved(conn, config, workspace_id, data, media_type, original_filename, "staged")
 
 
@@ -306,7 +306,7 @@ def _put(
                 os.fsync(directory)
     except OSError as error:
         raise StorageUnavailable(type(error).__name__) from None
-    if state == "staged" and row.state in ("staged", "deleted"):  # an upload's: its type and name, this one's
+    if state == "staged" and row.state == "deleted":  # uploaded again: its type and name, this one's
         conn.execute(
             text(
                 """UPDATE artifacts SET state = 'staged', deleted_at = NULL, media_type = :media_type,
