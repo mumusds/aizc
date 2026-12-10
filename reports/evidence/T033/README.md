@@ -11,8 +11,9 @@ T033 按 ADR-083 分片做，每片一个分支，叠在前一片上：
 | `agent/T033-save-files` | 第 3 片：`createIngestion` 与 `previewIngestion` 的 `asset_ids`，文件项建文档、排转换任务（第 2 条） | 代理 |
 | `agent/T033-convert` | 第 4a 片：转换任务（第 3 条）的 Markdown、HTML、TXT 与旧版 DOC；文档的图片不去取 | 代理 |
 | `agent/T033-convert-docs` | 第 4b 片：转换任务的 DOCX 与 PDF；依赖 `mammoth`、`pypdf` | 代理 |
+| `agent/T033-upload` | 第 5a 片：命令栏存文件（本地检查、逐个上传与进度、被拒绝的文件进预览、草稿带着附件）；两个文案目录删去 `command.hint.files` | 人合并（文案目录） |
 
-以后的片：网页（命令栏上传与预览、回执的警告、阅读器的下载）、端到端。
+以后的片：回执的警告与阅读器的下载（第 5b 片）、端到端。
 
 ## 第 2 片（2a、2b）审核以前的检查
 
@@ -49,3 +50,10 @@ T033 按 ADR-083 分片做，每片一个分支，叠在前一片上：
 - `b7455f6` 只加用例：在它上面（工作区干净）`tests/security/test_convert_job.py` 与 `tests/unit` 1378 个通过，退出码 0，输出 `reports/runtime/t033-mutants/t033s4b-tests.out`（SHA-256 `93854fb72a27381560cb9f9b7eeb35393350ff8a7dd5cd417515d8d9485a7ed4`）。
 - 变异测试：脚本 `reports/runtime/t033-mutants/mutants-t033s4b.py`（SHA-256 `b452ef9bc8513134d621db4f6c91129cc701363d4e11940b4f5b0de195b0b25c`）有 21 个变异体，每个去掉一条规则（ZIP：不查、条目数、合计、压缩比、反斜杠当分隔符、绝对路径、盘符、`..`，以及把名字里任意位置的 `..` 都当越界（过严）；DOCX：入口、图片的警告、文件自带的样式表；PDF：入口、加密、不支持的项按失败处理、没有字的下限、下限按平均而不是每页、来源里的页码、排版要检查的警告、CJK 相接、只有空白的行也分段），每个只跑对应的测试（`-x -W error`）。在 `b7455f6`（工作区干净）：未变异 27 个通过；21 个全部被杀（都是断言失败，没有导入或语法错误）。日志 `reports/runtime/t033-mutants/t033s4b-mutants-b7455f60.log`（SHA-256 `74604b5d563fc72422b1b9fcd1132c84bd524ef10ca5d3e97514e713855d0a82`）。
 - 没有写变异体的两条：`external_file_access=False` 与外部实体。前者在 `convert_image` 不打开任何图片时是等价变异（外部的图片只在打开时才读），留作第二道防线；后者是 Mammoth 自己的 XML 解析（用例 `test_a_docx_file_s_external_entity_is_not_read` 验它不解析外部实体），不是本片的代码。
+
+## 第 5a 片（命令栏存文件）审核以前的检查
+
+`agent/T033-upload`：ADR-083 第 5 条按实现写定（`a0250c0`：上传期间命令栏拿着输入与附件、进度在提示行，每种回答的意思，预览里被拒绝的文件，草稿带着附件），实现与用例、两个文案目录删去 `command.hint.files`（`0b5aebd`），清单（`11d8389`），补的用例（`3fb2b09`：被隔离与空文件、429、草稿的附件何时回来）。
+
+- 在 `3fb2b09`（工作区干净）：网页的全部用例 894 个通过，退出码 0，输出 `reports/runtime/t033-mutants/t033s5a-web.out`（SHA-256 `1ad669b0a191efefac79cd6b6cef36e9a97a0ffad33f3290c4f235e268ac9f15`）。改动以前的两个用例照新行为改写：`home.test.tsx` 拖入文件回车以后提示没能上传（那里的替身不收上传）；`receipts.test.tsx` 偏好未到时带附件回车立即上传、移除附件就放弃。原来“带附件回车什么都不发”的用例删去（行为按 ADR-083 改了，`uploads.test.tsx` 验新的行为）。`tsc`、`eslint`、`prettier --check` 通过；`tests/contract` 146 个、`tests/unit` 1330 个通过；`verify.py --write-manifest`、`gen_docs.py --check`，docs、reference、design、manifest PASS。
+- 变异测试：脚本 `reports/runtime/t033-mutants/mutants-t033s5a.py`（SHA-256 `19de5e5afc4d2464412bb4a42ed4259b8cd5ac95712e3be44d9c098add98802b`）有 24 个变异体，每个去掉一条规则（三个上限各一、命令栏截到 20 个；同时发全部上传、不显示进度、`purpose`、表单按 JSON 的类型发、没有时限、413 的原因、409 与 422、没回答不说、没回答当成不支持、同样的字节存两次、只有文件时发空文字、栏变了不放弃、再按回车重新开始；被拒绝的直接存入、文件不计入项数、没有可存的也去预览、确认按钮可用、“不支持”的数；草稿的附件不回来、只有文件的回执没有标题），每个只跑 `uploads.test.tsx`。在 `3fb2b09`（工作区干净）：未变异全部通过；24 个全部被杀。日志 `reports/runtime/t033-mutants/t033s5a-mutants-3fb2b098.log`（SHA-256 `e04970d35fbe274d869ffcc14a3f50eee6d34c4be5e845e72d594469400343b3`）。
