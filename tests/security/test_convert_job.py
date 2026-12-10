@@ -318,12 +318,13 @@ def test_an_administrator_s_retry_that_converts_a_file_once_lost_makes_its_item_
     assert saver.status(ingestion)["status"] == "completed"
 
 
-def convert_job_of(saver: Saver, file: str) -> Any:
-    """The id of the convert job of the item of `file`."""
+def convert_job_of(saver: Saver, file: str, ingestion: str | None = None) -> Any:
+    """The id of the convert job of the item of `file` (of that save's, when given)."""
     ((job,),) = saver.rows(
         """SELECT j.id FROM jobs j JOIN ingestion_items i ON i.workspace_id = j.workspace_id AND i.id = j.item_id
-           WHERE j.workspace_id = %s AND j.type = 'convert' AND i.asset_id = %s""",
-        saver.account.workspace_id, uuid.UUID(file),
+           WHERE j.workspace_id = %s AND j.type = 'convert' AND i.asset_id = %s
+             AND (%s::uuid IS NULL OR j.ingestion_id = %s::uuid)""",
+        saver.account.workspace_id, uuid.UUID(file), ingestion, ingestion,
     )  # fmt: skip
     return job
 
@@ -347,18 +348,63 @@ def test_a_cancelled_save_s_item_failed_for_its_original_stays_failed_when_conve
     assert saver.status(ingestion)["status"] == "cancelled"
 
 
-def test_a_merged_item_s_conversion_failing_for_its_original_leaves_it_duplicate(
-    saver: Saver, run: Callable[..., None]
-) -> None:
-    """ADR-083 point 2: the job a merge queues does not change its item, whatever it finds."""
+def test_a_merged_item_whose_conversion_finds_its_original_lost_fails(saver: Saver, run: Callable[..., None]) -> None:
+    """ADR-083 point 2 (R2-04): the job a merge queues ends its item as a new document's job ends its own: the original
+    can no longer be had, so the item fails (ITEM_FAILED) rather than say the file was merged and kept. Had again and
+    its job retried by an administrator, the item is merged (duplicate) after all, its save completed."""
     first, file = saved(saver, run, b"words", "a.txt")
     second = save(saver, [file]).json()["ingestion_id"]
     run(converts_run=0)
+    assert item_of(saver, second) == ("processing", "processing", [])  # waiting for its own conversion
     assert cancel(saver, first).status_code == 200
     admin(saver, "UPDATE artifacts SET state = 'quarantined' WHERE id = %s", uuid.UUID(file))
     run()
     assert convert_states(saver) == ["cancelled", "failed"]
+    assert item_of(saver, second) == ("failed", "failed", [pipeline.ITEM_FAILED])
+    admin(saver, "UPDATE artifacts SET state = 'available' WHERE id = %s", uuid.UUID(file))
+    admin_job(saver, convert_job_of(saver, file, second), "retry")
+    run()
     assert item_of(saver, second) == ("completed", "duplicate", [])
+    assert document_of(saver)[1] == "ready"
+
+
+def test_a_merged_item_takes_its_conversion_s_warnings(saver: Saver, run: Callable[..., None]) -> None:
+    """ADR-083 point 2 (R2-04): the first save cancelled, the merged item's own job is the one conversion there is; what
+    it finds (here an old Word file, kept and not read) is on that item, merged (duplicate)."""
+    first, file = saved(saver, run, compound_files.doc(), "old.doc")
+    second = save(saver, [file]).json()["ingestion_id"]
+    run(converts_run=0)
+    assert cancel(saver, first).status_code == 200
+    run()
+    assert item_of(saver, second) == ("completed", "duplicate", [converting.DOC_LEGACY])
+
+
+def test_a_merged_item_whose_conversion_fails_for_good_ends_merged_unreadable(
+    saver: Saver, run: Callable[..., None]
+) -> None:
+    """A conversion that fails for good (here a file the child refuses) ends the merged item as a new document's: its
+    warning FILE_UNREADABLE, but merged (duplicate)."""
+    first, file = saved(saver, run, b"line\n" * (canonical.MAX_BLOCKS + 1), "long.txt")
+    second = save(saver, [file]).json()["ingestion_id"]
+    run(converts_run=0)
+    assert cancel(saver, first).status_code == 200
+    run()
+    assert item_of(saver, second) == ("completed", "duplicate", [pipeline.FILE_UNREADABLE])
+
+
+def test_a_merged_item_whose_document_was_converted_first_ends_merged_without_warnings(
+    saver: Saver, run: Callable[..., None]
+) -> None:
+    """Two saves of a file not converted yet, each with its job: the first converts it, the second's finds the document
+    with its body and ends its item merged (duplicate) with no warnings; one version."""
+    first, file = saved(saver, run, b"words", "a.txt")
+    second = save(saver, [file]).json()["ingestion_id"]
+    run()
+    assert len(versions(saver)) == 1
+    assert (item_of(saver, first), item_of(saver, second)) == (
+        ("completed", "succeeded", []),
+        ("completed", "duplicate", []),
+    )
 
 
 def convert_states(saver: Saver) -> list[str]:
@@ -527,7 +573,7 @@ def test_a_cancel_of_the_save_that_made_a_document_leaves_the_conversion_to_the_
 ) -> None:
     """ADR-083 points 2 and 3 (R1-01): a second save of the file merges into the document before it was converted, with
     a convert job of its own; the first save cancelled (its job with it), the document is kept for the second and
-    converted by its job, once: one version, the second's item still duplicate."""
+    converted by its job, once: one version, the second's item merged (duplicate) once its job ended it."""
     first, file = saved(saver, run, b"words", "a.txt")
     second = save(saver, [file]).json()["ingestion_id"]
     run(converts_run=0)
@@ -568,6 +614,90 @@ def test_a_conversion_cancelled_while_it_runs_writes_nothing(
     run()
     assert (job_of(saver)[1], versions(saver), document_of(saver)[1]) == ("cancelled", [], "partial")
     assert item_of(saver, ingestion) == ("cancelled", "cancelled", [])
+
+
+def structure_jobs(saver: Saver) -> int:
+    ((count,),) = saver.rows(
+        "SELECT count(*) FROM jobs WHERE workspace_id = %s AND type = 'structure'", saver.account.workspace_id
+    )
+    return int(count)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "UPDATE artifacts SET state = 'quarantined' WHERE id = %s",
+        "UPDATE artifacts SET sha256 = repeat('0', 64) WHERE id = %s",
+    ],
+    ids=["quarantined", "other bytes"],
+)  # fmt: skip
+def test_a_file_lost_while_it_was_converted_gives_no_version_and_fails_its_item(
+    saver: Saver, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    """ADR-083 point 3 (R2-03): the file is held and read again in the write-back; lost after the child read it, it
+    gives the document no version and no structure job, and its item fails as when the file could not be read."""
+    ingestion, file = saved(saver, run, b"words", "a.txt")
+    real = sandbox.run
+
+    def meanwhile(entry: str, data: bytes, wall_s: float) -> Any:
+        found = real(entry, data, wall_s)
+        admin(saver, change, uuid.UUID(file))
+        return found
+
+    monkeypatch.setattr(sandbox, "run", meanwhile)
+    run()
+    assert (job_of(saver)[1], versions(saver), document_of(saver)[1]) == ("succeeded", [], "partial")
+    assert structure_jobs(saver) == 0
+    assert item_of(saver, ingestion) == ("failed", "failed", [pipeline.ITEM_FAILED])
+
+
+def test_an_old_word_file_quarantined_once_read_is_not_said_kept(
+    saver: Saver, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The write-back of a file kept and not read (DOC_LEGACY) checks the file too: the item says its original is kept
+    only while it is."""
+    ingestion, file = saved(saver, run, compound_files.doc(), "old.doc")
+    real = converting._ended
+
+    def meanwhile(*args: Any) -> jobs.WriteBack:
+        admin(saver, "UPDATE artifacts SET state = 'quarantined' WHERE id = %s", uuid.UUID(file))
+        return real(*args)
+
+    monkeypatch.setattr(converting, "_ended", meanwhile)
+    run()
+    assert item_of(saver, ingestion) == ("failed", "failed", [pipeline.ITEM_FAILED])
+
+
+def test_an_administrator_s_cancel_of_a_queued_conversion_is_shown_cancelled(
+    saver: Saver, run: Callable[..., None]
+) -> None:
+    """ADR-083 point 3 (R2-07): admin_job_action cancels the job and leaves the item; the receipt shows the item as the
+    job has it, as for a fetch or an extraction (ADR-058), and the save as its items show."""
+    ingestion, file = saved(saver, run, b"words", "a.txt")
+    admin_job(saver, convert_job_of(saver, file), "cancel")
+    run()
+    assert item_of(saver, ingestion) == ("partial", "cancelled", [])
+    assert (versions(saver), document_of(saver)[1]) == ([], "partial")
+
+
+def test_an_administrator_s_cancel_while_the_file_is_converted_writes_nothing(
+    saver: Saver, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cancelled while it ran: the lease is gone, so its late write-back writes nothing; the receipt shows it
+    cancelled."""
+    ingestion, file = saved(saver, run, b"words", "a.txt")
+    real = sandbox.run
+
+    def cancelled(entry: str, data: bytes, wall_s: float) -> Any:
+        found = real(entry, data, wall_s)
+        admin_job(saver, convert_job_of(saver, file), "cancel")
+        return found
+
+    monkeypatch.setattr(sandbox, "run", cancelled)
+    run()
+    assert (job_of(saver)[1], versions(saver), document_of(saver)[1]) == ("cancelled", [], "partial")
+    assert items_of(saver) == [("processing", None, [])]  # as stored: the job's cancel leaves it
+    assert item_of(saver, ingestion) == ("partial", "cancelled", [])
 
 
 def test_a_lease_lost_while_the_file_was_converted_writes_nothing(
@@ -712,6 +842,100 @@ def test_a_docx_file_s_text_becomes_its_version_its_images_not_kept(
     assert "MARKER" not in str(made)
     assert document_of(saver)[1:3] == ("ready", made_id)
     assert item_of(saver, ingestion) == ("completed", "succeeded", ["PARTIAL_MEDIA"] if images else [])
+
+
+def mono(text: str, font: str = "Consolas") -> str:
+    """A paragraph whose one run is in `font`."""
+    fonts = f'<w:rFonts w:ascii="{font}" w:hAnsi="{font}"/>'
+    return f'<w:p><w:r><w:rPr>{fonts}</w:rPr><w:t xml:space="preserve">{text}</w:t></w:r></w:p>'
+
+
+def tabbed(text: str, style: str) -> str:
+    """A paragraph in `style` that begins with a tab (Word's w:tab, not a character)."""
+    styled = f'<w:pPr><w:pStyle w:val="{style}"/></w:pPr>'
+    return f'<w:p>{styled}<w:r><w:tab/><w:t xml:space="preserve">{text}</w:t></w:r></w:p>'
+
+
+def cell(text: str, spans: str = "") -> str:
+    return f"<w:tc><w:tcPr>{spans}</w:tcPr><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:tc>"
+
+
+STYLES = (
+    '<?xml version="1.0" encoding="UTF-8"?>'
+    '<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+    '<w:style w:type="paragraph" w:styleId="Mine"><w:name w:val="Source Code"/></w:style></w:styles>'
+)
+
+
+def test_a_docx_file_s_code_and_tables_are_kept(saver: Saver, run: Callable[..., None]) -> None:
+    """ADR-083 point 3 (J05, R2-09): paragraphs in a code style (by its id, or by its name in the document's styles)
+    and paragraphs all in a monospace font are code blocks, their lines, blank ones, spaces and tabs as written (a
+    paragraph with a word of code in it is not one); a table keeps its cells in order and its merged cells as colspan
+    and rowspan."""
+    code = (
+        paragraph("def f(x):", "Code") + paragraph("    return x + 1", "Code") + paragraph("", "Code")
+        + tabbed("print(f(1))", "Code")
+    )  # fmt: skip
+    named = paragraph("  #!/bin/sh", "Mine") + paragraph("  echo ok", "Mine")  # Source Code, by name
+    fonted = mono("SELECT 1;") + mono("  FROM t;", "courier new")
+    table = (
+        "<w:tbl><w:tr>" + cell("宽", '<w:gridSpan w:val="2"/>') + cell("高", '<w:vMerge w:val="restart"/>') + "</w:tr>"
+        "<w:tr>" + cell("a") + cell("b") + cell("", "<w:vMerge/>") + "</w:tr></w:tbl>"
+    )
+    inline = (  # a paragraph with one run of code in it
+        '<w:p><w:r><w:t xml:space="preserve">再说 </w:t></w:r>'
+        '<w:r><w:rPr><w:rFonts w:ascii="Consolas" w:hAnsi="Consolas"/></w:rPr><w:t>ls</w:t></w:r></w:p>'
+    )
+    body = paragraph("前言") + code + paragraph("中间") + named + inline + fonted + table
+    ingestion, _ = saved(saver, run, docx(body, files={"word/styles.xml": STYLES.encode()}), "code.docx")
+    run()
+    ((*_, made, _, _, _, _, _, _),) = versions(saver)
+    blocks = list(canonical.walk(made["blocks"]))
+    assert [block["type"] for block in blocks] == [
+        "paragraph", "code", "paragraph", "code", "paragraph", "code", "table"
+    ]  # fmt: skip
+    assert [block["attrs"].get("raw_code") for block in blocks if block["type"] == "code"] == [
+        "def f(x):\n    return x + 1\n\n\tprint(f(1))",
+        "  #!/bin/sh\n  echo ok",
+        "SELECT 1;\n  FROM t;",
+    ]
+    assert blocks[4]["text"] == "再说 ls"
+    assert blocks[-1]["attrs"]["cells"] == [
+        [{"text": "宽", "header": False, "colspan": 2}, {"text": "高", "header": False, "rowspan": 2}],
+        [{"text": "a", "header": False}, {"text": "b", "header": False}],
+    ]
+    assert item_of(saver, ingestion) == ("completed", "succeeded", [])
+
+
+def test_an_encrypted_pdf_quarantined_once_read_is_not_said_kept(
+    saver: Saver, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The write-back of a PDF the child does not take checks the file too (R2-03): quarantined meanwhile, the item
+    fails rather than say the original is kept."""
+    ingestion, file = saved(saver, run, encrypted(pdf(["Text that an encrypted file holds"])), "locked.pdf")
+    real = sandbox.run
+
+    def meanwhile(entry: str, data: bytes, wall_s: float) -> Any:
+        try:
+            return real(entry, data, wall_s)
+        finally:
+            admin(saver, "UPDATE artifacts SET state = 'quarantined' WHERE id = %s", uuid.UUID(file))
+
+    monkeypatch.setattr(sandbox, "run", meanwhile)
+    run()
+    assert item_of(saver, ingestion) == ("failed", "failed", [pipeline.ITEM_FAILED])
+
+
+def test_a_merged_item_takes_its_conversion_s_pdf_warning(saver: Saver, run: Callable[..., None]) -> None:
+    """ADR-083 points 2 and 3 (R2-04): the first save of an encrypted PDF cancelled, the save merged into its document
+    has the one conversion there is, and its receipt says why the PDF was not read."""
+    first, file = saved(saver, run, encrypted(pdf(["Text that an encrypted file holds"])), "locked.pdf")
+    second = save(saver, [file]).json()["ingestion_id"]
+    run(converts_run=0)
+    assert cancel(saver, first).status_code == 200
+    run()
+    assert item_of(saver, second) == ("completed", "duplicate", ["PDF_ENCRYPTED"])
+    assert (versions(saver), document_of(saver)[1]) == ([], "partial")
 
 
 def test_a_docx_file_s_external_entity_is_not_read(saver: Saver, run: Callable[..., None], tmp_path: Path) -> None:

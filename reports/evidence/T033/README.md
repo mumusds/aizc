@@ -4,8 +4,8 @@ T033 按 ADR-083 分片做，每片一个分支，叠在前一片上：
 
 | 分支 | 内容 | 合并 |
 | --- | --- | --- |
-| `agent/T033-contract` | ADR-083 与合同（`Resource.original_asset_id`、15 条文案、依赖 `python-multipart`、`mammoth`、`pypdf`） | 人合并（合同） |
-| `agent/T033-original` | 第 1 片：`getResource` 的 `original_asset_id`（第 4 条） | 代理 |
+| `agent/T033-contract` | ADR-083 与合同（`Resource.original_asset_id`、14 条文案、依赖 `python-multipart`、`mammoth`、`pypdf`）；第 1 片并在这里（合同第 2 轮 R2-01） | 人合并（合同） |
+| `agent/T033-original` | 第 1 片：`getResource` 的 `original_asset_id`（第 4 条）；已并进合同片（`2779e26`），不再单独合并 | 不合并 |
 | `agent/T033-parse` | 第 2a 片：`app/uploads.py`（流式读多部分请求体、按内容认类型）、`storage.stage`（暂存，第 1 条） | 代理 |
 | `agent/T033-route` | 第 2b 片：`uploadAsset` 路由（先认证、读请求体期间不占数据库连接、两种 413、422 的字段、415、409、503） | 代理 |
 | `agent/T033-save-files` | 第 3 片：`createIngestion` 与 `previewIngestion` 的 `asset_ids`，文件项建文档、排转换任务（第 2 条） | 代理 |
@@ -101,3 +101,48 @@ T033 按 ADR-083 分片做，每片一个分支，叠在前一片上：
 在 `f9e6a52` 提交以前、改动与提交相同的工作区上：`tests/security/test_convert_job.py` 56 个通过；`tests/unit` 与 `tests/contract` 1537 个通过；`mypy`（183 个文件）、`ruff check`、`ruff format --check` 通过。都带 `-W error`，真实 PostgreSQL 17。
 
 变异测试：脚本 `reports/runtime/t033-mutants/mutants-t033s4b-r1.py`（SHA-256 `61ca4fa7338a2efb9a56053db322d1342b7517ba275ac5f1deda35626753b0b2`）有 5 个变异体（没有字也转、回到每页 20 个字、NUL 算字、空白算字、每页都要有字），在 `f9e6a52`（工作区干净）每个跑 `tests/security/test_convert_job.py` 里名字带 pdf 的用例（`-x -W error -k pdf`）。日志 `reports/runtime/t033-mutants/t033s4b-r1-mutants-f9e6a52.log`（SHA-256 `6c3622e519598424244dee23be7b7cce60ab942c4567f789d2a8cab2dab1a2d9`）：未变异 9 个通过；5 个全部被杀。
+
+## 合同审核第 2 轮以后的修改（第 2b 片）
+
+合同第 2 轮审核（`reports/evidence/T033/review-contract.md`）的 R2-08 落在第 2b 片（`agent/T033-route`，`aaafdda`）：同样的字节已作为别的类型存过（抓取保存网页时的 WARC，`application/warc`）时，`storage.stage` 按 R1-08 保留第一次的类型，这一行不是能存入的上传；上传 415（`unsupported_media_type`），行照旧（类型、状态、文件名不变）。用例：先以 WARC 的类型存下一份字节，再把同样的字节当 Markdown 上传。
+
+第 1 片（`getResource` 的 `original_asset_id`）按 R2-01 并进了合同片（`2779e26`）：合同要求的字段与填它的代码一起进 main。`agent/T033-original` 不再单独合并，第 2a 片直接叠在合同片上。
+
+在 `d17f002`（合并了合同片的第二部分 `d1dfa30` 以后，工作区干净）：`tests/unit` 与 `tests/contract` 1500 个通过；`tests/security/test_uploads_api.py`、`test_assets_api.py`、`test_resource_api.py` 79 个通过（都带 `-W error`，真实 PostgreSQL 17）；`ruff check`、`ruff format --check`、`mypy`（178 个文件）通过。
+
+变异测试：脚本 `reports/runtime/t033-mutants/mutants-t033s2b-r2.py`（SHA-256 `d1168b1fd0f87ba767e6d3719b174ff57e565c6e8f881350c218af85c52970b9`）有 1 个变异体（已存为别的类型的字节当上传收下），在 `d17f002`（工作区干净）跑 `tests/security/test_uploads_api.py`（`-x -W error`）。日志 `reports/runtime/t033-mutants/t033s2b-r2-mutants-d17f002.log`（SHA-256 `1438a213b72c01b0b517387696b6791fd200578c028e3dd506ec55109071fe5e`）：未变异 33 个通过；1 个被杀。
+
+## 合同审核第 2 轮以后的修改（第 3 片）
+
+合同第 2 轮审核的 R2-02、R2-04 落在第 3 片（`agent/T033-save-files`，`7671d50`；先合并了第 2b 片的修改 `3ef2834`）：
+
+- R2-02：`command` 是 `contracts/commands.json` 里把文件当链接清单的命令（`/开源`、`/网页`：`ingestions.LINK_LISTS`）时，带文件的请求 422（`body.asset_ids`），不论 `options.link_extract`；命令栏发 `/开源` 不带 `link_extract`，第 1 轮只看 `link_extract` 的检查拦不住它。两个命令各一个用例。
+- R2-04：文件合并进还没有内容版本的文档时，这一项先是 `processing`（不是 `duplicate`；同一个文件的两次存入同时处理时，后一次也是），它的转换任务的载荷带 `merged: "yes"`（`pipeline.MERGED`）；任务结束时按转换的结果结束这一项（转换任务的那一片），存入的回执因此有这次转换的警告或失败。已有内容版本的照旧 `duplicate`、不排任务。
+
+在 `7671d50` 提交以前、改动与提交相同的工作区上：`test_ingestions_api.py`、`test_ingestion_preview.py`、`test_generated_content_api.py`、`test_cancel_retry_api.py` 226 个通过；`ruff check`、`ruff format --check`、`mypy`（179 个文件）通过。在 `3ef2834`（工作区干净）：`tests/security/test_save_files.py` 26 个通过，`tests/unit` 与 `tests/contract` 1510 个通过。都带 `-W error`，真实 PostgreSQL 17。
+
+变异测试：脚本 `reports/runtime/t033-mutants/mutants-t033s3-r2.py`（SHA-256 `7b884216482d3c3e6166caeeedb4a28ce8697a6e96cce51da5501fffee491d28`）有 3 个变异体（链接清单命令的文件存成笔记、合并的项一开始就是 `duplicate`、合并排的任务不带 `merged`），在 `3ef2834`（工作区干净）每个跑 `tests/security/test_save_files.py`（`-x -W error`）。日志 `reports/runtime/t033-mutants/t033s3-r2-mutants-3ef2834.log`（SHA-256 `57d905e9cbd8ba87c9ef1578ab745fcea18a25f532a44efeb13c2bf5d6d011f2`）：未变异 26 个通过；3 个全部被杀。
+
+## 合同审核第 2 轮以后的修改（第 4a 片）
+
+合同第 2 轮审核的 R2-03、R2-04、R2-07 落在第 4a 片（`agent/T033-convert`，`d675db1`；先合并了第 3 片的修改 `2b2689b`）：
+
+- R2-03：写回时先锁存入，再 `FOR SHARE` 读文件的行（`converting.HELD`；与第一次存入先锁文件、再锁文档的顺序一致），再锁文档。文件已不是 `available`，或 `sha256` 已不是读到的那份（`converting.held`），就不写版本、不排结构任务，这一项按原件不可用失败（`pipeline.fail_file`：`failed`、`ITEM_FAILED`）。旧版 Word 文件（`DOC_LEGACY`，保留不读）的写回也先查文件。用例：子进程读完以后文件被隔离、`sha256` 变了，各一个；旧版 Word 文件在写回以前被隔离。
+- R2-04：合并进来的项（任务带 `merged`）与新文档的项一样由它的任务结束：转出来、文档已有正文、`FILE_UNREADABLE`、`DOC_LEGACY` 都带各自的警告，成功时是 `duplicate`；原件不在就 `failed`，管理员重试转出来以后回到 `duplicate`（`RECOVERED`）。用例：先撤销建文档的那次存入，合并的项因原件被隔离失败、恢复以后重试成为 `duplicate`；旧版 Word 文件的警告；子进程拒绝的文件（`FILE_UNREADABLE`）；两次存入都排了任务，第一个转出来，第二个 `duplicate`、没有警告、只有一个版本。
+- R2-07：`getIngestion` 读文件项的转换任务（去重键 `convert:<项>:<sha256>`），按它的状态显示这一项，与抓取、抽取一样（`fetching_now`）：管理员取消排队中的任务，回执显示已取消、存入 `partial`；取消正在跑的任务，租约已失，晚到的写回什么也不写（没有版本，文档仍是 `partial`）。
+
+在 `d675db1`（工作区干净）：`tests/security/test_convert_job.py` 45 个通过；`test_save_files.py`、`test_ingestions_api.py`、`test_cancel_retry_api.py`、`test_fetch_job.py`、`test_extract_job.py` 323 个通过；`tests/unit` 与 `tests/contract` 1515 个通过；`mypy`（183 个文件）、`ruff check`、`ruff format --check` 通过。都带 `-W error`，真实 PostgreSQL 17。
+
+变异测试：脚本 `reports/runtime/t033-mutants/mutants-t033s4a-r2.py`（SHA-256 `0d671e0d725cf9ca9aa7ac3bc6794f775c894f80d9b856d47d9d1f34711f8c25`）有 10 个变异体（写回不再查文件、只查状态不查哈希、保留不读的写回不查文件、旧版 Word 文件的写回不给文件、合并的项成功时记 `succeeded`、`END_FILE` 总记 `succeeded`、恢复总记 `succeeded`、失败到底时不看 `merged`、不读任务的 `merged`、回执不读转换任务），在 `d675db1`（工作区干净）每个跑 `tests/security/test_convert_job.py`（`-x -W error`）。日志 `reports/runtime/t033-mutants/t033s4a-r2-mutants-d675db1.log`（SHA-256 `e28cf0df2a1b2a308aac9eb10ed7c7ebe901c8d06536e60f4d7f7631f4afe066`）：未变异 45 个通过；10 个全部被杀。
+
+## 合同审核第 2 轮以后的修改（第 4b 片）
+
+合同第 2 轮审核的 R2-09 与 R2-03、R2-04 的 PDF 一侧落在第 4b 片（`agent/T033-convert-docs`，`a5faf24`、`9393c50`；先合并了第 4a 片的修改 `0a06e55`）：
+
+- R2-09（J05）：DOCX 里样式是代码的段落（`CODE_STYLES`：`Code`、`Code Block`、`Source Code`、`HTML Preformatted`，按样式名或去掉空格的样式 ID 认），以及全部文字都是等宽字体的段落（`MONOSPACE`，不分大小写），连着的几段成为一个代码块：Mammoth 的样式映射给 `pre` 并以换行分隔，空段落不丢（`ignore_empty_paragraphs=False`），空格与制表符照原样；清洗后是代码块（`raw_code`）。表格的合并单元格成为 `colspan`、`rowspan`。用例：按样式 ID、按样式名（样式 ID 是别的）、按等宽字体的三段代码，带缩进、空行、开头的制表符；夹着一个等宽字体的词的段落仍是段落；一个有横向与纵向合并单元格的表格。
+- R2-03：加密或不支持的 PDF（保留不读）的写回也先查文件：子进程读完以后被隔离，这一项失败。
+- R2-04：合并进来的项由它的任务结束：加密的 PDF 带 `PDF_ENCRYPTED`，成功时是 `duplicate`。
+
+在 `a5faf24`（工作区干净）：`tests/security/test_convert_job.py` 67 个通过；`test_save_files.py` 与 `test_uploads_api.py` 59 个通过；`tests/unit` 与 `tests/contract` 1537 个通过；`mypy`（183 个文件）、`ruff check`、`ruff format --check` 通过。都带 `-W error`，真实 PostgreSQL 17。`9393c50` 只改了一个用例，改后 `test_convert_job.py` 67 个通过（变异测试的未变异一次）。
+
+变异测试：脚本 `reports/runtime/t033-mutants/mutants-t033s4b-r2.py`（SHA-256 `2fda71538cfdcc4b695c18799f7807cfb5f982bd9d40262c9c8ac5d4f2ddc75b`）有 9 个变异体（不给代码样式映射、等宽字体的段落不算代码、只按样式名认、只按样式 ID 认、丢掉代码里的空行、字体按写法比较、有一段等宽字体就算代码、不支持的 PDF 的写回不给文件、不支持的 PDF 的合并项记 `succeeded`），每个跑 `tests/security/test_convert_job.py`（`-x -W error`）。第一次在 `a5faf24` 跑（日志 `t033s4b-r2-mutants-a5faf24.log`，SHA-256 `2b4a7ad5a6759c65056af5f5a3b9666878f4a9794cb3e2b4abcd7817962f91f9`），“有一段等宽字体就算代码”活下来：用例里没有夹着代码的普通段落，`9393c50` 补上。在 `9393c50`（工作区干净）：未变异 67 个通过；9 个全部被杀，日志 `reports/runtime/t033-mutants/t033s4b-r2-mutants-9393c50.log`（SHA-256 `351af4e9ab8b70a5aaaf2d2acc2f42e4934f6e1c7e7161ce739dc70968abc47c`）。
