@@ -782,23 +782,35 @@ def test_an_upload_is_stored_staged_and_is_no_available_original_yet(
         storage.read(conn, config, account.workspace_id, stored.id)
 
 
-@pytest.mark.parametrize("state", ["staged", "deleted"])
-def test_an_upload_of_content_staged_or_deleted_is_the_same_row_staged_with_this_upload_s_type_and_name(
-    state: str, config: AppConfig, session: Session, make_account: Callable[..., Account]
+def test_an_upload_of_content_deleted_is_the_same_row_staged_with_this_upload_s_type_and_name(
+    config: AppConfig, session: Session, make_account: Callable[..., Account]
 ) -> None:
     account = make_account()
     data = b"# the same bytes"
     with session(account) as conn:
         first = storage.stage(conn, config, account.workspace_id, data, "text/plain", "first.txt")
         conn.execute(
-            text("UPDATE artifacts SET state = :state, deleted_at = CASE WHEN :state = 'deleted' THEN now() END "
-                 "WHERE id = :id"),
-            {"state": state, "id": first.id},
-        )  # fmt: skip
+            text("UPDATE artifacts SET state = 'deleted', deleted_at = now() WHERE id = :id"), {"id": first.id}
+        )
     with session(account) as conn:
         again = storage.stage(conn, config, account.workspace_id, data, "text/markdown", "second.md")
     assert (again.id, again.media_type) == (first.id, "text/markdown")
     assert kept_as(session, account, first.id) == ("staged", None, "text/markdown", "second.md")
+
+
+def test_an_upload_of_content_staged_is_the_same_row_with_its_first_upload_s_type_and_name(
+    config: AppConfig, session: Session, make_account: Callable[..., Account]
+) -> None:
+    """ADR-083 point 1: an id an upload was given keeps what it was given it for; the same bytes uploaded again under
+    another name (another tab, say) get the same id, its first type and name."""
+    account = make_account()
+    data = b"# the same bytes"
+    with session(account) as conn:
+        first = storage.stage(conn, config, account.workspace_id, data, "text/markdown", "first.md")
+    with session(account) as conn:
+        again = storage.stage(conn, config, account.workspace_id, data, "text/plain", "second.txt")
+    assert (again.id, again.media_type) == (first.id, "text/markdown")
+    assert kept_as(session, account, first.id) == ("staged", None, "text/markdown", "first.md")
 
 
 def test_an_upload_of_content_already_available_leaves_it_as_it_is(
