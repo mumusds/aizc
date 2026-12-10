@@ -34,7 +34,7 @@ gets its receipt whatever happened to them since, and a refusal rolls the whole 
 previewIngestion (T003, ADR-082) takes the same request, checks it as createIngestion does and refuses what it
 refuses, and writes nothing: it says what each item the save would make now is, new, merged into a resource there
 already (existing), or merged into an earlier item's (repeated). A file's item is a document: existing when one of the
-workspace's has that file as its source (ADR-083 point 2).
+workspace's has that file as its source (ADR-083 point 2), repeated when an earlier item names the same file (R4-02).
 """
 
 import hashlib
@@ -166,14 +166,16 @@ SAVED_FILES = text(
 
 
 def _files(conn: Connection, ws: UUID, files: list[UUID]) -> None:
-    """The request's files are the workspace's uploads still there, each named once (one named twice is found fewer
-    times than named), together at most batch_files_max_bytes (ADR-083 point 2); else 422 naming body.asset_ids.
-    Which one is at fault goes unsaid, as for cited resources. One quarantined or deleted after this and before the
-    save's first job fails its item there (app.pipeline)."""
+    """The request's files are the workspace's uploads still there, of a type a save takes, together at most
+    batch_files_max_bytes (ADR-083 point 2), a file named more than once counted once (the same bytes dropped twice
+    are one upload: each naming is an item, R4-02); else 422 naming body.asset_ids. Which one is at fault goes unsaid,
+    as for cited resources. One quarantined or deleted after this and before the save's first job fails its item there
+    (app.pipeline)."""
     if not files:
         return
-    rows = conn.execute(FILES, {"ws": ws, "ids": files}).all()
-    if len(rows) != len(files) or any(
+    named = set(files)
+    rows = conn.execute(FILES, {"ws": ws, "ids": list(named)}).all()
+    if len(rows) != len(named) or any(
         row.state not in ("staged", "available") or row.media_type not in uploads.TYPES for row in rows
     ):
         raise ApiError("invalid_request", "文件须是本工作区上传的、还在的。", details={"fields": ["body.asset_ids"]})
@@ -371,12 +373,16 @@ def preview_ingestion(
             )
         )
     documents = {row.file: row for row in ctx.conn.execute(DOCUMENTS, {"ws": ws, "ids": files})}
+    previewed: set[UUID] = set()
     for file in files:
         row = documents[file]
+        # a file named again is merged into the document its earlier item makes or merges into (R4-02)
+        status = "repeated" if file in previewed else "new" if row.id is None else "existing"
+        previewed.add(file)
         items.append(
             schemas.IngestionPreviewItem.model_validate(
                 {
-                    "status": "new" if row.id is None else "existing",
+                    "status": status,
                     "resource_id": row.id,
                     "resource_type": "document",
                     "resource_subtype": row.subtype,
