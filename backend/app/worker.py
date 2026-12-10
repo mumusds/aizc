@@ -93,7 +93,8 @@ HANDLER_ERROR = "handler_error"
 
 @dataclass(frozen=True)
 class Done:
-    """Success; `write` runs in the transaction that marks the job succeeded (next-stage jobs, results)."""
+    """Success; `write` runs in the transaction that marks the job succeeded (next-stage jobs, results). A write that
+    raises jobs.Refused rolls it back, and the job fails for good with its code instead (R5-02)."""
 
     write: jobs.WriteBack | None = None
 
@@ -353,7 +354,10 @@ def _before_commit(deadline: float) -> jobs.BeforeCommit:
 def _write(engine: Engine, job: jobs.Claimed, outcome: Done | Retry | Fail | Block, deadline: float) -> None:
     last = _before_commit(deadline)  # every write-back's last check, under the job's row lock
     if isinstance(outcome, Done):
-        jobs.complete(engine, job, _within(outcome.write, deadline), before_commit=last)
+        try:
+            jobs.complete(engine, job, _within(outcome.write, deadline), before_commit=last)
+        except jobs.Refused as refused:  # its write-back found it cannot succeed, rolled back (R5-02)
+            jobs.fail(engine, job, refused.code, retryable=False, before_commit=last)
     elif isinstance(outcome, Retry):
         jobs.fail(engine, job, outcome.code, retryable=True, before_commit=last, not_before=outcome.after)
     elif isinstance(outcome, Fail):
