@@ -132,6 +132,54 @@ def test_bytes_of_no_kind_taken_are_unsupported_whatever_the_name_says(
     assert kept(live_db, user.account) == []
 
 
+PAGE = b"<!doctype html><html><body><p>captured</p></body></html>"
+
+
+def test_a_captured_page_is_taken_as_html_and_kept_staged(
+    user: User, live_db: LiveDatabase, store: Path, contract: Contract
+) -> None:
+    """ADR-084 point 1: purpose capture takes HTML; the answer says capture, the file is staged as any upload is, and
+    the same bytes uploaded for either purpose are the same file."""
+    response = upload(user, PAGE, "page.html", "text/html", purpose="capture")
+    assert response.status_code == 201, response.text
+    asset = contract.check("uploadAsset", response)
+    assert (asset["size_bytes"], asset["media_type"], asset["purpose"]) == (len(PAGE), uploads.HTML, "capture")
+    assert kept(live_db, user.account) == [(uuid_of(asset), "staged", uploads.HTML, "page.html", len(PAGE))]
+    again = contract.check("uploadAsset", upload(user, PAGE, "other.html", purpose="upload"))
+    assert (again["id"], again["purpose"]) == (asset["id"], "upload")
+    assert [p.read_bytes() for p in store.rglob("*") if p.is_file()] == [PAGE]
+
+
+@pytest.mark.parametrize(
+    ("data", "filename"),
+    [(b"%PDF-1.7\n1 0 obj", "page.html"), (b"plain words", "page.txt"), (b"# title", "page.md"), (docx(), "page.html"),
+     (b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR", "page.html")],
+    ids=["pdf", "plain text", "markdown", "docx", "png"],
+)  # fmt: skip
+def test_a_capture_of_anything_but_html_is_unsupported_and_stores_nothing(
+    user: User, live_db: LiveDatabase, store: Path, contract: Contract, data: bytes, filename: str
+) -> None:
+    response = upload(user, data, filename, "text/html", purpose="capture")
+    assert response.status_code == 415
+    assert contract.check("uploadAsset", response)["error"]["code"] == "unsupported_media_type"
+    assert kept(live_db, user.account) == []
+    assert [p for p in store.rglob("*") if p.is_file()] == []
+
+
+def test_a_capture_of_bytes_first_uploaded_as_plain_text_is_unsupported_the_file_as_it_was(
+    user: User, live_db: LiveDatabase, contract: Contract
+) -> None:
+    """The purpose is not kept and the first upload's type stays (ADR-083 point 1): bytes first taken as plain text are
+    no captured page, though named .html now (ADR-084 point 1)."""
+    words = b"just words, no markup"
+    first = contract.check("uploadAsset", upload(user, words, "words.txt"))
+    assert first["media_type"] == uploads.TEXT
+    response = upload(user, words, "page.html", "text/html", purpose="capture")
+    assert response.status_code == 415
+    assert contract.check("uploadAsset", response)["error"]["code"] == "unsupported_media_type"
+    assert kept(live_db, user.account) == [(uuid_of(first), "staged", uploads.TEXT, "words.txt", len(words))]
+
+
 def test_a_token_needs_ingest_write_a_session_its_csrf_token_and_no_credential_is_unauthenticated(
     user: User, app: FastAPI, contract: Contract
 ) -> None:
@@ -156,8 +204,8 @@ def test_a_token_needs_ingest_write_a_session_its_csrf_token_and_no_credential_i
          b"Content-Disposition: form-data; name=\"purpose\"\r\n\r\nupload\r\n--b--\r\n",
          "multipart/form-data; boundary=b", "body.file"),  # an empty file
         (b"--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a\"\r\n\r\nx\r\n--b\r\n"
-         b"Content-Disposition: form-data; name=\"purpose\"\r\n\r\ncapture\r\n--b--\r\n",
-         "multipart/form-data; boundary=b", "body.purpose"),
+         b"Content-Disposition: form-data; name=\"purpose\"\r\n\r\ngenerated\r\n--b--\r\n",
+         "multipart/form-data; boundary=b", "body.purpose"),  # no task uploads generated content (ADR-084 point 1)
         (b"--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a\"\r\n\r\nx\r\n--b\r\n"
          b"Content-Disposition: form-data; name=\"note\"\r\n\r\nhi\r\n--b--\r\n",
          "multipart/form-data; boundary=b", "body"),

@@ -610,7 +610,7 @@
                       "capture",
                       "generated"
                     ],
-                    "description": "目前只收 upload（ADR-083）；capture 归 T005、T028，generated 没有用到它的地方，都回 422（字段 body.purpose）。"
+                    "description": "收 upload（ADR-083）与 capture（ADR-084：客户端捕获的页面，只收 HTML，别的 415）；generated 没有用到它的地方，回 422（字段 body.purpose）。用途不存：同样的字节无论以哪种用途上传都是同一个文件。"
                   }
                 },
                 "required": [
@@ -12816,7 +12816,8 @@
               "string",
               "null"
             ],
-            "format": "uri"
+            "format": "uri",
+            "description": "来源记录的地址（F09）。与恰好一个 HTML 文件（asset_ids）一起写时，是这个页面的捕获（ADR-084）：只有一项，链接是它，文件是捕获的内容，这时它要是一个 http(s) 链接，否则 422（字段 body.source_url）。"
           },
           "hints": {
             "$ref": "#/components/schemas/Hints"

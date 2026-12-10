@@ -6,13 +6,17 @@
   once, nothing read; a body past it as it comes, or a file past file_max_bytes, is 413 the moment it goes past, the
   rest not read; both name file_max_bytes. Anything but the form (exactly a file with a name and a purpose; a client
   gone before the body ended too) is 422 with the field at fault.
-- The purpose must be upload (capture and generated are other tasks'): else 422 body.purpose.
-- The type is found from the bytes (app.uploads.sniff): no type taken is 415.
+- The purpose must be upload or capture (a page a client captured, ADR-084 point 1; generated is no task's): else 422
+  body.purpose.
+- The type is found from the bytes (app.uploads.sniff): no type taken is 415; for a capture, any type but HTML too,
+  nothing stored. The purpose is not kept: the same bytes are the same file whatever it was, its first name and type
+  kept; a capture of bytes first uploaded as another type (plain text, say) is 415 once that is known, the file as it
+  was.
 - The bytes are stored (storage.stage) in a second transaction, once the credential is found still valid (the body
   may have taken a while: still_signed_in): staged; the same bytes are the same file; quarantined content is 409
   invalid_state; a store that cannot be written 503.
-- 201 with the Asset: its id, size, the type found, its purpose. No Idempotency-Key: sent again, the same bytes are the
-  same file.
+- 201 with the Asset: its id, size, its type, the purpose asked for. No Idempotency-Key: sent again, the same bytes are
+  the same file.
 """
 
 import logging
@@ -32,6 +36,7 @@ log = logging.getLogger("techvault.api")
 router = APIRouter()
 
 UPLOAD = policy("uploadAsset", scopes=("ingest:write",))
+PURPOSES = ("upload", "capture")
 TOO_LARGE = {"limit": "file_max_bytes"}
 
 
@@ -78,10 +83,10 @@ async def upload_asset(request: Request) -> schemas.Asset:
         raise ApiError("invalid_request", details={"fields": [error.field]}) from None
     except uploads.TooLarge:
         raise ApiError("payload_too_large", details=TOO_LARGE) from None
-    if upload.purpose != "upload":
+    if upload.purpose not in PURPOSES:
         raise ApiError("invalid_request", details={"fields": ["body.purpose"]})
     media_type = await run_in_threadpool(uploads.sniff, upload.data, upload.filename)
-    if media_type is None:
+    if media_type is None or (upload.purpose == "capture" and media_type != uploads.HTML):
         raise ApiError("unsupported_media_type")
     try:
         stored = await run_in_threadpool(_staged, request, principal, upload, media_type)
@@ -93,4 +98,10 @@ async def upload_asset(request: Request) -> schemas.Asset:
     except storage.Corrupt:
         log.error("uploadAsset: the store's row of the content contradicts it")
         raise ApiError("internal_error") from None
-    return schemas.Asset(id=stored.id, size_bytes=stored.size_bytes, media_type=stored.media_type, purpose="upload")
+    if upload.purpose == "capture" and stored.media_type != uploads.HTML:  # the same bytes first uploaded as another
+        raise ApiError("unsupported_media_type")
+    asked = upload.purpose
+    return schemas.Asset(
+        id=stored.id, size_bytes=stored.size_bytes, media_type=stored.media_type,
+        purpose="capture" if asked == "capture" else "upload",
+    )  # fmt: skip
