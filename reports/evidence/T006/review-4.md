@@ -189,3 +189,21 @@ ADR-050 第 1 条（播放页只看主机与路径）、第 2 条（取连接以
 复现（变异）：脚本 `reports/runtime/t006-mutants/mutants-s4-r7.py`（SHA-256 `ec5dd70c5e78678f1e142ce060b94fa87a98b87806d76b981f340bd735844afe`）在 `8db131c` 的干净检出上逐条放回旧行为，每个变异只跑与它对应的用例：未变异 16 passed；5 个变异都被杀死，没有存活。日志 `s4-r7-mutants-8db131c8.log`（SHA-256 `19541aea4c047d34fa9b58a70276abd5945a4ff503697cf79c3beaf4994a11da`）。
 
 第 7 轮：高、中级 3 条（第 1 至 6 轮 10、8、7、6、4、3 条），误报 0（J7-3 半条不成立，不另计），第一次没有减少。下一轮（第 8 轮，上限）仍不减少就停审、做收口复核。修复在 `e46488c`（ADR-050）、`15b1836`（代码与用例）、`8db131c`（清单）。
+
+## 第 8 轮（上限）
+
+审核 `agent/T006-egress-proxy` 到 `cd1e31b`，重点是第 7 轮的修复 `bfc79e3..cd1e31b`。`reports/runtime/codex-review-20261210T103517Z-r8.Uq3vjl/review.json`（SHA-256 `924fc4b85f61006aa6a15acb2bb371509f48f27556de28ae9c0920218c0fba9f`）：要修改，1 高 2 中。逐条核实都成立，没有误报。
+
+| 编号 | 级别 | 问题 | 处理 |
+| --- | --- | --- | --- |
+| J8-1 | 高 | 抓取期间撤销的 `TRASH` 只看来源、`user_revision` 与标注：文章 A 还在抓取时，另一次存入的生成文章按 ADR-039 引用 A（`derived_from` 关系，A 的来源与 `user_revision` 都不变）；这时有 `resource:delete` 的撤销把 A 移进回收站，违反 ADR-040 第 1 条“不删除另一次存入也指向的资源”。`TRASH` 是本片新加的（main 上的撤销只在第一个任务以前），本片让存入在抓取期间可撤销，才有这个窗口 | 已修复：`TRASH` 另要求没有这次存入以外的资源指向它（关系的目标是它）。生成文章的存入按 ADR-039 先 `FOR KEY SHARE` 锁住被引用的资源，撤销按资源号 `FOR UPDATE` 锁住以后才判断，两者先后分明。用例：`test_a_cancel_leaves_a_resource_someone_else_has_a_hand_in[an article citing it]`，经接口存一篇引用它的生成文章（核对关系有一条、`user_revision` 仍是 1），撤销以后它仍在资料库 |
+| J8-2 | 中 | 第 7 轮写进 ADR-050 的“取连接至多等 5 秒”不对：`connect_timeout` 只管新建连接，池里的连接取出时先 `pool_pre_ping`，数据库停止应答（连接没断）时这次确认没有上限 | 已改正说法（代码不变）：取连接不在总时限里；新建的至多 5 秒；池里连接的确认在数据库停止应答时没有自己的上限，与 worker 别的数据库调用一样，由看门狗在步骤时限加两次连接超时以后结束 worker 进程（`worker.py` 模块说明已有这一条），租约到期后任务回到队列。ADR-050 第 2 条、代价与 `fetching._leased` 的说明照此改写 |
+| J8-3 | 中 | ADR-050 要求每一种永久失败第一次就 `blocked`，任务级的用例缺 `certificate_invalid`、`too_large`、`bad_encoding`、`bad_redirect`、`too_many_redirects`：把其中一个误加进 `TRANSIENT`，现有用例都还通过 | 已补用例：`test_any_other_failure_blocks_the_job_at_once_and_the_link_stays` 加太大（声明的长度超过 10 MiB）、写坏的 gzip、没有 `Location` 的 302、指向自己的 302（重定向太多次）；新用例 `test_a_certificate_the_system_does_not_trust_blocks_the_job_at_once`：TLS 站点用测试自己的自签名证书、抓取器只信系统的根证书，第一次就 `blocked`、`certificate_invalid`，项 `needs_action` 带 `FETCH_BLOCKED`，站点没有收到请求。ADR-050 的验收列出这些原因 |
+
+另有一条跟进（不计入，与第 7 轮相同）：心跳 30 秒与 docs/09 第 3 节的 20 秒不一致，早于本片，留给 T019。
+
+回归（`f5104c1`）：`tests/unit` 与 `tests/contract` 844 passed；`tests/security/test_fetch_job.py`、`test_cancel_retry_api.py`、`test_ingestions_api.py`、`test_generated_content_api.py` 330 passed；两次退出码都是 0。输出 `reports/runtime/t006-mutants/s4-r8-related.out`（SHA-256 `6ea385477c76f528f82f5bd140e06ec15bd8e37aa60413a0441af235eace4488`）。`ruff check`、`ruff format --check`、`mypy`（118 个文件）通过；`verify.py --write-manifest`、`gen_docs.py --check`，docs、reference、design、manifest PASS。
+
+复现（变异）：脚本 `reports/runtime/t006-mutants/mutants-s4-r8.py`（SHA-256 `719f3230a64550ea31d331f944622692ccfec6253e88618babb8fe4bb9f1c4ab`）在 `1a51467` 的干净检出上：未变异 16 passed；6 个变异（去掉关系的条件；五种原因各加进 `TRANSIENT`）都被杀死。日志 `s4-r8-mutants-1a51467f.log`（SHA-256 `e27761fab25b900186bf3ca2cd3283a81de8c047f7f634e1346093f366c15bf9`）。
+
+第 8 轮：高、中级 3 条（第 1 至 7 轮 10、8、7、6、4、3、3 条），误报 0。第 6 至 8 轮连续两轮没有减少，又到了 8 轮的上限：按 codex-review 第 4、5 条不再加轮，对第 8 轮之后的修复做收口复核（只审 `cd1e31b` 到复核时的 HEAD）。修复在 `798daf8`（ADR-050）、`f5104c1`（代码与用例）、`1a51467`（清单）。
