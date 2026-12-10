@@ -151,3 +151,21 @@ ADR-050 第 1 至 5 条、代价与验收按上面改写。
 复现（变异）：脚本 `reports/runtime/t006-mutants/mutants-s4-r5.py`（SHA-256 `4cd02771ed0faad1d46d5f5eeb1dea3c4c0e504e4a072ff58348d3299cc72709`）在 `f477449` 的干净检出上逐条放回旧行为，每个变异只跑与它对应的用例：不变异时 7 个通过；5 个变异全部被抓到（J5-1 至 J5-4 各至少一个，J5-4 两个方面：每一跳的等锁用满总时限、每一跳重新计时）。日志 `s4-r5-mutants-f477449.log`（SHA-256 `2fd2ebfde47965c12de6e1737096d0134674e3bc21fb29ad2dba96f212fcb7e9`）。
 
 第 5 轮：高、中级 4 条（第 1 至 4 轮 10、8、7、6 条），误报 0，在减少。修复在 `f6985cf`（ADR-050）、`ed2c7bc`（代码与用例）、`f477449`（清单）。
+
+## 第 6 轮
+
+审核 `agent/T006-egress-proxy` 到 `90437c8`，重点是第 5 轮的修复 `21f144a..90437c8`。`reports/runtime/codex-review-20261210T090950Z-r6.vQRC2H/review.json`（SHA-256 `3f1e6d85b4025d5b05231a657d84572e31c9719cc0433cd07675cacefb458e9a`）：要修改，2 高 1 中（第 5 轮 1 高 3 中）。逐条核实都成立，没有误报。
+
+| 编号 | 级别 | 问题 | 处理 |
+| --- | --- | --- | --- |
+| J6-1 | 高 | J5-3 的用例在注入故障以后调 `monkeypatch.undo()`，撤掉了这个用例共用的全部补丁：`alone`（worker 只取本用例的工作区）与名字解析的替身；随后两次 `run()` 用真实的抓取器扫会话数据库里所有工作区，别的用例留下的待抓链接可能被领走、访问公网，违反 ADR-050 第 7 条 | 已修复：故障只在 `monkeypatch.context()` 里注入、只覆盖那一次 `worker.cycle`；随后断言 `worker._workspaces` 仍只给本用例的工作区（再跑 worker 以前，补丁被撤掉的话用例在这里失败，不会去取别的工作区的任务） |
+| J6-2 | 高 | 视频网站播放页的判断在 `_leased` 里，`_exchange` 那时已经解析目标、连上站点或出口代理、做完 TLS 握手：短链接重定向到播放页、目标的名字解析不到时按 `unresolvable` 重试，用完次数显示 `FETCH_BLOCKED`；证书错误立即受阻。第 4 条要的是只留链接、成功结束 | 已修复：抓取器多一个参数 `unwanted_url`，每一跳在地址补全、通过语法检查以后、解析主机名以前问它；是播放页就按 `unwanted_media` 结束（`fetching._a_video_page`，按 `url_kind.json`）。`_leased` 只管租约。用例按“名字查得到”“名字查不到”参数化：记下抓取器解析过的名字，只有第一站的 `pages.test`；任务第一次就成功，没有原件 |
+| J6-3 | 中 | 第 253 行看过 `lost` 以后，成功的结果还要建 WARC，`_kept` 可能等存入记录或资源的行锁；等的时候心跳认定租约丢失、数据库里续租其实成功（回复迟到），`STILL_HELD` 照样通过，`_write_back` 与提交前的检查都不看 `lost`，原件、项与任务一起提交 | 已修复（worker，对所有任务）：`_write_back` 开始以前看 `lost`，置位就不开事务；提交前的最后检查（`_before_commit`，在任务行锁下）也看 `lost`，置位就按失租回滚。用例：抓到网页以后，写回开始以前、写回期间（写完、提交以前）各置位一次：任务仍 `running`、项 `processing`、资源没有原件；写回开始以前置位的，写回的函数一次也没被调用 |
+
+ADR-050 第 2 条（写回前与提交前看 `lost`，worker 对所有任务）、播放页的那一段、验收与影响的文件按上面改写；`worker.py` 的模块说明加一句。
+
+回归：修复的文件（提交为 `c5cdd1c` 的同一份）上跑 `tests/unit`、`tests/contract`、`tests/integration`、`tests/security`（门禁 G2、G3、G4 的范围，worker 对所有任务都改了）：按门禁 G2、G3、G4 分开跑：`tests/unit` 与 `tests/contract` 836 个、`tests/integration` 385 个、`tests/security` 1949 个通过，各自退出码 0（`-W error`、真实 PostgreSQL 17）。先把四组放在一个进程里跑过一次：前 1221 个（unit、contract、integration）没有失败，`tests/security` 后段出现大片失败，是已知的 integration 与 security 同一进程互相干扰，中途停下，单独跑全部通过；那次的输出另存 `reports/runtime/t006-mutants/s4-r6-mixed.out`（SHA-256 `fe83686047b6db5a531aac45d6a4aaabc5cf8437433f8398640d9476398476a6`）。输出 `reports/runtime/t006-mutants/s4-r6-related.out`（SHA-256 `1da529d9a8ce0c6c092303e136bfb15ddfb54da0e8971b12db52e4e4cbaf6974`）。`ruff check`、`ruff format --check`、`mypy`（118 个文件）通过；`verify.py` 的 docs、reference、design、manifest 与 `gen_docs.py --check` 通过。
+
+复现（变异）：脚本 `reports/runtime/t006-mutants/mutants-s4-r6.py`（SHA-256 `dccb377e402ae4fab1ea97510166664dffb203ebb772d65e0198609d09f11f84`）在 `ee20d2c` 的干净检出上逐条放回旧行为，每个变异只跑与它对应的用例：不变异时 6 个通过；5 个变异全部被抓到（J6-1 一个，J6-2、J6-3 各两个方面）。日志 `s4-r6-mutants-ee20d2c.log`（SHA-256 `727b524cd2c18a937639858baecb6fbee86d7e144ac9a96d6ca75764675c6faf`）。J6-1 的变异把 `monkeypatch.undo()` 放回去：用例在断言 `worker._workspaces` 时失败，在任何 worker 周期以前，不会去取别的工作区的任务、不出本机。
+
+第 6 轮：高、中级 3 条（第 1 至 5 轮 10、8、7、6、4 条），误报 0，在减少。修复在 `f77cf1a`（ADR-050）、`c5cdd1c`（代码与用例）、`ee20d2c`（清单）。
