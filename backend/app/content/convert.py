@@ -74,10 +74,12 @@ def _text(data: bytes) -> str:
 
 
 def _cleaned(page: str, by_content: bool = True) -> dict[str, Any]:
-    """What extract.extract gives a page with no address, as an entry's answer: no title, no description."""
+    """What extract.extract gives a page with no address, as an entry's answer: no title, no description; warned
+    CONTENT_REVIEW_REQUIRED when a table of a Word file's held a table in a cell, read as that cell's text (R8-02)."""
     found = extract.extract(page, "", by_content)
+    warnings = [REVIEW] if found.get("tables_in_cells") else []
     return {"language": found["language"], "author": found["author"], "published_at": found["published_at"],
-            "blocks": found["blocks"], "report": found["report"], "warnings": []}  # fmt: skip
+            "blocks": found["blocks"], "report": found["report"], "warnings": warnings}  # fmt: skip
 
 
 def markdown_file(data: bytes) -> dict[str, Any]:
@@ -145,10 +147,10 @@ def docx_file(data: bytes) -> dict[str, Any]:
         )  # fmt: skip
     except Exception:  # whatever Mammoth raises for a file it cannot read: answered with a fixed code, no content
         raise Invalid(UNREADABLE) from None
-    # a Word table is data whatever its cells hold, long text or a heading (R3-03, R4-01); one cell, or a table in one,
-    # still lays it out
+    # a Word table is data whatever its cells hold, long text, a heading (R3-03, R4-01) or a table, which is that
+    # cell's text (R8-02); one cell still lays it out
     found = _cleaned(f"<html><body><article>{made.value}</article></body></html>", by_content=False)
-    found["warnings"] = [PARTIAL_MEDIA] if images else []
+    found["warnings"] = ([PARTIAL_MEDIA] if images else []) + found["warnings"]
     return found
 
 
