@@ -137,3 +137,9 @@ ADR-052 的验收照此补写（`08f3f4a`）。
 检查（`0b4cf82`，工作区干净）：`tests/security/test_refresh_api.py`、`tests/security/test_ingestions_api.py`、`tests/contract`、`tests/unit` 977 passed，退出码 0，输出 `reports/runtime/t006-mutants/s6-r8-related.out`（SHA-256 `622b1a8be7ff9205ec74b8fef0b5c5dabeff8a6d4c04391deb749f6d83639c83`）；`ruff check`、`ruff format --check` 通过；`verify.py --write-manifest`，docs、reference、design、manifest PASS。第 7 轮的变异脚本在 `0b4cf82` 上重跑：未变异 3 passed，4 个变异（含按开头、按任意位置匹配路径）仍都被杀死，日志 `s6-r8-mutants-0b4cf82f.log`（SHA-256 `03cc22751695b8b3e4357ea2833c427cbfb758c675d2c577436cbac6515fdc9c`）。
 
 第 8 轮：高、中级 1 条（第 1 至 7 轮 2、2、1、2、1、2、1 条），误报 0。到了 8 轮上限、仍有中级问题：按 codex-review 第 4、6 条，对第 8 轮之后的修复（`5f874a7`、`bdc1d1d`、`0b4cf82` 与这份记录）做收口复核。
+
+## 收口复核
+
+审核第 8 轮之后的修复 `eff38de..480d3f2`（`5f874a7` ADR-052 的验收、`bdc1d1d` 用例、`0b4cf82` 清单、`480d3f2` 第 8 轮的记录）。`reports/runtime/codex-review-20261210T130743Z-rclosing.fWolH3/review.json`（SHA-256 `21fa851fb6d9aec0d8cc9da673eb81128c61c05d4719e874439b5670c4a8f80a`）：**通过**，高、中、低级 0 条：四个相近路径都不是 OpenAPI 里的 POST 操作，用例仍验得出按开头、按任意位置的误匹配，要求搜索接口放过超限请求的断言已去掉；ADR-052 与用例一致，清单里 ADR 的字节数与哈希相符。跟进 1 条，同第 6 至 8 轮：M1 以来搜索等别的 JSON 接口落实 docs/07 的 2 MiB 上限，另开修复，不属于本片。
+
+第 6 片收口复核通过，受审到 `480d3f2`；之后只有这份记录的提交。最终验证：`0b4cf82` 上的 `reports/runtime/t006-mutants/s6-r8-related.out`（SHA-256 `622b1a8be7ff9205ec74b8fef0b5c5dabeff8a6d4c04391deb749f6d83639c83`）与变异日志 `s6-r8-mutants-0b4cf82f.log`（SHA-256 `03cc22751695b8b3e4357ea2833c427cbfb758c675d2c577436cbac6515fdc9c`）。合并要等 M1 的签名批准、第 4、5 片先合并（第 4 片 BLOCKED，见 `.ai/state.json`）。
