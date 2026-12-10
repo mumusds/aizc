@@ -307,6 +307,13 @@ SVG = b'<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'
         b"<svg/>",
         b'<?xml version="1.0" encoding="UTF-8"?>\n' + SVG,
         b'<?xml version="1.0"?><!-- made by hand -->\n<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN">\n' + SVG,
+        b"<!-- " + b"(c) a long notice " * 120 + b"-->\n" + SVG,  # its root past the first 1024 bytes (R4-06)
+        b" \r\n" * 700 + SVG,
+        b'<?xml version="1.0"?>\n<?xml-stylesheet href="a.css" type="text/css"?>\n' + SVG,  # a processing instruction
+        b'<!DOCTYPE svg [\n  <!ENTITY note "a > b">\n  <!-- ] -->\n]>\n' + SVG,  # an internal subset holding a >
+        b'<svg:svg xmlns:svg="http://www.w3.org/2000/svg"><svg:rect/></svg:svg>',  # a namespace prefix
+        b'<!DOCTYPE svg SYSTEM "http://example.org/a>b[c.dtd">\n' + SVG,  # a literal holding > and [
+        b'<!DOCTYPE svg [ <!ENTITY e "]"> <?pi ]?> ]>' + SVG,  # ] in a literal and a processing instruction
     ],
 )
 @pytest.mark.parametrize("filename", ["image.svg", "notes.txt", "notes.md", "page.html", None])
@@ -321,6 +328,12 @@ def test_text_that_begins_as_an_svg_image_is_no_type_whatever_its_name(data: byt
         (b"<svgs>not an element named svg</svgs>", uploads.TEXT),
         (b"<!DOCTYPE html><body>" + SVG, uploads.HTML),  # a page that holds an image is a page
         (b'<?xml version="1.0"?>\n<note>no image</note>', uploads.TEXT),
+        (b"<!-- " + b"x" * 2000 + b" -->\n<note>no image</note>", uploads.TEXT),  # a long prolog, another root
+        (b"<!-- a comment that never ends <svg>", uploads.TEXT),
+        (b"<!DOCTYPE svg [ <!ENTITY e 'v'> <svg>", uploads.TEXT),  # a doctype that never ends
+        (b"<?xml version='1.0' <svg>", uploads.TEXT),
+        (b"<svg:svgs/>", uploads.TEXT),
+        (b'<!DOCTYPE svg SYSTEM "never closed> <svg>', uploads.TEXT),
     ],
 )
 def test_text_that_only_mentions_svg_keeps_its_type(data: bytes, found: str) -> None:
