@@ -93,3 +93,14 @@ T033 按 ADR-083 分片做，每片一个分支，叠在前一片上：
 在 `4d466e4` 提交以前、改动相同的工作区上：`tests/security/test_save_files.py`、`test_ingestion_preview.py`、`test_uploads_api.py` 78 个通过；`ruff check`、`ruff format --check` 通过。都带 `-W error`，真实 PostgreSQL 17。
 
 变异测试：脚本同上，`save-files` 组 2 个变异体（按 `hints` 而不是 `command` 认链接清单、不看 `command`），在 `4d466e4`（工作区干净）跑 `tests/security/test_save_files.py -k link_list`（`-x -W error`）；日志 `reports/runtime/t033-mutants/mutants-t033-r3-save-files.log`（SHA-256 `a7ef2055d267106b9df2f7bf3f0bd9bec8d0c69b07f98028ae3292bda7453f7e`）：未变异 4 个通过，2 个全部被杀。
+
+## 合同审核第 4 轮以后的修改（第 2 片）
+
+合同第 4 轮审核（`reports/evidence/T033/review-contract.md`）的 R4-06 落在第 2 片：
+
+- 第 2a 片（`agent/T033-parse`，`35d323d`；先合并了合同片的第 4 轮修改 `81ab373`）：`uploads.sniff` 认定是文本以后，去掉 BOM，用 `_svg` 从头读一遍 XML 的序言（不再是开头 1024 字节里的正则 `SVG_START`）：跳过空白、处理指令（`<?…?>`，XML 声明是其中之一）、注释与 `<!doctype …>`（引号里的字面量整段跳过；内部子集 `[…]` 里的字面量、注释、处理指令也整段跳过，里面的 `>`、`]` 不会提前收尾），序言以后的第一个元素是 `svg`（可以带命名空间前缀，不分大小写，后面是空白、`/` 或 `>`）的，415（图片归 T048），不论文件名。序言多长都往后读，每个字节至多读一次，不解析实体；序言没有收尾的（注释、doctype、字面量、XML 声明没有结束）照旧是文本。用例（五种文件名各一次）：根元素前有超过 1024 字节的注释、700 个空白、一个处理指令、内部子集的注释里有 `>` 与 `]`、命名空间前缀 `svg:svg`、doctype 的字面量里有 `>[`、子集的字面量里有 `]` 加一个处理指令；对照仍是文本：长序言以后是别的根元素、不收尾的注释、不收尾的 doctype、不收尾的 XML 声明、`<svg:svgs/>`、不收尾的字面量。
+- 第 2b 片（`agent/T033-route`，`3ac1199`；先合并了第 2a 片 `3c79ade`）：根元素前有一段超过 1024 字节的注释的 SVG，与原来的 SVG 一样，以 `.svg`（`image/svg+xml`）、`.txt`、`.md` 上传都是 415（`unsupported_media_type`），库里没有行，对象存储里没有文件。
+
+在 `35d323d`（工作区干净）：`tests/unit/test_uploads.py` 200 个通过；`ruff check`、`ruff format --check`、`mypy`（176 个文件）通过。在 `3ac1199`（工作区干净）：`tests/security/test_uploads_api.py` 39 个通过；`ruff check`、`ruff format --check`、`mypy` 通过。都带 `-W error`，真实 PostgreSQL 17。检查由 `reports/runtime/t033-review/checks-r4/checks.sh`（SHA-256 `4fb57de5319d55c7f1f538e256df845a6cca454355d2ac5d424b3241568ebacc`）逐片切到各片的提交跑，输出在同一目录，`summary.txt` 的 SHA-256 是 `06887c27089f691abb9f12561e60679791a8c98cca4bb7551e21a9e553d48adf`。
+
+变异测试：脚本 `reports/runtime/t033-mutants/mutants-t033-r4.py`（SHA-256 `8dee37e0f80669e9fbcc66e6ee5bf4160ae1d20e7643c9404701a003d0743ee2`，按片分组）。`parse` 组 8 个变异体（只读开头 1024 字节、处理指令只跳过 XML 声明、内部子集不当一段读、doctype 的字面量不跳过、子集的字面量不跳过、子集的注释不跳过、根元素不认命名空间前缀、不收尾的序言当图片），在 `35d323d`（工作区干净）跑 `tests/unit/test_uploads.py -k svg`（`-x -W error`）；日志 `reports/runtime/t033-mutants/mutants-t033-r4-parse.log`（SHA-256 `3bdcefa740ac8f570d0c299c17017877bbce21b0958e93a4e8a437b6fe828b00`）：未变异 70 个通过，8 个全部被杀。`route` 组 1 个变异体（只读开头 1024 字节），在 `3ac1199`（工作区干净）跑 `tests/security/test_uploads_api.py -k svg`；日志 `mutants-t033-r4-route.log`（SHA-256 `76d09664b6a14139b1e123f1c533c9d258f0e4bd74d86e982536585df6848d1d`）：未变异 6 个通过，被杀。
