@@ -102,9 +102,6 @@ def _check(body: schemas.IngestionRequest) -> list[str]:
         # a subtype goes with its type (resources' CHECK), and needs it named (F03): a rule across two fields the
         # contract's schema does not write, so it comes after the secret, naming the subtype (ADR-039)
         raise ApiError("invalid_request", "子类型要与它的类型一起给出。", details={"fields": ["body.hints.subtype"]})
-    files = body.asset_ids if "asset_ids" in given else []
-    if len(set(files)) != len(files):
-        raise ApiError("invalid_request", "同一个文件只能存一次。", details={"fields": ["body.asset_ids"]})
     links = links_in(text_in, LINKS_MAX)  # stops looking at the 201st (R4-04)
     if len(links) > LINKS_MAX:
         raise ApiError(
@@ -158,9 +155,10 @@ SAVED_FILES = text(
 
 
 def _files(conn: Connection, ws: UUID, files: list[UUID]) -> None:
-    """The request's files are the workspace's uploads still there, together at most batch_files_max_bytes (ADR-083
-    point 2); else 422 naming body.asset_ids. Which one is at fault goes unsaid, as for cited resources. One quarantined
-    or deleted after this and before the save's first job fails its item there (app.pipeline)."""
+    """The request's files are the workspace's uploads still there, each named once (one named twice is found fewer
+    times than named), together at most batch_files_max_bytes (ADR-083 point 2); else 422 naming body.asset_ids.
+    Which one is at fault goes unsaid, as for cited resources. One quarantined or deleted after this and before the
+    save's first job fails its item there (app.pipeline)."""
     if not files:
         return
     rows = conn.execute(FILES, {"ws": ws, "ids": files}).all()
