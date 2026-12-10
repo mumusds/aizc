@@ -9,9 +9,11 @@ import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { bytes, type PreviewItem } from './batch.ts';
 import { catalogs } from './i18n.ts';
-import { backFiles, backText, forgetReceipts, type IngestionItem, type Receipt } from './ingest.ts';
+import { backFiles, backText, forgetReceipts, type IngestionItem, POLL_LATER_MS, type Receipt } from './ingest.ts';
 import { Providers } from './Providers.tsx';
+import { LINKS } from './Links.tsx';
 import { Root } from './Root.tsx';
+import { navigate } from './router.ts';
 import { FILE_MAX_BYTES, FILES_MAX, FILES_MAX_BYTES, overFiles, UPLOAD_WAIT_MS } from './uploads.ts';
 
 const { document } = dom.window;
@@ -397,6 +399,63 @@ test('a session ended while files go up, another user signs in: the draft is not
   await page.signIn();
   assert.equal(page.bar()?.value, '');
   assert.deepEqual([page.held(), page.receipts()], [[], []]);
+});
+
+/** A page whose receipt's status read is answered 401 once the second file is on its way (R8-01). */
+async function endedByAnother(t: TestContext, logins: string[]) {
+  const said = { ending: false };
+  const page = await home(t, {
+    uploaded: (_, n) => {
+      if (n === 1) return stored(1);
+      said.ending = true;
+      return 'hang';
+    },
+    status: () =>
+      said.ending ? json(401, { error: { code: 'not_authenticated' } }) : json(503, { error: { code: 'unavailable' } }),
+    logins,
+  });
+  await page.type(link(1));
+  await page.enter(); // saved: its receipt is followed
+  await page.type('两份资料 #工作');
+  await page.attach(fileOf('a.md'), fileOf('b.md'));
+  await page.enter();
+  assert.deepEqual([page.uploads.length, page.open()], [2, 1], 'the second file on its way');
+  await page.wait(POLL_LATER_MS); // the receipt's next read: 401
+  assert.equal(page.bar(), null, 'the sign-in page');
+  assert.equal(page.open(), 0, 'the upload given up');
+  said.ending = false;
+  await page.signIn();
+  return page;
+}
+
+test('a session ended by another request while files go up: the draft waits for the same user (R8-01)', async (t) => {
+  const page = await endedByAnother(t, []);
+  assert.equal(page.bar()?.value, '两份资料 #工作', 'back in the empty bar');
+  assert.deepEqual(page.held(), ['a.md', 'b.md']);
+  assert.deepEqual(page.receipts(), ['两份资料 #工作', link(1)], 'its receipt says it was not saved');
+  assert.deepEqual([page.saves.length, page.uploads.length], [1, 2], 'nothing sent by itself');
+});
+
+test('a session ended by another request while files go up, another user signs in: nothing is theirs (R8-01)', async (t) => {
+  const page = await endedByAnother(t, ['someone-else']);
+  assert.equal(page.bar()?.value, '');
+  assert.deepEqual([page.held(), page.receipts()], [[], []]);
+  assert.deepEqual([page.saves.length, page.uploads.length], [1, 2]);
+});
+
+test('the home page left while files go up, the session still on: no draft is kept for later (R8-01)', async (t) => {
+  const page = await home(t, { uploaded: () => 'hang' });
+  await page.type('说明');
+  await page.attach(fileOf('a.md'));
+  await page.enter();
+  assert.equal(page.open(), 1);
+  await act(async () => navigate(LINKS));
+  await settle();
+  assert.equal(page.open(), 0, 'given up');
+  await act(async () => navigate('/'));
+  await settle();
+  assert.deepEqual(page.receipts(), [], 'no receipt: the session did not end');
+  assert.equal(page.saves.length, 0);
 });
 
 test('a change to the bar while files go up gives the rest up; Enter again on the same files sends nothing more', async (t) => {

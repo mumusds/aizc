@@ -106,7 +106,7 @@ export function App() {
   const text = useText();
   const call = useApi();
   // The signed-in user in their workspace: the receipts are kept for them (the bar's text is not kept across pages).
-  const { session } = useSession();
+  const { session, current: sessionNow } = useSession();
   const user = session.state === 'in' ? session.user : null;
   const owner =
     typeof user?.id === 'string' && typeof user.workspace_id === 'string' ? `${user.id}:${user.workspace_id}` : '';
@@ -123,7 +123,14 @@ export function App() {
   const asking = useRef<AbortController | null>(null);
   // A save with files: they are uploaded first, one at a time, while the bar holds what Enter saved (ADR-083 point 5);
   // a change to the bar, another Enter or the page going gives the rest up. Which file of how many is on its way.
-  const uploading = useRef<{ value: string; files: File[]; controller: AbortController } | null>(null);
+  // the files going up: what the bar held, the session they went up in, and how their draft is kept if it ends (R8-01)
+  const uploading = useRef<{
+    value: string;
+    files: File[];
+    controller: AbortController;
+    session: number;
+    keep: () => void;
+  } | null>(null);
   const [progress, setProgress] = useState<{ n: number; total: number } | null>(null);
   const [previewed, setPreviewed] = useState<{
     value: string;
@@ -144,9 +151,15 @@ export function App() {
   useEffect(
     () => () => {
       asking.current?.abort();
-      uploading.current?.controller.abort();
+      const going = uploading.current;
+      uploading.current = null;
+      going?.controller.abort();
+      // The session ended while files went up (a 401 to any request, a sign-out, here or in another tab): the home
+      // page goes, and the draft waits in the page's receipts as when the upload itself got the 401 (ADR-083 point 5,
+      // R8-01).
+      if (going && sessionNow() !== going.session) going.keep();
     },
-    [],
+    [sessionNow],
   );
   const composingNow = useRef(false); // an input method composing anywhere on the page: its keys are its own
   const [composing, setComposing] = useState(false); // the same, for live search: text being composed is not sent
@@ -331,7 +344,8 @@ export function App() {
     now?.controller.abort();
     asking.current?.abort();
     asking.current = null;
-    const going = { value, files: held, controller: new AbortController() };
+    const keep = () => receipts.keep(draftOf(value, chosen, held), sent);
+    const going = { value, files: held, controller: new AbortController(), session: sessionNow(), keep };
     uploading.current = going;
     setNotice(null);
     void (async () => {
@@ -351,7 +365,7 @@ export function App() {
           // the session ended (the page goes to the sign-in page): the draft waits in the page's receipts, as a save
           // refused for its session does, for the same user and workspace to sign in again (ADR-037, R7-01)
           uploading.current = null;
-          receipts.keep(draftOf(value, chosen, held), sent);
+          keep();
           return;
         }
         if (answer.kind === 'failed') {
