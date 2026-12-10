@@ -3391,10 +3391,10 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
    - 配额（`storage_bytes`）由用量的任务做，本条不计。
 
 2. **存入文件：`createIngestion` 的 `asset_ids`。**
-   - 检查（都在写任何行以前，与别的 422 同一处）：每个都是本工作区的、`staged` 或 `available` 的、类型是第 1 条认的五种之一（抓取存下的原件不行）；同一个不能写两次；合计不超过 `batch_files_max_bytes`（`details.limit: "batch_files_max_bytes"`）。不合要求的 422（`invalid_request`，字段 `body.asset_ids`）。`previewIngestion`（ADR-082）照做同样的检查。
+   - 检查（都在写任何行以前）：同一个不能写两次（与别的请求检查一起）；每个都是本工作区的、`staged` 或 `available` 的、类型是第 1 条认的五种之一（抓取存下的原件不行）；合计不超过 `batch_files_max_bytes`（`details.limit: "batch_files_max_bytes"`）。不合要求的 422（`invalid_request`，字段 `body.asset_ids`；哪一个不合不说，与引用的资源相同）。后三条与生成内容引用的资源一样，由持有幂等键、真正建存入的请求查（重放照旧回第一次的回执）；存入时它们变成 `available`。`previewIngestion`（ADR-082）照做同样的检查，什么都不改。
    - 项：文字里的链接照旧各一项，然后每个文件一项，按 `asset_ids` 的次序。有文件时，链接与标签以外的文字是每一项的备注（与链接项相同，ADR-044），#标签是每一项的用户标签；文字不再单独成一项。
-   - 文件的身份是它的 artifact：本工作区已有 `source_artifact_id` 是它的 `document`（不论在资料库、归档还是回收站），这一项是 `duplicate`，合并进它并放回资料库（标签、备注、来源照链接的合并规则）；预览里是 `existing`。否则建一份 `document`：标题是文件名去掉最后一个扩展名（没有文件名时是 artifact 的类型名，如 `PDF`），`source_artifact_id` 是这个文件，`ai_policy` 照存入的选项（与链接项相同，默认 `inherit`，`document` 类型的默认是 `local_only`：不发给远端模型）；项 `processing`，排转换任务。存入时 artifact 变成 `available`。
-   - 预览里文件项的类型是 `document`，标题按上面的规则。
+   - 文件的身份是它的 artifact：本工作区已有 `source_artifact_id` 是它的 `document`（不论在资料库、归档还是回收站；有几份时取最早建的），这一项是 `duplicate`，合并进它并放回资料库（标签、备注、来源照链接的合并规则），不再排转换任务；预览里是 `existing`。否则建一份 `document`：标题是文件名去掉最后一个扩展名（只有扩展名的名字如 `.bashrc` 整个留下；没有文件名、或去掉以后只剩空白时是类型名：`PDF`、`DOCX`、`DOC`、`HTML`、`Markdown`、`TXT`），`source_artifact_id` 是这个文件，`ai_policy` 照存入的选项（与链接项相同，默认 `inherit`，`document` 类型的默认是 `local_only`：不发给远端模型）；项 `processing`，排转换任务（载荷是 `resource_id` 与 `item_id`，任务行带 `ingestion_id` 与 `item_id`）。第一个任务找文档、建文档期间锁住文件的行，同一个文件的两次存入同时处理时，后一次等前一次提交、合并进它建的文档；各项按链接的哈希与文件的 id 排成的次序处理（回执仍按写下的次序），两次存入不互等成环。存入以后、第一个任务处理以前文件被隔离或删除的，这一项 `failed`（`ITEM_FAILED`），别的项照做。
+   - 预览里文件项的类型是 `document`，标题按上面的规则（`existing` 的是那份文档的标题）。回执（`getIngestion`）在第一个任务处理以前同样显示文件项：类型 `document`，标题按上面的规则（只给浏览器会话，ADR-037）。
 
 3. **转换任务 `convert`。**
    - 去重键 `convert:<项>:<文件的 SHA-256>`。在受限的子进程里转换（ADR-055：不带令牌与密钥、不访问网络、内存与时间有上限），读文件时核对哈希（ADR-048）。
@@ -3448,7 +3448,7 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
 
 **验收。**
 - `uploadAsset`（按 OpenAPI 校验）：五种类型各认对，扩展名与声明的类型骗不过（改名的可执行文件、PNG、ZIP 是 415；`.txt` 的 PDF 是 PDF）；25 MiB 可以、多一个字节 413，声明的长度太大时一个字节不读就 413，请求体太大时不读完就 413；空文件、缺部分、多部分、写坏的格式 422，客户端中途断开什么都不存；`purpose` 不是 `upload` 422；同样的字节两次是同一个 id；隔离的 409，没有对象存储 503；令牌没有 `ingest:write` 403，会话缺 CSRF 令牌 403，没有凭据 401；读请求体期间不占数据库连接，其间令牌被撤销的 401、什么都不存；没有写任何临时文件。
-- `createIngestion` 与 `previewIngestion` 的 `asset_ids`：别的工作区的、抓取的原件、写两次的、合计超过 100 MiB 的 422；项的次序、备注与标签、已存过的文件合并（含回收站里的）、新文档的标题与策略。
+- `createIngestion` 与 `previewIngestion` 的 `asset_ids`（`tests/security/test_save_files.py`）：别的工作区的、不存在的、隔离的、删除的、抓取的原件、写两次的 422，什么都不写、文件仍是暂存；4 个 25 MiB 的文件（恰好 100 MiB）可以，再多一个字节 422 并写明上限；项的次序（链接在前、文件按 `asset_ids`）、备注与标签、只有文件时文字不单独成项、已存过的文件合并（含回收站里的，预览是 `existing`）、新文档的标题（含没有文件名的）与策略、转换任务的去重键与载荷、存入以后文件是 `available`；第一个任务以前被隔离的文件只让它那一项失败；同一个文件的两次存入同时处理只建一份文档；回执与预览在第一个任务以前的文件项，令牌看不到标题。
 - 转换任务（真实子进程，`tests/security`）：MD、HTML、TXT、DOCX、PDF 各转出预期的块与页码；DOCX 的压缩炸弹（压缩比、合计、条目数）、外部关系（链接的图片与外部文件不读）、路径穿越的条目名；PDF 的加密、扫描件、带 JavaScript 的 PDF（脚本不执行，只取文字）；旧版 DOC；“不支持”的资源、项与警告；超时重试。
 - `getResource` 的 `original_asset_id`，与经它下载到的字节相同。
 - 网页（jsdom）：带附件回车的本地检查、逐个上传与进度、被拒绝的文件进预览、确认只存能存的、没回答时都留着；回执的文件项与警告文案；阅读器的下载链接。
@@ -3459,4 +3459,4 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
 **影响的文件。**
 - 合同：`contracts/openapi.yaml` 与 `contracts/openapi.json`（`Resource.original_asset_id`）、`contracts/examples.json`、`contracts/i18n/zh-CN.json`、`contracts/i18n/en.json`、`docs/07_API.md`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。不新增接口、表、列、命令、枚举值。
 - 依赖：`pyproject.toml`、`uv.lock`。
-- 实现：`backend/app/uploads.py`（新：请求体与类型）、`backend/app/api/uploads.py`（新：`uploadAsset`）、`backend/app/api/resource.py`、`backend/app/api/ingestions.py`、`backend/app/pipeline.py`、`backend/app/storage.py`、新的转换任务与子进程入口；`frontend/apps/web/src/` 的命令栏、预览、回执、阅读器；测试与 `tests/e2e/`。
+- 实现：`backend/app/uploads.py`（新：请求体与类型、文档的标题）、`backend/app/api/uploads.py`（新：`uploadAsset`）、`backend/app/api/resource.py`、`backend/app/api/ingestions.py`（`asset_ids` 的检查、项、回执与预览）、`backend/app/pipeline.py`（文件项建文档、排转换任务）、`backend/app/storage.py`、新的转换任务与子进程入口；`frontend/apps/web/src/` 的命令栏、预览、回执、阅读器；测试与 `tests/e2e/`。
