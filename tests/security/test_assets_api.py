@@ -433,6 +433,7 @@ def test_one_piece_of_an_original_is_in_memory_at_a_time(
     assert sending < 1.5 * storage.CHUNK, sending
 
 
+@pytest.mark.parametrize("leaving", [1, 2])
 def test_a_client_gone_while_a_piece_is_read_is_sent_nothing_more(
     user: User,
     stash: Callable[..., storage.Stored],
@@ -440,9 +441,11 @@ def test_a_client_gone_while_a_piece_is_read_is_sent_nothing_more(
     engine: Engine,
     app: FastAPI,
     monkeypatch: pytest.MonkeyPatch,
+    leaving: int,
 ) -> None:
-    """The client goes while the second piece is read: a read in a worker thread ends whatever is cancelled meanwhile
-    (as here, shielded), and what it read is not sent; nothing more is read; the file is closed."""
+    """The client goes while the first piece (before the reply began) or the second is read: a read in a worker
+    thread ends whatever is cancelled meanwhile (as here, shielded), and what it read is not sent; nothing more is
+    read; the file is closed."""
     stored = stash(user.account, secrets.token_bytes(3 * storage.CHUNK), "application/octet-stream")
     found = opened(engine, app, user.account, stored)
     kept = str(path_of(store, user.account, stored))
@@ -457,7 +460,7 @@ def test_a_client_gone_while_a_piece_is_read_is_sent_nothing_more(
             if read is not os.read:  # a step of the check (storage.checked), before the reply began
                 return read(*args)
             reads += 1
-            if reads == 2:
+            if reads == leaving:
                 reading.set()
                 with anyio.CancelScope(shield=True):  # a thread's read is not stopped by a cancel
                     await gone.wait()
@@ -478,8 +481,8 @@ def test_a_client_gone_while_a_piece_is_read_is_sent_nothing_more(
     assert [(after, message["type"]) for after, message in sent] == [
         (False, "http.response.start"),
         (False, "http.response.body"),
-    ]
-    assert reads == 2
+    ][: 2 * (leaving - 1)]
+    assert reads == leaving
     assert held(found.fd) != kept
 
 

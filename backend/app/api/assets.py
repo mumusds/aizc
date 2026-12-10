@@ -94,16 +94,16 @@ class Original(Response):
 
     async def _first(self) -> bytes:
         """The file checked a piece at a time (storage.checked), then its first piece read: before the reply begins.
-        A read in a worker thread ends whatever is cancelled meanwhile: a client gone then stops it after that read."""
+        A read in a worker thread ends whatever is cancelled meanwhile: a client gone then stops the check at the next
+        step (each call to a worker thread starts by looking for a cancel), and the first piece is not sent."""
         steps = storage.checked(self.found)
         try:
             while await run_in_threadpool(next, steps, False):
-                await anyio.lowlevel.checkpoint_if_cancelled()
+                pass
         finally:
             steps.close()
-        await anyio.lowlevel.checkpoint_if_cancelled()
         first = await run_in_threadpool(os.read, self.fd, min(storage.CHUNK, self.size)) if self.size else b""
-        await anyio.lowlevel.checkpoint_if_cancelled()
+        await anyio.lowlevel.checkpoint_if_cancelled()  # and for an empty file, which reads nothing more
         if len(first) < min(storage.CHUNK, self.size):  # never: the file was checked and is not rewritten
             raise storage.Corrupt(str(self.found.artifact.id))
         return first
