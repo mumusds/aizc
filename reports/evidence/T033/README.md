@@ -138,3 +138,33 @@ T033 按 ADR-083 分片做，每片一个分支，叠在前一片上：
 在 `a5faf24`（工作区干净）：`tests/security/test_convert_job.py` 67 个通过；`test_save_files.py` 与 `test_uploads_api.py` 59 个通过；`tests/unit` 与 `tests/contract` 1537 个通过；`mypy`（183 个文件）、`ruff check`、`ruff format --check` 通过。都带 `-W error`，真实 PostgreSQL 17。`9393c50` 只改了一个用例，改后 `test_convert_job.py` 67 个通过（变异测试的未变异一次）。
 
 变异测试：脚本 `reports/runtime/t033-mutants/mutants-t033s4b-r2.py`（SHA-256 `2fda71538cfdcc4b695c18799f7807cfb5f982bd9d40262c9c8ac5d4f2ddc75b`）有 9 个变异体（不给代码样式映射、等宽字体的段落不算代码、只按样式名认、只按样式 ID 认、丢掉代码里的空行、字体按写法比较、有一段等宽字体就算代码、不支持的 PDF 的写回不给文件、不支持的 PDF 的合并项记 `succeeded`），每个跑 `tests/security/test_convert_job.py`（`-x -W error`）。第一次在 `a5faf24` 跑（日志 `t033s4b-r2-mutants-a5faf24.log`，SHA-256 `2b4a7ad5a6759c65056af5f5a3b9666878f4a9794cb3e2b4abcd7817962f91f9`），“有一段等宽字体就算代码”活下来：用例里没有夹着代码的普通段落，`9393c50` 补上。在 `9393c50`（工作区干净）：未变异 67 个通过；9 个全部被杀，日志 `reports/runtime/t033-mutants/t033s4b-r2-mutants-9393c50.log`（SHA-256 `351af4e9ab8b70a5aaaf2d2acc2f42e4934f6e1c7e7161ce739dc70968abc47c`）。
+
+## 合同审核第 3 轮以后的修改（第 2 片）
+
+合同第 3 轮审核（`reports/evidence/T033/review-contract.md`）的 R3-06 落在第 2 片：
+
+- 第 2a 片（`agent/T033-parse`，`f1df9dd`；先合并了合同片的第 3 轮修改 `4fa4c0f`）：`uploads.sniff` 认定是文本以后，开头 1024 字节（去掉 BOM 与空白，小写）是一张 SVG 图片的（`SVG_START`：可以先有 XML 声明、注释与 `<!doctype svg…>`，然后是 `<svg` 加空白、`/` 或 `>`），不取类型（415，图片归 T048），不论文件名。只是提到 `<svg` 的文本、`<svgs>`、内嵌 SVG 的 HTML 页面、不是 SVG 的 XML 照旧。
+- 第 2b 片（`agent/T033-route`，`0814c73`；先合并了第 2a 片 `cb71e24`）：同一张 SVG 以 `.svg`（`image/svg+xml`）、`.txt`、`.md` 上传都是 415（`unsupported_media_type`），库里没有行，对象存储里没有文件。
+
+在 `f1df9dd` 提交以前、改动与提交相同的工作区上：`tests/unit/test_uploads.py` 159 个通过；`ruff check`、`ruff format --check`、`mypy`（176 个文件）通过。在 `0814c73` 提交以前、改动相同的工作区上：`tests/security/test_uploads_api.py` 36 个通过；`ruff check`、`ruff format --check` 通过。都带 `-W error`，真实 PostgreSQL 17。
+
+变异测试：脚本 `reports/runtime/t033-mutants/mutants-t033-r3.py`（SHA-256 `37a15dcbfafd361890069a1589c368c37b891a5aa2de164eecbc835dba30d402`，按片分组）。`parse` 组 4 个变异体（SVG 当文本、只认没有序言的 `<svg`、`<svg` 后面不要求空白或 `/`、`>`、开头以外的 `<svg` 也算），在 `f1df9dd`（工作区干净）跑 `tests/unit/test_uploads.py -k svg`（`-x -W error`）；日志 `reports/runtime/t033-mutants/mutants-t033-r3-parse.log`（SHA-256 `21f0e5e1208de7ec2e19e0e22ae4f20f210f60ac6efaaeae8382d56b97038413`）：未变异 29 个通过，4 个全部被杀。`route` 组 1 个变异体（SVG 当文本），在 `0814c73`（工作区干净）跑 `tests/security/test_uploads_api.py -k svg`；日志 `mutants-t033-r3-route.log`（SHA-256 `cdb6b1e0955212c028116f4871d9c926b17d6db7b88b4e4d897e5423e1a2e273`）：未变异 3 个通过，被杀。
+
+## 合同审核第 3 轮以后的修改（第 3 片）
+
+合同第 3 轮审核的 R3-04 落在第 3 片（`agent/T033-save-files`，`4d466e4`；先合并了第 2 片的修改 `fb6f014`）：合同保留按 `command` 拒绝带文件的链接清单请求，改写了 `command` 的含义（不只用于审计与统计；两份 OpenAPI 与 docs/07 第 9.3 节在合同片改写）。代码不用改，检查本来就只看 `command` 与 `options.link_extract`；R2-02 的用例加了对照：命令栏构造的同一个请求去掉 `command`（`hints`、`options` 与文件都不变）照常预览（200）、存入（202），文件建成文档。
+
+在 `4d466e4` 提交以前、改动相同的工作区上：`tests/security/test_save_files.py`、`test_ingestion_preview.py`、`test_uploads_api.py` 78 个通过；`ruff check`、`ruff format --check` 通过。都带 `-W error`，真实 PostgreSQL 17。
+
+变异测试：脚本同上，`save-files` 组 2 个变异体（按 `hints` 而不是 `command` 认链接清单、不看 `command`），在 `4d466e4`（工作区干净）跑 `tests/security/test_save_files.py -k link_list`（`-x -W error`）；日志 `reports/runtime/t033-mutants/mutants-t033-r3-save-files.log`（SHA-256 `a7ef2055d267106b9df2f7bf3f0bd9bec8d0c69b07f98028ae3292bda7453f7e`）：未变异 4 个通过，2 个全部被杀。
+
+## 合同审核第 3 轮以后的修改（第 4a 片）
+
+合同第 3 轮审核的 R3-01、R3-05 落在第 4a 片（`agent/T033-convert`，`76062f7`；先合并了第 3 片的修改 `be642c7`）：
+
+- R3-01：写回的锁序（存入、`FOR SHARE` 的文件、文档）本来就与另一次存入的第一个任务（存入、`FOR UPDATE` 的文件、文档）一致，写反的是 ADR 正文（合同片已改）。加了真实 PostgreSQL 的并发用例：另一个连接锁住文档的行，转换的写回停在文档上（已持有文件的共享锁），同一个文件的第二次存入的第一个任务停在文件上；放开以后两个都提交，只有一个版本，第二次存入的项是 `duplicate`、不排自己的转换任务。把写回改成先锁文档时，第二次存入的任务死锁（`OperationalError`），用例失败。
+- R3-05：`pipeline.ORIGINAL_LOST` 加上 `storage_unavailable`：对象存储重试用完仍读不了，这一项 `failed`（`ITEM_FAILED`），文档 `partial`、没有版本，存入 `failed`；存储恢复以后管理员重试转出来，项回到 `succeeded`，存入 `completed`，文档 `ready`。原来的用例（重试用完以后项 `succeeded`、带 `FILE_UNREADABLE`）按新规则改写。
+
+在 `76062f7` 提交以前、改动相同的工作区上：`tests/security/test_convert_job.py`、`test_save_files.py` 72 个通过；`ruff check`、`ruff format --check`、`mypy`（183 个文件）通过。都带 `-W error`，真实 PostgreSQL 17。
+
+变异测试：脚本同上，`convert` 组 2 个变异体（存储读不了到底时项仍是 `FILE_UNREADABLE`、写回先锁文档再锁文件），在 `76062f7`（工作区干净）跑 `tests/security/test_convert_job.py -k "store or never_wait_on_each_other"`（`-x -W error`）；日志 `reports/runtime/t033-mutants/mutants-t033-r3-convert.log`（SHA-256 `3bfb4d9ac91f4bbe720f4c49e9ea05fb947e9a4929d8d67e7b1c792051c8dafa`）：未变异 2 个通过，2 个全部被杀。
