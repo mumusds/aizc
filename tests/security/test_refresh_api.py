@@ -282,7 +282,7 @@ def fetch_rows(saver: Saver) -> list[tuple[Any, ...]]:
     error code."""
     return saver.rows(
         """SELECT payload->>'resource_id', id, state, attempt, max_attempts, error_code FROM jobs
-           WHERE workspace_id = %s AND type = 'fetch' ORDER BY created_at""",
+           WHERE workspace_id = %s AND type = 'fetch' ORDER BY created_at, id""",
         saver.account.workspace_id,
     )
 
@@ -302,28 +302,66 @@ def test_of_two_blocked_articles_only_the_one_asked_for_is_fetched_again(
     assert later[2:] == ("blocked", 1, 3, "http_404")
 
 
+def one_failed_of_two(saver: Saver, site: Site, engine: Engine, run: Callable[..., None]) -> tuple[str, Any, Any]:
+    """A save of two articles, /a's fetch failed for good, /b's still to come (put off): the save, /a's resource and its
+    job. Each job is told by the resource it is for, not by when it was made (one transaction made both)."""
+    site.routes["/a"] = reply(200, PAGE, HTML)
+    site.routes["/b"] = reply(200, PAGE, HTML)
+    ingestion = str(saver.save(f"{link(site, '/a')} {link(site, '/b')}")["ingestion_id"])
+    run(fetches=0)
+    first, second = (resource_of(saver, link(site, path))[0] for path in ("/a", "/b"))
+    job_of = {row[0]: row[1] for row in fetch_rows(saver)}
+    put_off = "UPDATE jobs SET next_run_at = now() + interval '1 hour' WHERE id = %s RETURNING id"
+    saver.rows(put_off, job_of[str(second)])
+    claimed = jobs.claim(engine, saver.account.workspace_id, [pipeline.FETCH])
+    assert claimed is not None and claimed.id == job_of[str(first)]
+    jobs.fail(engine, claimed, worker.HANDLER_ERROR, retryable=False)
+    return ingestion, first, claimed.id
+
+
 def test_an_article_of_a_cancelled_save_is_invalid_state_and_its_job_left_as_the_cancel_left_it(
     saver: Saver, site: Site, engine: Engine, run: Callable[..., None]
 ) -> None:
     """Two articles: the first's fetch failed for good, the second's still to come; the save cancelled by a token
     without resource:delete, which keeps both resources and the first's failed job (ADR-040). Fetching the first again
     is 409: its save is over (the worker would end the job at once, sending nothing, and show it succeeded)."""
-    site.routes["/a"] = reply(200, PAGE, HTML)
-    site.routes["/b"] = reply(200, PAGE, HTML)
-    ingestion = str(saver.save(f"{link(site, '/a')} {link(site, '/b')}")["ingestion_id"])
-    run(fetches=0)
-    (_, first, *_), (_, second, *_) = fetch_rows(saver)
-    saver.rows("UPDATE jobs SET next_run_at = now() + interval '1 hour' WHERE id = %s RETURNING id", second)
-    claimed = jobs.claim(engine, saver.account.workspace_id, [pipeline.FETCH])
-    assert claimed is not None and claimed.id == first
-    jobs.fail(engine, claimed, worker.HANDLER_ERROR, retryable=False)
+    ingestion, resource, job = one_failed_of_two(saver, site, engine, run)
     assert cancel(saver, ingestion, issue(saver, ["ingest:write"])[1]).status_code == 200
     before = fetch_rows(saver)
-    assert before[0][2] == "failed"
-    resource = resource_of(saver, link(site, "/a"))
-    assert resource[4] is None  # kept, not in the trash
-    assert code(refresh(saver, resource[0])) == (409, "invalid_state")
+    assert [row[2] for row in before if row[1] == job] == ["failed"]
+    assert resource_of(saver, link(site, "/a"))[4] is None  # kept, not in the trash
+    assert code(refresh(saver, resource)) == (409, "invalid_state")
     assert fetch_rows(saver) == before
+    run()
+    assert site.requests == []
+
+
+def test_a_cancel_committed_while_a_refresh_waited_for_the_job_s_row_is_seen(
+    saver: Saver, site: Site, engine: Engine, run: Callable[..., None]
+) -> None:
+    """The cancel takes its save's jobs' rows (in their ids' order) and the refresh waits for the failed one; the cancel
+    commits, keeping that job failed; the refresh then reads the save's state after the row's lock (ADR-052 point 2),
+    finds it cancelled and changes nothing. One read before the lock would find the save still going and queue the
+    job again."""
+    ingestion, resource, job = one_failed_of_two(saver, site, engine, run)
+    token = issue(saver, ["ingest:write"])[1]
+    with saver.db.admin() as holder:
+        holder.autocommit = False
+        # the save's last job in the cancel's order: the cancel waits there, every other row of its save taken
+        holder.execute(
+            "SELECT id FROM jobs WHERE ingestion_id = %s ORDER BY id DESC LIMIT 1 FOR UPDATE", (uuid.UUID(ingestion),)
+        )
+        (cancelling,) = held(saver, holder, [lambda: cancel(saver, ingestion, token)])
+        (holder_pid,) = holder.execute("SELECT pg_backend_pid()").fetchone() or (0,)
+        refreshing = Background(lambda: refresh(saver, resource))
+        deadline = time.monotonic() + 10
+        while behind(saver, holder_pid) < 2:  # the refresh waits too: on the cancel, or behind it for the same row
+            assert time.monotonic() < deadline, "the refresh never waited"
+            time.sleep(0.05)
+        holder.commit()
+    assert cancelling.finish().status_code == 200
+    assert code(refreshing.finish()) == (409, "invalid_state")
+    assert [row[2:] for row in fetch_rows(saver) if row[1] == job] == [("failed", 1, 3, worker.HANDLER_ERROR)]
     run()
     assert site.requests == []
 
