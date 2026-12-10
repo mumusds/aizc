@@ -160,3 +160,15 @@ T033 按 ADR-083 分片做，每片一个分支，叠在前一片上：
 在 `9565b85`（工作区干净）：`tests/security/test_save_files.py`、`test_ingestion_preview.py`、`test_uploads_api.py` 82 个通过；`ruff check`、`ruff format --check`、`mypy` 通过。都带 `-W error`，真实 PostgreSQL 17。检查由 `reports/runtime/t033-review/checks-r4/checks.sh`（SHA-256 `4fb57de5319d55c7f1f538e256df845a6cca454355d2ac5d424b3241568ebacc`）逐片切到各片的提交跑，输出在同一目录，`summary.txt` 的 SHA-256 是 `06887c27089f691abb9f12561e60679791a8c98cca4bb7551e21a9e553d48adf`。
 
 变异测试：脚本同上，`save-files` 组 4 个变异体（写两次的仍 422、合计把重复的也算上、后一项预览成与前一项一样、存入不收旧版 DOC），在 `9565b85`（工作区干净）跑 `tests/security/test_save_files.py -k "same_bytes or old_word or at_most_100 or refused_by"`（`-x -W error`）；日志 `reports/runtime/t033-mutants/mutants-t033-r4-save-files.log`（SHA-256 `9996e05286c36d6043a8a82b0d6b343a0fa57e4323c10bb3ac5d612ed1707042`）：未变异 8 个通过，4 个全部被杀。
+
+## 合同审核第 4 轮以后的修改（第 4a 片）
+
+合同第 4 轮审核的 R4-02、R4-03、R4-04 在第 4a 片只加了用例，代码不用改（`agent/T033-convert`，`4989466`；先合并了第 3 片的修改 `2d316e0`）：
+
+- R4-03：合同的验收改为照 ADR-058 按各项汇总（管理员取消一个转换任务，回执里这一项 `cancelled`，存入不跟着 `cancelled`）。用例：两个文件的存入，第一个的转换任务被管理员取消，另一个还没转：存入 `processing`，项是 `cancelled`、`processing`；另一个转完：存入 `partial`，项是 `cancelled`、`succeeded`。原来只有一项的用例（存入 `partial`）照旧。
+- R4-02：同一个文件在一次存入里写两次，两个转换任务谁先转谁写版本，另一个看到版本已在：只有一个版本，文档 `ready`，项是 `succeeded`、`duplicate`，存入 `completed`。
+- R4-04：旧版 DOC 的用例加上下载原件：`getAsset` 200，字节与上传的相同。
+
+在 `4989466`（工作区干净）：`tests/security/test_convert_job.py`、`test_save_files.py` 75 个通过；`ruff check`、`ruff format --check`、`mypy` 通过。都带 `-W error`，真实 PostgreSQL 17。检查由 `reports/runtime/t033-review/checks-r4/checks.sh`（SHA-256 `4fb57de5319d55c7f1f538e256df845a6cca454355d2ac5d424b3241568ebacc`）逐片切到各片的提交跑，输出在同一目录，`summary.txt` 的 SHA-256 是 `06887c27089f691abb9f12561e60679791a8c98cca4bb7551e21a9e553d48adf`。
+
+变异测试：脚本同上，`convert` 组 1 个变异体（还有项在处理时存入也按结束的汇总），在 `4989466`（工作区干净）跑 `tests/security/test_convert_job.py -k "summed_up or same_bytes_twice"`（`-x -W error`）；日志 `reports/runtime/t033-mutants/mutants-t033-r4-convert.log`（SHA-256 `625eb86b54a779196f581f5f0dcfb6c14b1e2dc6f8824cc3a6ab2f5e1c94d15f`）：未变异 2 个通过，被杀。
