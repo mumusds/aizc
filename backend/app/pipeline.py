@@ -678,11 +678,27 @@ def _join(
     resource: UUID,
     made: Mapping[str, Any],
 ) -> UUID:
-    """An item whose link's resource is there already: that one given what this save brings (_merge), its source
-    recorded, the item marked duplicate."""
+    """An item whose link's resource, or file's document, is there already: that one given what this save brings
+    (_merge), its source recorded, the item marked duplicate. A document still without its body (the save that made
+    it cancelled, its convert job with it, say) gets a convert job of this item's (ADR-083 point 2); the item stays
+    duplicate whatever the job finds."""
     _merge(w, ws, resource, made, raw.get("options") or {})
     _source(w, ws, ingestion, raw, capture, item, resource, "duplicate")
+    if item.asset_id is not None:
+        sha256 = w.execute(BODILESS, {"ws": ws, "id": resource, "file": item.asset_id}).scalar_one_or_none()
+        if sha256 is not None:
+            jobs.enqueue(
+                w, ws, CONVERT, {"resource_id": str(resource), "item_id": str(item.id)},
+                dedupe_key=convert_key(item.id, sha256), ingestion_id=ingestion, item_id=item.id,
+            )  # fmt: skip
     return resource
+
+
+# A file's document with no content version yet: its file's hash (the convert job's key), else nothing.
+BODILESS = text(
+    """SELECT a.sha256 FROM resources r JOIN artifacts a ON a.workspace_id = r.workspace_id AND a.id = :file
+       WHERE r.workspace_id = :ws AND r.id = :id AND r.current_version_id IS NULL"""
+)
 
 
 def _source(
