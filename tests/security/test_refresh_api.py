@@ -29,15 +29,18 @@ from test_fetch_job import (
     fetch_job_id,
     fetch_jobs,
     link,
+    reached,
     resource_of,
     run,
     saver,
     site,
     sites,
+    unlisted,
 )
 from test_ingestions_api import Saver
 
 from app import jobs, pipeline, worker
+from app.api.ingestions import REQUEST_BYTES_MAX
 from app.api.jobs import ATTEMPTS_MAX
 
 __all__ = ["alone", "config", "dns", "engine", "run", "saver", "site", "sites"]  # fixtures
@@ -151,10 +154,10 @@ def test_a_page_still_not_there_blocks_the_job_again(saver: Saver, site: Site, r
 
 
 def test_an_address_the_fetcher_refuses_is_refused_again_without_a_request(
-    saver: Saver, site: Site, run: Callable[..., None], dns: dict[str, list[list[str]]]
+    saver: Saver, site: Site, run: Callable[..., None], sites: Callable[..., Site], dns: dict[str, list[list[str]]]
 ) -> None:
-    dns["elsewhere.test"] = [["127.0.0.2"]]  # loopback, not listed
-    url = f"http://elsewhere.test:{site.port}/a"
+    other = unlisted(sites, dns, site)
+    url = other.url("/a", host="elsewhere.test")
     receipt = saver.save(url)
     run()
     assert job_row(saver)[:4] == ("blocked", 1, 3, "address_not_allowed")
@@ -163,7 +166,8 @@ def test_an_address_the_fetcher_refuses_is_refused_again_without_a_request(
     run()
     assert job_row(saver)[:4] == ("blocked", 2, 4, "address_not_allowed")
     assert item_of(saver, receipt) == ("partial", "needs_action", ["FETCH_BLOCKED"])
-    assert site.requests == []
+    assert other.requests == [] and site.requests == []
+    assert reached(other)  # its listener would have shown a request
 
 
 def test_a_job_runs_at_most_twelve_times_however_often_it_is_fetched_again(
@@ -477,6 +481,26 @@ def test_a_body_that_is_no_refresh_request_is_refused(
     _, _, resource = blocked(saver, site, run)
     assert code(refresh(saver, resource, body, valid=False))[0] == 422
     assert job_row(saver)[0] == "blocked"
+
+
+def test_a_body_over_2_mib_is_refused_before_it_is_read(saver: Saver, site: Site, run: Callable[..., None]) -> None:
+    """docs/07: a JSON request is at most 2 MiB (request_text_max_bytes), counted in bytes before it is read as JSON
+    (the middleware createIngestion's body goes through): one byte over is 413 payload_too_large, the job left as it
+    is; the same request padded to the limit exactly is read."""
+    _, _, resource = blocked(saver, site, run)
+    request = json.dumps(CONTENT).encode()
+
+    def sized(size: int) -> bytes:  # the request, white space after it to the size
+        return request + b" " * (size - len(request))
+
+    url, headers = PATH.replace("{id}", str(resource)), writes(saver.csrf) | {"Content-Type": "application/json"}
+    over = saver.page.post(url, content=sized(REQUEST_BYTES_MAX + 1), headers=headers)
+    saver.contract.check("refreshResource", over)
+    assert code(over) == (413, "payload_too_large")
+    assert job_row(saver)[0] == "blocked"
+    within = saver.page.post(url, content=sized(REQUEST_BYTES_MAX), headers=headers)
+    saver.contract.check("refreshResource", within)
+    assert within.status_code == 202 and job_row(saver)[0] == "queued"
 
 
 def test_an_id_that_is_no_uuid_is_refused(saver: Saver) -> None:

@@ -69,7 +69,7 @@ def create_app(config: AppConfig | None = None, *, engine: Engine | None = None,
     app.state.fake = fake  # setAISettings takes fake entries only while one is registered
     app.state.limiters = auth.Limiters.default()
     errors.install(app)
-    app.add_middleware(ingestions.BodyLimit)  # createIngestion's 2 MiB, counted before the body is read
+    app.add_middleware(ingestions.BodyLimit)  # createIngestion's and refreshResource's 2 MiB, counted before read
 
     @app.get("/health/live", operation_id="liveness")
     def liveness() -> Health:
