@@ -10,18 +10,43 @@ and the warnings its item takes (`warnings`):
   no address, an absolute http(s) one is kept as written (an image is never fetched for a document: app.imaging).
 - Text (`file_text`): each line that is not blank a paragraph, its text with the line's ends stripped, in order; lines
   end at CR LF, LF or CR. Its origin is the line's number (`line:<n>`, from 1).
+- DOCX (`file_docx`): its ZIP checked first from its central directory, nothing inflated (at most ZIP_ENTRIES_MAX
+  entries, ZIP_TOTAL_MAX bytes inflated in all, each at most ZIP_RATIO_MAX times its compressed size, no name that is
+  absolute or holds `..`); then Mammoth makes it HTML (no external file opened, no style map of the document's own),
+  cleaned as an HTML file is. Its images are not kept: none is opened, and the item is warned PARTIAL_MEDIA when it
+  had any.
+- PDF (`file_pdf`): pypdf reads it (its own bounds on inflating and on objects). An encrypted one is PDF_ENCRYPTED;
+  one whose pages hold fewer than PDF_CHARS_PER_PAGE characters that are not white space each, on average, is
+  PDF_NO_TEXT (a scan, most likely). Else each page's text (extract_text) is split into paragraphs at blank lines,
+  the lines of one joined (directly where both sides are CJK, with a space otherwise), each paragraph's origin its
+  page (`page:<n>`, from 1). Its layout is guessed: the item is warned CONTENT_REVIEW_REQUIRED.
 
 The input is UTF-8, a BOM allowed (the upload took nothing else as text); anything else, or past the AST's bounds (a
 block's text, the blocks in all), is refused with a fixed code and no content.
 """
 
+import io
 import re
+import zipfile
 from typing import Any, cast
 
 from app.content import extract, markdown
 from app.content.canonical import LIMIT, MAX_BLOCKS, Invalid, block_hash, walk
 
 UNREADABLE = "FILE_UNREADABLE"
+PDF_ENCRYPTED, PDF_NO_TEXT = "PDF_ENCRYPTED", "PDF_NO_TEXT"
+PARTIAL_MEDIA, REVIEW = "PARTIAL_MEDIA", "CONTENT_REVIEW_REQUIRED"  # the item's warnings (docs/09 section 6)
+ZIP_ENTRIES_MAX = 10_000
+ZIP_TOTAL_MAX = 50 * 1024 * 1024
+ZIP_RATIO_MAX = 100
+PDF_CHARS_PER_PAGE = 20
+# CJK: the radicals, symbols and punctuation, kana, bopomofo, Hangul, the unified ideographs and their extensions,
+# compatibility ideographs and forms, full-width forms. Lines of a paragraph meet with no space between two of these.
+CJK = re.compile(
+    "[\u2e80-\u2fdf\u3000-\u303f\u3040-\u30ff\u3100-\u312f\u3130-\u318f\u31a0-\u31ff\u3400-\u4dbf"
+    "\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff\ufe30-\ufe4f\uff00-\uffef\U00020000-\U0003ffff]"
+)
+BLANK = re.compile(r"\n[^\S\n]*\n")  # a line of white space alone, or none, between two lines
 LINE = re.compile(r"\r\n|\r|\n")
 NO_REPORT: dict[str, Any] = {"removed": [], "removed_more": 0, "folded": []}
 
@@ -62,6 +87,87 @@ def text_file(data: bytes) -> dict[str, Any]:
     numbered(blocks)
     return {"language": "", "author": None, "published_at": None, "blocks": blocks, "report": NO_REPORT,
             "warnings": []}  # fmt: skip
+
+
+def zip_checked(data: bytes) -> None:
+    """A DOCX's ZIP as its central directory has it, nothing inflated (see the module's docstring), or Invalid."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            entries = archive.infolist()
+    except (zipfile.BadZipFile, zipfile.LargeZipFile, ValueError, EOFError):
+        raise Invalid(UNREADABLE) from None
+    if len(entries) > ZIP_ENTRIES_MAX or sum(entry.file_size for entry in entries) > ZIP_TOTAL_MAX:
+        raise Invalid(UNREADABLE)
+    for entry in entries:
+        name = entry.filename.replace("\\", "/")
+        if name.startswith("/") or re.match(r"[A-Za-z]:", name) or ".." in name.split("/"):
+            raise Invalid(UNREADABLE)
+        if entry.file_size > ZIP_RATIO_MAX * max(entry.compress_size, 1):
+            raise Invalid(UNREADABLE)
+
+
+def docx_file(data: bytes) -> dict[str, Any]:
+    import mammoth
+
+    zip_checked(data)
+    images = 0
+
+    def not_kept(image: Any) -> list[Any]:  # never opened: inside the file or outside it
+        nonlocal images
+        images += 1
+        return []
+
+    try:
+        made = mammoth.convert_to_html(
+            io.BytesIO(data), external_file_access=False, include_embedded_style_map=False, convert_image=not_kept
+        )
+    except Exception:  # whatever Mammoth raises for a file it cannot read: answered with a fixed code, no content
+        raise Invalid(UNREADABLE) from None
+    found = _cleaned(f"<html><body><article>{made.value}</article></body></html>")
+    found["warnings"] = [PARTIAL_MEDIA] if images else []
+    return found
+
+
+def joined(lines: list[str]) -> str:
+    """A paragraph's lines as one text: each stripped, those left empty dropped, two meeting directly where both sides
+    are CJK, with a space otherwise."""
+    text = ""
+    for line in (line.strip() for line in lines):
+        if line:
+            text += line if not text or (CJK.match(text[-1]) and CJK.match(line[0])) else " " + line
+    return text
+
+
+def paragraphs(page: str) -> list[str]:
+    """A page's text as paragraphs: split at blank lines, the lines of each joined."""
+    lines = page.replace("\r\n", "\n").replace("\r", "\n")
+    return [said for part in BLANK.split(lines) if (said := joined(part.split("\n")))]
+
+
+def pdf_file(data: bytes) -> dict[str, Any]:
+    from pypdf import PdfReader
+
+    try:
+        reader = PdfReader(io.BytesIO(data))
+        if reader.is_encrypted:
+            raise Invalid(PDF_ENCRYPTED)
+        pages = [page.extract_text() or "" for page in reader.pages]
+    except Invalid:
+        raise
+    except Exception:  # whatever pypdf raises for a file it cannot read: answered with a fixed code, no content
+        raise Invalid(UNREADABLE) from None
+    if sum(len("".join(text.split())) for text in pages) < PDF_CHARS_PER_PAGE * max(len(pages), 1):
+        raise Invalid(PDF_NO_TEXT)
+    blocks: list[dict[str, Any]] = []
+    for n, page in enumerate(pages, start=1):
+        for said in paragraphs(page.replace("\x00", "")):
+            if len(blocks) >= MAX_BLOCKS or len(said) > extract.TEXT_MAX:
+                raise Invalid(LIMIT)
+            blocks.append({"type": "paragraph", "text": said, "attrs": {}, "children": [],
+                           "origin": {"locator": f"page:{n}", "page": n}})  # fmt: skip
+    numbered(blocks)
+    return {"language": "", "author": None, "published_at": None, "blocks": blocks, "report": NO_REPORT,
+            "warnings": [REVIEW]}  # fmt: skip
 
 
 def numbered(blocks: list[dict[str, Any]]) -> None:

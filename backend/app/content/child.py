@@ -87,9 +87,22 @@ def _text_file(data: bytes) -> dict[str, Any]:
     return {"ok": convert.text_file(data)}
 
 
+def _docx_file(data: bytes) -> dict[str, Any]:
+    from app.content import convert
+
+    return {"ok": convert.docx_file(data)}
+
+
+def _pdf_file(data: bytes) -> dict[str, Any]:
+    from app.content import convert
+
+    return {"ok": convert.pdf_file(data)}
+
+
 ENTRIES: dict[str, Callable[[bytes], dict[str, Any]]] = {
     "extract": _extract, "markdown": _markdown,
     "file_markdown": _markdown_file, "file_html": _html_file, "file_text": _text_file,
+    "file_docx": _docx_file, "file_pdf": _pdf_file,
 }  # fmt: skip
 
 

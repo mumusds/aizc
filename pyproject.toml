@@ -28,6 +28,11 @@ strict = true
 files = ["backend/app", "tests"]
 
 [[tool.mypy.overrides]]
+# Mammoth (DOCX to HTML, run in the parsing child: app.content.convert) has no type information.
+module = ["mammoth", "mammoth.*"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
 # The spec's validation suite is plain pytest code; tests import its cases without type-checking them.
 module = ["validation", "validation.*"]
 follow_imports = "skip"

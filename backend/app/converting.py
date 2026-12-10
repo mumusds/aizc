@@ -17,8 +17,9 @@ processing until it ends. An attempt:
    the file's, and its structure job queued (app.structuring, ADR-062). The item ends succeeded with the answer's
    warnings.
 
-A file it does not take (DOC_LEGACY) leaves the document partial, its original alone, and the item succeeded with that
-warning: nothing is left for the user to do. A child out of time (PARSER_TIMEOUT) and a store that cannot be read are
+A file it does not take (DOC_LEGACY; a PDF the child finds encrypted, PDF_ENCRYPTED, or with no text, PDF_NO_TEXT)
+leaves the document partial, its original alone, and the item succeeded with that warning: nothing is left for the
+user to do. A child out of time (PARSER_TIMEOUT) and a store that cannot be read are
 tried again; any other failure (a file no longer available or corrupt, a child that refuses the file, an answer that is
 not the entry's or not a document) fails the job with its code, and a conversion failed for good, attempts used up too,
 ends the item with FILE_UNREADABLE (pipeline._convert_failed), the document partial, its original kept.
@@ -49,8 +50,12 @@ ENTRIES: Mapping[str, tuple[str, str]] = {
     uploads.MARKDOWN: ("file_markdown", f"convert/{CONVERT_VERSION} markdown-it-py/{version('markdown-it-py')} {BS4}"),
     uploads.HTML: ("file_html", f"convert/{CONVERT_VERSION} {BS4}"),
     uploads.TEXT: ("file_text", f"convert/{CONVERT_VERSION} text"),
+    uploads.DOCX: ("file_docx", f"convert/{CONVERT_VERSION} mammoth/{version('mammoth')} {BS4}"),
+    uploads.PDF: ("file_pdf", f"convert/{CONVERT_VERSION} pypdf/{version('pypdf')}"),
 }
 DOC_LEGACY = "DOC_LEGACY"  # an old Word file: kept, not read (ADR-083 point 3)
+# What the child finds a PDF it does not take to be: kept, not read, the item warned so (ADR-083 point 3).
+UNSUPPORTED = frozenset({"PDF_ENCRYPTED", "PDF_NO_TEXT"})
 PIPELINE_VERSION = "rules/1"  # no model's operations on it
 WALL_S = sandbox.WALL_S
 RETRIED = frozenset({"PARSER_TIMEOUT"})
@@ -204,6 +209,8 @@ def run(engine: Engine, config: AppConfig, job: jobs.Claimed, lost: threading.Ev
     try:
         found = sandbox.run(entry, data, WALL_S)
     except sandbox.Failed as failed:
+        if failed.code in UNSUPPORTED:
+            return worker.Done(write=_ended(ws, item, [failed.code]))
         return worker.Retry(failed.code) if failed.code in RETRIED else worker.Fail(failed.code)
     if lost.is_set():
         return worker.Drop("lease lost while the file was converted")

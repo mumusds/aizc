@@ -5,15 +5,19 @@ file is kept and not read; what the child or the store cannot do is tried again 
 failed for good leaves the document its original alone, its item succeeded with FILE_UNREADABLE. A document's images
 are never fetched."""
 
+import io
+import random
 import threading
 import time
 import uuid
+import zipfile
 from collections.abc import Callable
 from datetime import UTC, timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
+from pypdf import PdfReader, PdfWriter
 from sqlalchemy import Engine
 from test_cancel_retry_api import Background, cancel
 from test_fetch_job import admin_job
@@ -21,7 +25,7 @@ from test_ingestions_api import Saver
 from test_refresh_api import behind, code, refresh
 from test_save_files import app, documents, engine, save, saver, uploaded
 
-from app import converting, jobs, pipeline, structuring, worker
+from app import converting, jobs, pipeline, structuring, uploads, worker
 from app.config import AppConfig
 from app.content import canonical, sandbox
 
@@ -473,3 +477,217 @@ def test_a_document_s_images_are_not_fetched(
         saver.rows("SELECT 1 FROM jobs WHERE workspace_id = %s AND type = 'images'", saver.account.workspace_id) == []
     )
     assert code(refresh(saver, document_of(saver)[0])) == (409, "invalid_state")
+
+
+# ---------------------------------------------------------------- DOCX and PDF
+
+W = (
+    'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" '
+    'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
+    'xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" '
+    'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+    'xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"'
+)
+PACKAGE = "http://schemas.openxmlformats.org/package/2006"
+TYPES = (
+    f'<?xml version="1.0" encoding="UTF-8"?><Types xmlns="{PACKAGE}/content-types">'
+    '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+    '<Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/>'
+    '<Override PartName="/word/document.xml" '
+    'ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>'
+)
+RELATION = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+
+
+def relations(*each: str) -> str:
+    head = f'<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="{PACKAGE}/relationships">'
+    return head + "".join(each) + "</Relationships>"
+
+
+def paragraph(text: str, style: str | None = None) -> str:
+    styled = f'<w:pPr><w:pStyle w:val="{style}"/></w:pPr>' if style else ""
+    return f'<w:p>{styled}<w:r><w:t xml:space="preserve">{text}</w:t></w:r></w:p>'
+
+
+def picture(reference: str) -> str:
+    """An image run: `r:embed="…"` for one inside the file, `r:link="…"` for one outside it."""
+    return (
+        '<w:r><w:drawing><wp:inline><wp:docPr id="1" name="p" descr="alt"/><a:graphic>'
+        '<a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:blipFill>'
+        f"<a:blip {reference}/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"
+    )
+
+
+def docx(body: str, rels: str = "", files: dict[str, bytes] | None = None, prolog: str = "") -> bytes:
+    """A DOCX of `body` (WordprocessingML), its document's relationships and other entries."""
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("[Content_Types].xml", TYPES)
+        archive.writestr("_rels/.rels", relations(
+            f'<Relationship Id="rId1" Type="{RELATION}/officeDocument" Target="word/document.xml"/>'
+        ))  # fmt: skip
+        archive.writestr(
+            "word/document.xml",
+            f'<?xml version="1.0" encoding="UTF-8"?>{prolog}<w:document {W}><w:body>{body}</w:body></w:document>',
+        )
+        archive.writestr("word/_rels/document.xml.rels", relations(rels))
+        for name, data in (files or {}).items():
+            archive.writestr(name, data)
+    return out.getvalue()
+
+
+def pdf(*pages: list[str], script: bool = False) -> bytes:
+    """A PDF of pages of lines of Latin-1 text (Helvetica, one line under another); `script`: one to run when it is
+    opened (/OpenAction JavaScript)."""
+    objects: list[bytes] = [b"", b"", b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"]
+    kids = []
+    for lines in pages:
+        shown = " ".join(f"({line}) Tj T*" for line in lines).encode("latin-1")
+        stream = b"BT /F1 12 Tf 14 TL 72 720 Td " + shown + b" ET"
+        objects.append(b"<< /Length %d >>\nstream\n%s\nendstream" % (len(stream), stream))
+        objects.append(
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> "
+            b"/Contents %d 0 R >>" % len(objects)
+        )
+        kids.append(len(objects))
+    action = b" /OpenAction << /S /JavaScript /JS (app.alert\\('opened'\\);) >>" if script else b""
+    objects[0] = b"<< /Type /Catalog /Pages 2 0 R%s >>" % action
+    objects[1] = b"<< /Type /Pages /Kids [%s] /Count %d >>" % (b" ".join(b"%d 0 R" % k for k in kids), len(kids))
+    out = io.BytesIO()
+    out.write(b"%PDF-1.7\n")
+    offsets = []
+    for n, body in enumerate(objects, start=1):
+        offsets.append(out.tell())
+        out.write(b"%d 0 obj\n%s\nendobj\n" % (n, body))
+    xref = out.tell()
+    out.write(b"xref\n0 %d\n0000000000 65535 f \n" % (len(objects) + 1))
+    out.write(b"".join(b"%010d 00000 n \n" % offset for offset in offsets))
+    out.write(b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objects) + 1, xref))
+    return out.getvalue()
+
+
+@pytest.mark.parametrize("images", [False, True])
+def test_a_docx_file_s_text_becomes_its_version_its_images_not_kept(
+    saver: Saver, run: Callable[..., None], tmp_path: Path, images: bool
+) -> None:
+    """Its headings and paragraphs through Mammoth and cleaning; an image inside it and one it links outside it are
+    neither opened nor kept, and the item is warned PARTIAL_MEDIA."""
+    outside = tmp_path / "outside.png"
+    outside.write_bytes(b"\x89PNG\r\n\x1a\nOUTSIDE-MARKER")
+    rels = (
+        f'<Relationship Id="rId5" Type="{RELATION}/image" Target="media/image1.png"/>'
+        f'<Relationship Id="rId6" Type="{RELATION}/image" Target="file://{outside}" TargetMode="External"/>'
+    )
+    body = paragraph("标题", "Heading1") + paragraph("正文第一段。")
+    pictures = f"<w:p>{picture('r:embed="rId5"')}{picture('r:link="rId6"')}</w:p>" if images else ""
+    data = docx(body + pictures, rels, {"word/media/image1.png": b"\x89PNG\r\n\x1a\nINSIDE-MARKER"})
+    ingestion, _ = saved(saver, run, data, "周报.docx")
+    run()
+    ((made_id, *_, made, _, _, parser, _, _, _),) = versions(saver)
+    assert parser == converting.ENTRIES[uploads.DOCX][1] and parser.startswith("convert/1 mammoth/")
+    assert (made["title"], shape(made)) == ("周报", [("heading", "标题"), ("paragraph", "正文第一段。")])
+    assert "MARKER" not in str(made)
+    assert document_of(saver)[1:3] == ("ready", made_id)
+    assert item_of(saver, ingestion) == ("completed", "succeeded", ["PARTIAL_MEDIA"] if images else [])
+
+
+def test_a_docx_file_s_external_entity_is_not_read(saver: Saver, run: Callable[..., None], tmp_path: Path) -> None:
+    secret = tmp_path / "secret.txt"
+    secret.write_text("SECRET-MARKER")
+    prolog = f'<!DOCTYPE w:document [<!ENTITY x SYSTEM "file://{secret}">]>'
+    saved(saver, run, docx(paragraph("before &x; after"), prolog=prolog), "entity.docx")
+    run()
+    ((*_, made, _, _, _, _, _, _),) = versions(saver)
+    assert shape(made) == [("paragraph", "before after")]
+
+
+def padded(n: int) -> bytes:
+    """1 MiB that deflates about 93 to 1: 10 KiB of noise, then zeros (a ZIP entry under ZIP_RATIO_MAX)."""
+    noise = random.Random(n).randbytes(10 * 1024)  # noqa: S311 -- reproducible filler, nothing secret
+    return noise + bytes(1024 * 1024 - 10 * 1024)
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"word/media/zeros.bin": bytes(20 * 1024 * 1024)},  # inflates 1000 to 1
+        {f"word/media/pad{n}.bin": padded(n) for n in range(51)},  # 51 MiB in all, each under the ratio
+        {"../outside.xml": b"<x/>"},
+        {"/root.xml": b"<x/>"},
+        {"word/..\\outside.xml": b"<x/>"},
+        {"C:/drive.xml": b"<x/>"},
+    ],
+    ids=["a bomb", "too much in all", "a parent", "absolute", "a parent written with a backslash", "a drive"],
+)
+def test_a_docx_whose_zip_is_not_safe_is_not_read(
+    saver: Saver, run: Callable[..., None], extra: dict[str, bytes]
+) -> None:
+    ingestion, _ = saved(saver, run, docx(paragraph("words"), files=extra), "a.docx")
+    run()
+    unreadable(saver, ingestion, pipeline.FILE_UNREADABLE)
+
+
+def test_a_pdf_s_pages_become_paragraphs_numbered_by_their_page(saver: Saver, run: Callable[..., None]) -> None:
+    lines = ["First paragraph line one", "and line two", " ", "Second paragraph here"]
+    ingestion, _ = saved(saver, run, pdf(lines, ["Page two words, enough of them"]), "报告.pdf")
+    run()
+    ((made_id, *_, made, _, _, parser, _, _, _),) = versions(saver)
+    assert parser == converting.ENTRIES[uploads.PDF][1] and parser.startswith("convert/1 pypdf/")
+    assert made["title"] == "报告"
+    assert [(b["type"], b["text"], b["origin"]) for b in made["blocks"]] == [
+        ("paragraph", "First paragraph line one and line two", {"locator": "page:1", "page": 1}),
+        ("paragraph", "Second paragraph here", {"locator": "page:1", "page": 1}),
+        ("paragraph", "Page two words, enough of them", {"locator": "page:2", "page": 2}),
+    ]
+    assert document_of(saver)[1:3] == ("ready", made_id)
+    assert item_of(saver, ingestion) == ("completed", "succeeded", ["CONTENT_REVIEW_REQUIRED"])
+
+
+def test_a_pdf_s_script_is_not_run_its_text_taken(saver: Saver, run: Callable[..., None]) -> None:
+    saved(saver, run, pdf(["A page that runs a script when opened"], script=True), "s.pdf")
+    run()
+    ((*_, made, _, _, _, _, _, _),) = versions(saver)
+    assert shape(made) == [("paragraph", "A page that runs a script when opened")]
+    assert "alert" not in str(made)
+
+
+def encrypted(data: bytes) -> bytes:
+    writer = PdfWriter(clone_from=PdfReader(io.BytesIO(data)))
+    writer.encrypt(user_password="", owner_password="owner", algorithm="RC4-128")  # opens with no password
+    out = io.BytesIO()
+    writer.write(out)
+    return out.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("data", "warning"),
+    [
+        (encrypted(pdf(["Text that an encrypted file holds"])), "PDF_ENCRYPTED"),
+        (pdf([]), "PDF_NO_TEXT"),  # a page with no text: a scan, most likely
+        (pdf(["x" * 19], ["y" * 20]), "PDF_NO_TEXT"),  # 39 characters on 2 pages: under 20 a page
+    ],
+    ids=["encrypted", "no text", "under 20 characters a page"],
+)
+def test_a_pdf_it_does_not_take_is_kept_and_its_item_warned(
+    saver: Saver, run: Callable[..., None], data: bytes, warning: str
+) -> None:
+    ingestion, _ = saved(saver, run, data, "a.pdf")
+    run()
+    assert job_of(saver)[1:] == ("succeeded", 1, None)
+    assert (document_of(saver)[1:3], versions(saver)) == (("partial", None), [])
+    assert item_of(saver, ingestion) == ("completed", "succeeded", [warning])
+
+
+def test_a_pdf_of_20_characters_a_page_is_read(saver: Saver, run: Callable[..., None]) -> None:
+    """The bound is an average over its pages: 40 characters on 2 pages is enough, however they are shared."""
+    ingestion, _ = saved(saver, run, pdf(["x" * 25], ["y" * 15]), "a.pdf")
+    run()
+    ((*_, made, _, _, _, _, _, _),) = versions(saver)
+    assert shape(made) == [("paragraph", "x" * 25), ("paragraph", "y" * 15)]
+    assert item_of(saver, ingestion) == ("completed", "succeeded", ["CONTENT_REVIEW_REQUIRED"])
+
+
+def test_a_pdf_it_cannot_read_is_unreadable(saver: Saver, run: Callable[..., None]) -> None:
+    ingestion, _ = saved(saver, run, b"%PDF-1.7\n1 0 obj << /Type /Catalog >> endobj\ntrailer garbage", "a.pdf")
+    run()
+    unreadable(saver, ingestion, pipeline.FILE_UNREADABLE)
