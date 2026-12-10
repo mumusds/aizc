@@ -434,6 +434,32 @@ def test_an_item_failed_for_its_original_ends_succeeded_once_another_save_conver
     assert len(versions(saver)) == 1
 
 
+def test_a_cancelled_save_s_unreadable_item_keeps_its_warning_once_another_save_converted_its_file(
+    saver: Saver, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ADR-083 point 3 (R7-03, round 8's follow-up): a cancelled save's convert job writes nothing, its document's body
+    made since by another save's job or not: its item that ended unreadable stays as the cancel left it."""
+    unread, other = uploaded(saver, b"words 0", "0.txt"), uploaded(saver, b"words 1", "1.txt")
+    first = str(save(saver, [unread, other]).json()["ingestion_id"])
+    run(converts_run=0)
+    admin(saver, "UPDATE jobs SET next_run_at = now() + interval '1 hour' WHERE id = %s", convert_job_of(saver, other))
+    monkeypatch.setattr(sandbox, "run", lambda entry, data, wall_s: [])  # the converter could not read it
+    run()
+    monkeypatch.undo()
+    assert [row[2] for row in items_of(saver)] == [[pipeline.FILE_UNREADABLE], []]
+    assert cancel(saver, first).status_code == 200
+    second = str(save(saver, [unread]).json()["ingestion_id"])
+    run()
+    assert item_of(saver, second) == ("completed", "duplicate", [])
+    admin_job(saver, convert_job_of(saver, unread, first), "retry")
+    run()
+    status = saver.status(first)
+    assert [(i["status"], i["warnings"]) for i in status["items"]] == [
+        ("succeeded", [pipeline.FILE_UNREADABLE]), ("cancelled", [])
+    ]  # fmt: skip
+    assert status["status"] == "cancelled"
+
+
 def test_a_save_cancelled_while_its_file_was_converted_gets_nothing_written(
     saver: Saver, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
 ) -> None:
