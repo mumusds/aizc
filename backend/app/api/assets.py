@@ -15,6 +15,7 @@ from typing import Annotated
 from urllib.parse import quote
 
 import anyio
+import anyio.lowlevel
 from fastapi import APIRouter, Depends, Path
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import Response
@@ -92,6 +93,8 @@ class Original(Response):
         left = self.size
         while left > 0:
             piece = await run_in_threadpool(os.read, self.fd, min(storage.CHUNK, left))
+            # a read in a worker thread ends whatever is cancelled meanwhile: a client gone while it read gets nothing
+            await anyio.lowlevel.checkpoint_if_cancelled()
             if not piece:  # never: the file was checked and is not rewritten; the reply then ends short
                 raise OSError(f"the original ended {left} bytes early")
             left -= len(piece)
