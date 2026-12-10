@@ -169,3 +169,23 @@ ADR-050 第 2 条（写回前与提交前看 `lost`，worker 对所有任务）�
 复现（变异）：脚本 `reports/runtime/t006-mutants/mutants-s4-r6.py`（SHA-256 `dccb377e402ae4fab1ea97510166664dffb203ebb772d65e0198609d09f11f84`）在 `ee20d2c` 的干净检出上逐条放回旧行为，每个变异只跑与它对应的用例：不变异时 6 个通过；5 个变异全部被抓到（J6-1 一个，J6-2、J6-3 各两个方面）。日志 `s4-r6-mutants-ee20d2c.log`（SHA-256 `727b524cd2c18a937639858baecb6fbee86d7e144ac9a96d6ca75764675c6faf`）。J6-1 的变异把 `monkeypatch.undo()` 放回去：用例在断言 `worker._workspaces` 时失败，在任何 worker 周期以前，不会去取别的工作区的任务、不出本机。
 
 第 6 轮：高、中级 3 条（第 1 至 5 轮 10、8、7、6、4 条），误报 0，在减少。修复在 `f77cf1a`（ADR-050）、`c5cdd1c`（代码与用例）、`ee20d2c`（清单）。
+
+## 第 7 轮
+
+审核 `agent/T006-egress-proxy` 到 `bfc79e3`，重点是第 6 轮的修复 `90437c8..bfc79e3`。`reports/runtime/codex-review-20261210T100103Z-r7.Wo3Ahf/review.json`（SHA-256 `c3b6fc9b9aadc8404c8cde7f017979864267c2c161e8a865e59ad06489378b40`）：要修改，2 高 1 中（第 6 轮 2 高 1 中）。逐条核实：三条都成立；J7-3 的后半句（连不上数据库时“丢了本次抓取的 `timed_out` 原因”）不成立，见下。
+
+| 编号 | 级别 | 问题 | 处理 |
+| --- | --- | --- | --- |
+| J7-1 | 高 | 第 6 轮在 `_write_back` 开头加的“心跳已经放弃租约就不写回”早于把处理器抛出的 `RuntimeRoleError` 交给 `_Fatal` 的分支：处理器自己的新连接发现角色能绕过行级安全、心跳这时已经置位 `lost`，worker 不停，接着领别的任务 | 已修复（worker，对所有任务）：处理器抛出 `RuntimeRoleError` 时在它自己的线程里立即记下 `_Fatal.found` 并返回，不经过写回，不论租约与步骤时限这时怎样。用例：处理器先置位 `lost`（心跳放弃租约时那样）再抛出，`worker.cycle` 抛出 `RuntimeRoleError`，任务仍 `running` |
+| J7-2 | 高 | `_a_video_page` 用 `classify_url` 判断播放页，分类先在整个链接里找 `git@主机:路径`：播放页的片段（或查询）里带这样的地址就成了仓库，重定向照样请求那个播放页、存成 WARC；带 `type_hint: article` 的直接存入在 `pipeline.py` 里同一个判断，也排抓取，违反 D09 | 已修复：`links.video_page` 只按主机与路径（`url_kind.json` 的视频规则，主机按 `classify_url` 读的那样）判断，抓取器的 `unwanted_url` 与存入是否排抓取都用它。`classify_url` 不改（它把这样的链接分成仓库归分类的规则，T002 的合同向量没有这种情形；没有类型提示时这样的链接仍存成仓库）。用例：重定向的地址片段里带 `git@` 的（名字查得到、查不到）不跟随、不解析；带 `type_hint: article` 的这种链接不排抓取；`video_page` 与 `classify_url` 对 8 种链接的结果（单元测试） |
+| J7-3 | 中 | `_leased` 在 `engine.begin()` 取得连接、设好工作区以后才算剩下的时间：第一跳用掉 29 秒、第二跳的连接恰好要重连时，按 5 秒的连接超时等，超出 30 秒的总时限 | 已修复一部分，其余写进 ADR：取连接以前总时限已经用完的，按 `timed_out` 结束，不取连接；取连接本身（池里的，或重连新建的）至多等 worker 的连接超时 5 秒，不在总时限里（抓取的定时器只能关 HTTP 套接字，按每一跳改连接超时要另建引擎，不值得），写进 ADR-050 第 2 条与代价。“连不上数据库时按 `handler_error` 重试、丢了 `timed_out`”不成立：那是数据库的故障，不是站点超时，记成 `timed_out` 反而误导，ADR-050 第 2 条写明按处理器出错。用例：截止时刻已过的一跳抛出 `timed_out`，引擎一次连接也没取出，站点没收到请求 |
+
+另有一条跟进（不计入）：心跳按租约的三分之一（默认 30 秒）续租，docs/09 第 3 节写 20 秒，早于本片（T019 的 worker），不在本片改。
+
+ADR-050 第 1 条（播放页只看主机与路径）、第 2 条（取连接以前看总时限、连接的等待不在总时限里、连不上按 `handler_error`；处理器发现角色不安全时 worker 停下）、第 4 条的播放页、代价、验收与影响的文件按上面改写；`worker.py` 的模块说明加一句。
+
+回归：修复提交 `15b1836` 上按门禁的范围分开跑（worker 对所有任务都改了，存入也改了）：`tests/unit` 与 `tests/contract` 844 passed，`tests/integration` 386 passed，`tests/security` 1953 passed，三次退出码都是 0。输出 `reports/runtime/t006-mutants/s4-r7-related.out`（SHA-256 `f93651632af44832da406ee0a1516ae272fb48d20b1e0cf5cc596d2ad32bbda2`）。`ruff check`、`ruff format --check`、`mypy`（118 个文件）通过；`verify.py` 的 docs、reference、design、manifest 与 `gen_docs.py --check` 通过。
+
+复现（变异）：脚本 `reports/runtime/t006-mutants/mutants-s4-r7.py`（SHA-256 `ec5dd70c5e78678f1e142ce060b94fa87a98b87806d76b981f340bd735844afe`）在 `8db131c` 的干净检出上逐条放回旧行为，每个变异只跑与它对应的用例：未变异 16 passed；5 个变异都被杀死，没有存活。日志 `s4-r7-mutants-8db131c8.log`（SHA-256 `19541aea4c047d34fa9b58a70276abd5945a4ff503697cf79c3beaf4994a11da`）。
+
+第 7 轮：高、中级 3 条（第 1 至 6 轮 10、8、7、6、4、3 条），误报 0（J7-3 半条不成立，不另计），第一次没有减少。下一轮（第 8 轮，上限）仍不减少就停审、做收口复核。修复在 `e46488c`（ADR-050）、`15b1836`（代码与用例）、`8db131c`（清单）。
