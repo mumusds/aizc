@@ -65,3 +65,35 @@ T033 按 ADR-083 分片做，每片一个分支，叠在前一片上：
 
 - 在 `ad9d6aa`（工作区干净）：网页的全部用例 896 个通过，退出码 0，输出 `reports/runtime/t033-mutants/t033s5b-web.out`（SHA-256 `300b8f330f35698ca5b9ede35f0250ecf0d9d9ae283e1b7436a28f1a9a73c1a5`）。`tsc`、`eslint`、`prettier --check` 通过；`verify.py --write-manifest`、`gen_docs.py --check`，docs、reference、design、manifest PASS。
 - 变异测试：脚本 `reports/runtime/t033-mutants/mutants-t033s5b.py`（SHA-256 `00504a659baf69fac302a4de723b0b591b22dc90de636afaa4b053acd1d2230a`）有 6 个变异体（不说警告、只看第一个警告；上传的文档说没有原文、没有下载链接、链接打开而不是下载、有地址时只给下载），每个只跑对应的用例文件。在 `ad9d6aa`（工作区干净）：未变异全部通过；6 个全部被杀。日志 `reports/runtime/t033-mutants/t033s5b-mutants-ad9d6aae.log`（SHA-256 `a4685e6e8d307ff470364b84a2bf2f2aa82f4d509e3d458b56fbbf460d92f494`）。
+
+## 端到端片（拖入文件存成笔记）审核以前的检查
+
+`agent/T033-e2e`：`tests/e2e/uploads.spec.ts`（ADR-083 验收的最后一条）与 `tests/e2e/files.ts`（测试里现做的文件：DOCX 是不压缩的 ZIP，里面是 WordprocessingML；PDF 有两页 Helvetica 的行；PNG 是一个像素，字节都在代码里看得到），`tests/e2e/backend.py` 加账号 `uploads` 与转换任务的处理器（与 worker 进程相同，每个文件在自己的子进程里转换），`5d52674`。
+
+用例：在命令栏拖入 MD、DOCX、PDF 与一个 PNG，按回车。检查以下几点：
+
+- 四个文件逐个上传，前一个回答了才发下一个；PNG 回 415。
+- 预览请求只带三个文件的 id，按拖入的次序，不带 `input_text`。
+- 预览的四个数是 3、0、0、1。PNG 一行标“不支持”和“这种文件存不了”，另外三行是“笔记”，标题是文件名去掉扩展名。
+- 确认以后，存入请求只带那三个 id，不再上传。
+- 回执三行都是“笔记”，转换完都是“完成”，PDF 一行说“已保留原文件，排版需检查”。
+- 从回执逐行打开阅读器：标题对；正文里有文件写的那一句，PDF 两行连成一段、中间一个空格。
+- 在“原文”视图点“下载原文件”：链接是 `/api/v1/assets/<上传回的 id>`，下载的文件名是拖入时的名字，字节与拖入的相同。
+
+- 整个 G4（`npx --no-install playwright test -c tests/e2e/playwright.config.ts`，即 `npm run test:e2e` 的入口）在 `5d52674`（工作区干净）：三个引擎共 217 个通过，退出码 0，9.9 分钟。日志 `reports/runtime/t033-mutants/t033e2e-all-5d52674.out`（SHA-256 `0869395c41ed88cde19bc95799bcaed4b36d16d7dcc84cec983cde2ff6061bc4`）。
+- `uploads.spec.ts` 单独在三个引擎各跑一次：3 个通过，退出码 0。这次是在提交 `5d52674` 以前跑的，当时工作区里的内容就是后来提交的内容。输出 `reports/runtime/t033-mutants/t033e2e-run1-5d52674.out`（SHA-256 `d81e3fcce3f93c6882e8dd63ff67e6bedacbc1b37574eaab24111d1e32bfaa04`）。另外几项检查：`tsc -p tests/e2e`、`eslint`、`prettier --check` 通过；`ruff check`、`ruff format --check` 通过；`tests/unit/test_e2e_holds.py` 2 个通过。
+- 变异测试：脚本是 `reports/runtime/t033-mutants/mutants-t033e2e.py`（SHA-256 `06afe578d502e5bdae100397e2fa3589472e8a4e675e3084103b9cec756ccc39`），共 11 个变异体，每个去掉一条规则：
+  - 拖入只留第一个文件；
+  - 同时发全部上传；
+  - `purpose` 不是 `upload`；
+  - 415 当成没有回答；
+  - 只有文件时也发文字；
+  - 被拒绝的文件不进预览、直接存入；
+  - 预览不显示“不支持”的数；
+  - PDF 不转换；
+  - 回执不说文件的警告；
+  - 阅读器没有下载链接；
+  - 下载的文件没有原来的名字。
+
+  每个变异体在 Chromium 里跑一次 `uploads.spec.ts`。每次运行，配置里的 web 服务器都带着变异体重新构建；后端从这个工作区的代码启动。在 `5d52674`（工作区干净）：未变异的通过，11 个全部被杀。日志 `reports/runtime/t033-mutants/t033e2e-mutants-5d52674.log`（SHA-256 `cfa9b6e544af345ee234521beb717f38224b38b2307530c5ce224c85108de255`）。
+- 一个没查明的现象：“同时发全部上传”这个变异体在批量运行里，是因为等预览的请求超时才失败的，不是被次序断言抓住的；也就是说，那次有上传没有得到回答。那次运行没有留下服务器输出。我把这个变异体单独重跑了三次，三次都是四个上传都回答了，由次序断言杀掉（`t033e2e-parallel-rerun1.out`、`-rerun2.out`、`-rerun3.out`，SHA-256 依次是 `ffa99c1ea82db2348ff3aa515fa276b630908d67d28520bc7a7c6794cb6280cf`、`1f965be43b208c2ac8168e71e6f8b8bb3cc4620e51139f02ddbc61f1f9750712`、`5bfbeee7bbb142cd8a5625fb94b40527a8e64d7066ead3f6ffb6c0c1aeaaa80d`）。又用一次性的探测用例（没有入库）在同一会话里并发上传 160 次，4 个一组，全部 201。产品的命令栏是逐个上传的，碰不到这种情况；两个标签页同时上传才会碰到。这一条记为后续待办：在真实服务器上测并发上传。
