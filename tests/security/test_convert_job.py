@@ -835,6 +835,33 @@ def test_an_administrator_s_cancel_of_a_queued_conversion_is_shown_cancelled(
     assert documents(saver)[0][6] is False  # not in the trash
 
 
+def test_the_receipt_and_the_cancel_read_an_item_s_last_queued_conversion(
+    saver: Saver, run: Callable[..., None], engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ADR-083 point 3 (R7-04): of an item's convert jobs, one for each version it was queued at, getIngestion and
+    cancelIngestion read the last queued. Its first cancelled by an administrator, the service upgraded and the item
+    queued again at the newer version: the item is processing again, and so is the save; a cancel of it is taken."""
+    ingestion, file = saved(saver, run, b"words", "a.txt")
+    admin_job(saver, convert_job_of(saver, file), "cancel")
+    run()
+    assert item_of(saver, ingestion) == ("partial", "cancelled", [])
+    monkeypatch.setattr(pipeline, "CONVERT_VERSION", pipeline.CONVERT_VERSION + 1)
+    ((item,),) = saver.rows("SELECT id FROM ingestion_items WHERE workspace_id = %s", saver.account.workspace_id)
+    (document, *_) = document_of(saver)
+    key = f"{converting.CONVERT}:{item}:{hashlib.sha256(b'words').hexdigest()}:{pipeline.CONVERT_VERSION}"
+    with engine.begin() as conn:
+        fetching._scope(conn, saver.account.workspace_id)
+        newer = jobs.enqueue(jobs.Writes(conn), saver.account.workspace_id, converting.CONVERT,
+                             {"resource_id": str(document), "item_id": str(item)},
+                             dedupe_key=key, ingestion_id=uuid.UUID(ingestion), item_id=item)  # fmt: skip
+    assert item_of(saver, ingestion) == ("processing", "processing", [])
+    taken = cancel(saver, ingestion)
+    assert taken.status_code == 200, taken.text
+    saver.contract.check("cancelIngestion", taken)
+    assert saver.rows("SELECT state FROM jobs WHERE id = %s", newer) == [("cancelled",)]
+    assert documents(saver)[0][6] is True  # in the trash
+
+
 def test_an_administrator_s_cancel_of_one_conversion_is_summed_up_with_the_save_s_other_items(
     saver: Saver, run: Callable[..., None]
 ) -> None:
