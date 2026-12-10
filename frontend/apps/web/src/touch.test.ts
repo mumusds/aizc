@@ -101,3 +101,12 @@ test("on touch screens a table row is as high as a switch's touch area, so two r
   assert.ok(size(row[1] ?? '') >= size(area[1] ?? ''), `--${row[1]} is lower than --${area[1]}`);
   assert.ok(size(row[1] ?? '') >= 44, `--${row[1]}`);
 });
+
+test('on touch screens a filter chip (a site on the links page) is a touch target high', () => {
+  const pages = readFileSync(new URL('./pages.css', import.meta.url), 'utf8');
+  const chip = /@media \(any-pointer: coarse\) \{\s*\.chip \{\s*height: auto;\s*min-height: var\(--([\w-]+)\);/.exec(
+    pages,
+  );
+  assert.ok(chip, 'a chip keeps its mouse height on touch screens');
+  assert.ok(Number(new RegExp(`--${chip[1]}:\\s*(\\d+)px`).exec(tokens)?.[1]) >= 44, `--${chip[1]}`);
+});

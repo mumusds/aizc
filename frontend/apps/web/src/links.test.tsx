@@ -260,6 +260,18 @@ test('the links are read page after page, each with the cursor before it, at mos
   assert.deepEqual(ended, [null, 'next'], 'and no further than the last');
 });
 
+test('a word is looked for page after page too, each with the cursor before it, at most twenty pages', async () => {
+  const cursors: unknown[] = [];
+  const view = await links('/links?q=site', {
+    search: (body) => {
+      cursors.push(body.cursor);
+      return { results: [hit(`https://s${cursors.length}.example/`)], next_cursor: `c${cursors.length}` };
+    },
+  });
+  assert.deepEqual(cursors, [undefined, ...Array.from({ length: 19 }, (_, i) => `c${i + 1}`)]);
+  assert.equal(view.groups().length, 20);
+});
+
 test('the switch lists the links of everything saved, and turned off again the websites only', async () => {
   const items = [
     resource('https://a.com/1', { title: '书签' }),
