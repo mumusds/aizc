@@ -130,3 +130,24 @@ ADR-050 第 1、2、3、4、5 条，代价与验收按上面改写。
 复现（变异）：脚本 `reports/runtime/t006-mutants/mutants-s4-r4.py`（SHA-256 `b792e3e9354b1da993422f7d6398588952cacd140358bd0ba3ba49b08a35549d`）在 `c165276` 的干净检出上逐条放回旧行为，每个变异只跑与它对应的用例：不变异时 12 个通过；8 个变异全部被抓到（J4-1 至 J4-6 各至少一个，J4-3、J4-6 各两个方面）。日志 `s4-r4-mutants-c165276.log`（SHA-256 `ae560eee498e3dbbd1e61d06926176c61c64b1d326d8f95109ec58f4edaeda9e`）。
 
 第 4 轮：高、中级 6 条（第 1 至 3 轮 10、8、7 条），误报 0，在减少。修复在 `92e00ea`（ADR-050）、`e652c03`（代码与用例）、`c165276`（清单）。
+
+## 第 5 轮
+
+审核 `agent/T006-egress-proxy` 到 `21f144a`，重点是第 4 轮的修复 `256e5be..21f144a`。`reports/runtime/codex-review-20261210T085123Z-r5.NOAvV0/review.json`（SHA-256 `f78e38723eeb45158f0cce552147ec94a179e5705cb0e9abf2e6e8005019e377`）：要修改，1 高 3 中（第 4 轮 2 高 4 中）。逐条核实都成立，没有误报。
+
+| 编号 | 级别 | 问题 | 处理 |
+| --- | --- | --- | --- |
+| J5-1 | 高 | 只按最初的链接判断视频网站：普通短链接重定向到 `youtube.com/watch`，播放页回 `text/html`，`video/` 的过滤不起作用，整页存成 WARC；同一播放页直接收藏只留元数据，经短链接收藏却留整页，违反 D09 | 已修复：每一跳在发出以前（`_leased`）按 `url_kind.json` 判断要去的地址，是视频网站的播放页就不发，按 `unwanted_media` 结束（与回复是视频相同：只留链接）。用例：第一站把请求重定向到 `www.youtube.com:{端口}/watch?v=…`（测试解析到本机的第二站），第二站没有收到请求，任务结束、没有原件 |
+| J5-2 | 中 | 请求发出以后 worker 认定租约丢失，站点随后回 403（或 503、视频），`except` 分支直接返回 `Block`（或 `Retry`、`Done`），跳过失租的检查；数据库里租约仍有效的窗口里，`_write_back` 照写 | 已修复：抓取的结果不论是页面、拒绝还是失败，都先看 `lost`，置位就 `Drop`，什么都不写；失败的去向挪到 `_unfetched`。用例：回复到来时置位 `lost`，403、503、`video/mp4` 三种回复都得到 `Drop`，任务、项与资源不变 |
+| J5-3 | 中 | 管理员重试失败的抓取，worker 在读记录或计数的事务里出错，任务记为 `retry_wait`/`handler_error`；管理员再取消，`fetching_now` 只认错误码为空与 `lease_expired`，这一项又显示“需要处理” | 已修复：`handler_error` 与 `lease_expired` 一样算作还没有把项改回的抓取，被取消以后显示 `cancelled`。用例：J4-5 的用例按两种情况参数化（worker 不在了，租约过期后回收；处理器出错，`_counted` 抛错后 `worker.cycle` 记为 `handler_error`），回执都是 `partial`、这一项 `cancelled` |
+| J5-4 | 中 | 等锁的用例分不出“剩下的时间”与“每一跳重新计时”：第一跳没有受控地用掉一段时间，第二跳即使拿到完整的 5 秒也得到同样的结果 | 已修复：用例的第一站在压着重定向以后先等 1 秒，记录交给 `_leased` 的截止时刻与每次设的 `lock_timeout`：两跳的截止时刻相同，每次设的值不超过当时剩下的时间，第二跳的值小于 4 秒 |
+
+写代码时自己发现的：测试站点收到没有请求行就关闭的连接时（抓取器在发请求以前放弃的连接）读到空行，在服务线程里抛错、日志里留下回溯；站点读到空的请求行就不再处理（`tests/security/test_fetch.py` 的 `Site`）。
+
+ADR-050 第 1 至 5 条、代价与验收按上面改写。
+
+回归：修复的文件（提交为 `ed2c7bc` 的同一份）上跑 `test_fetch_job.py`、`test_cancel_retry_api.py`、`test_intent_job.py`、`test_intent_retention.py`、`test_fetch.py`、`test_ingestions_api.py` 与 `tests/unit`（`-W error`、真实 PostgreSQL 17）：1343 个通过，退出码 0，输出 `reports/runtime/t006-mutants/s4-r5-related.out`（SHA-256 `47623783d302f99c743ff734ca34042b87bc6d71768d6ec01c5648f4c241793b`）。`ruff check`、`ruff format --check`、`mypy`（118 个文件）通过；`verify.py` 的 docs、reference、design、manifest 与 `gen_docs.py --check` 通过。
+
+复现（变异）：脚本 `reports/runtime/t006-mutants/mutants-s4-r5.py`（SHA-256 `4cd02771ed0faad1d46d5f5eeb1dea3c4c0e504e4a072ff58348d3299cc72709`）在 `f477449` 的干净检出上逐条放回旧行为，每个变异只跑与它对应的用例：不变异时 7 个通过；5 个变异全部被抓到（J5-1 至 J5-4 各至少一个，J5-4 两个方面：每一跳的等锁用满总时限、每一跳重新计时）。日志 `s4-r5-mutants-f477449.log`（SHA-256 `2fd2ebfde47965c12de6e1737096d0134674e3bc21fb29ad2dba96f212fcb7e9`）。
+
+第 5 轮：高、中级 4 条（第 1 至 4 轮 10、8、7、6 条），误报 0，在减少。修复在 `f6985cf`（ADR-050）、`ed2c7bc`（代码与用例）、`f477449`（清单）。
