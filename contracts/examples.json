@@ -1236,6 +1236,29 @@
     }
   },
   {
+    "name": "ingestion_preview_files",
+    "schema": "IngestionPreview",
+    "valid": true,
+    "value": {
+      "items": [
+        {
+          "status": "new",
+          "resource_id": null,
+          "resource_type": "document",
+          "resource_subtype": null,
+          "title": "会议纪要"
+        },
+        {
+          "status": "existing",
+          "resource_id": "22222222-2222-4222-8222-222222222222",
+          "resource_type": "document",
+          "resource_subtype": null,
+          "title": "设计说明"
+        }
+      ]
+    }
+  },
+  {
     "name": "ingestion_preview_existing_without_resource",
     "schema": "IngestionPreview",
     "valid": false,
