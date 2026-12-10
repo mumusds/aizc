@@ -78,3 +78,30 @@ ADR-050 第 2、3、4、5、6、7 条、代价、验收与影响的文件按上�
 - `0edd58b`：`run_gates.py --established`，G0–G4 PASS，G6 FAIL（1 个失败、1915 个通过）：`tests/security/test_intent_retention.py` 的保留率评测里，一篇文章的项停在 `processing`。原因在测试：它借用的 `test_intent_tags_api.run_jobs` 只跑 `pipeline.HANDLERS`，不跑抓取阶段，文章的抓取任务没有人做。结果 `reports/runtime/t006-slice4-gates-0edd58b/20261209T012411-gates/gates.json`（SHA-256 `d01bbfc8b3523f94baec0f38fd23cc80cb2073222674f8579fe13ff717f57ad6`）。
 - 修复 `9e237bb`：`run_jobs` 改跑 `conftest.stages`（与第 1 轮改过的 `test_ingestions_api`、`test_cancel_retry_api` 相同）。抓取阶段跑起来以后，向量里有两篇文章的链接被抓取器按写下的样子拒绝（主机里有 `%2F`；端口不抓），评测改为要求这两项 `needs_action`、警告 `FETCH_BLOCKED`（ADR-050 第 4 条），标签与备注照样保留；其余各项仍要求 `succeeded` 或 `duplicate`。两条输入都必须是向量自己的。`|https://example.org| 表格` 的链接建成网址书签（`website`/`bookmark`），不排抓取，仍是 `succeeded`。
 - `9e237bb`：`run_gates.py --established` 全部 PASS（G1 761 + 3，G2 834，G3 385，G4 187，G6 1916），工作区干净。结果 `reports/runtime/t006-slice4-gates-9e237bb/20261209T015643-gates/gates.json`（SHA-256 `626d8569682c14eae274f7321d2c715620542756c03660cbc9304a90c52e68aa`）。
+
+
+## 第 3 轮
+
+2026-12-09 23:43（PST）用量恢复后重新审核 `agent/T006-egress-proxy` 到 `770b595`，重点是第 2 轮以后的修复。`reports/runtime/codex-review-20261210T074303Z-r3.y6Z3ua/review.json`（SHA-256 `b1a12d1e627da96b29a5cf0fe877f0cf82258e1c359a81b1bbb5420ca1353f42`）：要修改，3 高 4 中。逐条核实都成立，没有误报。
+
+| 编号 | 级别 | 问题 | 处理 |
+| --- | --- | --- | --- |
+| J3-1 | 高 | 撤销先核对凭据，后锁待回收的资源（`MADE ... FOR UPDATE`）：等资源锁期间令牌到期、用户或工作区停用，放锁以后照样回收、回 200 | 已修复：锁住资源以后在同一事务里再调用一次 `still_signed_in`。用例：等资源锁期间令牌按时钟到期（凭据行被撤销持有，谁也改不了它，只能按时间到期）、用户停用、工作区停用三种，都回 401，存入、任务、项、资源都不变 |
+| J3-2 | 高 | 抓取只在开始前查一次租约，`fetch.fetch` 内部可以连跳多次：第一站在撤销以后才回 302，第二站照样收到请求 | 已修复：抓取器给调用方一个“发请求之前”的钩子（`fetch.fetch` 的 `sending`，在连接建好以后、写出请求之前进入，写出以后离开）；抓取任务在钩子里取任务行（`FOR SHARE`）、另一条语句确认租约，持有到请求写出（`fetching._leased`），租约没了就放下任务。撤销要取任务行的 `FOR UPDATE`，所以撤销要么在它之前提交（这一跳不发），要么等这一个请求写出。用例：第一站把重定向压到撤销回了 200 以后，第二站收到零个请求；计数之后、第一个请求写出之前提交的撤销，站点收到零个请求、计数照记 |
+| J3-3 | 高 | 撤销保留了已经失败的标签建议任务（调用方只有 `ingest:write`），管理员重试它以后，`suggest.run` 照样把输入发给模型、写回标签 | 已修复：`suggest.run` 读到存入已撤销就结束（不调用模型）；`_store` 在存入的行锁下也核对，已撤销的不写。用例：文章还在等抓取、标签建议任务失败、只能存入的令牌撤销、管理员重试：模型收到零个请求、任务 `succeeded`、没有标签；直接调用写回也不写 |
+| J3-4 | 中 | 撤销以后，管理员重试或取消一项的抓取任务会改变已撤销回执上那一项的显示（`fetching_now` 仍对它生效） | 已修复：撤销时把显示与记录不同的项（任务又排上、或又排上再取消的）都记为 `cancelled`，存入已撤销的回执按记录显示各项。用例（两篇文章，一篇抓取失败、一篇还在抓取）：撤销以后管理员重试再取消、重试再由 worker 领到，回执都不变；撤销以前管理员重试再取消的，撤销把它记为 `cancelled` |
+| J3-5 | 中 | 抓取的计数按会话时区取月份，模型用量按 UTC | 已修复：`COUNT` 按 UTC 取月份（`fetching.MONTH`，与 `egress.COUNT_TOKENS` 同一个写法）。用例：非 UTC 会话（基里巴斯、洛杉矶）在 UTC 月界两边的时刻，按 UTC 的月份 |
+| J3-6 | 中 | `Fri, 31 Dec 9999 23:59:60 GMT` 加闰秒溢出，抛 `OverflowError`，503 被当成处理器故障 | 已修复：溢出时取 `datetime` 能表示的最后一刻。用例：IMF 与 asctime 两种写法的单元测试；503 带这个 Retry-After 时任务 `retry_wait`、原因码 `http_503`、等一小时 |
+| J3-7 | 中 | 短输入用例放宽成“每项 `succeeded` 或 `needs_action`”，普通链接全部抓取失败也能通过 | 已修复：抓取器在发请求以前就拒绝的六个输入逐项写明 `needs_action`、`FETCH_BLOCKED`（端口越界、以数字结尾的主机、非默认端口、带区域的 IPv6、IPvFuture、文档用的 IPv6 地址），其余输入的每一项都要求 `succeeded`、没有警告 |
+
+后续待办（`test_intent_job.py` 的 `work` 夹具只跑存入与标签建议）：照办，改用 `conftest.stages`，抓取阶段由替身做。
+
+写测试时自己发现的：J3-1 的到期用例起初用 `UPDATE api_tokens` 让令牌到期，测试卡住了：撤销在第一次核对时已经持有令牌行，那条 `UPDATE` 要等撤销结束，撤销又在等测试放开资源锁。这正是 `still_signed_in` 的设计（撤销一旦开始，撤销凭据的写入要等它），所以等锁期间能发生的只有按时钟到期、用户与工作区停用；用例改为令牌 5 秒后到期，等它过了再放锁。
+
+ADR-050 第 2、4、5 条、代价、验收与影响的文件按上面改写。
+
+回归：修复的文件（提交为 `c6f6b6c` 以前的同一份）上跑 `test_fetch_job.py`、`test_cancel_retry_api.py`、`test_intent_job.py`、`test_intent_retention.py`、`test_fetch.py`、`test_ingestions_api.py` 与 `tests/unit`（`uv run --frozen python -m pytest -q -W error -p no:cacheprovider …`，真实 PostgreSQL 17）：1326 个通过，退出码 0。输出 `reports/runtime/t006-mutants/s4-r3-related.out`（SHA-256 `b509cf3b908e0009445e22e8c0f8c725929dc647b15591083bb1990feebdcf60`）。`ruff check`、`ruff format --check`、`mypy`（118 个文件）通过；`verify.py` 的 docs（551）、reference（413）、design（50）、manifest（288 个文件）与 `gen_docs.py --check` 通过。
+
+复现（变异）：脚本 `reports/runtime/t006-mutants/mutants-s4-r3.py`（SHA-256 `af15f5e7743128d9e58ccc2fae39e83f82b50675cbcd694f56e7d8c3b889908e`）在 `3376a07` 的干净检出上逐条放回旧行为，每个变异只跑与它对应的用例：不变异时 131 个通过；12 个变异全部被抓到（J3-1 至 J3-7 各至少一个，J3-2、J3-3、J3-4、J3-5 各有两三个方面）。日志 `s4-r3-mutants-3376a07.log`（SHA-256 `afcfbaf05565adefa1ed6553ea2194bbb7e06d4fe82f9217f79e7d0bd26d8e9d`）。
+
+第 3 轮：高、中级 7 条（第 1 轮 10 条，第 2 轮 8 条），误报 0，在减少。修复在 `504bd30`（ADR-050）、`c6f6b6c`（代码与用例）、`3376a07`（清单）。
