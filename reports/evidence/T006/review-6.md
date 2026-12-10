@@ -26,3 +26,18 @@
 ## 门禁（审核之前）
 
 `479f11c`：`run_gates.py --established` 全部 PASS（G1 761 + 3，G2 835，G3 385，G4 187，G6 1992），工作区干净。结果 `reports/runtime/t006-slice6-gates-479f11c/20261209T030601-gates/gates.json`（SHA-256 `2d8276d25b296371f66fc37c6ae4ea4efc29448ad5271b417164eb6303434862`）。
+
+## 第 1 轮
+
+审核 `agent/T006-assets` 到 `b2a5ce4`（合并第 5 片的最新提交以后）。`reports/runtime/codex-review-20261210T093335Z-r1.KdWf7r/review.json`（SHA-256 `a3c17eae43776464dd4454e29ac7ec15f48764fc5dd7effb1f8a3228cc98d7bd`）：要修改，1 高 1 中。两条都核实成立。
+
+- **R1-01（高）撤销了的存入留下的失败任务会被改回排队、误报成功。** 两篇文章的存入，第一篇的抓取失败到底、第二篇还在抓，被没有 `resource:delete` 的令牌撤销：撤销留下资源与第一篇失败的任务（ADR-040）。这时重新抓取第一篇，判断只看任务的状态与次数，回 202；worker 见到存入已撤销就直接结束任务（成功），不发请求，项照旧 `needs_action`，再重新抓取又是 409。修复：取得任务行锁以后另用一条语句读它所属存入的状态（不加锁：撤销先锁存入、再锁任务，反过来会互等），已撤销就 409 `invalid_state`、什么也不改。用例 `test_an_article_of_a_cancelled_save_is_invalid_state_and_its_job_left_as_the_cancel_left_it`：照上面的场景，409，抓取任务与撤销留下的一样，之后跑 worker 也不发请求。
+- **R1-02（中）测试没有核对只改回这个资源的抓取任务。** 原来的用例放的是同一资源的别种任务，只能查出任务类型选错；去掉 `LATEST_FETCH` 里的 `payload->>'resource_id' = :id` 照样通过，重新抓取先存的文章会改回后存的那篇的任务。修复（只加用例）：`test_of_two_blocked_articles_only_the_one_asked_for_is_fetched_again`：同一工作区先后两篇受阻的文章，重新抓取先存的那篇，回执指向它自己的任务、它改回排队，后一篇的任务仍是 `blocked`，次数、上限与错误码不变。
+
+ADR-052 第 2 条（存入已撤销的 409，与读存入状态的方式）与验收按上面改写。
+
+检查（`00c3402`）：`tests/security/test_refresh_api.py`、`tests/contract`、`tests/unit` 873 passed，退出码 0，输出 `reports/runtime/t006-mutants/s6-r1-related.out`（SHA-256 `87c7ebeb39cb461b978edacb2a0ef676e35b07b3443e03615ce7240a3fd669fb`）；`ruff check`、`ruff format --check`、`mypy`（122 个文件）通过；`verify.py --write-manifest`，`gen_docs.py --check`，docs、reference、design、manifest PASS。
+
+变异测试：脚本 `reports/runtime/t006-mutants/mutants-s6-r1.py`（SHA-256 `20e130aec4defecab887c7a7021d7d84b236246e2144b98ff704c1273e2e3e93`）在 `00c3402`、工作区干净时：未变异 2 passed；2 个变异都被杀死（S6-1、S6-2），没有存活，日志 `s6-r1-mutants-00c3402.log`（SHA-256 `8962a5071396604cb172c395ff605fa8c9293690e3b0033e4f4203e07e8940cd`）。
+
+第 1 轮：高、中级 2 条，误报 0。修复在 `89d8a23`（ADR-052）、`f106094`（代码与用例）、`00c3402`（清单）。
