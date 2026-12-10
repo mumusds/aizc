@@ -5,6 +5,7 @@ file is kept and not read; what the child or the store cannot do is tried again 
 failed for good leaves the document its original alone, its item succeeded with FILE_UNREADABLE (failed, when the
 original can no longer be had). A document's images are never fetched."""
 
+import hashlib
 import threading
 import time
 import uuid
@@ -180,6 +181,36 @@ def test_an_html_file_is_cleaned_with_no_address_of_its_own(saver: Saver, run: C
     )
     assert "alert" not in str(made)
     assert document_of(saver)[1:5] == ("ready", made_id, revision + 1, "en")
+
+
+NAVIGATED = (
+    b"<!-- saved from the web -->\n<!DOCTYPE html><html><body><nav>Home | Archive | About</nav>"
+    b"<article><p>The body of the page, long enough to be all of it.</p></article></body></html>"
+)
+
+
+def test_an_html_file_s_extraction_records_what_its_cleaning_removed_and_its_original_holds_it(
+    saver: Saver, run: Callable[..., None]
+) -> None:
+    """ADR-083 point 3 (R5-01): D10's layers kept as the web extraction keeps them (ADR-056 point 4). The version the
+    conversion makes is the extraction, by the parser, from the file; its cleaning report lists the navigation removed
+    by its rule, its place in the file and its length, not its text, which stays in the original, downloaded as it was
+    uploaded. A page led by a comment, named .txt, is read as HTML, not as lines of markup (R5-04)."""
+    _, file = saved(saver, run, NAVIGATED, "page.txt")
+    run()
+    ((made_id, _, raw, made, _, source_hash, parser, pipe, status, author),) = versions(saver)
+    assert (raw, source_hash, parser, pipe, status, author) == (
+        uuid.UUID(file), hashlib.sha256(NAVIGATED).hexdigest(), converting.ENTRIES["text/html"][1], "rules/1",
+        "validated", "parser",
+    )  # fmt: skip
+    assert shape(made) == [("paragraph", "The body of the page, long enough to be all of it.")]
+    ((report,),) = saver.rows("SELECT cleaning_report FROM content_versions WHERE id = %s", made_id)
+    assert report["removed"] == [
+        {"rule": "tag:nav", "locator": "html > body > nav", "chars": len("Home | Archive | About")}
+    ]
+    assert "Archive" not in str(report)
+    downloaded = saver.page.get(f"/api/v1/assets/{file}")
+    assert (downloaded.status_code, downloaded.content) == (200, NAVIGATED)
 
 
 def test_a_text_file_s_lines_that_are_not_blank_are_its_paragraphs(saver: Saver, run: Callable[..., None]) -> None:
@@ -669,18 +700,20 @@ def structure_jobs(saver: Saver) -> int:
 
 
 @pytest.mark.parametrize(
-    "change",
+    ("change", "failed"),
     [
-        "UPDATE artifacts SET state = 'quarantined' WHERE id = %s",
-        "UPDATE artifacts SET sha256 = repeat('0', 64) WHERE id = %s",
+        ("UPDATE artifacts SET state = 'quarantined' WHERE id = %s", pipeline.ORIGINAL_UNAVAILABLE),
+        ("UPDATE artifacts SET sha256 = repeat('0', 64) WHERE id = %s", pipeline.ORIGINAL_CORRUPT),
     ],
     ids=["quarantined", "other bytes"],
 )  # fmt: skip
-def test_a_file_lost_while_it_was_converted_gives_no_version_and_fails_its_item(
-    saver: Saver, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch, change: str
+def test_a_file_lost_while_it_was_converted_fails_its_job_and_item_and_a_retry_once_it_is_back_converts_it(
+    saver: Saver, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch, change: str, failed: str
 ) -> None:
-    """ADR-083 point 3 (R2-03): the file is held and read again in the write-back; lost after the child read it, it
-    gives the document no version and no structure job, and its item fails as when the file could not be read."""
+    """ADR-083 point 3 (R2-03, R5-02): the file is held and read again in the write-back; lost after the child read
+    it, what the write-back wrote is rolled back (no version, no structure job) and the job fails for good as when the
+    file could not be read, its item failed with it: once the file is back, an administrator's retry (failed jobs
+    only) converts it, the item succeeded and the save completed."""
     ingestion, file = saved(saver, run, b"words", "a.txt")
     real = sandbox.run
 
@@ -691,9 +724,17 @@ def test_a_file_lost_while_it_was_converted_gives_no_version_and_fails_its_item(
 
     monkeypatch.setattr(sandbox, "run", meanwhile)
     run()
-    assert (job_of(saver)[1], versions(saver), document_of(saver)[1]) == ("succeeded", [], "partial")
+    job, state, _, error = job_of(saver)
+    assert (state, error, versions(saver), document_of(saver)[1]) == ("failed", failed, [], "partial")
     assert structure_jobs(saver) == 0
     assert item_of(saver, ingestion) == ("failed", "failed", [pipeline.ITEM_FAILED])
+    monkeypatch.setattr(sandbox, "run", real)
+    back = "UPDATE artifacts SET state = 'available', sha256 = %s WHERE id = %s"  # the file had again
+    admin(saver, back, hashlib.sha256(b"words").hexdigest(), uuid.UUID(file))
+    admin_job(saver, job, "retry")
+    run()
+    assert (job_of(saver)[1], len(versions(saver)), document_of(saver)[1]) == ("succeeded", 1, "ready")
+    assert item_of(saver, ingestion) == ("completed", "succeeded", [])
 
 
 def test_an_old_word_file_quarantined_once_read_is_not_said_kept(
@@ -710,6 +751,7 @@ def test_an_old_word_file_quarantined_once_read_is_not_said_kept(
 
     monkeypatch.setattr(converting, "_ended", meanwhile)
     run()
+    assert job_of(saver)[1:] == ("failed", 1, pipeline.ORIGINAL_UNAVAILABLE)  # to be retried once it is back (R5-02)
     assert item_of(saver, ingestion) == ("failed", "failed", [pipeline.ITEM_FAILED])
 
 
