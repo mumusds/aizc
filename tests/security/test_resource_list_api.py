@@ -200,13 +200,14 @@ def test_each_sort_orders_by_its_values_then_by_id_and_pages_neither_repeat_nor_
     assert whole == expected(ordered, sort, saver)
     for limit in (1, 2, 3):
         pages, cursor = [], None
-        while True:
+        for _ in range(len(whole) + 1):  # more pages than items: the pages do not end
             response = listed(saver, sort=sort, limit=limit, **({"cursor": cursor} if cursor else {}))
             page = contract.check("listResources", response)
             pages.append([item["id"] for item in page["items"]])
             cursor = page["next_cursor"]
             if cursor is None:
                 break
+        assert cursor is None, "the pages end"
         assert [each for page in pages for each in page] == whole
         assert [len(page) for page in pages[:-1]] == [limit] * (len(pages) - 1)
         assert 0 < len(pages[-1]) <= limit
