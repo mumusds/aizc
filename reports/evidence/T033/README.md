@@ -206,3 +206,53 @@ T033 按 ADR-083 分片做，每片一个分支，叠在前一片上：
 在 `a886c89` 提交以前、改动相同的工作区上：`tests/security/test_convert_job.py`、`tests/unit/test_content_convert.py`、`test_content_tables_math.py`、`test_uploads.py` 302 个通过；`tests/unit` 1419 个通过；`ruff check`、`ruff format --check`、`mypy`（183 个文件）通过。都带 `-W error`，真实 PostgreSQL 17。
 
 变异测试：脚本同上，`convert-docs` 组 6 个变异体（Word 表格照网页的长单元格规则、哪里都不按长单元格认排版表格、Word 只有一格的表格当数据、Word 单元格里有标题的表格当数据、代码里的不间断空格不换、代码开头的空行与结尾的空白不去），在 `a886c89`（工作区干净）跑 `tests/security/test_convert_job.py` 与 `tests/unit/test_content_tables_math.py`（`-k "however_long or written_as_a_page or code_and_tables or tables_math" -x -W error`）；日志 `reports/runtime/t033-mutants/mutants-t033-r3-convert-docs.log`（SHA-256 `4ef603d660a3150ae7b954a4cb2d8f25f39dffd65b265b74ee9e3df348e00b5e`）：未变异 39 个通过，6 个全部被杀。
+
+## 合同审核第 4 轮以后的修改（第 2 片）
+
+合同第 4 轮审核（`reports/evidence/T033/review-contract.md`）的 R4-06 落在第 2 片：
+
+- 第 2a 片（`agent/T033-parse`，`35d323d`；先合并了合同片的第 4 轮修改 `81ab373`）：`uploads.sniff` 认定是文本以后，去掉 BOM，用 `_svg` 从头读一遍 XML 的序言（不再是开头 1024 字节里的正则 `SVG_START`）：跳过空白、处理指令（`<?…?>`，XML 声明是其中之一）、注释与 `<!doctype …>`（引号里的字面量整段跳过；内部子集 `[…]` 里的字面量、注释、处理指令也整段跳过，里面的 `>`、`]` 不会提前收尾），序言以后的第一个元素是 `svg`（可以带命名空间前缀，不分大小写，后面是空白、`/` 或 `>`）的，415（图片归 T048），不论文件名。序言多长都往后读，每个字节至多读一次，不解析实体；序言没有收尾的（注释、doctype、字面量、XML 声明没有结束）照旧是文本。用例（五种文件名各一次）：根元素前有超过 1024 字节的注释、700 个空白、一个处理指令、内部子集的注释里有 `>` 与 `]`、命名空间前缀 `svg:svg`、doctype 的字面量里有 `>[`、子集的字面量里有 `]` 加一个处理指令；对照仍是文本：长序言以后是别的根元素、不收尾的注释、不收尾的 doctype、不收尾的 XML 声明、`<svg:svgs/>`、不收尾的字面量。
+- 第 2b 片（`agent/T033-route`，`3ac1199`；先合并了第 2a 片 `3c79ade`）：根元素前有一段超过 1024 字节的注释的 SVG，与原来的 SVG 一样，以 `.svg`（`image/svg+xml`）、`.txt`、`.md` 上传都是 415（`unsupported_media_type`），库里没有行，对象存储里没有文件。
+
+在 `35d323d`（工作区干净）：`tests/unit/test_uploads.py` 200 个通过；`ruff check`、`ruff format --check`、`mypy`（176 个文件）通过。在 `3ac1199`（工作区干净）：`tests/security/test_uploads_api.py` 39 个通过；`ruff check`、`ruff format --check`、`mypy` 通过。都带 `-W error`，真实 PostgreSQL 17。检查由 `reports/runtime/t033-review/checks-r4/checks.sh`（SHA-256 `4fb57de5319d55c7f1f538e256df845a6cca454355d2ac5d424b3241568ebacc`）逐片切到各片的提交跑，输出在同一目录，`summary.txt` 的 SHA-256 是 `06887c27089f691abb9f12561e60679791a8c98cca4bb7551e21a9e553d48adf`。
+
+变异测试：脚本 `reports/runtime/t033-mutants/mutants-t033-r4.py`（SHA-256 `8dee37e0f80669e9fbcc66e6ee5bf4160ae1d20e7643c9404701a003d0743ee2`，按片分组）。`parse` 组 8 个变异体（只读开头 1024 字节、处理指令只跳过 XML 声明、内部子集不当一段读、doctype 的字面量不跳过、子集的字面量不跳过、子集的注释不跳过、根元素不认命名空间前缀、不收尾的序言当图片），在 `35d323d`（工作区干净）跑 `tests/unit/test_uploads.py -k svg`（`-x -W error`）；日志 `reports/runtime/t033-mutants/mutants-t033-r4-parse.log`（SHA-256 `3bdcefa740ac8f570d0c299c17017877bbce21b0958e93a4e8a437b6fe828b00`）：未变异 70 个通过，8 个全部被杀。`route` 组 1 个变异体（只读开头 1024 字节），在 `3ac1199`（工作区干净）跑 `tests/security/test_uploads_api.py -k svg`；日志 `mutants-t033-r4-route.log`（SHA-256 `76d09664b6a14139b1e123f1c533c9d258f0e4bd74d86e982536585df6848d1d`）：未变异 6 个通过，被杀。
+
+## 合同审核第 4 轮以后的修改（第 3 片）
+
+合同第 4 轮审核的 R4-02、R4-04 落在第 3 片（`agent/T033-save-files`，`9565b85`；先合并了第 2 片的修改 `8fa20b3`）：
+
+- R4-02：同样的字节拖进来几份，上传回的是同一个 id，命令栏把它写几次。`_files` 按去掉重复以后的 id 查，查到的比去掉重复以后的少才 422，合计的字节同一个文件只算一次；写了几次就是几项，次序照 `asset_ids`。预览里后面的项是 `repeated`（`resource_id` 是前一项合并进的文档，还没有的为空）；存入只建一份文档，后一项合并进去，那份文档还没有正文，后一项也排自己的转换任务（带 `merged`，R2-04）。用例：同样字节的 `a.md` 与 `copy of a.md` 预览是 `new`、`repeated`（标题都是 `a`），存入以后一份文档，两项都 `processing` 且指向它，转换任务是第 0 项不带 `merged`、第 1 项带；再预览是 `existing`、`repeated`，都指向那份文档。100 MiB 的用例加了一条：四个最大的文件再写一次第一个，预览 200。原来把写两次列为 422 的参数去掉。
+- R4-04：代码本来就收旧版 DOC（`uploads.TYPES` 是六种）；加了用例：一份旧版 DOC 预览是 `new`、`document`、标题是文件名，存入以后建成文档（`partial`，原件保留，不转换）。
+
+在 `9565b85`（工作区干净）：`tests/security/test_save_files.py`、`test_ingestion_preview.py`、`test_uploads_api.py` 82 个通过；`ruff check`、`ruff format --check`、`mypy` 通过。都带 `-W error`，真实 PostgreSQL 17。检查由 `reports/runtime/t033-review/checks-r4/checks.sh`（SHA-256 `4fb57de5319d55c7f1f538e256df845a6cca454355d2ac5d424b3241568ebacc`）逐片切到各片的提交跑，输出在同一目录，`summary.txt` 的 SHA-256 是 `06887c27089f691abb9f12561e60679791a8c98cca4bb7551e21a9e553d48adf`。
+
+变异测试：脚本同上，`save-files` 组 4 个变异体（写两次的仍 422、合计把重复的也算上、后一项预览成与前一项一样、存入不收旧版 DOC），在 `9565b85`（工作区干净）跑 `tests/security/test_save_files.py -k "same_bytes or old_word or at_most_100 or refused_by"`（`-x -W error`）；日志 `reports/runtime/t033-mutants/mutants-t033-r4-save-files.log`（SHA-256 `9996e05286c36d6043a8a82b0d6b343a0fa57e4323c10bb3ac5d612ed1707042`）：未变异 8 个通过，4 个全部被杀。
+
+## 合同审核第 4 轮以后的修改（第 4a 片）
+
+合同第 4 轮审核的 R4-02、R4-03、R4-04 在第 4a 片只加了用例，代码不用改（`agent/T033-convert`，`4989466`；先合并了第 3 片的修改 `2d316e0`）：
+
+- R4-03：合同的验收改为照 ADR-058 按各项汇总（管理员取消一个转换任务，回执里这一项 `cancelled`，存入不跟着 `cancelled`）。用例：两个文件的存入，第一个的转换任务被管理员取消，另一个还没转：存入 `processing`，项是 `cancelled`、`processing`；另一个转完：存入 `partial`，项是 `cancelled`、`succeeded`。原来只有一项的用例（存入 `partial`）照旧。
+- R4-02：同一个文件在一次存入里写两次，两个转换任务谁先转谁写版本，另一个看到版本已在：只有一个版本，文档 `ready`，项是 `succeeded`、`duplicate`，存入 `completed`。
+- R4-04：旧版 DOC 的用例加上下载原件：`getAsset` 200，字节与上传的相同。
+
+在 `4989466`（工作区干净）：`tests/security/test_convert_job.py`、`test_save_files.py` 75 个通过；`ruff check`、`ruff format --check`、`mypy` 通过。都带 `-W error`，真实 PostgreSQL 17。检查由 `reports/runtime/t033-review/checks-r4/checks.sh`（SHA-256 `4fb57de5319d55c7f1f538e256df845a6cca454355d2ac5d424b3241568ebacc`）逐片切到各片的提交跑，输出在同一目录，`summary.txt` 的 SHA-256 是 `06887c27089f691abb9f12561e60679791a8c98cca4bb7551e21a9e553d48adf`。
+
+变异测试：脚本同上，`convert` 组 1 个变异体（还有项在处理时存入也按结束的汇总），在 `4989466`（工作区干净）跑 `tests/security/test_convert_job.py -k "summed_up or same_bytes_twice"`（`-x -W error`）；日志 `reports/runtime/t033-mutants/mutants-t033-r4-convert.log`（SHA-256 `625eb86b54a779196f581f5f0dcfb6c14b1e2dc6f8824cc3a6ab2f5e1c94d15f`）：未变异 2 个通过，被杀。
+
+## 合同审核第 4 轮以后的修改（第 4b 片）
+
+合同第 4 轮审核的 R4-01 落在第 4b 片（`agent/T033-convert-docs`，`184a043`；先合并了第 4a 片的修改 `b851d2e`）：`extract.extract` 与 `_Cleaner` 的参数 `long_cells` 改名 `by_content`，管 ADR-057 第 2 条按单元格内容认排版表格的两条（超过 `LAYOUT_TEXT` 个字符、单元格里有标题）；`convert.docx_file` 传 `False`，Word 的表格不因单元格里有标题当排版表格，标题的文字成为单元格的文字。只有一格的、单元格里套着表格的照旧拆成容器；网页照旧两条都用。用例（替换原来的 `however_long` 用例）：表头一行用标题样式、带合并单元格（`gridSpan`），中间一行有超过 1000 字符的单元格，最后一行“小计”也用标题样式，是一个表格块，表头与跨度照原文；只有一格的表格成为段落；套着表格的表格拆开，里面的表格是表格块（`里左\t里右`），外面的单元格成为段落（`外右`）。
+
+在 `184a043`（工作区干净）：`tests/security/test_convert_job.py`、`tests/unit/test_content_convert.py`、`test_content_tables_math.py`、`test_uploads.py` 345 个通过；`ruff check`、`ruff format --check`、`mypy` 通过。都带 `-W error`，真实 PostgreSQL 17。检查由 `reports/runtime/t033-review/checks-r4/checks.sh`（SHA-256 `4fb57de5319d55c7f1f538e256df845a6cca454355d2ac5d424b3241568ebacc`）逐片切到各片的提交跑，输出在同一目录，`summary.txt` 的 SHA-256 是 `06887c27089f691abb9f12561e60679791a8c98cca4bb7551e21a9e553d48adf`。
+
+变异测试：脚本同上，`convert-docs` 组 5 个变异体（Word 的表格照网页的规则读、Word 单元格里的标题仍让表格当排版、网页单元格里的标题不再让表格当排版、Word 单元格里套着表格不再拆、Word 只有一格的表格当数据），在 `184a043`（工作区干净）跑 `tests/security/test_convert_job.py` 与 `tests/unit/test_content_tables_math.py`（`-k "whatever_its_cells_hold or tables_math" -x -W error`）；日志 `reports/runtime/t033-mutants/mutants-t033-r4-convert-docs.log`（SHA-256 `44be38e53c629554d920227318ab3e3e930886ab94a7670248d7011ead715aca`）：未变异 37 个通过，5 个全部被杀。
+
+## 合同审核第 4 轮以后的修改（第 5a 片）
+
+合同第 4 轮审核的 R4-02 在网页端落在第 5a 片（`agent/T033-upload`，`f595bab`；先合并了第 4b 片的修改 `70790cd`）：同样字节的几个附件上传回同一个 id，`asset_ids` 不再去掉重复，每个附件写一次、各是一项，草稿的 `itemFiles` 也按附件记，所以哪个附件的项失败了就放回哪个。用例：只有文件的存入发的 `asset_ids` 是同一个 id 两次；同样字节的两个附件的项都失败时，两个附件都放回命令栏。
+
+在 `f595bab`（工作区干净）：网页的测试（`npm test`，`frontend/apps/web`）899 个通过；`eslint`、`prettier --check`、`tsc --noEmit` 通过。检查由 `reports/runtime/t033-review/checks-r4/checks.sh`（SHA-256 `4fb57de5319d55c7f1f538e256df845a6cca454355d2ac5d424b3241568ebacc`）逐片切到各片的提交跑，输出在同一目录，`summary.txt` 的 SHA-256 是 `06887c27089f691abb9f12561e60679791a8c98cca4bb7551e21a9e553d48adf`。
+
+变异测试：脚本同上，`upload` 组 1 个变异体（同样的字节只发一次），在 `f595bab`（工作区干净）跑 `src/uploads.test.tsx`；日志 `reports/runtime/t033-mutants/mutants-t033-r4-upload.log`（SHA-256 `b200c02445343700d074544aee02f529fcc5f49b0bc9aed3e81247ddab4f32c8`）：未变异的通过，被杀。
