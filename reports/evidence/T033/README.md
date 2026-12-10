@@ -115,3 +115,16 @@ T033 按 ADR-083 分片做，每片一个分支，叠在前一片上：
 在 `9565b85`（工作区干净）：`tests/security/test_save_files.py`、`test_ingestion_preview.py`、`test_uploads_api.py` 82 个通过；`ruff check`、`ruff format --check`、`mypy` 通过。都带 `-W error`，真实 PostgreSQL 17。检查由 `reports/runtime/t033-review/checks-r4/checks.sh`（SHA-256 `4fb57de5319d55c7f1f538e256df845a6cca454355d2ac5d424b3241568ebacc`）逐片切到各片的提交跑，输出在同一目录，`summary.txt` 的 SHA-256 是 `06887c27089f691abb9f12561e60679791a8c98cca4bb7551e21a9e553d48adf`。
 
 变异测试：脚本同上，`save-files` 组 4 个变异体（写两次的仍 422、合计把重复的也算上、后一项预览成与前一项一样、存入不收旧版 DOC），在 `9565b85`（工作区干净）跑 `tests/security/test_save_files.py -k "same_bytes or old_word or at_most_100 or refused_by"`（`-x -W error`）；日志 `reports/runtime/t033-mutants/mutants-t033-r4-save-files.log`（SHA-256 `9996e05286c36d6043a8a82b0d6b343a0fa57e4323c10bb3ac5d612ed1707042`）：未变异 8 个通过，4 个全部被杀。
+
+## 合同审核第 5 轮以后的修改（第 2 片）
+
+合同第 5 轮审核（`reports/evidence/T033/review-contract.md`）的 R5-04、R5-05 落在第 2 片：
+
+- 第 2a 片（`agent/T033-parse`，`93123d9`；先合并了合同片的第 5 轮修改 `16e4e0b`）：`uploads.sniff` 认定是文本以后，去掉 BOM，用 `_markup` 从头读一遍序言（原来的 `_svg` 并进来，HTML 与 SVG 共用）：跳过空白、处理指令（`<?…?>`，XHTML 开头的 XML 声明是其中之一）与注释，遇到 `<!doctype html` 或 `<html`（不分大小写）就是 `text/html`，不论文件名；遇到别的 `<!doctype …>` 照旧连同内部子集跳过，再看是不是 SVG。序言多长都往后读（不再只看开头 1024 字节），每个字节至多读一次；注释或处理指令没有结束的不是 HTML，照文件名。用例（`.txt`、`.md`、没有文件名各一次）：注释开头的整页、注释超过 1024 字节、BOM 加 XML 声明的 XHTML、两个注释加一个处理指令；对照：没有结束的注释（`.txt` 是文本，`.html` 照名字）、没有结束的处理指令（`.md` 是 Markdown）、注释以后只有片段、只是提到 `<html>` 的文字。
+- 第 2b 片（`agent/T033-route`，`58cccbe`、`f86c0c6`；先合并了第 2a 片 `8b431e6`）：注释开头的整页 HTML 以 `.txt`、`text/plain` 上传是 `text/html`（注释超过 1024 字节的也是）；`purpose` 为 `capture`、`generated` 与别的值都是 422（`body.purpose`），什么都不存，合同里请求的 `purpose` 只收 `upload`（用例按 `contracts/openapi.json` 的请求 schema 核对）；`schemas.Asset.purpose` 只有 `upload`，与合同的 `Asset` 相同。
+
+在 `93123d9`（工作区干净）：`tests/unit/test_uploads.py` 217 个通过；`ruff check`、`ruff format --check`、`mypy`（176 个文件）通过。在 `f86c0c6`（工作区干净）：`tests/security/test_uploads_api.py` 44 个通过；`ruff check`、`ruff format --check`、`mypy`（178 个文件）通过。都带 `-W error`，真实 PostgreSQL 17。检查由 `reports/runtime/t033-review/checks-r5/checks.sh`（SHA-256 `f64e096e46df7e291ab0f606af6f248fbe6f9fcc7bc8074abd2dfa62934a5854`）逐片切到各片的提交跑，输出在同一目录，`summary.txt` 的 SHA-256 是 `56f78b569676d99b5f8e1f21125b4f7bdcc9c7711db5b5cdc22a9ce5c89669d6`。
+
+变异测试：脚本 `reports/runtime/t033-mutants/mutants-t033-r5.py`（SHA-256 `19369be39a94996afa4ddfbdfcacd8d9308e265df57cc845f1da92fb2da49996`，按片分组）。`parse` 组 5 个变异体（HTML 只在文本开头认、处理指令不跳过、没有结束的注释当 HTML、只读开头 1024 字节、文件名先于内容），在 `93123d9`（工作区干净）跑 `tests/unit/test_uploads.py -k "html or svg or the_type_is_found"`（`-x -W error`）；日志 `reports/runtime/t033-mutants/mutants-t033-r5-parse.log`（SHA-256 `91a57eb95fdea1ae0905a673a132af21035c655326dc9c758956c91f81fe1a61`）：未变异 101 个通过，5 个全部被杀。`route` 组 3 个变异体（HTML 只在文本开头认、合同的请求又收 `capture`、别的用途也收下），在 `f86c0c6`（工作区干净）跑 `tests/security/test_uploads_api.py -k "kept_staged or purpose"`；日志 `mutants-t033-r5-route.log`（SHA-256 `cb6eeb75d68b128653a2a0aefe416888a7cc19b6c33e2ee63e82e937f35edd3d`）：未变异 13 个通过，3 个全部被杀。
+
+变异脚本不让被测的进程写字节码，每次改写、复原文件以后删掉它的缓存：第一次跑时，`parse` 组最后一个变异体与原文一样长，在同一秒内写入又复原，它的字节码对复原的源文件仍算有效，接着跑的 `route` 组的未变异运行因此失败（测到的是那个变异体）。修了脚本以后五组（`parse`、`route`、`convert`、`worker`、`upload`）都重跑了，上面与下面各节的日志都是重跑的。
