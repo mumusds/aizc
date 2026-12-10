@@ -8090,6 +8090,12 @@ components:
           - string
           - 'null'
           format: uuid
+        original_asset_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+          description: 资源的原件（上传的文档是那个文件，抓取的文章是它的 WARC 记录），经 getAsset 下载；没有原件或原件不可用时为 null（ADR-083）。
         stars:
           type:
           - integer
@@ -8158,6 +8164,7 @@ components:
       - summary
       - description
       - current_version_id
+      - original_asset_id
       - stars
       - metadata_fetched_at
       - revision
