@@ -338,3 +338,11 @@ T033 按 ADR-083 分片做，每片一个分支，叠在前一片上：
 在 `b706219`（工作区干净）：`tests/security/test_convert_job.py`、`tests/security/test_save_files.py`、`tests/security/test_ingestions_api.py`、`tests/security/test_cancel_retry_api.py` 253 个通过；`ruff check`、`ruff format --check`、`mypy`（183 个文件）通过。第 4b 片只合并了第 4a 片（`c44eb82`），没有别的修改；在 `c44eb82`（工作区干净）：`tests/security/test_convert_job.py`、`tests/security/test_save_files.py`、`tests/unit/test_content_convert.py`、`tests/unit/test_uploads.py` 359 个通过，`ruff`、`mypy` 通过。都带 `-W error`，真实 PostgreSQL 17。检查的脚本与输出同第 3 片一节（`checks-r7/`）。
 
 变异测试：同一个脚本。`convert` 组 6 个变异体（开始时不看存入是否撤销、写回时不再看、回执只按现在的版本的键读、回执读最先排的任务、撤销不看转换任务、撤销读最先排的转换任务），在 `b706219`（工作区干净）跑 `tests/security/test_convert_job.py -k "cancelled_save_s_item or cancelled_while_its_file or last_queued or cancel_of_a_queued or keyed_by_the_convert_version or markdown_file_becomes or leaves_the_conversion_to_the_one_merged"`；日志 `reports/runtime/t033-mutants/mutants-t033-r7-convert.log`（SHA-256 `2ac0759c713d63c715ae27184bfb08a0e5d1b7c2574187d2fe19d655bd029e35`）：未变异 7 个通过，6 个全部被杀。
+
+## 合同审核第 7 轮以后的修改（第 5a 片）
+
+合同第 7 轮审核（`reports/evidence/T033/review-contract.md`）的 R7-01 落在第 5a 片（`agent/T033-upload`，`588997c`；之后合并了第 4b 片 `9b1c099`、`e47ade7`、`f8d1d7b`）：`uploads.upload` 对 401 回 `signed_out`；`App.uploadThen` 遇到它不再上传剩下的，把草稿（输入、输入模式与附件，`draftOf`）交给 `receipts.keep`；`ingest.useReceipts` 的 `keep` 与 `save` 共用建回执的一步，`keep` 建的回执是 `refused`、不发请求。同一用户在同一工作区重新登录以后，草稿照因会话被拒的回执（ADR-037）放回空着的命令栏；换了用户的丢弃。用例（真的登录页）：两个附件，第二个上传时 401，页面是登录页；同一用户登录以后命令栏里是原来的文字与两个附件，回执说没存成，没有存入的请求；换了用户登录的，命令栏是空的，没有回执，也没有存入的请求。
+
+在 `f8d1d7b`（工作区干净）：`npm test --workspace frontend/apps/web` 902 个通过；`npm run lint`、`npm run format:check`、`npm run typecheck` 通过。检查的脚本与输出同第 3 片一节（`checks-r7/`）。第 5b 片与端到端片只合并了下面各片，没有代码的修改。
+
+变异测试：同一个脚本。`upload` 组 4 个变异体（401 当作上传失败、会话结束时不留草稿、留下的草稿照样发出、留下的回执仍是发送中），在 `f8d1d7b`（工作区干净）跑 `node --import tsx --test src/uploads.test.tsx`（在 `frontend/apps/web`）；日志 `reports/runtime/t033-mutants/mutants-t033-r7-upload.log`（SHA-256 `7cd88fa7947c975a51fea8cbc87187d87b2eef67ca29c362505a5bd185b1c0e1`）：未变异的运行通过（退出码 0），4 个全部被杀。
