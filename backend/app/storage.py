@@ -20,7 +20,9 @@
   else there (changed bytes, another mode, a hard link shared with another workspace, a link, a FIFO, a socket) is
   replaced. A directory there is not: the store is unavailable for that content.
 - The same content saved again in a workspace is the same row, made available again if it was deleted or staged; its
-  media type and file name stay the first ones. Content is refused when any row of the workspace with its hash is
+  media type and file name stay the first ones. An upload (`stage`, ADR-083 point 1) is the same row too: a new one
+  is staged; a staged or deleted one is staged with this upload's media type and file name; an available one stays
+  as it is. Content is refused when any row of the workspace with its hash is
   quarantined, whatever that row's key. A key is fixed by the workspace and the hash, so a row of the content under
   another key (a restore gone wrong), or a row at the key whose hash or size is not the content's, is corrupt: put
   does not guess which row is right, and makes no second one.
@@ -223,10 +225,31 @@ def put(
     """Stores the bytes for the workspace and returns their artifact, available. Raises Quarantined when the same
     content is quarantined there, Corrupt when the row at its key contradicts it, StorageUnavailable when the store
     cannot be written; in each case the transaction holds nothing of this call, not even its savepoint."""
+    return _saved(conn, config, workspace_id, data, media_type, original_filename, "available")
+
+
+def stage(
+    conn: Executes, config: AppConfig, workspace_id: UUID, data: bytes, media_type: str, original_filename: str | None
+) -> Stored:
+    """Stores an upload's bytes for the workspace, as `put` does, and returns their artifact: staged when it is new,
+    or was staged or deleted (then with this media type and file name), as it is when it is available. Raises as `put`
+    does."""
+    return _saved(conn, config, workspace_id, data, media_type, original_filename, "staged")
+
+
+def _saved(
+    conn: Executes,
+    config: AppConfig,
+    workspace_id: UUID,
+    data: bytes,
+    media_type: str,
+    original_filename: str | None,
+    state: str,
+) -> Stored:
     sha256 = hashlib.sha256(data).hexdigest()
     conn.execute(text("SAVEPOINT storage_put"))
     try:
-        stored = _put(conn, config, workspace_id, data, sha256, media_type, original_filename)
+        stored = _put(conn, config, workspace_id, data, sha256, media_type, original_filename, state)
     except BaseException:
         conn.execute(text("ROLLBACK TO SAVEPOINT storage_put"))  # which keeps the savepoint: a caller's of the same
         conn.execute(text("RELEASE SAVEPOINT storage_put"))  # name, made earlier, would be shadowed by it
@@ -243,6 +266,7 @@ def _put(
     sha256: str,
     media_type: str,
     original_filename: str | None,
+    state: str,
 ) -> Stored:
     key = object_key(workspace_id, sha256)
     for _ in range(3):  # a conflicting row may move off the key (a repair, committed) before it is locked
@@ -250,11 +274,11 @@ def _put(
             text(
                 """INSERT INTO artifacts(workspace_id, object_key, media_type, sha256, size_bytes, state,
                                          original_filename)
-                   VALUES (:ws, :key, :media_type, :sha256, :size, 'available', :name)
+                   VALUES (:ws, :key, :media_type, :sha256, :size, :state, :name)
                    ON CONFLICT (workspace_id, object_key) DO NOTHING"""
             ),
             {"ws": workspace_id, "key": key, "media_type": media_type, "sha256": sha256, "size": len(data),
-             "name": original_filename},
+             "name": original_filename, "state": state},
         )  # fmt: skip
         rows = conn.execute(  # the row at the key, and any other of the same content (a key written another way)
             text(
@@ -282,7 +306,17 @@ def _put(
                 os.fsync(directory)
     except OSError as error:
         raise StorageUnavailable(type(error).__name__) from None
-    if row.state != "available":
+    if state == "staged" and row.state in ("staged", "deleted"):  # an upload's: its type and name, this one's
+        conn.execute(
+            text(
+                """UPDATE artifacts SET state = 'staged', deleted_at = NULL, media_type = :media_type,
+                                         original_filename = :name
+                   WHERE workspace_id = :ws AND id = :id"""
+            ),
+            {"ws": workspace_id, "id": row.id, "media_type": media_type, "name": original_filename},
+        )
+        return Stored(row.id, sha256, len(data), media_type)
+    if state == "available" and row.state != "available":
         conn.execute(
             text("UPDATE artifacts SET state = 'available', deleted_at = NULL WHERE workspace_id = :ws AND id = :id"),
             {"ws": workspace_id, "id": row.id},

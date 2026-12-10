@@ -750,3 +750,100 @@ def test_read_keeps_to_the_workspace_it_is_given_even_where_row_level_security_d
             assert storage.read(conn, config, one.workspace_id, theirs.id)[1] == b"one's"  # control
     finally:
         unchecked.dispose()
+
+
+def kept_as(session: Session, account: Account, artifact: uuid.UUID) -> tuple[str, object, str, str | None]:
+    with session(account) as conn:
+        found = conn.execute(
+            text("SELECT state, deleted_at, media_type, original_filename FROM artifacts WHERE id = :id"),
+            {"id": artifact},
+        ).one()
+    return found.state, found.deleted_at, found.media_type, found.original_filename
+
+
+def test_an_upload_is_stored_staged_and_is_no_available_original_yet(
+    config: AppConfig, session: Session, make_account: Callable[..., Account]
+) -> None:
+    """ADR-083 point 1: an upload's bytes are stored as any content is, under their hash, its row staged until a save
+    takes it; nothing reads it as an original meanwhile."""
+    account = make_account()
+    data = b"%PDF-1.7 an upload"
+    with session(account) as conn:
+        stored = storage.stage(conn, config, account.workspace_id, data, "application/pdf", "scan.pdf")
+    assert (stored.sha256, stored.size_bytes, stored.media_type) == (
+        hashlib.sha256(data).hexdigest(),
+        len(data),
+        "application/pdf",
+    )
+    assert kept_as(session, account, stored.id) == ("staged", None, "application/pdf", "scan.pdf")
+    assert config.object_store_path is not None
+    assert (config.object_store_path / storage.object_key(account.workspace_id, stored.sha256)).read_bytes() == data
+    with session(account) as conn, pytest.raises(storage.NotAvailable):
+        storage.read(conn, config, account.workspace_id, stored.id)
+
+
+@pytest.mark.parametrize("state", ["staged", "deleted"])
+def test_an_upload_of_content_staged_or_deleted_is_the_same_row_staged_with_this_upload_s_type_and_name(
+    state: str, config: AppConfig, session: Session, make_account: Callable[..., Account]
+) -> None:
+    account = make_account()
+    data = b"# the same bytes"
+    with session(account) as conn:
+        first = storage.stage(conn, config, account.workspace_id, data, "text/plain", "first.txt")
+        conn.execute(
+            text("UPDATE artifacts SET state = :state, deleted_at = CASE WHEN :state = 'deleted' THEN now() END "
+                 "WHERE id = :id"),
+            {"state": state, "id": first.id},
+        )  # fmt: skip
+    with session(account) as conn:
+        again = storage.stage(conn, config, account.workspace_id, data, "text/markdown", "second.md")
+    assert (again.id, again.media_type) == (first.id, "text/markdown")
+    assert kept_as(session, account, first.id) == ("staged", None, "text/markdown", "second.md")
+
+
+def test_an_upload_of_content_already_available_leaves_it_as_it_is(
+    config: AppConfig, session: Session, make_account: Callable[..., Account]
+) -> None:
+    """An original a save already holds stays available, with its type and name, however the same bytes come again."""
+    account = make_account()
+    data = b"<!doctype html><p>kept</p>"
+    with session(account) as conn:
+        kept = storage.put(conn, config, account.workspace_id, data, "text/html", "page.html")
+    with session(account) as conn:
+        again = storage.stage(conn, config, account.workspace_id, data, "text/plain", "other.txt")
+    assert again == kept
+    assert kept_as(session, account, kept.id) == ("available", None, "text/html", "page.html")
+    with session(account) as conn:
+        assert storage.read(conn, config, account.workspace_id, kept.id)[1] == data
+
+
+def test_an_upload_of_quarantined_content_is_refused_and_stores_nothing(
+    config: AppConfig, session: Session, make_account: Callable[..., Account]
+) -> None:
+    account = make_account()
+    data = b"flagged upload"
+    with session(account) as conn:
+        bad = storage.stage(conn, config, account.workspace_id, data, "text/plain", "bad.txt")
+        conn.execute(text("UPDATE artifacts SET state = 'quarantined' WHERE id = :id"), {"id": bad.id})
+    assert config.object_store_path is not None
+    path = config.object_store_path / storage.object_key(account.workspace_id, bad.sha256)
+    path.unlink()
+    with session(account) as conn, pytest.raises(storage.Quarantined):
+        storage.stage(conn, config, account.workspace_id, data, "text/plain", "again.txt")
+    assert not path.exists()
+    assert kept_as(session, account, bad.id) == ("quarantined", None, "text/plain", "bad.txt")
+
+
+def test_content_an_upload_staged_is_made_available_by_a_put_with_the_upload_s_type_and_name(
+    config: AppConfig, session: Session, make_account: Callable[..., Account]
+) -> None:
+    """A save that keeps the same bytes another way (a fetch, say) makes the staged row available; the type and name
+    stay the upload's, as for any content saved again."""
+    account = make_account()
+    data = b"staged, then saved"
+    with session(account) as conn:
+        staged = storage.stage(conn, config, account.workspace_id, data, "text/markdown", "notes.md")
+    with session(account) as conn:
+        saved = storage.put(conn, config, account.workspace_id, data, "text/plain")
+    assert saved.id == staged.id
+    assert kept_as(session, account, staged.id) == ("available", None, "text/markdown", "notes.md")
