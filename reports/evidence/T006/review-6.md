@@ -71,3 +71,18 @@ ADR-052 的验收按上面补写。
 变异测试：脚本 `reports/runtime/t006-mutants/mutants-s6-r3.py`（SHA-256 `adb1353d82a5d84e8ab2852ed07995d5c33c99f192b850dbf043e1e79453c203`）在 `c83901c`、工作区干净时：未变异 1 passed；4 个变异（读存入时加 `FOR UPDATE`、`FOR NO KEY UPDATE`、`FOR SHARE`、`FOR KEY SHARE`）都被杀死，日志 `s6-r3-mutants-c83901c6.log`（SHA-256 `df578d53baba5033b857f9ddba2a8950b16498343c1c366cfd7d1d842aeeb26b`）。
 
 第 3 轮：高、中级 1 条（第 1、2 轮 2、2 条），误报 0，比上一轮少。修复在 `21f14ce`（ADR-052 的验收）、`696743b`（用例）、`c83901c`（清单）。
+
+## 第 4 轮
+
+审核 `agent/T006-assets` 到 `7f421f5`，重点是第 3 轮的修复 `a5a9f5e..7f421f5`。`reports/runtime/codex-review-20261210T112743Z-r4.F4tqq3/review.json`（SHA-256 `0392d6d6bc86c3d58d5bd6cf8e957c1c1ce4535a1b6d5d39f4a91dc34b08389f`）：要修改，2 中。两条都核实成立，都只缺用例。
+
+- **R4-01（中）等锁的撤销用例绕开了资源行。** 用例里的撤销用只有 `ingest:write` 的令牌，撤销不锁这次存入建的资源（`MADE`）；给重新抓取读资源的 `RESOURCE` 误加 `FOR UPDATE`，用例照样 200 与 409。浏览器会话有 `resource:delete`，同样的次序下撤销拿着任务行等资源、重新抓取拿着资源等任务行，互等。修复：`test_a_cancel_committed_while_a_refresh_waited_for_the_job_s_row_is_seen` 按撤销的凭据参数化（只有 `ingest:write` 的令牌；浏览器会话，撤销以后 `/a` 在回收站）。
+- **R4-02（中）凭据失效的用例没有验证 401 先于任务状态的 409。** 持锁的连接提交时任务仍可重新抓取，把 `still_signed_in` 挪到任务状态的判断之后照样 401。修复：`test_a_credential_ended_while_its_request_waited_for_the_job_s_row_changes_nothing` 加一组参数：持锁的连接在提交以前同时把任务改成 `cancelled`（这时任务本该 409），仍是 401。
+
+ADR-052 的验收照此补写（`08f3f4a`）。
+
+检查（`5d8fcef`，工作区干净）：`tests/security/test_refresh_api.py`、`tests/contract`、`tests/unit` 878 passed，退出码 0，输出 `reports/runtime/t006-mutants/s6-r4-related.out`（SHA-256 `22326124eead258c049ad802ac987f2fa9cb49fbe41c5ac9953227e582297287`）；`ruff check`、`ruff format --check`、`mypy`（122 个文件）通过；`verify.py --write-manifest`，`gen_docs.py --check`，docs、reference、design、manifest PASS。
+
+变异测试：脚本 `reports/runtime/t006-mutants/mutants-s6-r4.py`（SHA-256 `f1bb6185d1d11a0230265b018c92b0a900ac404630e7811811cb6a432138278a`）在 `5d8fcef`、工作区干净时：未变异 3 passed；2 个变异（读资源时加 `FOR UPDATE`；会话的检查挪到任务状态的判断之后）都被杀死，日志 `s6-r4-mutants-5d8fcef4.log`（SHA-256 `5fb5d4fdc07874a6e9c56b05738d4e017b7381824d0691f4d38e50ebb2d7e9b6`）。
+
+第 4 轮：高、中级 2 条（第 1 至 3 轮 2、2、1 条），误报 0，没有减少（第一次是第 2 轮，第 3 轮减少了，所以这是不减少的第一轮）。下一轮仍不减少就停审、做收口复核。修复在 `08f3f4a`（ADR-052 的验收）、`a0e3a00`（用例）、`5d8fcef`（清单）。
