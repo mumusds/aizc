@@ -368,7 +368,8 @@ def test_files_with_the_bar_s_link_list_command_are_refused_until_t049(
 ) -> None:
     """ADR-083 point 2 (R2-02): the command bar sends /开源's and /网页's command, with the hints and options
     contracts/commands.json gives it (App.saveOf), and no link_extract; their files are link lists all the same. The
-    request as the bar builds it is refused, naming body.asset_ids, and no document is made."""
+    request as the bar builds it is refused, naming body.asset_ids, and no document is made; the same request less its
+    command is previewed and saved as before (R3-04: the command alone decides)."""
     commands = json.loads((ROOT / "contracts/commands.json").read_text(encoding="utf-8"))["commands"]
     (entry,) = [each for each in commands if each["id"] == command]
     assert "link_extract" not in entry["options"]
@@ -382,6 +383,11 @@ def test_files_with_the_bar_s_link_list_command_are_refused_until_t049(
     assert documents(saver) == []
     assert saver.counts() == (0, 0, 0)
     assert file_state(saver, file) == "staged"
+    plain = {key: value for key, value in asked.items() if key != "command"}
+    assert preview(saver, plain).status_code == 200
+    assert saver.post(plain).status_code == 202
+    run()
+    assert [(source, state) for _, _, source, state, *_ in documents(saver)] == [(uuid.UUID(file), "partial")]
 
 
 def test_files_together_at_most_100_mib(saver: Saver) -> None:
