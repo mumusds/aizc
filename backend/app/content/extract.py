@@ -247,15 +247,19 @@ def _rows(table: Tag) -> tuple[list[list[Tag]], list[PageElement]]:
 
 
 def _laid_out(table: Tag, rows: list[list[Tag]], by_content: bool = True) -> bool:
-    """Whether a table lays out the page rather than holding data: it says so (role), it has one cell, or a cell holds
-    a table, or (`by_content`) a heading or more text than a datum."""
+    """Whether a table lays out the page rather than holding data: it says so (role), it has one cell, or
+    (`by_content`) a cell holds a table, a heading or more text than a datum."""
     if str(table.get("role", "")).strip().lower() in ("presentation", "none"):
         return True
     cells = [cell for row in rows for cell in row]
-    return len(cells) == 1 or any(
-        cell.find("table") is not None
-        or (by_content and (cell.find(list(HEADINGS)) is not None or len(_collapsed(cell.get_text())) > LAYOUT_TEXT))
-        for cell in cells
+    return len(cells) == 1 or (
+        by_content
+        and any(
+            cell.find("table") is not None
+            or cell.find(list(HEADINGS)) is not None
+            or len(_collapsed(cell.get_text())) > LAYOUT_TEXT
+            for cell in cells
+        )
     )
 
 
@@ -416,6 +420,7 @@ class _Cleaner:
         self.count = 0
         self.removed: list[dict[str, Any]] = []
         self.more = 0
+        self.tables_in_cells = 0  # tables of data with a table in a cell, read as that cell's text (not by_content)
         self.skip: set[int] = set()
         self.made: set[int] = set()  # <math> made from a TeX script: no MathML of the page's
         self.kept: list[PageElement] = []  # what they replaced or code first took out, kept so that no id is reused
@@ -645,6 +650,8 @@ class _Cleaner:
         before = self.blocks_of(stray, table)
         if not rows:
             return before
+        if any(cell.find("table") is not None for row in rows for cell in row):
+            self.tables_in_cells += 1  # a Word file's (R8-02): the table in the cell is its text, a line for each cell
         cells = [[self.cell(cell) for cell in row] for row in rows]
         attrs: dict[str, Any] = {"cells": cells}
         caption = next((c for c in table.children if isinstance(c, Tag) and c.name == "caption"), None)
@@ -770,4 +777,5 @@ def extract(html: str, url: str, by_content: bool = True) -> dict[str, Any]:
             "removed_more": cleaner.more,
             "folded": [b["id"] for b in _preorder(blocks) if b["attrs"].get("folded")],
         },
+        **({} if by_content else {"tables_in_cells": cleaner.tables_in_cells}),
     }

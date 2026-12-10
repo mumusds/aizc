@@ -1138,7 +1138,8 @@ def titled_cell(text: str, spans: str = "") -> str:
 def test_a_docx_table_is_data_whatever_its_cells_hold(saver: Saver, run: Callable[..., None]) -> None:
     """ADR-083 point 3 (R3-03, R4-01): what a cell holds does not make a Word table one that lays out a page: a table
     whose merged header is in a heading style and with a note longer than LAYOUT_TEXT is one table block, the heading's
-    text its cell's. A table of one cell, or with a table in a cell, is still read as containers."""
+    text its cell's. A table of one cell is still read as containers, one that holds a table too: the table in it is
+    a table block of its own, and the item has no warning."""
     long = "说明文字" * (extract.LAYOUT_TEXT // 4 + 1)
     header = "<w:trPr><w:tblHeader/></w:trPr>"
     data = (
@@ -1148,20 +1149,49 @@ def test_a_docx_table_is_data_whatever_its_cells_hold(saver: Saver, run: Callabl
     )
     alone = "<w:tbl><w:tr>" + cell("只有一格") + "</w:tr></w:tbl>"
     inner = "<w:tbl><w:tr>" + cell("里左") + cell("里右") + "</w:tr></w:tbl>"
-    nested = f"<w:tbl><w:tr><w:tc><w:tcPr/>{inner}<w:p/></w:tc>" + cell("外右") + "</w:tr></w:tbl>"
-    saved(saver, run, docx(data + paragraph("之间") + alone + nested), "table.docx")
+    holder = f"<w:tbl><w:tr><w:tc><w:tcPr/>{inner}<w:p/></w:tc></w:tr></w:tbl>"
+    ingestion, _ = saved(saver, run, docx(data + paragraph("之间") + alone + holder), "table.docx")
     run()
     ((*_, made, _, _, _, _, _, _),) = versions(saver)
     blocks = list(canonical.walk(made["blocks"]))
     assert [(block["type"], block["text"]) for block in blocks[1:]] == [
-        ("paragraph", "之间"), ("paragraph", "只有一格"), ("table", "里左\t里右"), ("paragraph", "外右")
+        ("paragraph", "之间"), ("paragraph", "只有一格"), ("table", "里左\t里右")
     ]  # fmt: skip
+    assert item_of(saver, ingestion) == ("completed", "succeeded", [])
     assert len(long) > extract.LAYOUT_TEXT
     assert (blocks[0]["type"], blocks[0]["attrs"]["cells"]) == ("table", [
         [{"text": "项目", "header": True, "colspan": 2}],
         [{"text": "备注", "header": False}, {"text": long, "header": False}],
         [{"text": "小计", "header": False}, {"text": "3", "header": False}],
     ])  # fmt: skip
+
+
+def test_a_docx_table_with_a_table_in_a_cell_keeps_its_rows_columns_and_merged_cells(
+    saver: Saver, run: Callable[..., None]
+) -> None:
+    """ADR-083 point 3 (R8-02): a Word table of more than one cell with a table in a cell is still one table block, its
+    rows, columns and merged cells as written (a quote's amount stays on its item's row); the table in the cell is that
+    cell's text, a line for each of its cells (a table block's cells hold text only), and the item is warned
+    CONTENT_REVIEW_REQUIRED: the original kept, its layout to be checked."""
+    rows = "<w:tr>" + cell("主机") + cell("10") + "</w:tr><w:tr>" + cell("内存") + cell("20") + "</w:tr>"
+    inner = f"<w:tbl>{rows}</w:tbl>"
+    quote = (
+        "<w:tbl><w:tr>" + cell("品名") + cell("明细") + cell("金额") + "</w:tr>"
+        f"<w:tr>{cell('服务器')}<w:tc><w:tcPr/>{inner}<w:p/></w:tc>{cell('30')}</w:tr>"
+        "<w:tr>" + cell("合计", '<w:gridSpan w:val="2"/>') + cell("30") + "</w:tr></w:tbl>"
+    )
+    ingestion, _ = saved(saver, run, docx(paragraph("报价") + quote), "报价.docx")
+    run()
+    ((*_, made, _, _, _, _, _, _),) = versions(saver)
+    blocks = list(canonical.walk(made["blocks"]))
+    assert [block["type"] for block in blocks] == ["paragraph", "table"]
+    assert blocks[1]["attrs"]["cells"] == [
+        [{"text": "品名", "header": False}, {"text": "明细", "header": False}, {"text": "金额", "header": False}],
+        [{"text": "服务器", "header": False}, {"text": "主机\n10\n内存\n20", "header": False},
+         {"text": "30", "header": False}],
+        [{"text": "合计", "header": False, "colspan": 2}, {"text": "30", "header": False}],
+    ]  # fmt: skip
+    assert item_of(saver, ingestion) == ("completed", "succeeded", ["CONTENT_REVIEW_REQUIRED"])
 
 
 def test_a_docx_file_s_code_is_written_as_a_page_s(saver: Saver, run: Callable[..., None]) -> None:
