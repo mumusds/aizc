@@ -58,8 +58,11 @@ def readable(row: Any) -> bool:
 
 
 def images_left(conn: Connection, ws: Any, row: Any) -> bool:
-    """Whether the resource, not deleted, has a current version with an image still missing that has its address."""
-    if row.current_version_id is None or row.deleted_at is not None or row.library_state == "deleted":
+    """Whether the resource, not deleted and not a document (whose images are not fetched: ADR-083 point 3), has a
+    current version with an image still missing that has its address."""
+    if row.type == "document" or row.current_version_id is None:
+        return False
+    if row.deleted_at is not None or row.library_state == "deleted":
         return False
     document = conn.execute(DOCUMENT, {"ws": ws, "id": row.current_version_id}).scalar_one()
     return next(imaging.missing(document["blocks"]), None) is not None

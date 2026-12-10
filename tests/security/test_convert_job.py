@@ -1,0 +1,433 @@
+"""The convert job (T033, ADR-083 point 3) against the live database, the parsing child and an object store in the
+test's own directory: an uploaded Markdown, HTML or text file becomes its document's first content version (checked
+whole, validated, by the parser, titled by the file's name), the document ready and its item succeeded; an old Word
+file is kept and not read; what the child or the store cannot do is tried again or fails the job, and a conversion
+failed for good leaves the document its original alone, its item succeeded with FILE_UNREADABLE. A document's images
+are never fetched."""
+
+import threading
+import uuid
+from collections.abc import Callable
+from datetime import UTC, timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+from sqlalchemy import Engine
+from test_cancel_retry_api import cancel
+from test_fetch_job import admin_job
+from test_ingestions_api import Saver
+from test_refresh_api import code, refresh
+from test_save_files import app, documents, engine, save, saver, uploaded
+
+from app import converting, jobs, pipeline, structuring, worker
+from app.config import AppConfig
+from app.content import canonical, sandbox
+
+__all__ = ["app", "engine", "saver"]  # fixtures
+OLE2 = bytes.fromhex("d0cf11e0a1b11ae1") + b"\x00" * 504  # an old Word file's first bytes (ADR-083 point 1)
+MARKDOWN = "# 标题\n\n正文第一段。\n\n- 一\n- 二\n\n[相对](notes/a.md) 与 [绝对](https://example.org/x)\n"
+
+
+@pytest.fixture
+def config(live_config: AppConfig, tmp_path: Path) -> AppConfig:
+    return live_config.model_copy(update={"object_store_path": tmp_path / "objects"})  # the app's store (app)
+
+
+@pytest.fixture
+def run(engine: Engine, config: AppConfig) -> Callable[..., None]:
+    """Runs the save jobs, then the convert jobs (`converts`: the convert handler's turns at most), each until none is
+    left to take now."""
+    converts = {converting.CONVERT: converting.handler(config, engine)}
+
+    def go(converts_run: int = 10) -> None:
+        while worker.cycle(engine, pipeline.HANDLERS, timedelta(seconds=30)):
+            pass
+        for _ in range(converts_run):
+            if not worker.cycle(engine, converts, timedelta(seconds=30)):
+                break
+
+    return go
+
+
+def saved(saver: Saver, run: Callable[..., None], data: bytes, name: str) -> tuple[str, str]:
+    """A file uploaded and saved, its document made (its convert job queued, not run): the save and the file."""
+    file = uploaded(saver, data, name)
+    response = save(saver, [file])
+    assert response.status_code == 202, response.text
+    run(converts_run=0)
+    return str(response.json()["ingestion_id"]), file
+
+
+def job_of(saver: Saver) -> tuple[Any, ...]:
+    """The workspace's one convert job: id, state, attempt, error code."""
+    (row,) = saver.rows(
+        "SELECT id, state, attempt, error_code FROM jobs WHERE workspace_id = %s AND type = 'convert'",
+        saver.account.workspace_id,
+    )
+    return row
+
+
+def document_of(saver: Saver) -> tuple[Any, ...]:
+    """The workspace's one document: id, processing state, current version, revision, language, title."""
+    (row,) = saver.rows(
+        """SELECT id, processing_state, current_version_id, revision, content_language, title FROM resources
+           WHERE workspace_id = %s AND type = 'document'""",
+        saver.account.workspace_id,
+    )
+    return row
+
+
+def versions(saver: Saver) -> list[tuple[Any, ...]]:
+    """id, resource, raw artifact, document, content hash, source hash, parser, pipeline, status, author."""
+    return saver.rows(
+        """SELECT id, resource_id, raw_artifact_id, canonical_ast, content_hash, source_hash, parser_version,
+                  pipeline_version, status, author_kind
+           FROM content_versions WHERE workspace_id = %s""",
+        saver.account.workspace_id,
+    )
+
+
+def item_of(saver: Saver, ingestion: str) -> tuple[str, str, list[str]]:
+    """The save's state on its receipt (checked against the contract), its one item's state and warnings."""
+    status = saver.status(ingestion)
+    (item,) = status["items"]
+    return status["status"], item["status"], item["warnings"]
+
+
+def shape(document: dict[str, Any]) -> list[tuple[str, str]]:
+    return [(block["type"], block["text"]) for block in canonical.walk(document["blocks"])]
+
+
+def admin(saver: Saver, sql: str, *params: Any) -> None:
+    with saver.db.admin() as su:
+        su.execute(sql, params)
+
+
+def due_now(saver: Saver) -> None:
+    admin(
+        saver,
+        "UPDATE jobs SET next_run_at = now() WHERE workspace_id = %s AND type = 'convert' AND state = 'retry_wait'",
+        saver.account.workspace_id,
+    )
+
+
+def unreadable(saver: Saver, ingestion: str, code: str, attempt: int = 1) -> None:
+    """The conversion failed for good with `code`: the document partial with no version, its item succeeded with
+    FILE_UNREADABLE, the save completed."""
+    assert job_of(saver)[1:] == ("failed", attempt, code)
+    assert (document_of(saver)[1:3], versions(saver)) == (("partial", None), [])
+    assert item_of(saver, ingestion) == ("completed", "succeeded", [pipeline.FILE_UNREADABLE])
+
+
+def test_a_markdown_file_becomes_its_document_s_first_version_titled_by_its_name(
+    saver: Saver, run: Callable[..., None]
+) -> None:
+    ingestion, file = saved(saver, run, MARKDOWN.encode(), "会议记录.md")
+    assert item_of(saver, ingestion) == ("processing", "processing", [])  # the item waits for its conversion
+    resource, _, _, revision, _, _ = document_of(saver)
+    run()
+    ((made_id, owner, raw, made, content_hash, source_hash, parser, pipe, status, author),) = versions(saver)
+    ((sha, came),) = saver.rows("SELECT sha256, created_at FROM artifacts WHERE id = %s", uuid.UUID(file))
+    assert (owner, raw, source_hash, status, author) == (resource, uuid.UUID(file), sha, "validated", "parser")
+    assert (parser, pipe) == (converting.ENTRIES["text/markdown"][1], "rules/1")
+    assert parser.startswith("convert/1 markdown-it-py/")
+    assert canonical.document_hash(made) == content_hash
+    canonical.checked(made)
+    assert (made["title"], made["language"]) == ("会议记录", "")  # the file's name, not its first heading
+    assert made["source"] == {"kind": "manual", "url": None, "author": None, "published_at": None,
+                              "captured_at": came.astimezone(UTC).isoformat()}  # fmt: skip
+    assert shape(made) == [("heading", "标题"), ("paragraph", "正文第一段。"), ("list", ""), ("list_item", "一"),
+                           ("list_item", "二"), ("paragraph", "相对 与 绝对")]  # fmt: skip
+    # a relative link has no address (the file has none of its own); an absolute one is kept
+    assert made["blocks"][-1]["attrs"]["marks"] == [
+        {"type": "link", "start": 5, "end": 7, "href": "https://example.org/x"}
+    ]
+    assert document_of(saver)[1:] == ("ready", made_id, revision + 1, None, "会议记录")
+    assert saver.rows("SELECT artifact_id, role FROM version_artifacts WHERE version_id = %s", made_id) == [
+        (uuid.UUID(file), "source")
+    ]
+    assert item_of(saver, ingestion) == ("completed", "succeeded", [])
+    assert saver.rows(
+        "SELECT payload, dedupe_key FROM jobs WHERE workspace_id = %s AND type = 'structure'",
+        saver.account.workspace_id,
+    ) == [
+        (
+            {"resource_id": str(resource), "version_id": str(made_id), "requested_by": str(saver.account.user_id)},
+            f"structure:{made_id}:{structuring.PROMPT_VERSION}",
+        )
+    ]  # the next stage (ADR-062)
+
+
+def test_an_html_file_is_cleaned_with_no_address_of_its_own(saver: Saver, run: Callable[..., None]) -> None:
+    page = (
+        '<html lang="en"><head><title>Its own title</title><script>alert(1)</script></head><body>'
+        '<p>Body <a href="rel.html">near</a> and <a href="https://example.org/far">far</a></p>'
+        '<img src="pic.png" alt="near one"><img src="https://img.example.org/a.png" alt="far one"></body></html>'
+    )
+    saved(saver, run, page.encode(), "page.html")
+    revision = document_of(saver)[3]
+    run()
+    ((made_id, *_, made, _, _, parser, _, _, _),) = versions(saver)
+    assert parser == converting.ENTRIES["text/html"][1]
+    assert (made["title"], made["language"]) == ("page", "en")
+    assert shape(made) == [("paragraph", "Body near and far"), ("image", ""), ("image", "")]
+    near, far = (block["attrs"] for block in made["blocks"][1:])
+    assert (near, far) == (
+        {"image_state": "missing", "artifact_id": None, "alt": "near one"},
+        {"image_state": "missing", "artifact_id": None, "alt": "far one", "src": "https://img.example.org/a.png"},
+    )
+    assert "alert" not in str(made)
+    assert document_of(saver)[1:5] == ("ready", made_id, revision + 1, "en")
+
+
+def test_a_text_file_s_lines_that_are_not_blank_are_its_paragraphs(saver: Saver, run: Callable[..., None]) -> None:
+    saved(saver, run, "\ufefffirst line\r\n\r\n  second  line  \rthird\n \n".encode(), "notes.txt")  # a BOM first
+    run()
+    ((*_, made, _, _, parser, _, _, _),) = versions(saver)
+    assert parser == "convert/1 text"
+    assert [(b["type"], b["text"], b["origin"], b["attrs"]) for b in made["blocks"]] == [
+        ("paragraph", "first line", {"locator": "line:1"}, {}),
+        ("paragraph", "second  line", {"locator": "line:3"}, {}),
+        ("paragraph", "third", {"locator": "line:4"}, {}),
+    ]
+    assert [b["id"] for b in made["blocks"]] == ["b_1", "b_2", "b_3"]
+
+
+def test_an_old_word_file_is_kept_and_not_read(
+    saver: Saver, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ingestion, file = saved(saver, run, OLE2, "旧版.doc")
+
+    def no_child(entry: str, data: bytes, wall_s: float) -> Any:
+        raise AssertionError("an old Word file went to the child")
+
+    monkeypatch.setattr(sandbox, "run", no_child)
+    run()
+    assert job_of(saver)[1:] == ("succeeded", 1, None)
+    assert (document_of(saver)[1:3], document_of(saver)[5], versions(saver)) == (("partial", None), "旧版", [])
+    assert item_of(saver, ingestion) == ("completed", "succeeded", [converting.DOC_LEGACY])
+    shown = saver.page.get(f"/api/v1/resources/{document_of(saver)[0]}")
+    assert saver.contract.check("getResource", shown)["original_asset_id"] == file  # its original still to be had
+
+
+@pytest.mark.parametrize(
+    ("data", "name", "code"),
+    [
+        (b">" * 120 + b" deep", "deep.md", canonical.LIMIT),  # nested past the parser's bound
+        (b"line\n" * (canonical.MAX_BLOCKS + 1), "long.txt", canonical.LIMIT),
+        ("字".encode() * 200_001, "one.txt", canonical.LIMIT),
+    ],
+    ids=["nested", "too many blocks", "too long a block"],
+)
+def test_a_file_the_child_refuses_ends_its_item_unreadable_at_once(
+    saver: Saver, run: Callable[..., None], data: bytes, name: str, code: str
+) -> None:
+    ingestion, _ = saved(saver, run, data, name)
+    run()
+    unreadable(saver, ingestion, code)
+
+
+def test_a_child_out_of_time_is_tried_again_then_ends_unreadable(
+    saver: Saver, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ingestion, _ = saved(saver, run, b"words", "a.txt")
+    monkeypatch.setattr(converting, "WALL_S", 0.001)  # no child starts that soon
+    for attempt in (1, 2):
+        run(converts_run=1)
+        assert job_of(saver)[1:] == ("retry_wait", attempt, "PARSER_TIMEOUT")
+        assert item_of(saver, ingestion) == ("processing", "processing", [])  # the item waits on
+        due_now(saver)
+    run(converts_run=1)
+    unreadable(saver, ingestion, "PARSER_TIMEOUT", attempt=3)
+
+
+def test_a_store_that_cannot_be_read_is_tried_again_then_ends_unreadable(
+    saver: Saver, run: Callable[..., None], engine: Engine, config: AppConfig
+) -> None:
+    ingestion, _ = saved(saver, run, b"words", "a.txt")
+    unstored = {converting.CONVERT: converting.handler(config.model_copy(update={"object_store_path": None}), engine)}
+    for attempt in (1, 2, 3):
+        assert worker.cycle(engine, unstored, timedelta(seconds=30))
+        assert job_of(saver)[1:] == ("retry_wait" if attempt < 3 else "failed", attempt, "storage_unavailable")
+        due_now(saver)
+    unreadable(saver, ingestion, "storage_unavailable", attempt=3)
+
+
+@pytest.mark.parametrize(
+    ("change", "code"),
+    [
+        ("UPDATE artifacts SET size_bytes = size_bytes + 1 WHERE id = %s", "original_corrupt"),
+        ("UPDATE artifacts SET state = 'quarantined' WHERE id = %s", "original_unavailable"),
+    ],
+)
+def test_a_file_that_cannot_be_had_ends_its_item_unreadable(
+    saver: Saver, run: Callable[..., None], change: str, code: str
+) -> None:
+    ingestion, file = saved(saver, run, b"words", "a.txt")
+    admin(saver, change, uuid.UUID(file))
+    run()
+    unreadable(saver, ingestion, code)
+
+
+@pytest.mark.parametrize(
+    ("spoil", "code"),
+    [
+        (lambda found: {key: value for key, value in found.items() if key != "warnings"}, "PARSER_OUTPUT"),
+        (lambda found: found | {"warnings": "PARTIAL_MEDIA"}, "PARSER_OUTPUT"),
+        (lambda found: found | {"warnings": [1]}, "PARSER_OUTPUT"),
+        (lambda found: found | {"report": []}, "PARSER_OUTPUT"),
+        (lambda found: found | {"extra": 1}, "PARSER_OUTPUT"),
+        (lambda found: found | {"blocks": [{**found["blocks"][0], "type": "video"}]}, canonical.INVALID),
+        (lambda found: found | {"published_at": "yesterday"}, canonical.INVALID),
+        (lambda found: [found], "PARSER_OUTPUT"),
+    ],
+    ids=["no warnings", "warnings not a list", "a warning not text", "report not an object", "a key more",
+         "a block not of the contract", "a time not RFC 3339", "not an object"],
+)  # fmt: skip
+def test_an_answer_that_is_not_the_entry_s_is_not_trusted(
+    saver: Saver, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch, spoil: Callable[[Any], Any], code: str
+) -> None:
+    ingestion, _ = saved(saver, run, b"words", "a.txt")
+    real = sandbox.run
+    monkeypatch.setattr(sandbox, "run", lambda entry, data, wall_s: spoil(real(entry, data, wall_s)))
+    run()
+    unreadable(saver, ingestion, code)
+
+
+def test_an_administrator_s_retry_of_a_failed_conversion_makes_the_document_ready_and_its_item_readable(
+    saver: Saver, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ingestion, _ = saved(saver, run, b"words", "a.txt")
+    monkeypatch.setattr(converting, "WALL_S", 0.001)
+    for _ in range(3):
+        run(converts_run=1)
+        due_now(saver)
+    unreadable(saver, ingestion, "PARSER_TIMEOUT", attempt=3)
+    monkeypatch.undo()
+    admin_job(saver, job_of(saver)[0], "retry")
+    run()
+    ((made_id, *_),) = versions(saver)
+    assert document_of(saver)[1:3] == ("ready", made_id)
+    assert item_of(saver, ingestion) == ("completed", "succeeded", [])
+
+
+def test_a_document_that_has_its_body_already_is_not_converted_again(saver: Saver, run: Callable[..., None]) -> None:
+    ingestion, _ = saved(saver, run, b"words", "a.txt")
+    run()
+    ((made_id, *_),) = versions(saver)
+    revision = document_of(saver)[3]
+    admin(saver, "UPDATE jobs SET state = 'queued', next_run_at = now() WHERE workspace_id = %s AND type = 'convert'",
+          saver.account.workspace_id)  # fmt: skip
+    run()
+    assert (len(versions(saver)), document_of(saver)[1:4]) == (1, ("ready", made_id, revision))
+    assert item_of(saver, ingestion) == ("completed", "succeeded", [])
+
+
+def test_a_run_again_after_its_version_was_taken_away_uses_the_version_there(
+    saver: Saver, run: Callable[..., None]
+) -> None:
+    saved(saver, run, b"words", "a.txt")
+    run()
+    ((made_id, *_),) = versions(saver)
+    resource = document_of(saver)[0]
+    admin(saver, "UPDATE resources SET current_version_id = NULL, processing_state = 'partial' WHERE id = %s", resource)
+    admin(saver, "UPDATE jobs SET state = 'queued', next_run_at = now() WHERE workspace_id = %s AND type = 'convert'",
+          saver.account.workspace_id)  # fmt: skip
+    run()
+    assert [row[0] for row in versions(saver)] == [made_id]
+    assert document_of(saver)[1:3] == ("ready", made_id)
+
+
+def document_of_any(saver: Saver) -> Any:
+    """The resource the workspace's one item made, whatever its type."""
+    ((resource,),) = saver.rows(
+        "SELECT resource_id FROM ingestion_items WHERE workspace_id = %s", saver.account.workspace_id
+    )
+    return resource
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "UPDATE resources SET type = 'article' WHERE id = %s",
+        "UPDATE resources SET source_artifact_id = NULL WHERE id = %s",
+    ],
+    ids=["no longer a document", "no file"],
+)
+def test_a_resource_that_no_longer_wants_its_body_is_not_converted(
+    saver: Saver, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    ingestion, _ = saved(saver, run, b"words", "a.txt")
+    admin(saver, change, document_of_any(saver))
+    monkeypatch.setattr(sandbox, "run", lambda *_: pytest.fail("converted"))
+    run()
+    assert (job_of(saver)[1], versions(saver)) == ("succeeded", [])
+    assert item_of(saver, ingestion) == ("completed", "succeeded", [])
+
+
+def test_a_document_in_the_trash_is_converted(saver: Saver, run: Callable[..., None]) -> None:
+    saved(saver, run, b"words", "a.txt")
+    admin(
+        saver, "UPDATE resources SET library_state = 'deleted', deleted_at = now() WHERE id = %s", document_of(saver)[0]
+    )
+    run()
+    ((made_id, *_),) = versions(saver)
+    assert document_of(saver)[1:3] == ("ready", made_id)
+
+
+def test_a_cancel_of_the_save_cancels_its_convert_job(saver: Saver, run: Callable[..., None]) -> None:
+    ingestion, _ = saved(saver, run, b"words", "a.txt")
+    assert cancel(saver, ingestion).status_code == 200
+    run()
+    assert (job_of(saver)[1], versions(saver), documents(saver)[0][6]) == ("cancelled", [], True)  # in the trash
+    assert item_of(saver, ingestion) == ("cancelled", "cancelled", [])
+
+
+def test_a_conversion_cancelled_while_it_runs_writes_nothing(
+    saver: Saver, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ingestion, _ = saved(saver, run, b"words", "a.txt")
+    real = sandbox.run
+
+    def cancelled(entry: str, data: bytes, wall_s: float) -> Any:
+        found = real(entry, data, wall_s)
+        assert cancel(saver, ingestion).status_code == 200
+        return found
+
+    monkeypatch.setattr(sandbox, "run", cancelled)
+    run()
+    assert (job_of(saver)[1], versions(saver), document_of(saver)[1]) == ("cancelled", [], "partial")
+    assert item_of(saver, ingestion) == ("cancelled", "cancelled", [])
+
+
+def test_a_lease_lost_while_the_file_was_converted_writes_nothing(
+    saver: Saver, run: Callable[..., None], engine: Engine, config: AppConfig
+) -> None:
+    ingestion, _ = saved(saver, run, b"words", "a.txt")
+    claimed = jobs.claim(engine, saver.account.workspace_id, [converting.CONVERT])
+    assert claimed is not None
+    lost = threading.Event()
+    lost.set()
+    assert isinstance(converting.run(engine, config, claimed, lost), worker.Drop)
+    assert (versions(saver), document_of(saver)[1]) == ([], "partial")
+    assert item_of(saver, ingestion) == ("processing", "processing", [])
+
+
+def test_a_document_s_images_are_not_fetched(
+    saver: Saver, run: Callable[..., None], engine: Engine, config: AppConfig
+) -> None:
+    """Its structure job ends without queueing an images job, and refreshResource has none to queue (409)."""
+    saved(saver, run, b'<p>words</p><img src="https://img.example.org/a.png" alt="a">', "page.html")
+    run()
+    structures = {structuring.STRUCTURE: structuring.handler(config, engine)}
+    while worker.cycle(engine, structures, timedelta(seconds=30)):
+        pass
+    ((state,),) = saver.rows(
+        "SELECT state FROM jobs WHERE workspace_id = %s AND type = 'structure'", saver.account.workspace_id
+    )
+    assert state in ("succeeded", "failed")  # ended
+    assert (
+        saver.rows("SELECT 1 FROM jobs WHERE workspace_id = %s AND type = 'images'", saver.account.workspace_id) == []
+    )
+    assert code(refresh(saver, document_of(saver)[0])) == (409, "invalid_state")

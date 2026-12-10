@@ -30,7 +30,7 @@ from referencing import Registry, Resource
 from referencing.jsonschema import DRAFT202012
 from sqlalchemy import Engine
 
-from app import extracting, fetch, fetching, metadata, migrate, pipeline, worker
+from app import converting, extracting, fetch, fetching, metadata, migrate, pipeline, worker
 from app.ai import outbound
 from app.config import AppConfig
 from app.main import create_app
@@ -298,8 +298,8 @@ Stages = Callable[[Engine], Mapping[str, worker.Handler]]  # the handlers a test
 @pytest.fixture
 def stages(live_config: AppConfig, tmp_path: Path) -> Stages:
     """The save's stages as the worker runs them (cli.py): pipeline.HANDLERS, the fetch stage, its pages from
-    page_double and its originals kept under the test's own directory, the extract stage (ADR-058), and the metadata
-    stage, its pages from page_double too (ADR-081)."""
+    page_double and its originals kept under the test's own directory, the extract stage (ADR-058), the metadata
+    stage, its pages from page_double too (ADR-081), and the convert stage (ADR-083)."""
     root = tmp_path / "objects"
     root.mkdir(mode=0o700)
     config = live_config.model_copy(update={"object_store_path": root})
@@ -308,6 +308,7 @@ def stages(live_config: AppConfig, tmp_path: Path) -> Stages:
         pipeline.FETCH: fetching.handler(config, engine, fake=page_double),
         extracting.EXTRACT: extracting.handler(config, engine),
         pipeline.METADATA: metadata.handler(config, engine, fake=page_double),
+        converting.CONVERT: converting.handler(config, engine),
     }
 
 

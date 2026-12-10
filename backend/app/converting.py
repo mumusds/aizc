@@ -1,0 +1,221 @@
+"""The convert stage (T033, ADR-083 point 3): an uploaded file's text made into its document's first content version.
+
+The save's first job queues one convert job for each document a file's item makes (pipeline._document), the item
+processing until it ends. An attempt:
+
+1. reads the document: one gone, no longer a document, or with a content version already, is not converted (one in
+   the trash is: it may be restored), and only the item ends;
+2. reads its file (storage.read: its size and hash checked; only an available one). An old Word file (DOC) is not
+   read further: the item ends with DOC_LEGACY. Any other kind goes to the parsing child's entry for it (ENTRIES;
+   app.content.convert, ADR-055: no token, no key, no network, its memory and time bounded), outside any transaction;
+3. makes the document of the child's answer, titled as the resource is (its file's name: ADR-083 point 2), its source
+   the resource's kind with no address, the file's arrival as the time it was captured, and checks it whole
+   (canonical.checked): the child's answer is not trusted;
+4. ends. Under the save's lock, then the document's (the order a cancel takes), while the document still wants its
+   body: the version written (validated, by the parser, the file its source artifact, its hash the source hash, the
+   converter and its version the parser's) and made current, the document ready, its revision one more, its language
+   the file's, and its structure job queued (app.structuring, ADR-062). The item ends succeeded with the answer's
+   warnings.
+
+A file it does not take (DOC_LEGACY) leaves the document partial, its original alone, and the item succeeded with that
+warning: nothing is left for the user to do. A child out of time (PARSER_TIMEOUT) and a store that cannot be read are
+tried again; any other failure (a file no longer available or corrupt, a child that refuses the file, an answer that is
+not the entry's or not a document) fails the job with its code, and a conversion failed for good, attempts used up too,
+ends the item with FILE_UNREADABLE (pipeline._convert_failed), the document partial, its original kept.
+"""
+
+import json
+import threading
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from importlib.metadata import version
+from typing import Any
+from uuid import UUID
+
+from sqlalchemy import Connection, Engine, text
+
+from app import annotating, jobs, pipeline, storage, structuring, uploads, worker
+from app.config import AppConfig
+from app.content import canonical, sandbox
+from app.content.canonical import Invalid
+from app.db import WORKSPACE_SETTING
+
+CONVERT = pipeline.CONVERT
+CONVERT_VERSION = 1
+BS4 = f"bs4/{version('beautifulsoup4')}"
+# Each kind the child converts: its entry (child.ENTRIES) and the version's parser (the converter and its version).
+ENTRIES: Mapping[str, tuple[str, str]] = {
+    uploads.MARKDOWN: ("file_markdown", f"convert/{CONVERT_VERSION} markdown-it-py/{version('markdown-it-py')} {BS4}"),
+    uploads.HTML: ("file_html", f"convert/{CONVERT_VERSION} {BS4}"),
+    uploads.TEXT: ("file_text", f"convert/{CONVERT_VERSION} text"),
+}
+DOC_LEGACY = "DOC_LEGACY"  # an old Word file: kept, not read (ADR-083 point 3)
+PIPELINE_VERSION = "rules/1"  # no model's operations on it
+WALL_S = sandbox.WALL_S
+RETRIED = frozenset({"PARSER_TIMEOUT"})
+STORAGE_UNAVAILABLE = "storage_unavailable"
+ORIGINAL_UNAVAILABLE = "original_unavailable"
+ORIGINAL_CORRUPT = "original_corrupt"
+OUTPUT = "PARSER_OUTPUT"  # an answer that is not what the entry gives (sandbox.answer's code for it)
+ANSWER = frozenset({"language", "author", "published_at", "blocks", "report", "warnings"})  # what the entries answer
+
+RESOURCE = """SELECT r.type, r.source_artifact_id, r.current_version_id, r.source_kind, r.title, a.created_at AS came
+              FROM resources r LEFT JOIN artifacts a ON a.workspace_id = r.workspace_id AND a.id = r.source_artifact_id
+              WHERE r.workspace_id = :ws AND r.id = :id"""
+READ = text(RESOURCE)
+LOCK_RESOURCE = text(RESOURCE + " FOR UPDATE OF r")
+# A run again of the same file, converter and pipeline uses the version there (docs/06: the same content reuses it).
+ADD_VERSION = text(
+    """INSERT INTO content_versions(workspace_id, resource_id, raw_artifact_id, canonical_ast, content_hash,
+                                   source_hash, parser_version, pipeline_version, cleaning_report, status, author_kind)
+       VALUES (:ws, :resource, :artifact, CAST(:ast AS jsonb), :hash, :source, :parser, :pipeline,
+               CAST(:report AS jsonb), 'validated', 'parser')
+       ON CONFLICT (workspace_id, resource_id, source_hash, parser_version, pipeline_version) DO NOTHING
+       RETURNING id"""
+)
+SAME_VERSION = text(
+    """SELECT id FROM content_versions
+       WHERE workspace_id = :ws AND resource_id = :resource AND source_hash = :source
+         AND parser_version = :parser AND pipeline_version = :pipeline"""
+)
+ADD_SOURCE = text(
+    """INSERT INTO version_artifacts(workspace_id, version_id, artifact_id, role)
+       VALUES (:ws, :version, :artifact, 'source') ON CONFLICT DO NOTHING"""
+)
+MAKE_CURRENT = text(
+    """UPDATE resources SET current_version_id = :version, processing_state = 'ready', revision = revision + 1,
+              content_language = COALESCE(NULLIF(:language, ''), content_language), updated_at = now()
+       WHERE workspace_id = :ws AND id = :id"""
+)
+SAVER = text(
+    """SELECT g.created_by FROM ingestion_items i JOIN ingestions g ON g.workspace_id = i.workspace_id
+              AND g.id = i.ingestion_id
+       WHERE i.workspace_id = :ws AND i.id = :id"""
+)
+
+
+def wanted(row: Any, artifact: UUID | None = None) -> bool:
+    """Whether the resource is there, still a document from a file (this one, when given), with no version yet."""
+    return (
+        row is not None
+        and row.type == "document"
+        and row.source_artifact_id is not None
+        and (artifact is None or row.source_artifact_id == artifact)
+        and row.current_version_id is None
+    )
+
+
+@dataclass(frozen=True)
+class Converted:
+    """What an attempt made of the file: the checked document, the cleaning report, the version's parser, the item's
+    warnings, and who saved it (the structure job's calls are theirs, ADR-062)."""
+
+    made: dict[str, Any]
+    report: dict[str, Any]
+    parser: str
+    warnings: list[str]
+    saver: UUID | None
+
+
+def document(found: Any, row: Any) -> tuple[dict[str, Any], dict[str, Any], list[str]]:
+    """The child's answer as a document checked whole (canonical.checked), its cleaning report and its warnings;
+    Invalid with PARSER_OUTPUT for an answer not of the entries' shape, with the check's code for a document that
+    fails it."""
+    if (
+        not isinstance(found, dict)
+        or set(found) != ANSWER
+        or not isinstance(found["report"], dict)
+        or not isinstance(found["warnings"], list)
+        or not all(isinstance(code, str) for code in found["warnings"])
+    ):
+        raise Invalid(OUTPUT)
+    came: datetime = row.came
+    source = {"kind": row.source_kind, "url": None, "author": found["author"], "published_at": found["published_at"],
+              "captured_at": came.astimezone(UTC).isoformat()}  # fmt: skip
+    made = {"schema_version": "1.0", "title": row.title, "language": found["language"], "source": source,
+            "blocks": found["blocks"]}  # fmt: skip
+    canonical.checked(made)
+    return made, found["report"], list(found["warnings"])
+
+
+def _scope(conn: Connection, ws: UUID) -> None:
+    conn.execute(text("SELECT set_config(:name, :ws, true)"), {"name": WORKSPACE_SETTING, "ws": str(ws)})
+
+
+def _ended(ws: UUID, item: UUID, warnings: Sequence[str] = ()) -> jobs.WriteBack:
+    """The item ended with no version written: succeeded, with these warnings."""
+    return lambda w: pipeline.end_file(w, ws, item, warnings)
+
+
+def _kept(ws: UUID, item: UUID, resource: UUID, original: storage.Stored, converted: Converted) -> jobs.WriteBack:
+    """The version written and made the document's current one, when it still wants its body (wanted); the item ends
+    either way."""
+
+    def write(w: jobs.Writes) -> None:
+        pipeline.lock_save(w, ws, item)
+        made = wanted(w.execute(LOCK_RESOURCE, {"ws": ws, "id": resource}).one_or_none(), original.id)
+        if made:
+            _version(w, ws, resource, original, converted)
+        pipeline.end_file(w, ws, item, converted.warnings, converted=made)
+
+    return write
+
+
+def _version(w: jobs.Writes, ws: UUID, resource: UUID, original: storage.Stored, converted: Converted) -> None:
+    made = converted.made
+    params = {"ws": ws, "resource": resource, "artifact": original.id, "source": original.sha256,
+              "parser": converted.parser, "pipeline": PIPELINE_VERSION}  # fmt: skip
+    made_id = w.execute(
+        ADD_VERSION,
+        params
+        | {"ast": json.dumps(made), "hash": canonical.document_hash(made), "report": json.dumps(converted.report)},
+    ).scalar_one_or_none()
+    current = made_id if made_id is not None else w.execute(SAME_VERSION, params).scalar_one()
+    w.execute(ADD_SOURCE, {"ws": ws, "version": current, "artifact": original.id})
+    w.execute(MAKE_CURRENT, {"ws": ws, "id": resource, "version": current, "language": made["language"]})
+    annotating.relocate(w, ws, resource, current)  # the document's annotations follow it (ADR-078)
+    if converted.saver is not None:
+        structuring.queue(w, ws, resource, current, converted.saver)  # the next stage (ADR-062)
+
+
+def run(engine: Engine, config: AppConfig, job: jobs.Claimed, lost: threading.Event) -> worker.Outcome:
+    ws = job.workspace_id
+    resource, item = UUID(str(job.payload["resource_id"])), UUID(str(job.payload["item_id"]))
+    with engine.begin() as conn:
+        _scope(conn, ws)
+        row = conn.execute(READ, {"ws": ws, "id": resource}).one_or_none()
+        if row is None or not wanted(row):
+            return worker.Done(write=_ended(ws, item))
+        saver = conn.execute(SAVER, {"ws": ws, "id": item}).scalar_one_or_none()
+        try:
+            original, data = storage.read(conn, config, ws, row.source_artifact_id)
+        except storage.StorageUnavailable:
+            return worker.Retry(STORAGE_UNAVAILABLE)
+        except storage.NotAvailable:
+            return worker.Fail(ORIGINAL_UNAVAILABLE)
+        except storage.Corrupt:
+            return worker.Fail(ORIGINAL_CORRUPT)
+    if original.media_type == uploads.DOC:
+        return worker.Done(write=_ended(ws, item, [DOC_LEGACY]))
+    entry, parser = ENTRIES.get(original.media_type, (None, ""))
+    if entry is None:  # no converter for its kind
+        return worker.Fail(pipeline.FILE_UNREADABLE)
+    try:
+        found = sandbox.run(entry, data, WALL_S)
+    except sandbox.Failed as failed:
+        return worker.Retry(failed.code) if failed.code in RETRIED else worker.Fail(failed.code)
+    if lost.is_set():
+        return worker.Drop("lease lost while the file was converted")
+    try:
+        made, report, warnings = document(found, row)
+    except Invalid as wrong:
+        return worker.Fail(wrong.code)
+    converted = Converted(made, report, parser, warnings, None if saver is None else UUID(str(saver)))
+    return worker.Done(write=_kept(ws, item, resource, original, converted))
+
+
+def handler(config: AppConfig, engine: Engine | None = None) -> worker.Handler:
+    """The worker's handler of convert jobs; its own engine, as the worker's, unless given."""
+    calls = engine if engine is not None else worker.worker_engine(config.database_url, jobs.LEASE)
+    return worker.Handler(lambda job, lost: run(calls, config, job, lost))

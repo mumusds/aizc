@@ -67,7 +67,30 @@ def _markdown(data: bytes) -> dict[str, Any]:
     return {"ok": markdown.blocks(data)}
 
 
-ENTRIES: dict[str, Callable[[bytes], dict[str, Any]]] = {"extract": _extract, "markdown": _markdown}
+def _markdown_file(data: bytes) -> dict[str, Any]:
+    """An uploaded Markdown file as blocks (convert.py): its language, author, publication time, blocks, cleaning
+    report and its item's warnings; so the two entries after it."""
+    from app.content import convert
+
+    return {"ok": convert.markdown_file(data)}
+
+
+def _html_file(data: bytes) -> dict[str, Any]:
+    from app.content import convert
+
+    return {"ok": convert.html_file(data)}
+
+
+def _text_file(data: bytes) -> dict[str, Any]:
+    from app.content import convert
+
+    return {"ok": convert.text_file(data)}
+
+
+ENTRIES: dict[str, Callable[[bytes], dict[str, Any]]] = {
+    "extract": _extract, "markdown": _markdown,
+    "file_markdown": _markdown_file, "file_html": _html_file, "file_text": _text_file,
+}  # fmt: skip
 
 
 def main(argv: list[str]) -> int:

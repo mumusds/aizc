@@ -39,6 +39,7 @@ then succeeds; the ingestion completes once every item has.
 """
 
 import hashlib
+import json
 import logging
 import re
 import threading
@@ -375,8 +376,50 @@ def _resource(raw: Mapping[str, Any], link: str | None, note: str) -> dict[str, 
             "url": url, "note": note, "state": "ready" if ready else "partial"}  # fmt: skip
 
 
-CONVERT = "convert"  # a file's job: its text made into the document's body (ADR-083 point 3)
-jobs.register(jobs.JobType(CONVERT, {"resource_id": "uuid", "item_id": "uuid"}, frozenset({"resource_id", "item_id"})))
+CONVERT = "convert"  # a file's job: its text made into the document's body (ADR-083 point 3; app.converting runs it)
+FILE_UNREADABLE = "FILE_UNREADABLE"  # a file whose text could not be had: its original kept (ADR-083 point 3)
+# A file's item ended by its convert job: succeeded, with what its item is warned of; only an item still processing (a
+# cancel ended it first otherwise). Gives its ingestion when it was.
+END_FILE = text(
+    """UPDATE ingestion_items SET state = 'succeeded', warnings = CAST(:warnings AS jsonb)
+       WHERE workspace_id = :ws AND id = :item AND state = 'processing' RETURNING ingestion_id"""
+)
+
+
+# A file's item that ended unreadable (its job failed for good: _convert_failed), its file converted since by the job
+# run again (an administrator's admin_job_action): what that run found replaces it.
+RECONVERTED = text(
+    """UPDATE ingestion_items SET warnings = CAST(:warnings AS jsonb)
+       WHERE workspace_id = :ws AND id = :item AND state = 'succeeded' AND warnings = CAST(:unreadable AS jsonb)"""
+)
+
+
+def end_file(w: jobs.Writes, ws: UUID, item: UUID, warnings: Sequence[str], converted: bool = False) -> None:
+    """A file's item ends (ADR-083 point 3): succeeded, converted or not, with its warnings; its ingestion's state
+    follows. The save's row first (lock_save), the order a fetch's end and a cancel take. An item a cancel ended first
+    stays as the cancel left it; one that ended unreadable takes the warnings of a conversion made since (RECONVERTED).
+    """
+    lock_save(w, ws, item)
+    params = {"ws": ws, "item": item, "warnings": json.dumps(list(warnings))}
+    ended = w.execute(END_FILE, params).one_or_none()
+    if ended is not None:
+        settle(w, ws, ended.ingestion_id)
+    elif converted:
+        w.execute(RECONVERTED, params | {"unreadable": json.dumps([FILE_UNREADABLE])})
+
+
+def _convert_failed(w: jobs.Writes, ws: UUID, payload: Mapping[str, Any], code: str) -> None:
+    """A convert job failed for good (out of time each attempt, a file it could not read, a child's answer refused, its
+    handler raising): the document keeps its original alone, its item ends with FILE_UNREADABLE (ADR-083 point 3)."""
+    end_file(w, ws, UUID(str(payload["item_id"])), [FILE_UNREADABLE])
+
+
+jobs.register(
+    jobs.JobType(
+        CONVERT, {"resource_id": "uuid", "item_id": "uuid"}, frozenset({"resource_id", "item_id"}),
+        when_failed=_convert_failed,
+    )
+)  # fmt: skip
 FILE = text(
     """SELECT id, state, media_type, original_filename, sha256 FROM artifacts
        WHERE workspace_id = :ws AND id = :id FOR UPDATE"""

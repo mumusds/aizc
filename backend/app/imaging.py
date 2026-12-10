@@ -91,8 +91,16 @@ class Image:
     media_type: str
 
 
+# A resource's type: a document's images are never fetched, loading them would tell their sites that a private file
+# was opened (ADR-083 point 3).
+KIND = text("SELECT type FROM resources WHERE workspace_id = :ws AND id = :id")
+
+
 def queue(w: jobs.Writes, ws: UUID, resource: UUID, version: UUID) -> None:
-    """The images job of a resource, after the structure job of its version ended (ADR-070 point 1)."""
+    """The images job of a resource, after the structure job of its version ended (ADR-070 point 1); none for a
+    document (an uploaded file's: its images are not fetched, ADR-083 point 3)."""
+    if w.execute(KIND, {"ws": ws, "id": resource}).scalar_one_or_none() == "document":
+        return
     payload = {"resource_id": str(resource), "version_id": str(version)}
     jobs.enqueue(w, ws, IMAGES, payload, dedupe_key=f"{IMAGES}:{version}:{STEP}")
 

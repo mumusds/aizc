@@ -38,7 +38,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         migrate.upgrade(url)
         log.info("database schema at revision %s", migrate.current(url))
         return 0
-    from app import extracting, fetching, imaging, markdowning, metadata, structuring
+    from app import converting, extracting, fetching, imaging, markdowning, metadata, structuring
     from app.ai import probe, suggest
     from app.config import load_app_config
     from app.pipeline import FETCH, HANDLERS, INTENT, METADATA
@@ -55,6 +55,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         structuring.STRUCTURE: structuring.handler(config),
         markdowning.MARKDOWN: markdowning.handler(config),
         imaging.IMAGES: imaging.handler(config),
+        converting.CONVERT: converting.handler(config),
     }
     return run(handlers, database_url=config.database_url)
 
