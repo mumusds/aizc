@@ -3180,18 +3180,19 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
 **决定。**
 
 1. **元数据任务（`metadata`）。**
-   - 存入做出一个有原始链接的 website 资源（bookmark 或 video）时，在同一事务里排一个 `metadata` 任务（payload 是 `resource_id`；去重键 `metadata:<资源 id>:<链接的 SHA-256>`）。别的类型、生成的内容都不排；合并进已有资源的存入不排。
-   - 任务用 ADR-047 的取页函数抓这个链接：同样只经出口代理（ADR-049），同样的上限、超时与重定向规则。只读，不存：不写原件，不建正文版本，抓到的字节读完就丢。回应的媒体类型不是 `text/html` 或 `application/xhtml+xml` 的不读。
-   - HTML 由受限子进程（ADR-055）的新入口 `meta` 读：
-     - 标题：与清洗时取页面标题的规则相同（ADR-056；ADR-059 第 1 条：页面没有标题时不算有）。
+   - 存入做出一个有原始链接的 website 资源（bookmark 或 video）时，在同一事务里排一个 `metadata` 任务（payload 是 `resource_id`；去重键 `metadata:<资源 id>:<原始链接的 SHA-256>`）。别的类型、生成的内容都不排；合并进已有资源的存入不排。
+   - 抓哪个链接：做出这个资源的最早一个存入项里写的链接（`ingestion_items.input_url`，取页函数按写的样子判定地址，ADR-047 第 2 条）；存入项已经不在的，用资源的原始链接。
+   - 任务用 ADR-047 的取页函数抓它：同样只经出口代理（ADR-049），同样的上限、超时与重定向规则，每次尝试照抓取任务记一次 `fetch_requests`（ADR-050 第 2 条）。只读，不存：不写原件，不建正文版本，抓到的字节读完就丢。回应的媒体类型不是 `text/html` 或 `application/xhtml+xml` 的不读；视频不下载（D09，同抓取任务）。
+   - HTML 由受限子进程（ADR-055）照清洗读：同一个 `extract` 入口，输入是在内存里照 ADR-050 第 3 条做出的记录（不保存）。清洗的结果多一项简介：
+     - 标题：清洗取的页面标题（ADR-056；ADR-059 第 1 条：页面没有标题时不算有）。
      - 简介：`<meta name="description">` 的 `content`，没有或是空的就取 `<meta property="og:description">` 的；连续的空白合成一个空格，去掉两端；空的算没有；超过 1000 个字符的取前 999 个再加“…”。
-     - 语言：与清洗时相同。
+     - 语言：清洗取的语言。
    - 写回（一个事务，资源还在而且仍是 website 时）：
      - 标题仍是存入时的链接时换成页面的标题（与 ADR-059 第 1 条的条件相同），页面没有标题就不换；
      - `page_description` 写页面的简介，没有就是 null；
      - 页面给了语言就写 `content_language`；
      - `processing_state` 改为 `ready`，`revision` 加 1。
-   - 抓不到（被拒、失败、不是 2xx、超时）：照 ADR-050 第 4 条，能重试的原因按它的次数与间隔重试。最后仍抓不到，或者不是 HTML、子进程读不出：标题仍是链接，没有简介，`processing_state` 改为 `ready`，`revision` 加 1。网址本身已经存好，抓不到元数据不算“需要处理”；存入的回执不变（这一项在存入时已经完成）。
+   - 抓不到（被拒、失败、不是 2xx、超时）：照 ADR-050 第 4 条，能重试的原因按它的次数与间隔重试；最后仍抓不到，任务失败（错误码是抓取的原因）。不是 HTML、是视频：任务成功，什么也不读。子进程读不出：照清洗任务（ADR-058）重试或失败。这些情况下标题仍是链接，没有简介，`processing_state` 照样改为 `ready`，`revision` 加 1（任务失败时在它失败的那个事务里改）。网址本身已经存好，抓不到元数据不算“需要处理”；存入的回执不变（这一项在存入时已经完成）。
    - 短页面（ADR-060）：清洗以后存为网址的页面，同时按上面的规则写简介（清洗的结果多一项简介）。
    - 已经建好的库：迁移 0003 加列（第 2 条），并给每个有原始链接、仍是 `partial` 的 website 资源排一个 `metadata` 任务（按工作区，同迁移 0002 的做法；去重键相同，再跑一次不会重复）。
 2. **简介存在哪里。**
@@ -3268,4 +3269,4 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
 
 **影响的文件。**
 - 合同：`database/001_initial.sql`、`validation/test_database_live.py`、`contracts/openapi.yaml`、`contracts/openapi.json`、`contracts/i18n/zh-CN.json`、`contracts/i18n/en.json`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`；`tasks/IDEAS.md`。不新增接口、命令、枚举值、令牌。
-- 实现：`backend/app/` 下的存入、新的元数据任务、子进程的 `meta` 入口、清洗、资源接口与迁移 0003 及其测试；`frontend/apps/web/src/` 下的网址页（新）、`Root.tsx`、`App.tsx` 及其测试；`tests/e2e/`。
+- 实现：`backend/app/` 下的存入、新的元数据任务、清洗（结果多一项简介）、资源接口与迁移 0003 及其测试；`frontend/apps/web/src/` 下的网址页（新）、`Root.tsx`、`App.tsx` 及其测试；`tests/e2e/`。
