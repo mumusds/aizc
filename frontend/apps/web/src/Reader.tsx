@@ -24,6 +24,7 @@ interface Resource {
   subtype: string | null;
   title: string;
   original_url: string | null;
+  original_asset_id: string | null; // its original file while it is available (ADR-083 point 4)
   processing_state: string;
   summary: string | null;
   current_version_id: string | null;
@@ -258,6 +259,8 @@ export function Reader({ id }: { id: string }) {
       </main>
     );
   const { resource, content, notes } = loaded;
+  // its original file to download, an id as getResource gives one (an answer without it has none)
+  const download = typeof resource.original_asset_id === 'string' ? resource.original_asset_id : null;
   const version = resource.current_version_id ?? '';
   // ADR-075: the images not fetched are fetched again (refreshResource, ADR-071), the job followed to its end (or a
   // 409: one under way already, or none left), then the item read again (its text, a new version, and the notes moved to
@@ -550,14 +553,26 @@ export function Reader({ id }: { id: string }) {
           {view === 'summary' ? (
             <p>{resource.summary ?? text('reader.summary.none')}</p>
           ) : view === 'original' ? (
-            resource.original_url === null ? (
+            resource.original_url === null && download === null ? (
               <p className="muted">{text('reader.original.none')}</p>
             ) : (
-              <p>
-                <a href={resource.original_url} target="_blank" rel="noopener noreferrer">
-                  {text('reader.original.open')}
-                </a>
-              </p>
+              <>
+                {resource.original_url !== null && (
+                  <p>
+                    <a href={resource.original_url} target="_blank" rel="noopener noreferrer">
+                      {text('reader.original.open')}
+                    </a>
+                  </p>
+                )}
+                {download !== null && (
+                  <p>
+                    {/* getAsset answers a file that is no image as an attachment (ADR-051) */}
+                    <a href={`/api/v1/assets/${download}`} download>
+                      {text('reader.download_original')}
+                    </a>
+                  </p>
+                )}
+              </>
             )
           ) : shown ? (
             <Retry.Provider

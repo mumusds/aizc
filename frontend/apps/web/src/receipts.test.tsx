@@ -431,6 +431,36 @@ test('each item is a row with its type, title and state, a text a snippet, a fai
   assert.ok(page.container.querySelector('.pill--danger'), 'a failure is told in the danger tone too');
 });
 
+test("a file's item says what became of its text by its first warning that has a sentence (ADR-083)", async (t) => {
+  const warned = [
+    ['PARTIAL_MEDIA', 'receipt.file.partial_media'],
+    ['CONTENT_REVIEW_REQUIRED', 'receipt.file.review'],
+    ['DOC_LEGACY', 'receipt.file.doc_legacy'],
+    ['PDF_ENCRYPTED', 'receipt.file.pdf_encrypted'],
+    ['PDF_NO_TEXT', 'receipt.file.pdf_no_text'],
+    ['FILE_UNREADABLE', 'receipt.file.unreadable'],
+  ] as const;
+  const file = (title: string, warnings: string[]) =>
+    item({ id: title, status: 'succeeded', resource_type: 'document', title, link: null, warnings });
+  const items = [
+    ...warned.map(([code]) => file(code, [code])),
+    file('none', []),
+    file('unknown first', ['SOMETHING_NEW', 'PDF_NO_TEXT']),
+  ];
+  const page = await home(t, { statuses: [status('completed', items)] });
+  await page.type('https://e.org/files'); // a save (the items are the server's answer)
+  await page.enter();
+  await page.wait(0);
+  assert.deepEqual(
+    page.rows().map((row) => [row.title, row.sub, row.meta]),
+    [
+      ...warned.map(([code, key]) => [code, zh[key], zh['receipt.done']]),
+      ['none', zh['receipt.saved_processing'], zh['receipt.done']],
+      ['unknown first', zh['receipt.file.pdf_no_text'], zh['receipt.done']],
+    ],
+  );
+});
+
 test('a stored item opens its reader from its row; one not stored, or a secret, has no link (ADR-077)', async (t) => {
   const items = [
     item({ id: 'a', status: 'succeeded', resource_id: resource(1), resource_type: 'article', title: '文章' }),

@@ -9,6 +9,7 @@
 import { type ReactNode, useState } from 'react';
 import { PREVIEW_OVER } from './batch.ts';
 import { useText } from './I18nProvider.tsx';
+import type { MessageKey } from './i18n.ts';
 import {
   blocked,
   type IngestionItem,
@@ -35,7 +36,12 @@ function stateOf(
   text: Text,
 ): { sub: string | null; pill: string; tone: PillTone } {
   const snippet = item.resource_type === 'note' && item.resource_subtype === 'snippet';
-  const saved = text(snippet ? 'receipt.saved_snippet' : 'receipt.saved_processing');
+  // a file's item says what became of its text (ADR-083 point 6): the first of its warnings that has a sentence
+  const warned = item.warnings.find((code): code is keyof typeof FILE_WARNINGS => code in FILE_WARNINGS);
+  const saved =
+    warned !== undefined
+      ? text(FILE_WARNINGS[warned])
+      : text(snippet ? 'receipt.saved_snippet' : 'receipt.saved_processing');
   if (blocked(item)) {
     return receipt.linkOnly.includes(item.id)
       ? { sub: text('receipt.saved'), pill: text('receipt.done'), tone: 'ok' }
@@ -58,6 +64,16 @@ function stateOf(
       return { sub: null, pill: text('receipt.cancelled'), tone: 'plain' };
   }
 }
+
+// The sentence of each warning a file's item may end with (ADR-083 points 3 and 6).
+const FILE_WARNINGS = {
+  PARTIAL_MEDIA: 'receipt.file.partial_media',
+  CONTENT_REVIEW_REQUIRED: 'receipt.file.review',
+  DOC_LEGACY: 'receipt.file.doc_legacy',
+  PDF_ENCRYPTED: 'receipt.file.pdf_encrypted',
+  PDF_NO_TEXT: 'receipt.file.pdf_no_text',
+  FILE_UNREADABLE: 'receipt.file.unreadable',
+} as const satisfies Record<string, MessageKey>;
 
 // A batch's counts (ADR-082 point 3), in this order: each item by the state its row shows (a link kept as it is shows
 // saved, ADR-053; queued and processing are in progress).

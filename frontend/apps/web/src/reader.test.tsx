@@ -359,6 +359,30 @@ test('the original view opens the source elsewhere, the summary view shows the s
   none(other.container.querySelector('.article__meta a.src'), 'no source link');
 });
 
+test("an uploaded document's original view downloads its file; one with an address and a file offers both", async () => {
+  const asset = '2d3e4f5a-6b7c-4d8e-9f0a-1b2c3d4e5f60';
+  const links = (container: HTMLElement) =>
+    [...prose(container).querySelectorAll('a')].map((a) => [
+      a.textContent,
+      a.getAttribute('href'),
+      a.hasAttribute('download'),
+      a.getAttribute('target'),
+    ]);
+  const document_ = { ...RESOURCE, type: 'document', original_url: null, original_asset_id: asset };
+  const uploaded = await reader(`/item/${ID}`, { resource: () => json(200, document_) });
+  await uploaded.click([...uploaded.container.querySelectorAll('.seg button')][1] as HTMLElement);
+  assert.deepEqual(links(uploaded.container), [
+    [zh['reader.download_original'], `/api/v1/assets/${asset}`, true, null],
+  ]);
+  await mounted?.();
+  const fetched = await reader(`/item/${ID}`, { resource: () => json(200, { ...RESOURCE, original_asset_id: asset }) });
+  await fetched.click([...fetched.container.querySelectorAll('.seg button')][1] as HTMLElement);
+  assert.deepEqual(links(fetched.container), [
+    [zh['reader.original.open'], RESOURCE.original_url, false, '_blank'],
+    [zh['reader.download_original'], `/api/v1/assets/${asset}`, true, null],
+  ]);
+});
+
 test('an item with no version yet says it is being organized, or has no text; its content is not asked for', async () => {
   for (const [state, type, said] of [
     ['processing', 'article', zh['reader.processing']],
