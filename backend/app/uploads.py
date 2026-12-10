@@ -7,20 +7,21 @@
   is Malformed; a file past FILE_MAX_BYTES is TooLarge the moment it goes past, the rest not kept. The file is kept
   in memory (at most 25 MiB), never in a temporary file.
 - The file's type is found from its bytes (sniff), never from its name or a declared type: a DOCX (a ZIP whose
-  central directory names [Content_Types].xml and word/document.xml, read without inflating anything, at most
-  MAX_ENTRIES entries), an old Word file (OLE2), a PDF (%PDF- first, or within its first 1024 bytes of a file that
-  is no text), text (UTF-8, a BOM allowed, no NUL): HTML when it begins so, else by its name's extension HTML or
+  central directory, read entry by entry within bounds, names [Content_Types].xml and word/document.xml, the first
+  of which, the one entry inflated, makes the second Word's main document), an old Word file (an OLE2 compound file
+  whose directory holds a WordDocument stream), a PDF (%PDF- first, or within its first 1024 bytes of a file that is
+  no text), text (UTF-8, a BOM allowed, no NUL): HTML when it begins so, else by its name's extension HTML or
   Markdown, else plain text. Anything else is no type taken (None).
 - A file name is kept as the part gave it, less any path and control characters, at most 255 characters
   (clean_name).
 """
 
 import codecs
-import io
 import json
+import re
 import struct
 import unicodedata
-import zipfile
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -32,6 +33,7 @@ FILE_MAX_BYTES: int = LIMITS["file_max_bytes"]  # 25 MiB
 BODY_MAX_BYTES = FILE_MAX_BYTES + 64 * 1024  # the file and what frames it: the boundaries, each part's headers
 PURPOSE_MAX_BYTES = 64
 MAX_ENTRIES = 10_000  # a DOCX's ZIP entries
+CONTENT_TYPES_MAX = 1024 * 1024  # a DOCX's [Content_Types].xml, inflated
 NAME_MAX = 255
 
 PDF = "application/pdf"
@@ -42,6 +44,13 @@ TYPES = frozenset({PDF, DOCX, DOC, HTML, MARKDOWN, TEXT})  # what an upload may 
 OLE2 = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 ZIP = b"PK\x03\x04"
 EOCD, EOCD64, LOCATOR = b"PK\x05\x06", b"PK\x06\x06", b"PK\x06\x07"
+CENTRAL = b"PK\x01\x02"  # a central directory entry
+WORD_MAIN = b"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"
+OVERRIDE = re.compile(rb"<(?:[\w.-]+:)?Override\b([^>]*)>")
+ATTRIBUTE = re.compile(rb"""([\w.:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')""")
+END_OF_CHAIN = 0xFFFFFFFE
+STREAM = 2  # a directory entry's type: a stream
+WORD_STREAM = "WordDocument\x00".encode("utf-16-le")  # its name as the entry has it, the NUL counted
 HTML_STARTS = (b"<!doctype html", b"<html")
 EXTENSIONS = {".html": HTML, ".htm": HTML, ".md": MARKDOWN, ".markdown": MARKDOWN}
 
@@ -177,7 +186,7 @@ def sniff(data: bytes, filename: str | None) -> str | None:
     if data.startswith(ZIP):
         return DOCX if _docx(data) else None
     if data.startswith(OLE2):
-        return DOC
+        return DOC if _word_document(data) else None
     if _text(data):
         head = data.removeprefix(codecs.BOM_UTF8)[:1024].lstrip(b" \t\r\n\f").lower()
         if head.startswith(HTML_STARTS):
@@ -206,31 +215,147 @@ def _text(data: bytes) -> bool:
     return True
 
 
-def _entries(data: bytes) -> int | None:
-    """How many entries the ZIP's central directory says it has (its ZIP64 record's count when it has one), read from
-    its end record; None when there is no end record."""
+@dataclass(frozen=True)
+class _Entry:
+    """A central directory entry: its name, how it is stored, its two sizes and where its local header is."""
+
+    name: bytes
+    flags: int
+    method: int
+    compressed: int
+    size: int
+    offset: int
+
+
+def _directory(data: bytes) -> list[_Entry] | None:
+    """The ZIP's central directory, read entry by entry from where its end record (its ZIP64 record, when it has one)
+    says it is, each entry's header and name alone: None when there is no end record, when it says there are more than
+    MAX_ENTRIES entries (then nothing is read), or the moment what is read disagrees with it (an entry more than it
+    counts, so never more than MAX_ENTRIES + 1; fewer; another size; past the file)."""
     at = data.rfind(EOCD, max(0, len(data) - 22 - 0xFFFF))
     if at < 0 or len(data) < at + 22:
         return None
-    (count,) = struct.unpack_from("<H", data, at + 10)
+    count, size, start = struct.unpack_from("<HII", data, at + 10)
     locator = at - 20
     if locator >= 0 and data[locator : locator + 4] == LOCATOR:
         (record,) = struct.unpack_from("<Q", data, locator + 8)
         if record + 56 > len(data) or data[record : record + 4] != EOCD64:
             return None
-        (count,) = struct.unpack_from("<Q", data, record + 32)
-    return int(count)
+        count, size, start = struct.unpack_from("<QQQ", data, record + 32)
+    if count > MAX_ENTRIES or start + size > at:
+        return None
+    entries: list[_Entry] = []
+    here, end = start, start + size
+    while here < end:
+        if len(entries) == count or here + 46 > end or data[here : here + 4] != CENTRAL:
+            return None
+        flags, method = struct.unpack_from("<HH", data, here + 8)
+        compressed, plain, name, extra, comment = struct.unpack_from("<IIHHH", data, here + 20)
+        (offset,) = struct.unpack_from("<I", data, here + 42)
+        after = here + 46 + name + extra + comment
+        if after > end:
+            return None
+        entries.append(_Entry(data[here + 46 : here + 46 + name], flags, method, compressed, plain, offset))
+        here = after
+    return entries if len(entries) == count else None
+
+
+def _inflated(data: bytes, entry: _Entry) -> bytes | None:
+    """An entry's bytes from its local header, inflated to at most CONTENT_TYPES_MAX (as its directory entry says and
+    as they come out): None past that, encrypted, stored another way, or not as its entry says."""
+    if entry.flags & 1 or max(entry.compressed, entry.size) > CONTENT_TYPES_MAX:
+        return None
+    if entry.offset + 30 > len(data) or data[entry.offset : entry.offset + 4] != ZIP:
+        return None
+    name, extra = struct.unpack_from("<HH", data, entry.offset + 26)
+    begin = entry.offset + 30 + name + extra
+    stored = data[begin : begin + entry.compressed]
+    if len(stored) != entry.compressed:
+        return None
+    if entry.method == 0:
+        plain = stored
+    elif entry.method == 8:
+        try:
+            plain = zlib.decompressobj(-15).decompress(stored, CONTENT_TYPES_MAX + 1)
+        except zlib.error:
+            return None
+    else:
+        return None
+    return plain if len(plain) == entry.size else None
+
+
+def _word_main(types: bytes) -> bool:
+    """Whether [Content_Types].xml makes /word/document.xml Word's main document (an Override saying so); read as
+    text, no XML parser run on it."""
+    for found in OVERRIDE.finditer(types):
+        named = {m[1]: m[2] if m[2] is not None else m[3] for m in ATTRIBUTE.finditer(found[1])}
+        part, kind = (named.get(b"PartName") or b"").lower(), (named.get(b"ContentType") or b"").lower()
+        if part == b"/word/document.xml" and kind == WORD_MAIN:  # both compared as OPC does, case aside
+            return True
+    return False
 
 
 def _docx(data: bytes) -> bool:
-    """A ZIP of at most MAX_ENTRIES entries whose central directory names both parts every DOCX has. Nothing is
-    inflated: only the names are read."""
-    entries = _entries(data)
-    if entries is None or entries > MAX_ENTRIES:
+    """A ZIP whose central directory (_directory) names both parts every DOCX has, its [Content_Types].xml, the one
+    entry inflated, making word/document.xml Word's main document."""
+    entries = _directory(data)
+    if entries is None:
         return False
-    try:
-        with zipfile.ZipFile(io.BytesIO(data)) as archive:
-            names = set(archive.namelist())
-    except (zipfile.BadZipFile, ValueError, OSError, EOFError, struct.error):
+    named = {entry.name: entry for entry in entries}
+    types = named.get(b"[Content_Types].xml")
+    if types is None or b"word/document.xml" not in named:
         return False
-    return len(names) <= MAX_ENTRIES and {"[Content_Types].xml", "word/document.xml"} <= names
+    inflated = _inflated(data, types)
+    return inflated is not None and _word_main(inflated)
+
+
+def _word_document(data: bytes) -> bool:
+    """An OLE2 compound file whose directory holds a stream named WordDocument: an old Word file (old Excel and
+    PowerPoint files hold others). Its header, DIFAT, FAT and directory chain are read as the format has them; no
+    sector is read past the file, and a chain that loops or leaves the FAT ends the reading (False)."""
+    if len(data) < 512:
+        return False
+    (shift,) = struct.unpack_from("<H", data, 30)
+    if shift not in (9, 12):
+        return False
+    size = 1 << shift
+    sectors = (len(data) - 1) // size  # the header is the first; a last sector may be short
+
+    def sector(n: int) -> bytes:
+        return data[(n + 1) * size : (n + 2) * size].ljust(size, b"\x00")
+
+    fat_count, first_directory = struct.unpack_from("<II", data, 44)
+    first_difat, difat_count = struct.unpack_from("<II", data, 68)
+    if fat_count > sectors or difat_count > sectors:
+        return False
+    fat_ids = list(struct.unpack_from("<109I", data, 76))
+    seen: set[int] = set()
+    at = first_difat
+    for _ in range(difat_count):
+        if at >= sectors or at in seen:
+            return False
+        seen.add(at)
+        ids = struct.unpack(f"<{size // 4}I", sector(at))
+        fat_ids.extend(ids[:-1])
+        at = ids[-1]
+    fat: list[int] = []
+    for n in fat_ids[:fat_count]:
+        if len(fat) >= sectors:
+            break  # enough to follow any chain within the file
+        if n >= sectors or n in seen:
+            return False
+        seen.add(n)
+        fat.extend(struct.unpack(f"<{size // 4}I", sector(n)))
+    at, walked = first_directory, set()
+    while at != END_OF_CHAIN:
+        if at >= sectors or at >= len(fat) or at in walked:
+            return False
+        walked.add(at)
+        block = sector(at)
+        for entry in range(0, size, 128):
+            (length,) = struct.unpack_from("<H", block, entry + 64)
+            named = length == len(WORD_STREAM) and block[entry : entry + length] == WORD_STREAM
+            if named and block[entry + 66] == STREAM:
+                return True
+        at = fat[at]
+    return False

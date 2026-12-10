@@ -5,7 +5,8 @@ declared type."""
 import io
 import struct
 import zipfile
-from collections.abc import Iterator
+import zlib
+from collections.abc import Callable, Iterator
 
 import pytest
 
@@ -180,15 +181,55 @@ def test_a_file_name_is_cut_to_its_limit() -> None:
     assert uploads.clean_name("名" * 300) == "名" * uploads.NAME_MAX
 
 
-def zipped(names: list[str]) -> bytes:
+# A DOCX, as a ZIP: [Content_Types].xml making /word/document.xml Word's main document.
+TYPES_NS = b"http://schemas.openxmlformats.org/package/2006/content-types"
+
+
+def types(*overrides: bytes, padding: int = 0) -> bytes:
+    """A [Content_Types].xml of the given Override elements, `padding` spaces before its end."""
+    return (
+        b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="' + TYPES_NS + b'">'
+        b'<Default Extension="xml" ContentType="application/xml"/>' + b"".join(overrides) + b" " * padding + b"</Types>"
+    )
+
+
+WORD = b'<Override PartName="/word/document.xml" ContentType="' + uploads.WORD_MAIN + b'"/>'
+
+
+def zipped(entries: list[tuple[str, bytes]], method: int = zipfile.ZIP_DEFLATED) -> bytes:
     buffer = io.BytesIO()
-    with zipfile.ZipFile(buffer, "w") as archive:
-        for name in names:
-            archive.writestr(name, b"<x/>")
+    with zipfile.ZipFile(buffer, "w", compression=method) as archive:
+        for name, data in entries:
+            archive.writestr(name, data)
     return buffer.getvalue()
 
 
-DOCX = zipped(["[Content_Types].xml", "_rels/.rels", "word/document.xml"])
+def docx(content_types: bytes = types(WORD), *more: str, method: int = zipfile.ZIP_DEFLATED) -> bytes:
+    parts = [("[Content_Types].xml", content_types), ("_rels/.rels", b"<x/>"), ("word/document.xml", b"<x/>")]
+    return zipped([*parts, *((name, b"<x/>") for name in more)], method)
+
+
+DOCX = docx()
+
+
+def central(data: bytes, name: bytes) -> int:
+    """Where the central directory entry of `name` begins."""
+    at = data.find(uploads.CENTRAL)
+    while at >= 0:
+        (length,) = struct.unpack_from("<H", data, at + 28)
+        if data[at + 46 : at + 46 + length] == name:
+            return at
+        at = data.find(uploads.CENTRAL, at + 4)
+    raise AssertionError(name)
+
+
+def patched(data: bytes, at: int, layout: str, *values: int) -> bytes:
+    return data[:at] + struct.pack(layout, *values) + data[at + struct.calcsize(layout) :]
+
+
+def in_end(data: bytes, offset: int, layout: str, *values: int) -> bytes:
+    """The archive with its end record's field at `offset` changed."""
+    return patched(data, data.rfind(uploads.EOCD) + offset, layout, *values)
 
 
 def as_zip64(data: bytes) -> bytes:
@@ -204,13 +245,75 @@ def as_zip64(data: bytes) -> bytes:
     return data[:at] + record + locator + end
 
 
+# An old Word file, as an OLE2 compound file: its header, its FAT sectors (listed in the header, past 109 in DIFAT
+# sectors), then its directory, a root entry and the entries given.
+FREE, END, FAT_SECTOR, DIFAT_SECTOR = 0xFFFFFFFF, 0xFFFFFFFE, 0xFFFFFFFD, 0xFFFFFFFC
+STORAGE, STREAM, ROOT = 1, 2, 5
+
+
+def entry(name: str, kind: int) -> bytes:
+    named = (name + "\x00").encode("utf-16-le")
+    links = struct.pack("<HBB3I", len(named), kind, 1, FREE, FREE, FREE)  # its length, type, colour, no siblings
+    return named.ljust(64, b"\x00") + links + bytes(16 + 4 + 16) + struct.pack("<IQ", END, 0)  # an empty stream
+
+
+def compound(entries: list[tuple[str, int]], shift: int = 9, unused: int = 0) -> bytes:
+    """A compound file of 1 << shift byte sectors: FAT sectors, DIFAT sectors, `unused` sectors, the directory."""
+    size = 1 << shift
+    each = size // 4
+    listed = b"".join(entry(name, kind) for name, kind in [("Root Entry", ROOT), *entries])
+    directory = listed.ljust(-(-len(listed) // size) * size, b"\x00")
+    held = len(directory) // size
+    fats = difats = 0
+    while True:  # each FAT sector maps `each` sectors, itself and the DIFAT sectors among them
+        need = -(-(fats + difats + unused + held) // each)
+        need_difats = -(-max(0, need - 109) // (each - 1))
+        if (need, need_difats) == (fats, difats):
+            break
+        fats, difats = need, need_difats
+    first = fats + difats + unused  # the directory's first sector
+    chain = [*range(first + 1, first + held), END]
+    fat = [FAT_SECTOR] * fats + [DIFAT_SECTOR] * difats + [FREE] * unused + chain
+    fat += [FREE] * (fats * each - len(fat))
+    ids = list(range(fats))
+    difat = [*ids[:109], *[FREE] * (109 - min(fats, 109))]
+    pages = []
+    rest = ids[109:]
+    for n in range(difats):
+        page = rest[n * (each - 1) : (n + 1) * (each - 1)]
+        page += [FREE] * (each - 1 - len(page))
+        pages.append(struct.pack(f"<{each}I", *page, fats + n + 1 if n + 1 < difats else END))
+    header = (
+        uploads.OLE2
+        + bytes(16)
+        + struct.pack("<HHHHH", 0x3E, 3 if shift == 9 else 4, 0xFFFE, shift, 6)
+        + bytes(6)
+        + struct.pack("<9I", held if shift == 12 else 0, fats, first, 0, 4096, END, 0, fats if difats else END, difats)
+        + struct.pack("<109I", *difat)
+    )
+    return b"".join(
+        [header.ljust(size, b"\x00"), struct.pack(f"<{len(fat)}I", *fat), *pages, bytes(unused * size), directory]
+    )
+
+
+WORD_FILE = [("WordDocument", STREAM), ("1Table", STREAM), ("\x05SummaryInformation", STREAM)]
+DOC = compound(WORD_FILE)
+SPREAD = compound([(f"stream {n}", STREAM) for n in range(6)] + [("WordDocument", STREAM)])  # two directory sectors
+
+
+def in_fat(data: bytes, sector: int, value: int) -> bytes:
+    """The 512-byte-sector file with the FAT entry of `sector` (its first FAT sector's) changed."""
+    return patched(data, 512 + 4 * sector, "<I", value)
+
+
 @pytest.mark.parametrize(
     ("data", "filename", "found"),
     [
         (b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n1 0 obj", "scan.txt", uploads.PDF),
         (b"\x00\x01\x02 junk before %PDF-1.4\n\xff", None, uploads.PDF),  # a header within the first 1024 bytes
         (DOCX, "file.pdf", uploads.DOCX),
-        (uploads.OLE2 + b"\x00" * 504, "old.doc", uploads.DOC),
+        (docx(method=zipfile.ZIP_STORED), None, uploads.DOCX),
+        (DOC, "old.txt", uploads.DOC),
         (b"<!DOCTYPE html><title>t</title>", "page.txt", uploads.HTML),
         (b"\xef\xbb\xbf \r\n\t<HTML lang=zh>", None, uploads.HTML),
         (b"<p>a fragment</p>", "frag.HTM", uploads.HTML),
@@ -234,10 +337,10 @@ def test_the_type_is_found_from_the_bytes(data: bytes, filename: str | None, fou
         b"text with a NUL\x00 in it",
         b"\xc3\x28 not UTF-8",
         b"\x00\x01\x02" + b"\xff" * 1100 + b"%PDF-1.4",  # a header past the first 1024 bytes
-        zipped(["[Content_Types].xml", "xl/workbook.xml"]),  # a spreadsheet
-        zipped(["word/document.xml"]),
         uploads.ZIP + b"\x00" * 64,  # no archive behind it
         DOCX[: len(DOCX) // 2],  # cut short: no end record
+        uploads.OLE2 + b"\x00" * 504,  # a compound file's signature, no file behind it
+        uploads.OLE2 + b"\x00" * 100,  # shorter than its header
     ],
 )
 def test_anything_else_is_no_type_taken(data: bytes) -> None:
@@ -249,25 +352,233 @@ def test_text_whose_character_spans_two_pieces_read_is_text() -> None:
     assert uploads.sniff(data, None) == uploads.TEXT
 
 
+# DOCX: what [Content_Types].xml says of word/document.xml.
+
+
+@pytest.mark.parametrize(
+    "content_types",
+    [
+        types(b"<Override ContentType='" + uploads.WORD_MAIN + b"' PartName='/word/document.xml' />"),
+        types(b'<ct:Override PartName="/Word/Document.XML" ContentType="' + uploads.WORD_MAIN + b'"/>'),
+        types(b'<Override PartName="/docProps/core.xml" ContentType="application/xml"/>', WORD),
+        types(b'<Override PartName="/word/document.xml" ContentType="' + uploads.WORD_MAIN.upper() + b'"/>'),
+    ],
+)
+def test_a_docx_is_a_zip_whose_content_types_make_word_document_xml_word_s_main_document(
+    content_types: bytes,
+) -> None:
+    assert uploads.sniff(docx(content_types), None) == uploads.DOCX
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        docx(types()),  # word/document.xml, but nothing says what it is
+        docx(b"<x/>"),
+        docx(types(b'<Override PartName="/word/other.xml" ContentType="' + uploads.WORD_MAIN + b'"/>')),
+        docx(types(b'<Override PartName="/word/document.xml" '
+                   b'ContentType="application/vnd.ms-word.document.macroEnabled.main+xml"/>')),  # a .docm
+        zipped([("[Content_Types].xml", types(WORD)), ("_rels/.rels", b"<x/>")]),  # no word/document.xml
+        zipped([("word/document.xml", b"<x/>")]),  # no [Content_Types].xml
+        zipped([("[Content_Types].xml", types(b'<Override PartName="/xl/workbook.xml" ContentType="application/'
+                                              b'vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>')),
+                ("xl/workbook.xml", b"<x/>")]),  # a spreadsheet
+    ],
+)  # fmt: skip
+def test_a_zip_whose_content_types_do_not_make_word_document_xml_word_s_main_document_is_no_type(data: bytes) -> None:
+    assert uploads.sniff(data, "a.docx") is None
+
+
+@pytest.mark.parametrize("method", [zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED])
+def test_content_types_of_at_most_a_mebibyte_inflated_are_read_and_one_byte_more_is_no_type(method: int) -> None:
+    at_limit = types(WORD)
+    at_limit = types(WORD, padding=uploads.CONTENT_TYPES_MAX - len(at_limit))
+    assert len(at_limit) == uploads.CONTENT_TYPES_MAX
+    assert uploads.sniff(docx(at_limit, method=method), None) == uploads.DOCX
+    assert uploads.sniff(docx(at_limit + b" ", method=method), None) is None
+
+
+class Inflating:
+    """zlib as uploads uses it, each piece inflated measured."""
+
+    error = zlib.error
+
+    def __init__(self) -> None:
+        self.inflated: list[int] = []
+
+    def decompressobj(self, wbits: int) -> "Inflating.Stream":
+        return Inflating.Stream(self, zlib.decompressobj(wbits))
+
+    class Stream:
+        def __init__(self, spy: "Inflating", real: "zlib._Decompress") -> None:
+            self.spy, self.real = spy, real
+
+        def decompress(self, data: bytes, max_length: int = 0) -> bytes:
+            out = self.real.decompress(data, max_length)
+            self.spy.inflated.append(len(out))
+            return out
+
+
+def test_content_types_that_inflate_past_what_their_entry_says_are_no_type_and_no_more_is_inflated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The directory entry says a small size; the bytes would inflate to far more: no more than its limit and a byte
+    is inflated."""
+    data = docx(types(WORD, padding=8 * 1024 * 1024))
+    at = central(data, b"[Content_Types].xml")
+    spy = Inflating()
+    monkeypatch.setattr(uploads, "zlib", spy)
+    assert uploads.sniff(patched(data, at + 24, "<I", 100), None) is None
+    assert spy.inflated == [uploads.CONTENT_TYPES_MAX + 1]
+
+
+@pytest.mark.parametrize(
+    ("offset", "layout", "change"),
+    [
+        (8, "<H", lambda value: value | 1),  # encrypted
+        (10, "<H", lambda value: 12),  # bzip2: no method a DOCX uses
+        (20, "<I", lambda value: value - 1),  # its compressed size short
+        (20, "<I", lambda value: 0xFFFFFFF0),  # past the file
+        (24, "<I", lambda value: value + 1),  # inflated to other than its size
+        (42, "<I", lambda value: value + 1),  # its local header not where it says
+        (42, "<I", lambda value: 0xFFFFFF00),  # past the file
+    ],
+)
+def test_content_types_not_stored_as_their_directory_entry_says_are_no_type(
+    offset: int, layout: str, change: Callable[[int], int]
+) -> None:
+    stored = docx(method=zipfile.ZIP_STORED)  # its bytes as they are: each change tells exactly
+    at = central(stored, b"[Content_Types].xml") + offset
+    (value,) = struct.unpack_from(layout, stored, at)
+    assert uploads.sniff(stored, None) == uploads.DOCX
+    assert uploads.sniff(patched(stored, at, layout, change(value)), None) is None
+
+
+def test_content_types_whose_deflated_bytes_are_corrupt_are_no_type() -> None:
+    data = docx(method=zipfile.ZIP_DEFLATED)
+    at = central(data, b"[Content_Types].xml")
+    (local,) = struct.unpack_from("<I", data, at + 42)
+    name, extra = struct.unpack_from("<HH", data, local + 26)
+    begin = local + 30 + name + extra
+    assert uploads.sniff(data[:begin] + b"\xff" * 8 + data[begin + 8 :], None) is None
+
+
+# DOCX: its central directory, read entry by entry.
+
+
 def test_a_docx_whose_count_is_in_its_zip64_record_is_a_docx() -> None:
     assert uploads.sniff(as_zip64(DOCX), None) == uploads.DOCX
 
 
-def test_a_zip_of_more_entries_than_a_docx_may_have_is_no_type_and_is_not_listed(
+def test_a_zip64_locator_naming_no_record_is_no_type() -> None:
+    data = as_zip64(DOCX)
+    locator = data.rfind(uploads.LOCATOR)
+    assert uploads.sniff(patched(data, locator + 8, "<Q", 3), None) is None
+    assert uploads.sniff(patched(data, locator + 8, "<Q", len(data)), None) is None
+
+
+@pytest.mark.parametrize(
+    ("offset", "layout", "change"),
+    [
+        (8, "<HH", lambda count: (count + 1, count + 1)),  # more entries than it holds
+        (8, "<HH", lambda count: (count - 1, count - 1)),  # fewer: an entry left over
+        (12, "<I", lambda size: (size + 1,)),  # the directory longer: the end record within it
+        (12, "<I", lambda size: (size - 1,)),  # shorter: its last entry runs past it
+        (16, "<I", lambda start: (start + 1,)),  # not where it is
+        (16, "<I", lambda start: (0xFFFFFF00,)),  # past the file
+    ],
+)
+def test_a_central_directory_not_as_its_end_record_says_is_no_type(
+    offset: int, layout: str, change: Callable[[int], tuple[int, ...]]
+) -> None:
+    (value,) = struct.unpack_from(layout[:2], DOCX, DOCX.rfind(uploads.EOCD) + offset)
+    assert uploads.sniff(in_end(DOCX, offset, layout, *change(value)), None) is None
+
+
+def counted(monkeypatch: pytest.MonkeyPatch) -> list[bytes]:
+    """The names of the directory entries read, in the order read."""
+    read: list[bytes] = []
+    real = uploads._Entry
+
+    def reading(name: bytes, *rest: int) -> object:
+        read.append(name)
+        return real(name, *rest)
+
+    monkeypatch.setattr(uploads, "_Entry", reading)
+    return read
+
+
+def test_a_directory_is_read_no_further_than_its_count_says(monkeypatch: pytest.MonkeyPatch) -> None:
+    data = docx(types(WORD), *(f"p/{n}" for n in range(50)))
+    read = counted(monkeypatch)
+    assert uploads.sniff(in_end(data, 8, "<HH", 2, 2), None) is None
+    assert len(read) == 2  # the third, one past the count, is not read
+
+
+def test_a_zip_of_more_entries_than_a_docx_may_have_is_no_type_and_its_directory_is_not_read(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    parts = ["[Content_Types].xml", "word/document.xml"]
-    many = zipped([*parts, *(f"p/{n}" for n in range(uploads.MAX_ENTRIES - 1))])  # one past
-    at_limit = zipped([*parts, *(f"p/{n}" for n in range(uploads.MAX_ENTRIES - 2))])
-    listed: list[int] = []
-    real = zipfile.ZipFile
-
-    def spy(file: io.BytesIO) -> zipfile.ZipFile:
-        listed.append(len(file.getvalue()))
-        return real(file)
-
-    monkeypatch.setattr(zipfile, "ZipFile", spy)
+    many = docx(types(WORD), *(f"p/{n}" for n in range(uploads.MAX_ENTRIES - 2)))  # one past
+    at_limit = docx(types(WORD), *(f"p/{n}" for n in range(uploads.MAX_ENTRIES - 3)))
+    read = counted(monkeypatch)
     assert uploads.sniff(many, None) is None
-    assert listed == []  # the end record's count was enough: nothing listed
+    assert read == []  # the end record's count was enough
     assert uploads.sniff(at_limit, None) == uploads.DOCX
-    assert listed == [len(at_limit)]
+    assert len(read) == uploads.MAX_ENTRIES
+
+
+# Old Word files: a compound file whose directory holds a WordDocument stream.
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        DOC,
+        compound(WORD_FILE, shift=12),
+        SPREAD,  # named in its directory's second sector
+        compound(WORD_FILE, unused=14_000),  # its directory past what the header's 109 FAT sectors map: a DIFAT's
+    ],
+)
+def test_a_compound_file_with_a_word_document_stream_is_an_old_word_file(data: bytes) -> None:
+    assert uploads.sniff(data, None) == uploads.DOC
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        compound([("Workbook", STREAM), ("\x05SummaryInformation", STREAM)]),  # old Excel
+        compound([("PowerPoint Document", STREAM), ("Current User", STREAM)]),  # old PowerPoint
+        compound([("WordDocument", STORAGE)]),  # a storage, not a stream
+        compound([("WordDocumentX", STREAM), ("Word", STREAM)]),
+    ],
+)
+def test_other_compound_files_are_no_type(data: bytes) -> None:
+    assert uploads.sniff(data, "old.doc") is None
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        in_fat(SPREAD, 1, 1),  # its directory's chain loops
+        in_fat(SPREAD, 1, 50),  # leaves the file
+        in_fat(SPREAD, 1, END),  # ends before the sector naming it
+        patched(SPREAD, 48, "<I", 99),  # its first sector past the file
+        patched(SPREAD, 44, "<I", 0xFFFFFFFF),  # more FAT sectors than the file has
+        patched(SPREAD, 76, "<I", 99),  # its FAT sector past the file
+        patched(SPREAD, 30, "<H", 10),  # sectors neither 512 nor 4096 bytes
+        SPREAD[:1536],  # cut short: its directory's second sector gone
+    ],
+)
+def test_a_compound_file_whose_chains_loop_or_leave_it_is_no_type(data: bytes) -> None:
+    assert uploads.sniff(data, None) is None
+
+
+def test_a_compound_file_whose_difat_chain_loops_or_leaves_it_is_no_type() -> None:
+    large = compound(WORD_FILE, unused=14_000)
+    first_difat, count = struct.unpack_from("<II", large, 68)
+    assert count == 1
+    page = 512 * (first_difat + 1)
+    assert uploads.sniff(patched(large, 72, "<I", 2), None) is None  # one more said, its chain ended
+    looped = patched(patched(large, 72, "<I", 2), page + 508, "<I", first_difat)
+    assert uploads.sniff(looped, None) is None
+    assert uploads.sniff(patched(large, 68, "<I", 0xFFFFFF), None) is None
