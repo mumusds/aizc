@@ -606,11 +606,9 @@
                   "purpose": {
                     "type": "string",
                     "enum": [
-                      "upload",
-                      "capture",
-                      "generated"
+                      "upload"
                     ],
-                    "description": "目前只收 upload（ADR-083）；capture 归 T005、T028，generated 没有用到它的地方，都回 422（字段 body.purpose）。"
+                    "description": "目前只收 upload（ADR-083）；capture 归 T005、T028，generated 没有用到它的地方，都回 422（字段 body.purpose）。别的用途做出来时由它的任务改合同加进这里。"
                   }
                 },
                 "required": [
@@ -13723,10 +13721,9 @@
           "purpose": {
             "type": "string",
             "enum": [
-              "upload",
-              "capture",
-              "generated"
-            ]
+              "upload"
+            ],
+            "description": "上传时给的用途；uploadAsset 目前只收 upload（ADR-083 第 1 条）。"
           }
         },
         "required": [
