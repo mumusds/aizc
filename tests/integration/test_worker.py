@@ -745,6 +745,29 @@ def test_a_constraint_error_in_the_write_back_is_recorded_as_a_handler_error(
     assert marks(live_db, workspace) == []
 
 
+def test_a_write_back_that_finds_its_job_cannot_succeed_is_rolled_back_and_fails_the_job_for_good(
+    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID
+) -> None:
+    """jobs.Refused (ADR-083 point 3, R5-02): what the write-back wrote before it is rolled back, and the job fails for
+    good with its code, not tried again (an administrator's retry takes failed jobs only)."""
+    job_id = put(engine, workspace, "finish")
+
+    def refuses(job: jobs.Claimed, lost: threading.Event) -> worker.Outcome:
+        def write(conn: jobs.Writes) -> None:
+            conn.execute(
+                text("""INSERT INTO jobs(workspace_id, type, payload, dedupe_key)
+                        VALUES (:ws, 'test_mark', '{"attempt": 1}', 'refused')"""),
+                {"ws": job.workspace_id},
+            )
+            raise jobs.Refused("original_unavailable")
+
+        return worker.Done(write)
+
+    run_one(engine, workspace, worker.Handler(refuses))
+    assert (state_of(live_db, job_id)[0], error_code(live_db, job_id)) == ("failed", "original_unavailable")
+    assert marks(live_db, workspace) == []
+
+
 def test_a_stop_signal_that_arrives_while_reaping_prevents_the_claim(
     engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID, monkeypatch: pytest.MonkeyPatch
 ) -> None:
