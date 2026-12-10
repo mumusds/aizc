@@ -3377,15 +3377,16 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
 **决定。**
 
 1. **上传 `uploadAsset`。**
+   - 先认证（会话要同源与 CSRF 令牌，令牌要 `ingest:write`），在自己的短事务里做完，事务结束以后才读请求体：客户端慢慢传 25 MiB 时不占数据库连接。存以前在另一个事务里再确认凭据仍有效（读请求体期间被撤销、到期，或用户、工作区被停用的，401，什么都不存）。
    - 只认 `purpose=upload`。`capture`（扩展捕获的页面）归 T005、T028，`generated` 没有用到它的地方：都回 422（`invalid_request`，字段 `body.purpose`）。
-   - 请求体必须是 `multipart/form-data`，恰好一个 `file` 部分（带文件名）、一个 `purpose` 部分（UTF-8，至多 64 字节）；不是 `multipart/form-data` 的、别的部分、重复的部分、没有名字的部分、没有边界、写坏的或没有写完（没有最后的边界）的多部分格式都是 422。422 的字段：缺 `file`、它没有文件名、文件是空的是 `body.file`；缺 `purpose`、它不是 UTF-8 或超过 64 字节是 `body.purpose`；其余是 `body`。请求体按收到的字节数计，超过 `file_max_bytes` 加 64 KiB（边界与各部分的头）立刻 413，不再读（最后的边界以后的字节也算在内，但不解析）；文件部分超过 `file_max_bytes` 也是在超过的那一刻 413；两种 413 都带 `details.limit: "file_max_bytes"`。解析用 `python-multipart` 的流式解析器（FastAPI 与 Starlette 用的同一个；每部分的头至多 8 个、每个头连同语法至多 4224 字节，都是它的默认；边界至多 256 字节），整个文件留在内存里（至多 25 MiB），不写临时文件。
+   - 请求体必须是 `multipart/form-data`，恰好一个 `file` 部分（带文件名）、一个 `purpose` 部分（UTF-8，至多 64 字节）；不是 `multipart/form-data` 的、别的部分、重复的部分、没有名字的部分、没有边界、写坏的或没有写完（没有最后的边界）的多部分格式都是 422。422 的字段：缺 `file`、它没有文件名、文件是空的是 `body.file`；缺 `purpose`、它不是 UTF-8 或超过 64 字节是 `body.purpose`；其余是 `body`；客户端在请求体结束以前断开，当作没有写完（422 `body`，没人收得到）。声明的 `Content-Length` 超过 `file_max_bytes` 加 64 KiB（边界与各部分的头）的，立刻 413，一个字节也不读；请求体按收到的字节数计，超过这个数立刻 413，不再读（最后的边界以后的字节也算在内，但不解析）；文件部分超过 `file_max_bytes` 也是在超过的那一刻 413；两种 413 都带 `details.limit: "file_max_bytes"`。解析用 `python-multipart` 的流式解析器（FastAPI 与 Starlette 用的同一个；每部分的头至多 8 个、每个头连同语法至多 4224 字节，都是它的默认；边界至多 256 字节），整个文件留在内存里（至多 25 MiB），不写临时文件。
    - 类型只按内容认，文件名与请求里声明的类型都不作数：
      - PDF：以 `%PDF-` 开头；或者不是下面说的文本、开头 1024 字节内有 `%PDF-`（PDF 阅读器认的写法）：`application/pdf`。文本里提到 `%PDF-` 的仍是文本。
      - DOCX：ZIP（`PK\x03\x04` 开头），中央目录里有 `[Content_Types].xml` 与 `word/document.xml`：`application/vnd.openxmlformats-officedocument.wordprocessingml.document`。只读中央目录，不解压；条目多于 10,000 个（按结尾记录的条目数，有 ZIP64 记录时按它的）是 415，那时连目录也不读；找不到结尾记录、目录读不出的也是 415。
      - 旧版 DOC：OLE2 复合文档（`D0 CF 11 E0 A1 B1 1A E1` 开头）：`application/msword`，收下，转换时按第 3 条“不支持”处理（原件可下载）。
      - 文本：是合法的 UTF-8（可以有 BOM），没有 NUL：开头 1024 字节（去掉 BOM 与空白）是 `<!doctype html` 或 `<html`（不分大小写）的是 `text/html`；否则文件名以 `.html`、`.htm` 结尾的是 `text/html`，以 `.md`、`.markdown` 结尾的是 `text/markdown`；其余 `text/plain`。文件名只在“已经认定是文本”以后，用来分 Markdown、HTML 与纯文本。
      - 别的（图片归 T048，压缩包、可执行文件、别的编码的文本……）：415（`unsupported_media_type`）。
-   - 存进对象存储（ADR-048 的规则，`storage.stage`：与 `put` 同样按内容哈希存放，只是新行的状态不同）。新的行是 `staged`，文件名是请求里的文件名（去掉路径部分（最后一个 `/` 或 `\` 以前的）与控制字符，去掉两头的空白，至多 255 个字符；什么都不剩时没有文件名）；同样的字节已有 `staged` 或 `deleted` 的行，回到 `staged`，文件名与类型按这次的改写；已有 `available` 的行照旧（第一次的文件名与类型）；`quarantined` 的 409（`invalid_state`）。之后别的存入（如抓取）用 `put` 存同样的字节，`staged` 的行变成 `available`，文件名与类型仍是上传的。回 201 与 `Asset`（`purpose` 是 `upload`）。不要 `Idempotency-Key`：同样的字节就是同一行，重发不会多存。
+   - 存进对象存储（ADR-048 的规则，`storage.stage`：与 `put` 同样按内容哈希存放，只是新行的状态不同）。新的行是 `staged`，文件名是请求里的文件名（去掉路径部分（最后一个 `/` 或 `\` 以前的）与控制字符，去掉两头的空白，至多 255 个字符；什么都不剩时没有文件名）；同样的字节已有 `staged` 或 `deleted` 的行，回到 `staged`，文件名与类型按这次的改写；已有 `available` 的行照旧（第一次的文件名与类型）；`quarantined` 的 409（`invalid_state`）；对象存储没有配置或写不进 503（`unavailable`）。之后别的存入（如抓取）用 `put` 存同样的字节，`staged` 的行变成 `available`，文件名与类型仍是上传的。回 201 与 `Asset`（`purpose` 是 `upload`）。不要 `Idempotency-Key`：同样的字节就是同一行，重发不会多存。
    - 暂存的文件由以后的回收任务按 docs/07 第 3 节清理（ADR-048 第 5 条）；在那之前，上传了没存入的文件占着空间。
    - 配额（`storage_bytes`）由用量的任务做，本条不计。
 
@@ -3446,7 +3447,7 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
 - 上传了没存入的文件在回收任务做出来以前占着空间；配额不在本条。
 
 **验收。**
-- `uploadAsset`（按 OpenAPI 校验）：五种类型各认对，扩展名与声明的类型骗不过（改名的可执行文件、PNG、ZIP 是 415；`.txt` 的 PDF 是 PDF）；25 MiB 可以、多一个字节 413，请求体太大时不读完就 413；空文件、缺部分、多部分、写坏的格式 422；`purpose` 不是 `upload` 422；同样的字节两次是同一个 id；令牌没有 `ingest:write` 403；没有写任何临时文件。
+- `uploadAsset`（按 OpenAPI 校验）：五种类型各认对，扩展名与声明的类型骗不过（改名的可执行文件、PNG、ZIP 是 415；`.txt` 的 PDF 是 PDF）；25 MiB 可以、多一个字节 413，声明的长度太大时一个字节不读就 413，请求体太大时不读完就 413；空文件、缺部分、多部分、写坏的格式 422，客户端中途断开什么都不存；`purpose` 不是 `upload` 422；同样的字节两次是同一个 id；隔离的 409，没有对象存储 503；令牌没有 `ingest:write` 403，会话缺 CSRF 令牌 403，没有凭据 401；读请求体期间不占数据库连接，其间令牌被撤销的 401、什么都不存；没有写任何临时文件。
 - `createIngestion` 与 `previewIngestion` 的 `asset_ids`：别的工作区的、抓取的原件、写两次的、合计超过 100 MiB 的 422；项的次序、备注与标签、已存过的文件合并（含回收站里的）、新文档的标题与策略。
 - 转换任务（真实子进程，`tests/security`）：MD、HTML、TXT、DOCX、PDF 各转出预期的块与页码；DOCX 的压缩炸弹（压缩比、合计、条目数）、外部关系（链接的图片与外部文件不读）、路径穿越的条目名；PDF 的加密、扫描件、带 JavaScript 的 PDF（脚本不执行，只取文字）；旧版 DOC；“不支持”的资源、项与警告；超时重试。
 - `getResource` 的 `original_asset_id`，与经它下载到的字节相同。
