@@ -11,7 +11,8 @@
   of which, the one entry inflated, makes the second Word's main document), an old Word file (an OLE2 compound file
   whose directory holds a WordDocument stream), a PDF (%PDF- first, or within its first 1024 bytes of a file that is
   no text), text (UTF-8, a BOM allowed, no NUL): HTML when it begins so, else by its name's extension HTML or
-  Markdown, else plain text. Anything else is no type taken (None).
+  Markdown, else plain text; but text that begins as an SVG image is an image, T048's (R3-06), whatever its name.
+  Anything else is no type taken (None).
 - A file name is kept as the part gave it, less any path and control characters, at most 255 characters
   (clean_name).
 """
@@ -52,6 +53,8 @@ END_OF_CHAIN = 0xFFFFFFFE
 STREAM = 2  # a directory entry's type: a stream
 WORD_STREAM = "WordDocument\x00".encode("utf-16-le")  # its name as the entry has it, the NUL counted
 HTML_STARTS = (b"<!doctype html", b"<html")
+# An SVG image's beginning, in lower case: an XML declaration, comments and an SVG doctype, then its root element.
+SVG_START = re.compile(rb"(?:<\?xml[^>]*>\s*)?(?:(?:<!--.*?-->|<!doctype\s+svg[^>]*>)\s*)*<svg[\s/>]", re.DOTALL)
 EXTENSIONS = {".html": HTML, ".htm": HTML, ".md": MARKDOWN, ".markdown": MARKDOWN}
 
 
@@ -191,6 +194,8 @@ def sniff(data: bytes, filename: str | None) -> str | None:
         head = data.removeprefix(codecs.BOM_UTF8)[:1024].lstrip(b" \t\r\n\f").lower()
         if head.startswith(HTML_STARTS):
             return HTML
+        if SVG_START.match(head):  # an image, not text (T048's)
+            return None
         return EXTENSIONS.get(Path(filename or "").suffix.lower(), TEXT)
     if PDF_HEAD in data[:1024]:  # a PDF reader takes a header anywhere in the first 1024 bytes
         return PDF
