@@ -314,6 +314,55 @@ def test_an_administrator_s_retry_that_converts_a_file_once_lost_makes_its_item_
     assert saver.status(ingestion)["status"] == "completed"
 
 
+def convert_job_of(saver: Saver, file: str) -> Any:
+    """The id of the convert job of the item of `file`."""
+    ((job,),) = saver.rows(
+        """SELECT j.id FROM jobs j JOIN ingestion_items i ON i.workspace_id = j.workspace_id AND i.id = j.item_id
+           WHERE j.workspace_id = %s AND j.type = 'convert' AND i.asset_id = %s""",
+        saver.account.workspace_id, uuid.UUID(file),
+    )  # fmt: skip
+    return job
+
+
+def test_a_cancelled_save_s_item_failed_for_its_original_stays_failed_when_converted_after(
+    saver: Saver, run: Callable[..., None]
+) -> None:
+    """Its save cancelled while its other item waited: the retried job's conversion changes neither."""
+    lost, other = uploaded(saver, b"words 0", "0.txt"), uploaded(saver, b"words 1", "1.txt")
+    ingestion = str(save(saver, [lost, other]).json()["ingestion_id"])
+    run(converts_run=0)
+    admin(saver, "UPDATE jobs SET next_run_at = now() + interval '1 hour' WHERE id = %s", convert_job_of(saver, other))
+    admin(saver, "UPDATE artifacts SET state = 'quarantined' WHERE id = %s", uuid.UUID(lost))
+    run()
+    assert [row[:2] for row in items_of(saver)] == [("failed", pipeline.ITEM_FAILED), ("processing", None)]
+    assert cancel(saver, ingestion).status_code == 200
+    admin(saver, "UPDATE artifacts SET state = 'available' WHERE id = %s", uuid.UUID(lost))
+    admin_job(saver, convert_job_of(saver, lost), "retry")
+    run()
+    assert [row[:2] for row in items_of(saver)] == [("failed", pipeline.ITEM_FAILED), ("cancelled", None)]
+    assert saver.status(ingestion)["status"] == "cancelled"
+
+
+def test_a_merged_item_s_conversion_failing_for_its_original_leaves_it_duplicate(
+    saver: Saver, run: Callable[..., None]
+) -> None:
+    """ADR-083 point 2: the job a merge queues does not change its item, whatever it finds."""
+    first, file = saved(saver, run, b"words", "a.txt")
+    second = save(saver, [file]).json()["ingestion_id"]
+    run(converts_run=0)
+    assert cancel(saver, first).status_code == 200
+    admin(saver, "UPDATE artifacts SET state = 'quarantined' WHERE id = %s", uuid.UUID(file))
+    run()
+    assert convert_states(saver) == ["cancelled", "failed"]
+    assert item_of(saver, second) == ("completed", "duplicate", [])
+
+
+def convert_states(saver: Saver) -> list[str]:
+    return sorted(row[0] for row in saver.rows(
+        "SELECT state FROM jobs WHERE workspace_id = %s AND type = 'convert'", saver.account.workspace_id
+    ))  # fmt: skip
+
+
 @pytest.mark.parametrize(
     ("spoil", "code"),
     [
@@ -485,9 +534,7 @@ def test_a_cancel_of_the_save_that_made_a_document_leaves_the_conversion_to_the_
     assert document_of(saver)[1:3] == ("ready", made_id)
     assert documents(saver)[0][6] is False  # not in the trash: the second save has it
     assert item_of(saver, second) == ("completed", "duplicate", [])
-    assert sorted(row[0] for row in saver.rows(
-        "SELECT state FROM jobs WHERE workspace_id = %s AND type = 'convert'", saver.account.workspace_id
-    )) == ["cancelled", "succeeded"]  # fmt: skip
+    assert convert_states(saver) == ["cancelled", "succeeded"]
 
 
 def test_a_file_merged_into_its_converted_document_is_not_converted_again(
