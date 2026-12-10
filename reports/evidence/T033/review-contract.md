@@ -1,0 +1,55 @@
+# T033 合同片审核记录：ADR-083（上传文档，转成清洁正文，存为笔记）
+
+本片是合同，由人合并。它叠在 T003 的 `agent/T003-e2e`（`9e8b183`）上，审核范围是相对它的差异。审核合同：ADR-083 全文（决定第 1–6 条、代价、验收、影响的文件），以及它引用的 ADR-037、ADR-040、ADR-044、ADR-048、ADR-051、ADR-054、ADR-055、ADR-056、ADR-062、ADR-064、ADR-082，docs/07 的 `uploadAsset`、`createIngestion`、`previewIngestion`、`getResource`、`getAsset`，`goal.md` 与 `contracts/decisions.json`。
+
+本片的改动：
+- ADR-083（`docs/26_ADR.md`）：上传、存入文件、转换任务、原件下载、命令栏存文件、14 个文案键；实现各片做出来以后按实现写定的全文（`74f6856`），合在本分支上，ADR 一次完整进入 main。
+- `contracts/openapi.yaml` 与生成的 `contracts/openapi.json`：`Resource.original_asset_id`；`uploadAsset` 的 `purpose` 说明；`IngestionPreviewItem` 与它的 `status` 对文件项的说明。
+- `contracts/examples.json`（预览的文件示例）、`contracts/i18n/zh-CN.json` 与 `en.json`（14 个键）；依赖 `python-multipart`、`mammoth`、`pypdf`；docs/29、`MANIFEST.json`。
+- 第 1 片（合同第 2 轮 R2-01 以后并进本片）：`getResource` 返回 `original_asset_id`（`backend/app/api/resource.py`）与 `tests/security/test_resource_api.py` 的用例。
+- 不新增表、列、命令、枚举值、令牌权限。
+
+实现在后面的片里，叠在本分支上：`agent/T033-parse`、`-route`、`-save-files`、`-convert`、`-convert-docs`、`-upload`、`-file-receipts`、`-e2e`；分支表与各片的检查在这些分支的 `reports/evidence/T033/README.md`。
+
+## 第 1 轮
+
+审核 `9e8b183...4d9b2be`（xhigh）。`reports/runtime/t033-review/contract-r1-review.json`（审核目录里的 `review.json` 的副本，SHA-256 `b54d606399a25af0ac51af7e4e9b569708b74a0b0bae988eddd2e2cc42cb7576`）：要修改，7 高 5 中 0 低。12 条都核实成立。规则的改写都在 ADR-083 与 OpenAPI 上（`354ffb2`）；实现的修改落在各条所在的片上：
+
+- **R1-01（高）撤销首次存入会取消别的来源仍需要的转换。** A 存入文件、排上转换任务；转换以前 B 存入同样的字节，合并进同一份文档、不排任务；撤销 A 时 ADR-040 保留有 B 来源的文档，却取消了唯一的转换任务，文档一直没有正文。改写第 2、3 条：文件合并进还没有内容版本的文档时，这一项也排一个转换任务（项照旧 `duplicate`，任务结束时不改它）。实现：第 3 片 `b525d12`（`pipeline._join` 的 `BODILESS`），第 4a 片 `31e4b11`、`f5d7ff5` 的用例：先合并、再撤销 A，A 已撤销、文档转出来、只有一个版本，B 的项仍是 `duplicate`；文档已有版本时不再排；B 的任务因原件不在而失败也不改 B 的项。
+- **R1-02（高）DOCX 的条目上限依赖文件自报的计数。** 改写第 1 条：中央目录按结尾记录写的位置与长度逐条读，每条只读头与名字；条数多于 10,000 不读；读到的与结尾记录不一致、读到第 10,001 条、超出文件就停。实现：第 2a 片 `ac2bb4c`、`d121e3a`、`7c7a278`（不再用 `zipfile` 列目录）。
+- **R1-03（高）原件已不可用时回执仍说“已保留原文件”。** 改写第 3 条：文件被隔离、删除或字节与哈希不符，转换任务按 `original_unavailable`、`original_corrupt` 失败到底，这一项 `failed`（`ITEM_FAILED`）；管理员重试转出来以后回到 `succeeded`、带这次的警告，存入的状态随之。实现：第 4a 片 `31e4b11`（`FAIL_FILE`、`RECOVERED`，`REOPEN_SAVE` 也从 `failed` 重开）、`f5d7ff5`。
+- **R1-04（高）链接与文件分开计数，混合请求可超过 200 项。** 改写第 2 条：项数（文字里的链接数加文件数）至多 200，与链接数的检查在同一处、在文件的其他检查以前，422 写明 `batch_max_items` 与写了的字段。实现：第 3 片 `b525d12`。
+- **R1-05（高）文件的合并漏了更严的 AI 策略。** 改写第 2 条：文件合并照链接的合并规则，策略只会更严（`pipeline.merged_policy`）。实现本来就经 `_merge`；第 3 片 `b525d12` 补了三个方向的用例。
+- **R1-06（高）每页 20 个字的门槛会把文本型 PDF 当成扫描件。** 改写第 3 条：只有全部页面都没有非空白字符才是 `PDF_NO_TEXT`；取得出字就转成正文。实现：第 4b 片 `f9e6a52`。
+- **R1-07（高）把附件存成笔记改变了链接清单命令的语义。** 改写第 2 条：`link_extract` 不是 `none` 时带文件的 422（`body.asset_ids`），按行拆链接是 T049 的。实现：第 3 片 `b525d12`、`91cf5fe`（用 `contracts/examples.json` 的 `command_open_source_with_link_file`；只有文字的链接清单照收）。
+- **R1-08（中）后一次暂存能改掉前一次上传的类型与文件名。** 改写第 1 条：已有 `staged` 或 `available` 的行保留第一次的文件名与类型，只有 `deleted` 的按这次的改写。实现：第 2a 片 `ac2bb4c`（`storage.stage`），第 2b 片 `9846f7d` 的用例。
+- **R1-09（中）容器签名不足以说明是 Word 文档。** 改写第 1 条：DOCX 要 `[Content_Types].xml` 写明 `/word/document.xml` 是 Word 的主文档（只解压这一个条目，至多 1 MiB）；DOC 要复合文档的目录里有 `WordDocument` 流（文件头、DIFAT、FAT、目录链按格式读，有界）；旧版 Excel、PowerPoint、`.docm` 等 415。实现：第 2a 片，第 2b 片 `9846f7d` 的用例。
+- **R1-10（中）已有文件的预览状态与 OpenAPI 的说明相反。** `IngestionPreviewItem` 与它的 `status` 的说明按文件项改写（两份 OpenAPI），`contracts/examples.json` 加新文件与已有文件的预览示例（`354ffb2`）。
+- **R1-11（中）`purpose` 的支持范围没有写进机器合同。** `uploadAsset` 的 `purpose` 说明写明只收 `upload`，`capture`、`generated` 422（`body.purpose`）（`354ffb2`）。
+- **R1-12（中）“没有写任何临时文件”的验收与对象存储的原子写入冲突。** 验收改为“解析请求体时不写临时文件（对象存储按 ADR-048 写入时的临时文件写完就改名，不算）”（`354ffb2`）；第 2b 片的用例改名为 `test_the_body_is_parsed_with_no_temporary_file`（`9846f7d`）。
+
+后续（审核的 follow_ups）：没有被存入引用的上传 24 小时回收与工作区的存储配额，包括同一 artifact 被重新暂存或在回收期间被引用的情形，归 T031、T057。
+
+各片修改以后的检查与变异测试见实现分支上 `reports/evidence/T033/README.md` 的“合同审核第 1 轮以后的修改”各节：第 2 片 30/30、第 3 片 7/7、第 4a 片 7/7、第 4b 片 5/5。
+
+第 1 轮：高、中级 12 条，误报 0。
+
+## 第 2 轮
+
+审核 `9e8b183...b721280`（xhigh，重点是第 1 轮以后的修复提交 `4d9b2be..b721280`）。`reports/runtime/t033-review/contract-r2-review.json`（审核目录里的 `review.json` 的副本，SHA-256 `00db4afcd518af58cfae80774607cc040b4f677e6c75acd59b544887f467effa`）：要修改，6 高 3 中 0 低。9 条都核实成立。规则的改写在 ADR-083（`a760b0e`、`d1dfa30`），实现的修改落在各条所在的片上：
+
+- **R2-01（高）新增的必填字段使现有资源的响应不符合合同。** 合同片把 `Resource.original_asset_id` 列为必填，而填它的代码在第 1 片；合同单独合进 main 时 `getResource` 的响应缺这个字段。第 1 片（`getResource` 返回 `original_asset_id`）并进合同片（`2779e26`，带 `test_resource_api` 的用例），合同与填它的代码一起进 main；原来的 `agent/T033-original` 不再单独合并。
+- **R2-02（高）命令栏的链接清单请求能绕过新增的检查。** 第 1 轮只按 `options.link_extract` 拒绝，`/开源`、`/网页` 这两个按命令拆链接的请求不带它。改写第 2 条：`command` 是 `contracts/commands.json` 里拆链接的命令时带文件也 422（`body.asset_ids`）。实现：第 3 片 `7671d50`（`ingestions.LINK_LISTS`，两个命令各一个用例）。
+- **R2-03（高）原件在转换期间被隔离，正文仍可能成为当前版本。** 改写第 3 条：写回时先锁存入、再以 `FOR SHARE` 读文件的行（与第一次存入的锁序一致：文件再文档），文件已不是 `available` 或字节已变就不写版本、不排结构任务，这一项按原件不可用失败；只保留不读（旧版 Word、加密或不支持的 PDF）的写回也照此检查。实现：第 4a 片 `d675db1`（`converting.held`），第 4b 片 `a5faf24`（不支持的 PDF）。
+- **R2-04（高）合并项会丢掉唯一那次转换的降级或失败结果。** 第 1 轮让合并进没有正文的文档的项排自己的转换任务，但项一直是 `duplicate`、不看任务的结果。改写第 2、3 条：这样的项先是 `processing`，任务带 `merged` 标记，结束时与新文档的项一样带警告或失败，只是成功时记 `duplicate`。实现：第 3 片 `7671d50`（`pipeline.MERGED`），第 4a 片 `d675db1`（`end_file`、`RECOVERED`、`_convert_failed` 按标记），第 4b 片 `a5faf24`。
+- **R2-05（高）部分成功以后放回草稿会重发成功的项，或漏掉失败的文件。** 改写第 5 条：做出或合并了一部分、又有失败的存入，放回失败的链接与失败的文件项各自的文件；做出、合并或上传时被拒的不放回。实现：第 5a 片 `f5350e3`（草稿记下每个文件项来自哪个文件，`backText`、`backFiles` 按项取）。
+- **R2-06（高）单个超限的文件会挡住同批合法文件的保存。** 改写第 5 条：命令栏只在文件数超过 20、合计（不算单个超过 25 MiB 的）超过 100 MiB 时整批不发；单个超过 25 MiB 的不上传，在预览里作为那个文件的“不支持”（`batch.unsupported.size`），其余照常上传、存入。文案键 `command.upload.too_big` 随之去掉，文案键由 15 个变 14 个（`d1dfa30`）。实现：第 5a 片 `f5350e3`。
+- **R2-07（中）管理员取消转换任务以后回执没有结束规则。** 改写第 3 条：回执按转换任务的状态显示这一项，与抓取、抽取一样（ADR-058），取消就显示已取消；运行中被取消的任务租约已失，晚到的写回什么也不写。实现：第 4a 片 `d675db1`（`getIngestion` 读 `convert:<项>:<sha256>` 的任务）。
+- **R2-08（中）复用已有的 WARC 能返回无法用于存入的上传 ID。** 同样的字节已作为别的类型存过（抓取保存的 WARC）时，上传 415，库里的行不变。实现：第 2b 片 `aaafdda`。
+- **R2-09（中）DOCX 的验收漏掉 J05 要求保真的代码与表格。** 改写第 3 条与验收：代码样式（按名字或常用的样式 ID）的段落、全部文字是等宽字体的段落成为代码块，行、空行、空格与制表符照原样；表格的合并单元格成为 `colspan`、`rowspan`；代价里写明认不出的写法。实现：第 4b 片 `a5faf24`、`9393c50`。
+
+后续（审核的 follow_ups）：24 小时暂存回收与工作区配额已归 T031、T057；同一 artifact 被重新上传或被存入引用时与回收任务的竞争，随它们一起覆盖。
+
+各片修改以后的检查与变异测试见 `reports/evidence/T033/README.md` 的“合同审核第 2 轮以后的修改”各节：第 2b 片 1/1、第 3 片 3/3、第 4a 片 10/10、第 4b 片 9/9（第一次活下来 1 个，补了用例）、第 5a 片 10/10。端到端片合并了这些修改以后（`0d6eb4e`），`tests/e2e/uploads.spec.ts` 在三个浏览器里通过（`reports/runtime/t033-mutants/t033e2e-r2-0d6eb4e.out`）。合并以前，`1890f19`（第 1 轮修改以后的端到端片）上的既有门禁 G0–G4、G6 全部通过（`reports/runtime/t033-gates-1890f19/20261210T143634-gates/gates.json`，SHA-256 `9c6a30e276ae78e1f39fdb0b7f71bd2bd679b976a3f7505c6c5a20cbde551242`）。
+
+第 2 轮：高、中级 9 条，误报 0。

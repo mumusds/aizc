@@ -10,8 +10,9 @@
   body.purpose.
 - The type is found from the bytes (app.uploads.sniff): no type taken is 415; for a capture, any type but HTML too,
   nothing stored. The purpose is not kept: the same bytes are the same file whatever it was, its first name and type
-  kept; a capture of bytes first uploaded as another type (plain text, say) is 415 once that is known, the file as it
-  was.
+  kept. The same bytes kept already as a kind no upload is (a fetched page's WARC, downloaded and sent back: it is
+  UTF-8 text) are 415 too, their row as it was: a save would refuse that id (R2-08); so is a capture of bytes first
+  uploaded as another type (plain text, say).
 - The bytes are stored (storage.stage) in a second transaction, once the credential is found still valid (the body
   may have taken a while: still_signed_in): staged; the same bytes are the same file; quarantined content is 409
   invalid_state; a store that cannot be written 503.
@@ -98,6 +99,8 @@ async def upload_asset(request: Request) -> schemas.Asset:
     except storage.Corrupt:
         log.error("uploadAsset: the store's row of the content contradicts it")
         raise ApiError("internal_error") from None
+    if stored.media_type not in uploads.TYPES:  # the same bytes kept as another kind first: no upload to save
+        raise ApiError("unsupported_media_type")
     if upload.purpose == "capture" and stored.media_type != uploads.HTML:  # the same bytes first uploaded as another
         raise ApiError("unsupported_media_type")
     asked = upload.purpose
