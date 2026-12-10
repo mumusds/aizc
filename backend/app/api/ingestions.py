@@ -54,7 +54,8 @@ from app.errors import ApiError, error_response
 from app.extracting import EXTRACT, EXTRACT_KEY_HEAD, EXTRACT_KEY_TAIL
 from app.links import links_in
 from app.pipeline import (
-    CONVERT,
+    CONVERT_KEY_HEAD,
+    CONVERT_KEY_TAIL,
     FETCH,
     FETCH_BLOCKED,
     FETCH_KEY_HEAD,
@@ -446,7 +447,7 @@ READ_STATUS = """
                                                        FROM artifacts a
                                                        JOIN jobs j ON j.workspace_id = a.workspace_id
                                                         AND j.dedupe_key = :convert_head || i.id::text || ':'
-                                                                           || a.sha256
+                                                                           || a.sha256 || :convert_tail
                                                        WHERE a.workspace_id = i.workspace_id AND a.id = i.asset_id),
                                                       (SELECT json_build_array(f.original_filename, f.media_type)
                                                        FROM artifacts f
@@ -471,7 +472,8 @@ READ_STATUS = """
 
 # READ_STATUS's, around an item's (and its original's hash)
 KEY_ENDS = {"fetch_head": FETCH_KEY_HEAD, "fetch_tail": FETCH_KEY_TAIL, "extract_head": EXTRACT_KEY_HEAD,
-            "extract_tail": EXTRACT_KEY_TAIL, "convert_head": f"{CONVERT}:"}  # fmt: skip
+            "extract_tail": EXTRACT_KEY_TAIL, "convert_head": CONVERT_KEY_HEAD,
+            "convert_tail": CONVERT_KEY_TAIL}  # fmt: skip
 
 
 @router.get("/api/v1/ingestions/{id}", operation_id="getIngestion")

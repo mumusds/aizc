@@ -23,7 +23,7 @@ from test_ingestions_api import Saver
 from test_refresh_api import behind, code, refresh
 from test_save_files import app, documents, engine, save, saver, uploaded
 
-from app import converting, jobs, pipeline, structuring, worker
+from app import converting, fetching, jobs, pipeline, structuring, worker
 from app.config import AppConfig
 from app.content import canonical, sandbox
 
@@ -493,6 +493,44 @@ def test_an_administrator_s_retry_of_a_failed_conversion_makes_the_document_read
     ((made_id, *_),) = versions(saver)
     assert document_of(saver)[1:3] == ("ready", made_id)
     assert item_of(saver, ingestion) == ("completed", "succeeded", [])
+
+
+def test_a_conversion_is_keyed_by_the_convert_version_and_a_newer_one_converts_again(
+    saver: Saver, run: Callable[..., None], engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ADR-083 point 3 (R6-03): the convert job's dedupe key is its item, its file's hash and the convert version
+    (docs/09 section 3). Queued again at the version it had, it is the job there, ended as it ended: nothing runs. At a
+    newer version it is a new job, and runs: the document a converter of the older one left without its body gets it."""
+    ingestion, _ = saved(saver, run, b"words", "a.txt")
+    monkeypatch.setattr(sandbox, "run", lambda entry, data, wall_s: [])  # the older converter could not read it
+    run()
+    unreadable(saver, ingestion, "PARSER_OUTPUT")
+    monkeypatch.undo()
+    first = job_of(saver)[0]
+    ((item,),) = saver.rows("SELECT id FROM ingestion_items WHERE workspace_id = %s", saver.account.workspace_id)
+    sha = hashlib.sha256(b"words").hexdigest()
+    assert saver.rows("SELECT dedupe_key FROM jobs WHERE id = %s", first) == [
+        (f"{converting.CONVERT}:{item}:{sha}:{pipeline.CONVERT_VERSION}",)
+    ]
+    (document, *_) = document_of(saver)
+    payload = {"resource_id": str(document), "item_id": str(item)}
+
+    def queue(key: str) -> uuid.UUID:
+        with engine.begin() as conn:
+            fetching._scope(conn, saver.account.workspace_id)
+            return jobs.enqueue(jobs.Writes(conn), saver.account.workspace_id, converting.CONVERT, payload,
+                                dedupe_key=key, ingestion_id=uuid.UUID(ingestion), item_id=item)  # fmt: skip
+
+    assert queue(pipeline.convert_key(item, sha)) == first  # the same version: that job, failed as it ended
+    run()
+    unreadable(saver, ingestion, "PARSER_OUTPUT")
+    newer = queue(f"{converting.CONVERT}:{item}:{sha}:{pipeline.CONVERT_VERSION + 1}")
+    assert newer != first
+    run()
+    ((made_id, *_),) = versions(saver)
+    assert document_of(saver)[1:3] == ("ready", made_id)
+    assert saver.rows("SELECT state FROM jobs WHERE id = %s", newer) == [("succeeded",)]
+    assert saver.status(ingestion)["items"][0]["status"] == "succeeded"
 
 
 def test_a_document_that_has_its_body_already_is_not_converted_again(saver: Saver, run: Callable[..., None]) -> None:
