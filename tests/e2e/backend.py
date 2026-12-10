@@ -2,8 +2,9 @@
 (tests/conftest.py, docs/21: roles, migrations, grants), the accounts the tests sign in with, the API on 127.0.0.1
 behind the web app's preview server, and the worker running the pipeline's jobs beside it (T001: the saves' first
 jobs; T006: their articles' fetches, each page the tests' stand-in for the web, conftest.page_double, so no request
-leaves for it, and each original kept in a directory of this process's own). The database is dropped, and that
-directory removed, when the process is stopped.
+leaves for it, and each original kept in a directory of this process's own; T033: the files saved from the command
+bar, uploaded into that directory and converted, each in a child process of its own, as the worker converts them).
+The database is dropped, and that directory removed, when the process is stopped.
 
 usage: TV_E2E_ACCOUNTS=<accounts file> uv run --frozen python tests/e2e/backend.py <port> <public origin>
 Needs TECHVAULT_TEST_DATABASE_URL, as the live tests do. A test can hold the worker back to see a save's job queued
@@ -61,7 +62,7 @@ import uvicorn
 from conftest import LiveDatabase, build_database, page_double
 from sqlalchemy import Engine
 
-from app import extracting, fetch, fetching, jobs, markdowning, metadata, pipeline, structuring, worker
+from app import converting, extracting, fetch, fetching, jobs, markdowning, metadata, pipeline, structuring, worker
 from app.ai import probe, suggest
 from app.ai.fake import Fake, Request
 from app.config import AppConfig, HostModel
@@ -73,7 +74,7 @@ ACCOUNTS = (
     "signin", "shell", "account", "language", "throttled", "commands", "search", "search_prompt", "search_memo",
     "ingest", "ingest_en", "tags", "retry", "blocked", "reader", "tokens", "devices", "models", "model_saves",
     "routing", "unsaved", "unsaved_other", "unsaved_again", "unsaved_moved", "annotations", "appearance", "links",
-    "batch",
+    "batch", "uploads",
 )  # fmt: skip
 LOCALES = {"ingest_en": "en"}  # an account whose interface is in English from the start (the save tests)
 # What the search tests find (T037, tests/e2e/search.spec.ts): one resource by its title alone and one by the raw
@@ -319,9 +320,10 @@ def handlers(
 ) -> Mapping[str, worker.Handler]:
     """The pipeline's handlers, the fetch job's (with the page stand-in), the extract job's, the metadata job's (only
     J18's tool sites have pages it reads: described), the probes', the intent job's and the structure job's (with the
-    fake), as the worker process has them, but a save's job (ingest) in a failing account's workspace fails for good,
-    and a fetch in a blocking account's is refused, as one on PAGELESS in a batch account's, until its test lets it go
-    (released); then each runs as the pipeline's own does. A fetch in an annotating account's has MARKED_PAGE."""
+    fake) and the convert job's (T033: each file in a child process of its own), as the worker process has them, but a
+    save's job (ingest) in a failing account's workspace fails for good, and a fetch in a blocking account's is
+    refused, as one on PAGELESS in a batch account's, until its test lets it go (released); then each runs as the
+    pipeline's own does. A fetch in an annotating account's has MARKED_PAGE."""
     ingest = pipeline.HANDLERS[pipeline.INGEST]
     fetched = fetching.handler(config, engine, fake=page_double)
     refused = fetching.handler(config, engine, fake=unreachable)
@@ -355,6 +357,7 @@ def handlers(
         pipeline.INTENT: suggest.handler(config, engine, fake=fake),
         structuring.STRUCTURE: structuring.handler(config, engine, fake=fake),
         markdowning.MARKDOWN: markdowning.handler(config, engine),
+        converting.CONVERT: converting.handler(config, engine),
     }
 
 
@@ -427,7 +430,7 @@ def serve(db: LiveDatabase, port: int, origin: str, accounts_file: Path, failed:
     routed(db, workspaces(ANNOTATING))
     # Readable by this user only, and never over another file: the passwords stay in the run's private directory.
     handle = os.open(accounts_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    objects = Path(tempfile.mkdtemp(prefix="tv-e2e-objects-"))  # 0700, this process's own: the fetched originals
+    objects = Path(tempfile.mkdtemp(prefix="tv-e2e-objects-"))  # 0700, this process's own: originals fetched, uploaded
     try:
         with os.fdopen(handle, "w", encoding="utf-8") as out:
             json.dump(accounts, out)
