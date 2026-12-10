@@ -1,4 +1,4 @@
-// T027 in a real browser against the real API and worker (ADR-078, ADR-079 point 10): an article saved by its link has
+// T027 in a real browser against the real API and worker (ADR-078, ADR-079 acceptance): an article saved by its link has
 // two versions, the one its rules made and the one its structure made (the model, the fake of tests/e2e/backend.py,
 // merges its first two paragraphs). Highlights made on the current one are still where they were once the older one is
 // made current again, where its text says so for sure; one whose words appear twice there with nothing to tell them
