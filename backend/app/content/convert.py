@@ -12,9 +12,12 @@ and the warnings its item takes (`warnings`):
   end at CR LF, LF or CR. Its origin is the line's number (`line:<n>`, from 1).
 - DOCX (`file_docx`): its ZIP checked first from its central directory, nothing inflated (at most ZIP_ENTRIES_MAX
   entries, ZIP_TOTAL_MAX bytes inflated in all, each at most ZIP_RATIO_MAX times its compressed size, no name that is
-  absolute or holds `..`); then Mammoth makes it HTML (no external file opened, no style map of the document's own),
-  cleaned as an HTML file is. Its images are not kept: none is opened, and the item is warned PARTIAL_MEDIA when it
-  had any.
+  absolute or holds `..`); then Mammoth makes it HTML (no external file opened, no style map of the document's own:
+  DOCX_STYLE_MAP), cleaned as an HTML file is. Its code is kept (J05, R2-09): a paragraph in one of CODE_STYLES, or
+  whose every run is in a MONOSPACE font, is code, the paragraphs of a run of them one `pre`, a line each (empty ones
+  too: Mammoth is told to keep empty paragraphs, which cleaning drops elsewhere), its spaces and tabs as written, so
+  cleaning makes it a code block (T046); a table is Mammoth's, its merged cells colspan and rowspan (ADR-057). Its
+  images are not kept: none is opened, and the item is warned PARTIAL_MEDIA when it had any.
 - PDF (`file_pdf`): pypdf reads it (its own bounds on inflating and on objects). An encrypted one is PDF_ENCRYPTED;
   one none of whose pages holds a character that is neither white space nor NUL (one of no pages too) is PDF_NO_TEXT
   (a scan, most likely): any text at all is read, however little. Else each page's text (extract_text) is split into
@@ -39,6 +42,18 @@ PARTIAL_MEDIA, REVIEW = "PARTIAL_MEDIA", "CONTENT_REVIEW_REQUIRED"  # the item's
 ZIP_ENTRIES_MAX = 10_000
 ZIP_TOTAL_MAX = 50 * 1024 * 1024
 ZIP_RATIO_MAX = 100
+# DOCX code (ADR-083 point 3, R2-09): the paragraph styles that are code, by name or by their usual ids, and the fonts
+# a paragraph is code in when every run of it is (compared in lower case).
+CODE_STYLES = ("Code", "Code Block", "Source Code", "HTML Preformatted")
+MONOSPACE = frozenset(
+    {"consolas", "courier", "courier new", "menlo", "monaco", "lucida console", "dejavu sans mono", "liberation mono",
+     "source code pro", "fira code", "jetbrains mono", "cascadia code", "cascadia mono", "sf mono", "noto sans mono"}
+)  # fmt: skip
+DOCX_STYLE_MAP = "\n".join(
+    f"{matcher} => pre:separator('\\n')"
+    for name in CODE_STYLES
+    for matcher in (f"p[style-name='{name}']", f"p.{name.replace(' ', '')}")
+)
 # CJK: the radicals, symbols and punctuation, kana, bopomofo, Hangul, the unified ideographs and their extensions,
 # compatibility ideographs and forms, full-width forms. Lines of a paragraph meet with no space between two of these.
 CJK = re.compile(
@@ -116,10 +131,18 @@ def docx_file(data: bytes) -> dict[str, Any]:
         images += 1
         return []
 
+    def code_font(paragraph: Any) -> Any:  # every run monospace: code, as a code style is
+        runs = mammoth.transforms.get_descendants_of_type(paragraph, mammoth.documents.Run)
+        if runs and all(run.font and run.font.lower() in MONOSPACE for run in runs):
+            return paragraph.copy(style_id="Code", style_name="Code")
+        return paragraph
+
     try:
         made = mammoth.convert_to_html(
-            io.BytesIO(data), external_file_access=False, include_embedded_style_map=False, convert_image=not_kept
-        )
+            io.BytesIO(data), external_file_access=False, include_embedded_style_map=False, convert_image=not_kept,
+            style_map=DOCX_STYLE_MAP, transform_document=mammoth.transforms.paragraph(code_font),
+            ignore_empty_paragraphs=False,
+        )  # fmt: skip
     except Exception:  # whatever Mammoth raises for a file it cannot read: answered with a fixed code, no content
         raise Invalid(UNREADABLE) from None
     found = _cleaned(f"<html><body><article>{made.value}</article></body></html>")

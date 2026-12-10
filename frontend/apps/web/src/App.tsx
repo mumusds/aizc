@@ -29,7 +29,7 @@ import { useApi, useSession } from './session.tsx';
 import { CommandBar } from './ui/CommandBar.tsx';
 import { Row, RowList } from './ui/RowList.tsx';
 import { markFor, TypeMark } from './ui/TypeMark.tsx';
-import { FILE_MAX_BYTES, FILES_MAX, FILES_MAX_BYTES, type Over, overFiles, upload } from './uploads.ts';
+import { FILES_MAX, FILES_MAX_BYTES, type Over, overFiles, tooBig, upload } from './uploads.ts';
 
 interface Preferences {
   auto_encrypt_weak: 'encrypt' | 'prompt';
@@ -123,9 +123,10 @@ export function App() {
     sent: Sent;
     items: PreviewItem[];
     unsupported: Unsupported[];
+    itemFiles: File[];
   } | null>(null);
   // What the hint says of the bar's last Enter that sent nothing (too many items, too long, refused, no preview; too
-  // many files, one too big, too much together, an upload not answered): until the text or the files change.
+  // many files, too much together, an upload not answered): until the text or the files change.
   const [notice, setNotice] = useState<{
     value: string;
     files: File[];
@@ -326,9 +327,15 @@ export function App() {
     setNotice(null);
     void (async () => {
       const stored: string[] = [];
+      const itemFiles: File[] = []; // the file each id came from (its first)
       const unsupported: Unsupported[] = [];
-      for (const [at, file] of held.entries()) {
-        setProgress({ n: at + 1, total: held.length });
+      const sending = held.filter((file) => !tooBig(file)); // one over 25 MiB is refused alone, not sent (R2-06)
+      for (const file of held) {
+        if (tooBig(file)) {
+          unsupported.push({ name: file.name, why: 'size' });
+          continue;
+        }
+        setProgress({ n: sending.indexOf(file) + 1, total: sending.length });
         const answer = await upload(call, file, going.controller.signal);
         if (uploading.current !== going) return; // given up: the bar changed, Enter again, or the page went
         if (answer.kind === 'failed') {
@@ -338,15 +345,18 @@ export function App() {
           return;
         }
         if (answer.kind === 'unsupported') unsupported.push({ name: file.name, why: answer.why });
-        else if (!stored.includes(answer.id)) stored.push(answer.id); // the same bytes twice are one file
+        else if (!stored.includes(answer.id)) {
+          stored.push(answer.id); // the same bytes twice are one file
+          itemFiles.push(file);
+        }
       }
       uploading.current = null;
       setProgress(null);
       const saved: Sent = { ...sent, ...(stored.length > 0 && { asset_ids: stored }) };
       if (unsupported.length === 0 && linkStarts(sent.input_text ?? '') + stored.length <= PREVIEW_OVER) {
-        send(value, chosen, saved, held);
+        send(value, chosen, saved, held, itemFiles);
       } else {
-        ask(value, chosen, saved, held, unsupported);
+        ask(value, chosen, saved, held, unsupported, itemFiles);
       }
     })();
   };
@@ -361,12 +371,13 @@ export function App() {
     sent: Sent,
     held: File[] = [],
     unsupported: Unsupported[] = [],
+    itemFiles: File[] = [],
   ) => {
     asking.current?.abort();
     asking.current = null;
     setNotice(null);
     if (sent.input_text === undefined && sent.asset_ids === undefined) {
-      setPreviewed({ value, files: held, chosen, sent, items: [], unsupported });
+      setPreviewed({ value, files: held, chosen, sent, items: [], unsupported, itemFiles });
       return;
     }
     const controller = new AbortController();
@@ -379,15 +390,16 @@ export function App() {
       if (barNow.current.typed !== value || barNow.current.files !== held) return; // the answer is for another bar
       if (answer.kind !== 'items') setNotice({ value, files: held, says: answer.kind });
       else if (answer.items.length > PREVIEW_OVER || unsupported.length > 0) {
-        setPreviewed({ value, files: held, chosen, sent, items: answer.items, unsupported });
-      } else send(value, chosen, sent, held);
+        setPreviewed({ value, files: held, chosen, sent, items: answer.items, unsupported, itemFiles });
+      } else send(value, chosen, sent, held, itemFiles);
     });
   };
-  const send = (value: string, chosen: AutoMode | null, sent: Sent, held: File[] = []) => {
+  const send = (value: string, chosen: AutoMode | null, sent: Sent, held: File[] = [], itemFiles: File[] = []) => {
     const draft: Draft = {
       text: value,
       forced: chosen === 'save' || chosen === 'search' || chosen === 'memo' ? chosen : null,
       files: held,
+      itemFiles,
     };
     barNow.current = { typed: '', files: [] }; // first: a draft that is not saved comes back after this (ADR-037)
     const from = fromReceipt.current;
@@ -507,8 +519,6 @@ export function App() {
         return text('command.upload.failed');
       case 'files_too_many':
         return text('command.upload.too_many', { max: FILES_MAX });
-      case 'files_too_big':
-        return text('command.upload.too_big', { limit: bytes(FILE_MAX_BYTES) });
       case 'files_too_much':
         return text('command.upload.too_much', { limit: bytes(FILES_MAX_BYTES) });
     }
@@ -566,8 +576,10 @@ export function App() {
           onCancel={() => setPreviewed(null)}
           onSave={() => {
             setPreviewed(null);
-            const { value, files: held, chosen, sent } = previewed;
-            if (barNow.current.typed === value && barNow.current.files === held) send(value, chosen, sent, held);
+            const { value, files: held, chosen, sent, itemFiles } = previewed;
+            if (barNow.current.typed === value && barNow.current.files === held) {
+              send(value, chosen, sent, held, itemFiles);
+            }
           }}
         />
       )}
