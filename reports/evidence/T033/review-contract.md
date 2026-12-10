@@ -53,3 +53,21 @@
 各片修改以后的检查与变异测试见 `reports/evidence/T033/README.md` 的“合同审核第 2 轮以后的修改”各节：第 2b 片 1/1、第 3 片 3/3、第 4a 片 10/10、第 4b 片 9/9（第一次活下来 1 个，补了用例）、第 5a 片 10/10。端到端片合并了这些修改以后（`0d6eb4e`），`tests/e2e/uploads.spec.ts` 在三个浏览器里通过（`reports/runtime/t033-mutants/t033e2e-r2-0d6eb4e.out`）。合并以前，`1890f19`（第 1 轮修改以后的端到端片）上的既有门禁 G0–G4、G6 全部通过（`reports/runtime/t033-gates-1890f19/20261210T143634-gates/gates.json`，SHA-256 `9c6a30e276ae78e1f39fdb0b7f71bd2bd679b976a3f7505c6c5a20cbde551242`）。
 
 第 2 轮：高、中级 9 条，误报 0。
+
+## 第 3 轮
+
+审核 `9e8b183...4d595a1`（xhigh，重点是第 2 轮以后的修复提交 `b721280..4d595a1`）。`reports/runtime/t033-review/contract-r3-review.json`（审核目录里的 `review.json` 的副本，SHA-256 `5f7e10c0fa85f9db7f9e4ee49094280fb47259c5ec7e7cb1d98955f47ebd20a3`）：要修改，4 高 3 中 0 低。7 条都核实成立。规则的改写在 ADR-083（`335933a`），实现的修改落在各条所在的片上：
+
+- **R3-01（高）转换写回与重复存入按相反的顺序加锁。** 第 3 条写的写回锁序（先锁文档，再以 `FOR SHARE` 读文件）与第一次存入的（先文件、再文档）相反，照它实现，同一个文件的写回与另一次存入会死锁；第 2 轮记录写的“文件再文档”才是代码的顺序。改写第 3 条：写回先锁存入，再以 `FOR SHARE` 读文件，最后锁文档。代码本来就是这个顺序；第 4a 片加了真实 PostgreSQL 的并发用例（写回停在文档上、另一次存入停在文件上，放开以后两个都提交，只有一个版本），写回改成先锁文档时用例因死锁失败。
+- **R3-02（高）DOCX 代码经网页的清洗以后不能逐字符保真。** 代码块的 `raw_code` 在整个产品里只用一种规则（T046 对网页代码块的），Word 的代码不另开一种：改写第 3 条，不间断空格（U+00A0）当作空格，开头的空行与结尾的空白去掉，行首与行中的空格、制表符和中间的空行照旧，代价里写明这几处不保真。代码本来就这样做（`code.text`）；第 4b 片加了从真实 DOCX 转出的用例。
+- **R3-03（高）网页的排版判断会把 Word 的数据表拆成段落。** 改写第 3 条：ADR-057 第 2 条按单元格字数（超过 1000 个字符）认排版表格的那一条对 Word 的表格不用；只有一格的、单元格里有表格或标题的照旧当容器。实现：第 4b 片（`extract.extract` 的 `long_cells`，`convert.docx_file` 传 `False`）。
+- **R3-04（高）只差审计字段 `command` 就改变存入结果。** 保留按 `command` 拒绝的决定（命令栏发 `/开源`、`/网页` 不带 `link_extract`，R2-02），改写第 2 条、两份 OpenAPI 里 `command` 的说明与 docs/07 第 9.3 节：`command` 不只用于审计与统计，只差 `command` 的两个请求，带这两个命令之一与文件的 422，不带的照常存入。第 3 片的用例加了这个对照。
+- **R3-05（中）对象存储一直读不了时，回执仍说原件已保留。** 改写第 3 条：`storage_unavailable` 重试用完，这一项 `failed`（`ITEM_FAILED`）；存储恢复以后管理员重试转出来，回到 `succeeded`。实现：第 4a 片（`pipeline.ORIGINAL_LOST`）。
+- **R3-06（中）文本的兜底会把 SVG 图片存成笔记。** 改写第 1 条：文本开头 1024 字节是一张 SVG 图片的（可以先有 XML 声明、注释与 `<!doctype svg…>`），415（图片归 T048），不论文件名。实现：第 2a 片（`uploads.sniff`）；第 2b 片的接口用例（`.svg`、`.txt`、`.md`）。网页端对 415 的文件照旧在预览里标“不支持”，与 PNG 走同一条路。
+- **R3-07（中）原件的新用例没有下载返回的 ID。** 合同片 `tests/security/test_resource_api.py` 的用例改为写入与接口用同一个临时对象目录，取 `getResource` 返回的 `original_asset_id`，用同一个会话 `getAsset`：200，字节与写入的相同；隔离、删除以后仍是空值（`335933a`）。
+
+后续（审核的 follow_ups）：docs/07 第 3 节把上传的回复写成 `asset_id`，机器合同 `Asset` 的字段是 `id`；在这一轮的记录提交里改正为 `Asset`（`id`、`size_bytes`、`media_type`、`purpose`）。
+
+各片修改以后的检查与变异测试见 `reports/evidence/T033/README.md` 的“合同审核第 3 轮以后的修改”各节：第 2 片 5/5（2a 4 个、2b 1 个）、第 3 片 2/2、第 4a 片 2/2、第 4b 片 6/6。第 5a、5b 片与端到端片没有修改，只合并了下面各片。端到端片合并以后（`f311c1a`，工作区干净）：`tests/e2e/uploads.spec.ts` 在三个浏览器里通过；`tests/unit` 与 `tests/contract` 1566 个、`tests/security` 2457 个、`tests/integration` 393 个通过（分开的 pytest 进程，都带 `-W error`，真实 PostgreSQL 17）。日志在 `reports/runtime/t033-review/regress-r3-f311c1a/`，SHA-256：`summary.txt` `173a44fe919db1579f35b0588f38060ffda18057fc40706fb5b81cd5901bb82c`、`e2e.out` `c68a28bd406bfacbf05caff7c0f6d4e2f976d330efd610c114da132ebfa45487`、`unit-contract.out` `ea1bbe35f27ce4aaba7d65c7f9831a464e41ce1a4f79e0da96a0d44890e3f9ec`、`security.out` `1c39374720bf6788b994990843d27eced9df4d2a369fed67ae65fffc0af17d89`、`integration.out` `58bf31c3e311b9cabd3f638f24978e4188112d8e7b097dd1169ffad4bbae7d5f`。
+
+第 3 轮：高、中级 7 条，误报 0。
