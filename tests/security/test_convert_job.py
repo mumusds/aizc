@@ -984,32 +984,38 @@ def test_a_docx_file_s_code_and_tables_are_kept(saver: Saver, run: Callable[...,
     assert item_of(saver, ingestion) == ("completed", "succeeded", [])
 
 
-def test_a_docx_table_is_data_however_long_a_cell(saver: Saver, run: Callable[..., None]) -> None:
-    """ADR-083 point 3 (R3-03): ADR-057's long cell (more text than LAYOUT_TEXT) does not make a Word table one that
-    lays out a page: a table with a merged header and a long note is one table block. A table of one cell, or with a
-    heading in a cell, is still read as containers."""
+def titled_cell(text: str, spans: str = "") -> str:
+    """A cell whose one paragraph is in Word's Heading 2 style."""
+    styled = '<w:pPr><w:pStyle w:val="Heading2"/></w:pPr>'
+    return f"<w:tc><w:tcPr>{spans}</w:tcPr><w:p>{styled}<w:r><w:t>{text}</w:t></w:r></w:p></w:tc>"
+
+
+def test_a_docx_table_is_data_whatever_its_cells_hold(saver: Saver, run: Callable[..., None]) -> None:
+    """ADR-083 point 3 (R3-03, R4-01): what a cell holds does not make a Word table one that lays out a page: a table
+    whose merged header is in a heading style and with a note longer than LAYOUT_TEXT is one table block, the heading's
+    text its cell's. A table of one cell, or with a table in a cell, is still read as containers."""
     long = "说明文字" * (extract.LAYOUT_TEXT // 4 + 1)
     header = "<w:trPr><w:tblHeader/></w:trPr>"
     data = (
-        f"<w:tbl><w:tr>{header}" + cell("项目", '<w:gridSpan w:val="2"/>') + "</w:tr>"
-        "<w:tr>" + cell("备注") + cell(long) + "</w:tr></w:tbl>"
+        f"<w:tbl><w:tr>{header}" + titled_cell("项目", '<w:gridSpan w:val="2"/>') + "</w:tr>"
+        "<w:tr>" + cell("备注") + cell(long) + "</w:tr>"
+        "<w:tr>" + titled_cell("小计") + cell("3") + "</w:tr></w:tbl>"
     )
     alone = "<w:tbl><w:tr>" + cell("只有一格") + "</w:tr></w:tbl>"
-    titled = (
-        '<w:tbl><w:tr><w:tc><w:tcPr/><w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t>小节</w:t></w:r></w:p>'
-        "</w:tc>" + cell("右栏") + "</w:tr></w:tbl>"
-    )
-    saved(saver, run, docx(data + paragraph("之间") + alone + titled), "table.docx")
+    inner = "<w:tbl><w:tr>" + cell("里左") + cell("里右") + "</w:tr></w:tbl>"
+    nested = f"<w:tbl><w:tr><w:tc><w:tcPr/>{inner}<w:p/></w:tc>" + cell("外右") + "</w:tr></w:tbl>"
+    saved(saver, run, docx(data + paragraph("之间") + alone + nested), "table.docx")
     run()
     ((*_, made, _, _, _, _, _, _),) = versions(saver)
     blocks = list(canonical.walk(made["blocks"]))
     assert [(block["type"], block["text"]) for block in blocks[1:]] == [
-        ("paragraph", "之间"), ("paragraph", "只有一格"), ("heading", "小节"), ("paragraph", "右栏")
+        ("paragraph", "之间"), ("paragraph", "只有一格"), ("table", "里左\t里右"), ("paragraph", "外右")
     ]  # fmt: skip
     assert len(long) > extract.LAYOUT_TEXT
     assert (blocks[0]["type"], blocks[0]["attrs"]["cells"]) == ("table", [
         [{"text": "项目", "header": True, "colspan": 2}],
         [{"text": "备注", "header": False}, {"text": long, "header": False}],
+        [{"text": "小计", "header": False}, {"text": "3", "header": False}],
     ])  # fmt: skip
 
 
