@@ -2,9 +2,10 @@
 
 A session or an access token with resource:read reads an available artifact of its own workspace; anything else is
 the same 404. The file is read once, in pieces, and found to hold the artifact's bytes (storage.opened) before the
-reply begins, then sent from the same open file in pieces: a corrupt original sends none of its bytes. The media type
-is the recorded one when it is a valid type/subtype; raster images the reader shows are inline, everything else an
-attachment; the reply may not be sniffed, framed by another site, run anything or be cached.
+reply begins, then sent from the same open file in pieces, one in memory at a time: a corrupt original sends none of
+its bytes, and a client gone away stops the reply (its file closed). The media type is the recorded one when it is a
+valid type/subtype; raster images the reader shows are inline, everything else an attachment; the reply may not be
+sniffed, framed by another site, run anything or be cached, nor may this operation's own errors be cached.
 """
 
 import logging
@@ -13,6 +14,7 @@ import weakref
 from typing import Annotated
 from urllib.parse import quote
 
+import anyio
 from fastapi import APIRouter, Depends, Path
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import Response
@@ -37,6 +39,8 @@ HEADERS = {
     "Cross-Origin-Resource-Policy": "same-origin",
     "Cache-Control": "private, no-store",
 }
+# on its errors too: a 404 kept would outlive the original's return
+NO_STORE = {"Cache-Control": HEADERS["Cache-Control"]}
 
 
 def media_type(recorded: str) -> str:
@@ -67,19 +71,34 @@ class Original(Response):
         self._closer = weakref.finalize(self, os.close, found.fd)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        """Sends the file while listening for the client: a server of ASGI before 2.4 (uvicorn's HTTP/1.1) drops what
+        is sent after a disconnect without a word, so only `receive` says the client went away."""
         try:
-            await send({"type": "http.response.start", "status": self.status_code, "headers": self.raw_headers})
-            left = self.size
-            while left > 0:
-                piece = await run_in_threadpool(os.read, self.fd, min(storage.CHUNK, left))
-                if not piece:  # never: the file was checked and is not rewritten; the reply then ends short
-                    raise OSError(f"the original ended {left} bytes early")
-                left -= len(piece)
-                await send({"type": "http.response.body", "body": piece, "more_body": left > 0})
-            if self.size == 0:
-                await send({"type": "http.response.body", "body": b"", "more_body": False})
+            async with anyio.create_task_group() as group:
+
+                async def gone() -> None:
+                    while (await receive())["type"] != "http.disconnect":
+                        pass
+                    group.cancel_scope.cancel()  # nothing more is read or sent
+
+                group.start_soon(gone)
+                await self._send(send)
+                group.cancel_scope.cancel()
         finally:
             self._closer()
+
+    async def _send(self, send: Send) -> None:
+        await send({"type": "http.response.start", "status": self.status_code, "headers": self.raw_headers})
+        left = self.size
+        while left > 0:
+            piece = await run_in_threadpool(os.read, self.fd, min(storage.CHUNK, left))
+            if not piece:  # never: the file was checked and is not rewritten; the reply then ends short
+                raise OSError(f"the original ended {left} bytes early")
+            left -= len(piece)
+            await send({"type": "http.response.body", "body": piece, "more_body": left > 0})
+            del piece  # one piece in memory at a time (ADR-051 point 2): not still held while the next is read
+        if self.size == 0:
+            await send({"type": "http.response.body", "body": b"", "more_body": False})
 
 
 @router.get("/api/v1/assets/{id}", operation_id="getAsset", response_class=Response)
@@ -91,11 +110,11 @@ def get_asset(
     try:
         found = storage.opened(ctx.conn, ctx.config, ctx.principal.workspace_id, artifact_id)
     except storage.NotAvailable:
-        raise ApiError("not_found") from None
+        raise ApiError("not_found", headers=NO_STORE) from None
     except storage.StorageUnavailable as error:
         log.warning("getAsset %s: object store unavailable (%s)", artifact_id, error)
-        raise ApiError("unavailable") from None
+        raise ApiError("unavailable", headers=NO_STORE) from None
     except storage.Corrupt:
         log.error("getAsset %s: the store does not hold the original's bytes", artifact_id)
-        raise ApiError("internal_error") from None
+        raise ApiError("internal_error", headers=NO_STORE) from None
     return Original(found)

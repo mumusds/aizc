@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import os
 import secrets
+import tracemalloc
 import uuid
 from collections.abc import Callable, Iterator, MutableMapping
 from pathlib import Path
@@ -99,14 +100,14 @@ def get(client: TestClient, artifact: Any, headers: dict[str, str] | None = None
 
 
 def test_a_session_downloads_an_original_byte_for_byte_with_headers_that_keep_it_inert(
-    user: User, stash: Callable[..., storage.Stored]
+    user: User, stash: Callable[..., storage.Stored], contract: Contract
 ) -> None:
     stored = stash(user.account, WARC, "application/warc")
     response = get(user.page, stored.id)
     assert response.status_code == 200
     assert response.content == WARC
     assert {name: response.headers[name] for name in HEADERS} == HEADERS
-    assert response.headers["content-type"] == "application/warc"
+    assert contract.media("getAsset", response) == "application/warc"
     assert response.headers["content-disposition"] == "attachment"
     assert response.headers["content-length"] == str(len(WARC))
 
@@ -131,6 +132,7 @@ def test_no_credentials_is_unauthenticated(
 
 def not_found(response: Any, contract: Contract) -> dict[str, Any]:
     assert response.status_code == 404
+    assert response.headers["cache-control"] == "private, no-store"  # not kept: the original may be back later
     error = dict(contract.check("getAsset", response)["error"])
     error.pop("trace_id")
     return error
@@ -194,13 +196,14 @@ def test_an_id_that_is_no_uuid_is_refused(user: User, contract: Contract) -> Non
     ],
 )
 def test_the_server_decides_the_type_and_only_raster_images_are_inline(
-    user: User, stash: Callable[..., storage.Stored], recorded: str, sent_as: str, kind: str
+    user: User, stash: Callable[..., storage.Stored], contract: Contract, recorded: str, sent_as: str, kind: str
 ) -> None:
     data = secrets.token_bytes(64)
     stored = stash(user.account, data, recorded)
     response = get(user.page, stored.id)
     assert (response.status_code, response.content) == (200, data)
     assert response.headers["content-type"] == sent_as
+    assert contract.media("getAsset", response) == sent_as
     assert response.headers["content-disposition"] == kind
     assert response.headers["x-content-type-options"] == "nosniff"
 
@@ -264,6 +267,7 @@ def test_a_corrupt_original_sends_none_of_its_bytes(
     response = get(user.page, stored.id)
     assert response.status_code == 500
     assert contract.check("getAsset", response)["error"]["code"] == "internal_error"
+    assert response.headers["cache-control"] == "private, no-store"
     assert data[:64] not in response.content
 
 
@@ -284,6 +288,7 @@ def test_no_object_store_is_unavailable(
         unstored.state.engine.dispose()
     assert response.status_code == 503
     assert contract.check("getAsset", response)["error"]["code"] == "unavailable"
+    assert response.headers["cache-control"] == "private, no-store"
 
 
 def open_files() -> int:
@@ -329,14 +334,21 @@ def opened(engine: Engine, app: FastAPI, account: Account, stored: storage.Store
 
 
 def messages(reply: assets.Original) -> list[MutableMapping[str, Any]]:
-    """What the reply sends, message by message, as a server takes them (ASGI http.response.*)."""
+    """What the reply sends, message by message, as a server takes them (ASGI http.response.*), the client staying
+    (receive answers the request's one empty body, then waits)."""
     sent: list[MutableMapping[str, Any]] = []
+    asked = 0
 
     async def send(message: MutableMapping[str, Any]) -> None:
         sent.append(message)
 
     async def receive() -> MutableMapping[str, Any]:
-        raise AssertionError("the reply reads nothing of the request")
+        nonlocal asked
+        asked += 1
+        if asked == 1:
+            return {"type": "http.request", "body": b"", "more_body": False}
+        await asyncio.Event().wait()  # no disconnect: the client stays
+        raise AssertionError("never")
 
     asyncio.run(reply({"type": "http"}, receive, send))
     return sent
@@ -356,3 +368,63 @@ def test_the_reply_s_last_message_ends_its_body(
     assert bodies and {body["type"] for body in bodies} == {"http.response.body"}
     assert [body["more_body"] for body in bodies] == [True] * (len(bodies) - 1) + [False]
     assert b"".join(body["body"] for body in bodies) == data
+
+
+def test_a_client_gone_away_stops_the_reply_and_its_file_is_closed(
+    user: User, stash: Callable[..., storage.Stored], store: Path, engine: Engine, app: FastAPI
+) -> None:
+    """A server of ASGI 2.3 (uvicorn's HTTP/1.1) drops what is sent after a disconnect without a word: only receive
+    says the client went away. Here it goes away once the first piece is sent; sending still returns."""
+    stored = stash(user.account, secrets.token_bytes(3 * storage.CHUNK), "application/octet-stream")
+    found = opened(engine, app, user.account, stored)
+    kept = str(path_of(store, user.account, stored))
+    sent: list[MutableMapping[str, Any]] = []
+
+    async def run() -> None:
+        gone = asyncio.Event()
+
+        async def send(message: MutableMapping[str, Any]) -> None:
+            sent.append(message)
+            if message["type"] == "http.response.body":
+                gone.set()
+
+        async def receive() -> MutableMapping[str, Any]:
+            await gone.wait()
+            return {"type": "http.disconnect"}
+
+        await assets.Original(found)({"type": "http"}, receive, send)
+
+    asyncio.run(run())
+    bodies = [message for message in sent if message["type"] == "http.response.body"]
+    assert 1 <= len(bodies) < 3, len(bodies)  # stopped: not all three pieces
+    assert held(found.fd) != kept  # closed
+
+
+def test_one_piece_of_an_original_is_in_memory_at_a_time(
+    user: User, stash: Callable[..., storage.Stored], engine: Engine, app: FastAPI
+) -> None:
+    """Checked, then sent: the piece read before is let go before the next is read (the peak of what Python holds,
+    tracemalloc's, stays under a piece and a half)."""
+    stored = stash(user.account, secrets.token_bytes(4 * storage.CHUNK), "application/octet-stream")
+    lengths: list[int] = []
+
+    async def send(message: MutableMapping[str, Any]) -> None:
+        if message["type"] == "http.response.body":
+            lengths.append(len(message["body"]))  # the piece itself not kept
+
+    async def receive() -> MutableMapping[str, Any]:
+        await asyncio.Event().wait()
+        raise AssertionError("never")
+
+    tracemalloc.start()
+    try:
+        found = opened(engine, app, user.account, stored)
+        checking = tracemalloc.get_traced_memory()[1]
+        tracemalloc.reset_peak()
+        asyncio.run(assets.Original(found)({"type": "http"}, receive, send))
+        sending = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert sum(lengths) == 4 * storage.CHUNK
+    assert checking < 1.5 * storage.CHUNK, checking
+    assert sending < 1.5 * storage.CHUNK, sending

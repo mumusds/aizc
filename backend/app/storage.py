@@ -328,9 +328,13 @@ def _digest(fd: int, size: int) -> str | None:
     """The SHA-256 of the open file's bytes, read a piece at a time, when there are exactly `size` of them; None
     otherwise (at most one byte past `size` is read)."""
     digest, read = hashlib.sha256(), 0
-    while read <= size and (piece := os.read(fd, min(CHUNK, size + 1 - read))):
+    while read <= size:
+        piece = os.read(fd, min(CHUNK, size + 1 - read))
+        if not piece:
+            break
         digest.update(piece)
         read += len(piece)
+        del piece  # one piece in memory at a time (ADR-051 point 2): not still held while the next is read
     return digest.hexdigest() if read == size else None
 
 
