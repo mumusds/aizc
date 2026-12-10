@@ -240,3 +240,11 @@ T033 按 ADR-083 分片做，每片一个分支，叠在前一片上：
 在 `184a043`（工作区干净）：`tests/security/test_convert_job.py`、`tests/unit/test_content_convert.py`、`test_content_tables_math.py`、`test_uploads.py` 345 个通过；`ruff check`、`ruff format --check`、`mypy` 通过。都带 `-W error`，真实 PostgreSQL 17。检查由 `reports/runtime/t033-review/checks-r4/checks.sh`（SHA-256 `4fb57de5319d55c7f1f538e256df845a6cca454355d2ac5d424b3241568ebacc`）逐片切到各片的提交跑，输出在同一目录，`summary.txt` 的 SHA-256 是 `06887c27089f691abb9f12561e60679791a8c98cca4bb7551e21a9e553d48adf`。
 
 变异测试：脚本同上，`convert-docs` 组 5 个变异体（Word 的表格照网页的规则读、Word 单元格里的标题仍让表格当排版、网页单元格里的标题不再让表格当排版、Word 单元格里套着表格不再拆、Word 只有一格的表格当数据），在 `184a043`（工作区干净）跑 `tests/security/test_convert_job.py` 与 `tests/unit/test_content_tables_math.py`（`-k "whatever_its_cells_hold or tables_math" -x -W error`）；日志 `reports/runtime/t033-mutants/mutants-t033-r4-convert-docs.log`（SHA-256 `44be38e53c629554d920227318ab3e3e930886ab94a7670248d7011ead715aca`）：未变异 37 个通过，5 个全部被杀。
+
+## 合同审核第 4 轮以后的修改（第 5a 片）
+
+合同第 4 轮审核的 R4-02 在网页端落在第 5a 片（`agent/T033-upload`，`f595bab`；先合并了第 4b 片的修改 `70790cd`）：同样字节的几个附件上传回同一个 id，`asset_ids` 不再去掉重复，每个附件写一次、各是一项，草稿的 `itemFiles` 也按附件记，所以哪个附件的项失败了就放回哪个。用例：只有文件的存入发的 `asset_ids` 是同一个 id 两次；同样字节的两个附件的项都失败时，两个附件都放回命令栏。
+
+在 `f595bab`（工作区干净）：网页的测试（`npm test`，`frontend/apps/web`）899 个通过；`eslint`、`prettier --check`、`tsc --noEmit` 通过。检查由 `reports/runtime/t033-review/checks-r4/checks.sh`（SHA-256 `4fb57de5319d55c7f1f538e256df845a6cca454355d2ac5d424b3241568ebacc`）逐片切到各片的提交跑，输出在同一目录，`summary.txt` 的 SHA-256 是 `06887c27089f691abb9f12561e60679791a8c98cca4bb7551e21a9e553d48adf`。
+
+变异测试：脚本同上，`upload` 组 1 个变异体（同样的字节只发一次），在 `f595bab`（工作区干净）跑 `src/uploads.test.tsx`；日志 `reports/runtime/t033-mutants/mutants-t033-r4-upload.log`（SHA-256 `b200c02445343700d074544aee02f529fcc5f49b0bc9aed3e81247ddab4f32c8`）：未变异的通过，被杀。
