@@ -91,6 +91,8 @@ def test_0003_queues_the_metadata_job_of_each_website_left_partial(
           unread_save(saver, run, link(site, "/ready"), **LINK_ONLY))  # fmt: skip
     admin(saver, "UPDATE resources SET type = 'article', subtype = NULL WHERE id = %s",
           unread_save(saver, run, link(site, "/article"), **LINK_ONLY))  # fmt: skip
+    admin(saver, "UPDATE resources SET original_url = NULL WHERE id = %s",
+          unread_save(saver, run, link(site, "/no-link"), **LINK_ONLY))  # fmt: skip
 
     before = everywhere(saver)
     count = queued(live_db)

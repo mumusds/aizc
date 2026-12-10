@@ -143,28 +143,59 @@ def test_a_second_save_of_the_link_queues_no_second_read(saver: Saver, site: Sit
     assert len(site.requests) == 1
 
 
-def test_the_link_fetched_is_the_one_written_then_its_original_link(
+def test_the_link_fetched_is_the_earliest_item_s_as_written_then_its_original_link(
     saver: Saver, site: Site, run: Callable[..., None]
 ) -> None:
-    """The earliest item's link as written (ADR-047 point 2); with no item left, the resource's original link."""
-    site.routes["/written"] = reply(200, PAGE, HTML)
-    site.routes["/a"] = reply(200, PAGE, HTML)
+    """The earliest item's link as written (ADR-047 point 2), a later save's after it is gone; with no item left, the
+    resource's original link. The title is the page's only when the link fetched is the one the save titled it by."""
+    for path in ("/first", "/second", "/a"):
+        site.routes[path] = reply(200, PAGE, HTML)
     url = link(site, "/a")
-    receipt = saver.save(url, **LINK_ONLY)
+    saver.save(url, **LINK_ONLY)
+    saver.save(url, **LINK_ONLY)  # the same link: the website there gets the save, no job of its own
     run(turns=0)
-    ((item,),) = saver.rows("SELECT id FROM ingestion_items WHERE ingestion_id = %s", receipt["ingestion_id"])
-    admin(saver, "UPDATE ingestion_items SET input_url = %s WHERE id = %s", link(site, "/written"), item)
-    run()
-    assert [sent for _, sent, _ in site.requests] == ["/written"]
-    assert resource(saver, url)[5] == url  # the title the save gave it was not this link: it stays
+    items = saver.rows(
+        """SELECT i.id FROM ingestion_items i JOIN ingestions g ON g.id = i.ingestion_id
+           WHERE g.workspace_id = %s ORDER BY i.created_at""",
+        saver.account.workspace_id,
+    )
+    assert len(items) == 2
+    for (item,), path in zip(items, ("/first", "/second"), strict=True):
+        admin(saver, "UPDATE ingestion_items SET input_url = %s WHERE id = %s", link(site, path), item)
     ((job,),) = saver.rows(
         "SELECT id FROM jobs WHERE workspace_id = %s AND type = 'metadata'", saver.account.workspace_id
     )
-    admin(saver, "DELETE FROM ingestion_items WHERE id = %s", item)
-    admin(saver, "UPDATE jobs SET state = 'queued', next_run_at = now() WHERE id = %s", job)  # run again
+    fetched = []
+    for gone in items:
+        run()
+        fetched.append(site.requests[-1][1])
+        assert resource(saver, url)[5] == url  # the title the save gave it was not this link: it stays
+        admin(saver, "DELETE FROM ingestion_items WHERE id = %s", gone[0])
+        admin(saver, "UPDATE jobs SET state = 'queued', next_run_at = now() WHERE id = %s", job)  # run again
     run()
-    assert [sent for _, sent, _ in site.requests] == ["/written", "/a"]
+    assert [*fetched, site.requests[-1][1]] == ["/first", "/second", "/a"]
     assert resource(saver, url)[5] == "站点的标题"
+
+
+def test_a_resource_changed_while_its_page_was_fetched_is_not_made_ready_by_the_failure(
+    saver: Saver, site: Site, run: Callable[..., None]
+) -> None:
+    """The job fails for good (a 404); the resource is no longer a website by then (its type changed meanwhile), and
+    what the failure writes is a website's only."""
+    url = link(site, "/a")
+    saver.save(url, **LINK_ONLY)
+    run(turns=0)
+    made = resource(saver, url)[0]
+
+    def changed(out: Any) -> None:
+        admin(saver, "UPDATE resources SET type = 'article', subtype = NULL WHERE id = %s", made)
+        out.write(reply(404))
+
+    site.routes["/a"] = changed
+    before = resource(saver, url)
+    run()
+    assert jobs_of(saver)[0][:3] == ("failed", 1, "http_404")
+    assert resource(saver, url)[1:] == ("article", None, *before[3:])
 
 
 def test_a_title_that_is_no_longer_the_link_is_kept_and_a_page_without_one_leaves_it(
