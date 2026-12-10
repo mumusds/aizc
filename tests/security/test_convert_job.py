@@ -374,10 +374,11 @@ def convert_job_of(saver: Saver, file: str, ingestion: str | None = None) -> Any
 
 
 def test_a_cancelled_save_s_item_failed_for_its_original_stays_failed_when_converted_after(
-    saver: Saver, run: Callable[..., None]
+    saver: Saver, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Its save cancelled while its other item waited: the job an administrator retries once the file is back converts
-    nothing (R7-03: no version, no structure job) and changes neither item."""
+    nothing (R7-03: its save looked at first, the converter not run, no version, no structure job) and changes neither
+    item."""
     lost, other = uploaded(saver, b"words 0", "0.txt"), uploaded(saver, b"words 1", "1.txt")
     ingestion = str(save(saver, [lost, other]).json()["ingestion_id"])
     run(converts_run=0)
@@ -388,10 +389,17 @@ def test_a_cancelled_save_s_item_failed_for_its_original_stays_failed_when_conve
     assert cancel(saver, ingestion).status_code == 200
     admin(saver, "UPDATE artifacts SET state = 'available' WHERE id = %s", uuid.UUID(lost))
     admin_job(saver, convert_job_of(saver, lost), "retry")
+    ran: list[str] = []
+
+    def converter(entry: str, data: bytes, wall_s: float) -> Any:
+        ran.append(entry)
+        return []
+
+    monkeypatch.setattr(sandbox, "run", converter)
     run()
     assert [row[:2] for row in items_of(saver)] == [("failed", pipeline.ITEM_FAILED), ("cancelled", None)]
     assert saver.status(ingestion)["status"] == "cancelled"
-    assert (versions(saver), structure_jobs(saver)) == ([], 0)
+    assert (ran, versions(saver), structure_jobs(saver)) == ([], [], 0)
     assert saver.rows("SELECT state FROM jobs WHERE id = %s", convert_job_of(saver, lost)) == [("succeeded",)]
 
 
