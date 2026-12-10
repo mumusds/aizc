@@ -296,6 +296,37 @@ def test_anything_else_is_no_type_taken(data: bytes) -> None:
     assert uploads.sniff(data, "a.docx") is None
 
 
+SVG = b'<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        SVG,
+        b"\xef\xbb\xbf \r\n<SVG>" + SVG[4:],  # a BOM, white space, upper case
+        b"<svg/>",
+        b'<?xml version="1.0" encoding="UTF-8"?>\n' + SVG,
+        b'<?xml version="1.0"?><!-- made by hand -->\n<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN">\n' + SVG,
+    ],
+)
+@pytest.mark.parametrize("filename", ["image.svg", "notes.txt", "notes.md", "page.html", None])
+def test_text_that_begins_as_an_svg_image_is_no_type_whatever_its_name(data: bytes, filename: str | None) -> None:
+    assert uploads.sniff(data, filename) is None
+
+
+@pytest.mark.parametrize(
+    ("data", "found"),
+    [
+        (b"How to draw: <svg> holds the picture.", uploads.TEXT),  # it does not begin so
+        (b"<svgs>not an element named svg</svgs>", uploads.TEXT),
+        (b"<!DOCTYPE html><body>" + SVG, uploads.HTML),  # a page that holds an image is a page
+        (b'<?xml version="1.0"?>\n<note>no image</note>', uploads.TEXT),
+    ],
+)
+def test_text_that_only_mentions_svg_keeps_its_type(data: bytes, found: str) -> None:
+    assert uploads.sniff(data, "notes.txt") == found
+
+
 def test_text_whose_character_spans_two_pieces_read_is_text() -> None:
     data = b"a" * (1024 * 1024 - 1) + "藏".encode()
     assert uploads.sniff(data, None) == uploads.TEXT
