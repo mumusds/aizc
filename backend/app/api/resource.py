@@ -2,8 +2,8 @@
 
 A session, or an access token with resource:read, reads a resource of its own workspace; one of another workspace or
 none is the same 404 not_found. A resource in the trash reads as any other (getContent reads it too, ADR-069). The
-fields are the resource's columns as the contract names them (`summary` is the model's, `is_encrypted` a secret's),
-with its tags, categories and GitHub numbers:
+fields are the resource's columns as the contract names them (`summary` is the model's, `description` the page's own
+(ADR-081), `is_encrypted` a secret's), with its tags, categories and GitHub numbers:
 
 - user_tags: the tags its user gave it, or a rule of theirs (assignment_source user or rule); ai_tags: those a model
   gave it, less the user's. Each by name, in the order of their normalized names (as getIngestion lists them).
@@ -32,7 +32,8 @@ RESOURCE = text(
     """WITH has AS (SELECT a.tag_id, a.assignment_source IN ('user', 'rule') AS users FROM resource_tags a
                     WHERE a.workspace_id = :ws AND a.resource_id = :id)
        SELECT r.id, r.type, r.title, r.source_kind, r.original_url, r.library_state, r.processing_state, r.read_state,
-              r.is_favorite, r.user_note, r.ai_summary AS summary, r.current_version_id, r.revision, r.created_at,
+              r.is_favorite, r.user_note, r.ai_summary AS summary, r.page_description AS description,
+              r.current_version_id, r.revision, r.created_at,
               r.updated_at, r.ai_policy, r.subtype, r.content_language, r.read_later_at, r.read_later_done_at,
               r.type = 'secret' AS is_encrypted, g.stars, g.metadata_fetched_at,
               COALESCE((SELECT json_agg(t.name ORDER BY t.normalized_name COLLATE "C", t.id) FROM tags t
@@ -69,6 +70,7 @@ class Resource(schemas.Body):
     ai_tags: list[str]
     categories: list[str]
     summary: str | None
+    description: Annotated[str, Field(max_length=1000)] | None
     current_version_id: UUID | None
     stars: Annotated[int, Field(ge=0)] | None
     metadata_fetched_at: AwareDatetime | None

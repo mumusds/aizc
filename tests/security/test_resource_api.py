@@ -56,6 +56,7 @@ def test_a_resource_comes_back_as_the_contract_s_resource_not_cached(
         "ai_tags": [],
         "categories": [],
         "summary": None,
+        "description": None,
         "current_version_id": str(current),
         "stars": None,
         "metadata_fetched_at": None,
@@ -108,7 +109,9 @@ def test_tags_categories_summary_and_github_numbers_come_with_it(
                SELECT %s, %s, id, %s FROM categories WHERE workspace_id = %s AND name = %s""",
             ws, resource, source, ws, name,
         )  # fmt: skip
-    admin(saver, "UPDATE resources SET ai_summary = '一段简介' WHERE id = %s", resource)
+    admin(
+        saver, "UPDATE resources SET ai_summary = '一段简介', page_description = '页面的简介' WHERE id = %s", resource
+    )
     admin(
         saver,
         """INSERT INTO github_repositories(workspace_id, resource_id, repository_id, full_name, stars,
@@ -121,6 +124,7 @@ def test_tags_categories_summary_and_github_numbers_come_with_it(
     assert found["ai_tags"] == ["Beta", "gamma"]
     assert found["categories"] == ["alpha", "Zebra", "数据库"]
     assert found["summary"] == "一段简介"
+    assert found["description"] == "页面的简介"  # the page's own, apart from the model's (ADR-081)
     assert found["stars"] == 1234
     assert datetime.fromisoformat(found["metadata_fetched_at"]) == datetime.fromisoformat("2026-12-09T10:00:00Z")
 
