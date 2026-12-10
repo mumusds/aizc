@@ -326,7 +326,7 @@ def _word_document(data: bytes) -> bool:
 
     fat_count, first_directory = struct.unpack_from("<II", data, 44)
     first_difat, difat_count = struct.unpack_from("<II", data, 68)
-    if fat_count > sectors or difat_count > sectors:
+    if fat_count > sectors:
         return False
     fat_ids = list(struct.unpack_from("<109I", data, 76))
     seen: set[int] = set()
@@ -340,12 +340,11 @@ def _word_document(data: bytes) -> bool:
         at = ids[-1]
     fat: list[int] = []
     for n in fat_ids[:fat_count]:
-        if len(fat) >= sectors:
-            break  # enough to follow any chain within the file
         if n >= sectors or n in seen:
             return False
         seen.add(n)
-        fat.extend(struct.unpack(f"<{size // 4}I", sector(n)))
+        if len(fat) < sectors:  # past that, enough to follow any chain within the file: no more read
+            fat.extend(struct.unpack(f"<{size // 4}I", sector(n)))
     at, walked = first_directory, set()
     while at != END_OF_CHAIN:
         if at >= sectors or at >= len(fat) or at in walked:

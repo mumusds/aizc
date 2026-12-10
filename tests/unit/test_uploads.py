@@ -454,6 +454,12 @@ def test_content_types_not_stored_as_their_directory_entry_says_are_no_type(
     assert uploads.sniff(patched(stored, at, layout, change(value)), None) is None
 
 
+def test_content_types_whose_local_header_has_no_signature_are_no_type() -> None:
+    stored = docx(method=zipfile.ZIP_STORED)
+    (local,) = struct.unpack_from("<I", stored, central(stored, b"[Content_Types].xml") + 42)
+    assert uploads.sniff(patched(stored, local, "<I", 0x04034B51), None) is None
+
+
 def test_content_types_whose_deflated_bytes_are_corrupt_are_no_type() -> None:
     data = docx(method=zipfile.ZIP_DEFLATED)
     at = central(data, b"[Content_Types].xml")
@@ -493,6 +499,19 @@ def test_a_central_directory_not_as_its_end_record_says_is_no_type(
 ) -> None:
     (value,) = struct.unpack_from(layout[:2], DOCX, DOCX.rfind(uploads.EOCD) + offset)
     assert uploads.sniff(in_end(DOCX, offset, layout, *change(value)), None) is None
+
+
+def test_a_directory_whose_entry_has_no_signature_is_no_type() -> None:
+    at = central(DOCX, b"word/document.xml")
+    assert uploads.sniff(patched(DOCX, at, "<I", 0x03014B50), None) is None
+
+
+def test_a_directory_after_its_end_record_is_no_type() -> None:
+    """The end record within the bytes before what it names: what follows it is not read as its directory."""
+    at = DOCX.rfind(uploads.EOCD)
+    (start,) = struct.unpack_from("<I", DOCX, at + 16)
+    end = patched(DOCX[at : at + 22], 16, "<I", start + 22)
+    assert uploads.sniff(DOCX[:start] + end + DOCX[start:at], None) is None
 
 
 def counted(monkeypatch: pytest.MonkeyPatch) -> list[bytes]:
@@ -564,12 +583,19 @@ def test_other_compound_files_are_no_type(data: bytes) -> None:
         in_fat(SPREAD, 1, END),  # ends before the sector naming it
         patched(SPREAD, 48, "<I", 99),  # its first sector past the file
         patched(SPREAD, 44, "<I", 0xFFFFFFFF),  # more FAT sectors than the file has
-        patched(SPREAD, 76, "<I", 99),  # its FAT sector past the file
-        patched(SPREAD, 30, "<H", 10),  # sectors neither 512 nor 4096 bytes
+        patched(DOC, 76, "<I", 99),  # its FAT sector past the file
+        patched(patched(DOC, 44, "<I", 2), 80, "<I", 99),  # a second FAT sector, not needed, past the file
+        patched(patched(DOC, 44, "<I", 2), 80, "<I", 0),  # the first listed twice
         SPREAD[:1536],  # cut short: its directory's second sector gone
     ],
 )
 def test_a_compound_file_whose_chains_loop_or_leave_it_is_no_type(data: bytes) -> None:
+    assert uploads.sniff(data, None) is None
+
+
+@pytest.mark.parametrize("shift", [0, 2, 7, 8, 10, 11, 13, 16])
+def test_a_compound_file_of_sectors_neither_512_nor_4096_bytes_is_no_type(shift: int) -> None:
+    data = patched(patched(DOC, 30, "<H", shift), 48, "<I", 0)  # its directory said to be where its FAT is
     assert uploads.sniff(data, None) is None
 
 
