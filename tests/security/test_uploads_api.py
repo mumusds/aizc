@@ -134,6 +134,24 @@ def test_bytes_of_no_kind_taken_are_unsupported_whatever_the_name_says(
     assert kept(live_db, user.account) == []
 
 
+SVG = b'<?xml version="1.0"?>\n<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'
+
+
+@pytest.mark.parametrize(
+    ("filename", "declared"),
+    [("drawing.svg", "image/svg+xml"), ("notes.txt", "text/plain"), ("notes.md", "text/markdown")],
+)
+def test_an_svg_image_is_unsupported_whatever_its_name_and_declared_type(
+    user: User, live_db: LiveDatabase, store: Path, contract: Contract, filename: str, declared: str
+) -> None:
+    """ADR-083 (R3-06): an SVG is an image, T048's; uploaded as text it would be saved and shown as text."""
+    response = upload(user, SVG, filename, declared)
+    assert response.status_code == 415
+    assert contract.check("uploadAsset", response)["error"]["code"] == "unsupported_media_type"
+    assert kept(live_db, user.account) == []
+    assert [p for p in store.rglob("*") if p.is_file()] == []
+
+
 def test_a_token_needs_ingest_write_a_session_its_csrf_token_and_no_credential_is_unauthenticated(
     user: User, app: FastAPI, contract: Contract
 ) -> None:
