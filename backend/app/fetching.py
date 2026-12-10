@@ -15,7 +15,8 @@ processing. An attempt:
    proxy when one is set), within TIMEOUT; a final reply that is a video is not read (D09) and the item ends as when
    nothing was fetched. Before each request is written, the first and every redirect's, the job's row is taken and
    its lease checked again, and held until the request is out (_leased): a cancel committed before sends nothing
-   more, and one that comes meanwhile waits for the request it could not stop;
+   more, and one that comes meanwhile waits for the request it could not stop. A lease the worker has found lost
+   sends nothing more either; the wait for the row is part of TIMEOUT, and one that outlasts it is a timeout;
 4. ends. A page is kept as one WARC 1.1 resource record (warc_record) and the resource points at it, its item
    succeeded, in the transaction that ends the job. A transient failure (TRANSIENT, TRANSIENT_STATUSES) waits for
    another attempt while attempts are left, at least as long as a 429 or 503's Retry-After asks. Any other failure,
@@ -30,6 +31,7 @@ job's lease, so a write that comes after it is rolled back whole.
 import contextlib
 import random
 import threading
+import time
 import uuid
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
@@ -38,6 +40,7 @@ from typing import Any
 from uuid import UUID
 
 from sqlalchemy import Connection, Engine, text
+from sqlalchemy.exc import OperationalError
 
 from app import fetch, jobs, pipeline, storage, worker
 from app.config import AppConfig
@@ -49,6 +52,7 @@ WARC = "application/warc"
 TRANSIENT = frozenset({"connection_failed", "timed_out", "incomplete_reply", "unresolvable"})
 TRANSIENT_STATUSES = frozenset({408, 425, 429, 500, 502, 503, 504})
 TOKEN = frozenset("!#$%&'*+-.^_`|~0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")  # RFC 9110 5.6.2
+QUOTABLE = frozenset(map(chr, range(0x20, 0x7F)))  # in a quoted string: qdtext, and quoted-pair for " and \
 SPREAD = 0.5  # a retry's wait is its backoff times 1 to 1 + SPREAD
 spread: Callable[[], float] = random.random  # in [0, 1): where in that range (a test sets it)
 
@@ -71,6 +75,8 @@ ATTACH = text(
 # waits for it. The lease is checked after it, in a statement of its own (jobs.STILL_HELD), so the time a wait for
 # the row took is counted: as the worker's write-back does it (jobs.LOCK, then the check).
 LOCK_JOB = text("SELECT 1 FROM jobs WHERE workspace_id = :ws AND id = :id FOR SHARE")
+# How long a request's wait for the job's row may take (_leased): what is left of the fetch's time, in milliseconds.
+LOCK_WAIT = text("SELECT set_config('lock_timeout', :left, true)")
 UNWANTED = ("video/",)  # D09: a video's link is kept, its body not downloaded
 # The month an instant is counted in (MONTH, as COUNT writes it for now()): UTC's, whatever the session's time zone, as
 # a model call's tokens are (app.ai.egress.COUNT_TOKENS), so the metrics of one month are of the same instants.
@@ -96,11 +102,15 @@ def _fetchable(row: Any) -> bool:
 
 def warc_record(page: fetch.Page, uri: str, started: datetime) -> bytes:
     """The page as one WARC 1.1 resource record (ADR-050 point 3): the URI the final request was for
-    (fetch.request_uri), the time the fetch began, the reply's media type with its charset, then the body as fetched
-    (its codings undone)."""
+    (fetch.request_uri), the time the fetch began, the reply's media type with its charset (a token as it is, else a
+    quoted string: a name only visible ASCII and spaces spell; RFC 9110 section 5.6.6), then the body as fetched (its
+    codings undone)."""
     media = page.media_type or "application/octet-stream"
     if page.media_type and page.charset and set(page.charset) <= TOKEN:
         media += f"; charset={page.charset}"
+    elif page.media_type and page.charset and set(page.charset) <= QUOTABLE:
+        quoted = page.charset.replace("\\", "\\\\").replace('"', '\\"')
+        media += f'; charset="{quoted}"'
     fields = [
         "WARC/1.1",
         "WARC-Type: resource",
@@ -154,14 +164,26 @@ def _counted(engine: Engine, job: jobs.Claimed, item: UUID, resource: UUID) -> b
 
 
 @contextlib.contextmanager
-def _leased(engine: Engine, job: jobs.Claimed) -> Iterator[None]:
+def _leased(engine: Engine, job: jobs.Claimed, lost: threading.Event, end: float) -> Iterator[None]:
     """Around the writing of one request: the job's row taken (LOCK_JOB, as a cancel's FOR UPDATE waits for it) and
-    its lease checked after it (LeaseLost when it is gone, nothing written), the row held until the request is out."""
+    its lease checked after it, the row held until the request is out. LeaseLost, nothing written, when the lease is
+    gone, or the worker has found it lost (`lost`: on its own clock, which may be before the database's). The wait for
+    the row counts against the fetch's deadline (`end`, time.monotonic's): one that outlasts it (a cancel holding the
+    row while it waits for the save's resources) is the fetch timing out."""
     row = {"ws": job.workspace_id, "id": job.id}
     with engine.begin() as conn:
         _scope(conn, job.workspace_id)
-        conn.execute(LOCK_JOB, row)
-        if conn.execute(jobs.STILL_HELD, row | {"token": job.lease_token}).one_or_none() is None:
+        left = end - time.monotonic()
+        if left <= 0:
+            raise fetch.Failed("timed_out")
+        conn.execute(LOCK_WAIT, {"left": f"{max(1, int(left * 1000))}ms"})
+        try:
+            conn.execute(LOCK_JOB, row)
+        except OperationalError as error:
+            if getattr(error.orig, "sqlstate", None) != jobs.LOCK_NOT_AVAILABLE:
+                raise
+            raise fetch.Failed("timed_out") from None
+        if conn.execute(jobs.STILL_HELD, row | {"token": job.lease_token}).one_or_none() is None or lost.is_set():
             raise jobs.LeaseLost
         yield
 
@@ -215,7 +237,7 @@ def run(
             timeout=TIMEOUT,
             trust=trust,
             unwanted=UNWANTED,
-            sending=lambda: _leased(engine, job),
+            sending=lambda end: _leased(engine, job, lost, end),
         )
     except jobs.LeaseLost:
         return worker.Drop("lease lost before a request was written")

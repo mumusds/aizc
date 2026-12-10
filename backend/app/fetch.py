@@ -23,7 +23,8 @@ its address check and its pinned connections.
   encoding ends where the connection does (HTTP/1.1 allows it), unless the deadline cut it.
 - One deadline covers the lookups, connections and reads of every hop.
 - A caller may have its say before each request is written (`sending`: the first hop's and every redirect's), once
-  the connection is made: what it raises ends the fetch there, nothing written to that address.
+  the connection is made: what it raises ends the fetch there, nothing written to that address. It is given the
+  deadline (on time.monotonic's clock): what it waits for counts against it.
 
 Refused means nothing was sent to the address it names; Failed means the exchange did not give a usable reply. Both
 carry a fixed reason code, safe to record, that the fetching job maps to error codes and remedies.
@@ -658,7 +659,7 @@ def _redirect(url: str, response: http.client.HTTPResponse) -> str:
     return _resolve(url, location)  # the next hop's _target refuses what is no address it reaches
 
 
-Sending = Callable[[], contextlib.AbstractContextManager[object]]
+Sending = Callable[[float], contextlib.AbstractContextManager[object]]  # given the deadline (time.monotonic)
 
 
 def _exchange(
@@ -705,7 +706,7 @@ def _exchange(
             if deadline.passed():
                 raise TimeoutError("timed out before anything was written")
             headers = {"User-Agent": USER_AGENT, "Accept": accept, "Accept-Encoding": "gzip", "Connection": "close"}
-            with sending() if sending is not None else contextlib.nullcontext():
+            with sending(end) if sending is not None else contextlib.nullcontext():
                 conn.request("GET", path, headers=headers)
             with conn.getresponse() as response:
                 if cast(outbound._BoundedResponse, response).cut_off():
@@ -758,7 +759,8 @@ def fetch(
     first hop's or a redirect's) and Failed when no usable reply came in `timeout` seconds, or when the final reply's
     media type starts with one of `unwanted` ("unwanted_media": its body is not read). `trust` is a PEM file of the
     certificates a test trusts, in place of the system's. `sending`, when given, is entered before each request is
-    written and left once it has been: what it raises on entering ends the fetch, as it is, nothing sent."""
+    written, given the deadline, and left once it has been: what it raises on entering ends the fetch, as it is,
+    nothing sent."""
     end = time.monotonic() + timeout
     for _ in range(MAX_REDIRECTS + 1):
         got = _exchange(config, url, end, accept, trust, unwanted, sending)

@@ -370,15 +370,16 @@ def fetching_now(state: str, error_code: str | None, fetch_job: str | None, job_
     """An item's state as its fetch job has it now, when the item has not caught up with it (ADR-050), the job's
     state and error code given. An administrator (admin_job_action) cancelled the job while the item waited for its
     page: cancelled. Or queued it again after it failed for good, and the worker has not taken it back yet
-    (pipeline.reopen_fetch): processing; and cancelled it then, before the worker did: cancelled (a retry clears the
-    job's error code, which a cancel leaves as it is; a job that blocked and was cancelled keeps its own code, and its
-    item, which had ended, keeps its state)."""
+    (pipeline.reopen_fetch): processing; and cancelled it then, before the worker did: cancelled. A retry clears the
+    job's error code, which a cancel leaves as it is, and a job taken again that lost its lease before it took its item
+    back has lease_expired (jobs.reap); a job that blocked and was cancelled keeps the reason it blocked with (a
+    fetch's, never lease_expired), and its item, which had ended, keeps its state."""
     if state == "processing" and fetch_job == "cancelled":
         return "cancelled"
     if state == "needs_action" and error_code == FETCH_BLOCKED:
         if fetch_job in AGAIN:
             return "processing"
-        if fetch_job == "cancelled" and job_code is None:
+        if fetch_job == "cancelled" and job_code in (None, jobs.LEASE_EXPIRED):
             return "cancelled"
     return state
 
@@ -413,7 +414,9 @@ CANCEL_ITEMS = text(
 )
 # What the save made goes to the trash, as a user's delete puts it there (ADR-040 point 1, ADR-050 point 5): each
 # resource one of its items made (not one it was merged into), whatever that item's state, only when this save is its
-# one source, no user has changed it (user_revision is still its first), and it has no annotation. Anything else stays.
+# one source, no user has changed it (user_revision is its first, but for this save's own merges into it: a link it
+# has twice, each later one merged into the first's resource, pipeline._merge), and it has no annotation. Anything
+# else stays.
 # Their rows are locked first, in id order (MADE), and looked at again by a statement of its own (TRASH): a writer that
 # gives one another source (a save merged into it, pipeline._merge) locks its row before it writes, so the trash's
 # statement sees what such a writer committed while the cancel waited for the row.
@@ -427,7 +430,9 @@ MADE = text(
 TRASH = text(
     """UPDATE resources r SET library_state = 'deleted', deleted_at = clock_timestamp(),
                               updated_at = clock_timestamp(), revision = r.revision + 1
-       WHERE r.workspace_id = :ws AND r.id = ANY(:made) AND r.deleted_at IS NULL AND r.user_revision = 1
+       WHERE r.workspace_id = :ws AND r.id = ANY(:made) AND r.deleted_at IS NULL
+         AND r.user_revision = 1 + (SELECT count(*) FROM ingestion_items d WHERE d.workspace_id = r.workspace_id
+                                    AND d.ingestion_id = :id AND d.resource_id = r.id AND d.state = 'duplicate')
          AND NOT EXISTS (SELECT 1 FROM resource_sources s WHERE s.workspace_id = r.workspace_id
                          AND s.resource_id = r.id AND s.ingestion_id IS DISTINCT FROM :id)
          AND NOT EXISTS (SELECT 1 FROM annotations a WHERE a.workspace_id = r.workspace_id AND a.resource_id = r.id)"""
