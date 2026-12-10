@@ -40,12 +40,12 @@ from test_fetch_job import (
 from test_ingestions_api import Saver
 
 from app import jobs, pipeline, worker
-from app.api.ingestions import REQUEST_BYTES_MAX
 from app.api.jobs import ATTEMPTS_MAX
 
 __all__ = ["alone", "config", "dns", "engine", "run", "saver", "site", "sites"]  # fixtures
 PATH = "/api/v1/resources/{id}/refresh"
 CONTENT = {"target": "content"}
+MIB_2 = 2 * 1024 * 1024  # a JSON request's bound (docs/07)
 
 
 def refresh(
@@ -486,7 +486,8 @@ def test_a_body_that_is_no_refresh_request_is_refused(
 def test_a_body_over_2_mib_is_refused_before_it_is_read(saver: Saver, site: Site, run: Callable[..., None]) -> None:
     """docs/07: a JSON request is at most 2 MiB (request_text_max_bytes), counted in bytes before it is read as JSON
     (the middleware createIngestion's body goes through): one byte over is 413 payload_too_large, the job left as it
-    is; the same request padded to the limit exactly is read."""
+    is; the same request padded to the limit exactly is read. The limit is docs/07's, not the code's (a body sent in
+    chunks: test_ingestions_api's test of the middleware, for this route too)."""
     _, _, resource = blocked(saver, site, run)
     request = json.dumps(CONTENT).encode()
 
@@ -494,11 +495,11 @@ def test_a_body_over_2_mib_is_refused_before_it_is_read(saver: Saver, site: Site
         return request + b" " * (size - len(request))
 
     url, headers = PATH.replace("{id}", str(resource)), writes(saver.csrf) | {"Content-Type": "application/json"}
-    over = saver.page.post(url, content=sized(REQUEST_BYTES_MAX + 1), headers=headers)
+    over = saver.page.post(url, content=sized(MIB_2 + 1), headers=headers)
     saver.contract.check("refreshResource", over)
     assert code(over) == (413, "payload_too_large")
     assert job_row(saver)[0] == "blocked"
-    within = saver.page.post(url, content=sized(REQUEST_BYTES_MAX), headers=headers)
+    within = saver.page.post(url, content=sized(MIB_2), headers=headers)
     saver.contract.check("refreshResource", within)
     assert within.status_code == 202 and job_row(saver)[0] == "queued"
 

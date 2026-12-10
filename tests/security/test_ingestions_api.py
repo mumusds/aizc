@@ -630,17 +630,23 @@ def test_a_field_jsonb_or_the_contract_cannot_take_is_refused_before_anything_is
     assert any(field in path for path in response.json()["error"]["details"]["fields"])
 
 
-def test_the_body_limit_stops_reading_where_the_body_passes_2_mib() -> None:
-    """At the ASGI level (R2-01): a declared Content-Length over the limit is answered 413 with nothing read; a body in
-    chunks is read up to the limit, answered 413, its later chunks never asked for, even when it is not JSON; the
-    route never runs. Within the limit, the route gets the body as it came."""
+@pytest.mark.parametrize(
+    "path", [PATH, f"/api/v1/resources/{uuid.UUID(int=7)}/refresh"], ids=["createIngestion", "refreshResource"]
+)
+def test_the_body_limit_stops_reading_where_the_body_passes_2_mib(path: str) -> None:
+    """At the ASGI level (R2-01), for each route it bounds (createIngestion; refreshResource, ADR-052): a declared
+    Content-Length over the limit is answered 413 with nothing read; a body in chunks is read up to the limit, answered
+    413, its later chunks never asked for, even when it is not JSON; the route never runs. Within the limit, the route
+    gets the body as it came. The limit is docs/07's 2 MiB, whatever the code holds."""
     from app.api.ingestions import REQUEST_BYTES_MAX, BodyLimit
 
-    def scope(length: int | None) -> dict[str, Any]:
-        headers = [] if length is None else [(b"content-length", str(length).encode())]
-        return {"type": "http", "method": "POST", "path": PATH, "headers": headers, "query_string": b""}
+    assert REQUEST_BYTES_MAX == 2 * 1024 * 1024
 
-    def run(length: int | None, chunks: list[bytes]) -> tuple[int, int, list[bytes]]:
+    def scope(length: int | None, at: str = path) -> dict[str, Any]:
+        headers = [] if length is None else [(b"content-length", str(length).encode())]
+        return {"type": "http", "method": "POST", "path": at, "headers": headers, "query_string": b""}
+
+    def run(length: int | None, chunks: list[bytes], at: str = path) -> tuple[int, int, list[bytes]]:
         asked = 0
         reached: list[bytes] = []
         sent: list[dict[str, Any]] = []
@@ -663,7 +669,7 @@ def test_the_body_limit_stops_reading_where_the_body_passes_2_mib() -> None:
             await send({"type": "http.response.start", "status": 202, "headers": []})
             await send({"type": "http.response.body", "body": b""})
 
-        asyncio.run(BodyLimit(route)(scope(length), receive, send))
+        asyncio.run(BodyLimit(route)(scope(length, at), receive, send))
         return sent[0]["status"], asked, reached
 
     half = b"{" + b"x" * (REQUEST_BYTES_MAX // 2)  # not JSON, and never finished
@@ -672,6 +678,9 @@ def test_the_body_limit_stops_reading_where_the_body_passes_2_mib() -> None:
     assert run(None, [b"{}", b"  "]) == (202, 2, [b"{}  "])  # the route gets the body as one message (R3-08)
     many = [b"x"] * 10_000  # ten thousand one-byte chunks: one buffer, one message
     assert run(None, [*many[:-1], b"{}"]) == (202, 10_000, [b"x" * 9_999 + b"{}"])
+    # a route it does not bound, however near the name, gets the body as it comes, unread
+    for other in (f"{path}/more", f"/x{path}", "/api/v1/search"):
+        assert run(None, [half, half, half], other) == (202, 3, [half, half, half])
 
 
 def test_an_administrator_s_cancel_shows_and_a_retry_after_a_failure_makes_the_items(
