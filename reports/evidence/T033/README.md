@@ -307,3 +307,14 @@ T033 按 ADR-083 分片做，每片一个分支，叠在前一片上：
 在 `c62487f`（工作区干净）：`tests/security/test_convert_job.py`、`tests/security/test_save_files.py`、`tests/security/test_ingestions_api.py` 175 个通过；`ruff check`、`ruff format --check`、`mypy`（183 个文件）通过。在 `5e4ad08`（第 4b 片，工作区干净）：`tests/security/test_convert_job.py`、`tests/security/test_save_files.py`、`tests/unit/test_content_convert.py`、`tests/unit/test_uploads.py` 356 个通过，`ruff`、`mypy` 通过。都带 `-W error`，真实 PostgreSQL 17。检查的脚本与输出同第 3 片一节（`checks-r6/`）。
 
 变异测试：同一个脚本。`convert` 组 3 个变异体（转换的键不带版本、回执按不带版本的键读任务、转换器的版本不是键的版本），在 `c62487f`（工作区干净）跑 `tests/security/test_convert_job.py -k "keyed_by_the_convert_version or cancel_of_a_queued or markdown_file_becomes"`；日志 `reports/runtime/t033-mutants/mutants-t033-r6-convert.log`（SHA-256 `b14fdf5ecdba2c1c41d3a0ba5d63a16db7f59917087b68a2f6c4a5fec3e37865`）：未变异 3 个通过，3 个全部被杀。
+
+## 合同审核第 6 轮以后的修改（第 5a 片）
+
+合同第 6 轮审核（`reports/evidence/T033/review-contract.md`）的 R6-02、R6-04 落在第 5a 片（`agent/T033-upload`，`d5cb4dd`；先合并了第 4b 片 `5fd7e4e`）：
+
+- R6-02：撤回第 5 轮的 `0ccce02`、`2877d38`（同样的内容只算一次）：`overFiles` 回到同步的逐个相加（不超过 25 MiB 的各个附件的大小），检查回到 `saveNow`（上传以前）。用例：同一个 `File` 四次不超、五次超过，五个同样字节的 25 MiB 附件超过；页面上五个同样字节的 25 MiB 附件说明合计超过上限，什么都不发，输入与附件留着。
+- R6-04：`ingest.backText` 放回失败的项时，前面加上草稿的命令词（`commandOf`：草稿选中了命令时，取到第一个空白为止的词，原样，加一个空格；没有选中命令的不加）。用例：页面上 `/待看 ` 带两个附件，第一次存入带 `command: later` 与 `options.read_later: true`，一个存成、一个失败，放回的是 `/待看 ` 与失败的附件，再按回车只上传、存入它，请求同样带 `command: later` 与 `options.read_later: true`；单元用例：只有文件失败时是 `/待看 `，链接与文件都失败时是 `/待看 ` 加失败的链接，别名 `/dk` 后面是换行的照输入的 `/dk` 加空格，没有选中命令的词（`/没有这个`）与开头有空格的不加。
+
+在 `d5cb4dd`（工作区干净）：`npm test --workspace frontend/apps/web` 900 个通过；`npm run lint`、`npm run format:check`、`npm run typecheck` 通过。检查的脚本与输出同第 3 片一节（`checks-r6/`）。
+
+变异测试：同一个脚本。`upload` 组 5 个变异体（同名同大小的只算一次、同一个附件只算一次、放回丢了命令词、没有选中命令的词也留、命令词后面没有空格），在 `d5cb4dd`（工作区干净）跑 `node --import tsx --test src/uploads.test.tsx`（在 `frontend/apps/web`）；日志 `reports/runtime/t033-mutants/mutants-t033-r6-upload.log`（SHA-256 `11f37aa78a08488f50fcffa179ee268815f49cdac5a8f3f6064074fc2fdf6e66`）：未变异的运行通过（退出码 0），5 个全部被杀。
