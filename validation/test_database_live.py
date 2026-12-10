@@ -180,6 +180,17 @@ def test_a_version_s_author_is_the_parser_a_user_or_ai(db):
             c.execute(insert, (a['ws'], r, 'a' * 64, 'b' * 64, f'q-{author}', author))
 
 
+def test_a_page_s_own_description_is_null_or_1_to_1000_characters(db):
+    """ADR-081 第 2 条：网址的简介是页面自己写的，没有就是 null；空串与超过 1000 个字符的被拒。"""
+    a = db['ids']['a']
+    c = db['conn']
+    for description in (None, '一', '简' * 1000):
+        new_resource(c, a['ws'], 'website', subtype='bookmark', page_description=description)
+    for description in ('', '简' * 1001):
+        with pytest.raises(psycopg.errors.CheckViolation):
+            new_resource(c, a['ws'], 'website', subtype='bookmark', page_description=description)
+
+
 def test_type_subtype_and_secret_constraints(db):
     a = db['ids']['a']
     c = db['conn']

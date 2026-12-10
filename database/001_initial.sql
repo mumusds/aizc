@@ -89,6 +89,7 @@ original_url text, source_artifact_id uuid, current_version_id uuid, content_lan
 read_later_at timestamptz, read_later_done_at timestamptz,
 revision bigint NOT NULL DEFAULT 1 CHECK(revision>0), user_revision bigint NOT NULL DEFAULT 1 CHECK(user_revision>0),
 created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(), deleted_at timestamptz,
+page_description text CHECK(page_description IS NULL OR (length(page_description)>0 AND length(page_description)<=1000)),
 UNIQUE(workspace_id,id), FOREIGN KEY(workspace_id,source_artifact_id) REFERENCES artifacts(workspace_id,id),
 CHECK(subtype IS NULL OR (subtype IN ('memo','snippet') AND type='note') OR (subtype IN ('bookmark','video') AND type='website')),
 CHECK(type<>'secret' OR (ai_policy='disabled' AND current_version_id IS NULL AND ai_summary IS NULL)),

@@ -13163,6 +13163,14 @@
               "null"
             ]
           },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 1000,
+            "description": "网页自己写的简介（`<meta name=\"description\">`，没有时取 `og:description`），只有网址（website）才有；不是模型生成的，模型的那段是 summary。没有时为 null（ADR-081）。"
+          },
           "current_version_id": {
             "type": [
               "string",
@@ -13260,6 +13268,7 @@
           "ai_tags",
           "categories",
           "summary",
+          "description",
           "current_version_id",
           "stars",
           "metadata_fetched_at",

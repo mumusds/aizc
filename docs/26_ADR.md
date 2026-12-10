@@ -3162,3 +3162,110 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
 **影响的文件。**
 - 合同：`contracts/i18n/zh-CN.json`、`contracts/i18n/en.json`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。不新增接口、表、列、命令、类型、枚举值、令牌。
 - 实现：`frontend/apps/web/src/` 下的外观（新）、`Settings.tsx`、`theme.ts`、`SignIn.tsx`、`App.tsx`、`reader.css`、`ui/ui.css` 及其测试，`tests/e2e/`。
+
+## ADR-081｜T039：网址的标题与简介、资源列表、网址页｜接受
+
+**背景。**
+- T039（R039）：只收藏网址（`fetch_content=false`）时得到标题、简介、标签，类型 website、子类型 bookmark；`/网址` 加关键词能在所有存过的原始链接、标题、域名、备注里找到它；可按域名筛选。步骤：抓取元数据（标题、描述、站点图标）而不归档正文；搜索 `scope=urls` 的实现与排序；网址列表页按域名分组。设计 `w14-links`，旅程 J18。
+- 已经有的：
+  - 存入：`fetch_content=false` 的链接存为 website、bookmark；按链接判断是网站首页或工具站的（`links.classify_url` 的 `website`）也是，视频站的是 website、video（`pipeline.kind_of`）。这些资源不抓取（ADR-050 第 1 条），标题是链接本身，`processing_state` 一直是 `partial`。
+  - 搜索：`scope=urls` 只在标题、原始链接（域名是链接的一部分）与备注里按关键词找，标题的命中算两次（ADR-059）；`filters.domains` 按域名与它下面的子域名过滤。网页端在首页打 `/网址` 加词时发 `scope=urls`（T037）。
+  - 短页面（ADR-060）：抓取、清洗以后正文不足 500 个字符的改为 website、bookmark，取页面的标题，没有简介。
+- 缺的：
+  - 简介没有地方存。`resources` 只有 `ai_summary`（模型生成的，接口里是 `Resource.summary`）；页面自己写的简介（`<meta name="description">`）不是模型生成的，AGENTS.md 要求原件、清洁正文、使用者写的、AI 生成的分开存。
+  - 站点图标也没有地方存（没有列，`version_artifacts.role` 里也没有）；原型 `w14-links` 的行里不显示图标。
+  - `listResources` 还没有实现（ADR-073：归 T004，M3）。R039 的接口里有它，网址页要按类型列出全部网址。
+  - 网址页（`/links`）还没有。
+
+**决定。**
+
+1. **元数据任务（`metadata`）。**
+   - 存入做出一个有原始链接的 website 资源（bookmark 或 video）时，在同一事务里排一个 `metadata` 任务（payload 是 `resource_id`；去重键 `metadata:<资源 id>:<链接的 SHA-256>`）。别的类型、生成的内容都不排；合并进已有资源的存入不排。
+   - 任务用 ADR-047 的取页函数抓这个链接：同样只经出口代理（ADR-049），同样的上限、超时与重定向规则。只读，不存：不写原件，不建正文版本，抓到的字节读完就丢。回应的媒体类型不是 `text/html` 或 `application/xhtml+xml` 的不读。
+   - HTML 由受限子进程（ADR-055）的新入口 `meta` 读：
+     - 标题：与清洗时取页面标题的规则相同（ADR-056；ADR-059 第 1 条：页面没有标题时不算有）。
+     - 简介：`<meta name="description">` 的 `content`，没有或是空的就取 `<meta property="og:description">` 的；连续的空白合成一个空格，去掉两端；空的算没有；超过 1000 个字符的取前 999 个再加“…”。
+     - 语言：与清洗时相同。
+   - 写回（一个事务，资源还在而且仍是 website 时）：
+     - 标题仍是存入时的链接时换成页面的标题（与 ADR-059 第 1 条的条件相同），页面没有标题就不换；
+     - `page_description` 写页面的简介，没有就是 null；
+     - 页面给了语言就写 `content_language`；
+     - `processing_state` 改为 `ready`，`revision` 加 1。
+   - 抓不到（被拒、失败、不是 2xx、超时）：照 ADR-050 第 4 条，能重试的原因按它的次数与间隔重试。最后仍抓不到，或者不是 HTML、子进程读不出：标题仍是链接，没有简介，`processing_state` 改为 `ready`，`revision` 加 1。网址本身已经存好，抓不到元数据不算“需要处理”；存入的回执不变（这一项在存入时已经完成）。
+   - 短页面（ADR-060）：清洗以后存为网址的页面，同时按上面的规则写简介（清洗的结果多一项简介）。
+   - 已经建好的库：迁移 0003 加列（第 2 条），并给每个有原始链接、仍是 `partial` 的 website 资源排一个 `metadata` 任务（按工作区，同迁移 0002 的做法；去重键相同，再跑一次不会重复）。
+2. **简介存在哪里。**
+   - `resources` 加一列 `page_description text`，可以为空，`CHECK (page_description IS NULL OR (length(page_description) > 0 AND length(page_description) <= 1000))`。它是页面自己写的简介，属于原件，不是模型生成的，也不是使用者写的。
+   - `Resource` 加必有的字段 `description`（字符串或 null，只读），就是这一列；`summary` 仍是模型生成的那段，不变。`getResource` 照返回它。
+   - 改法照 ADR-065 第 2 条：直接改 `database/001_initial.sql`；已经建好的库由迁移 0003 补上（`ADD COLUMN IF NOT EXISTS` 与同样的 CHECK）。
+   - 搜索不变：`scope=urls` 仍只找原始链接、标题、域名、备注（docs/13），简介不参与。
+3. **站点图标不做。** 没有地方存它（加列或文件角色都要另改合同），原型的网址页与它的行里都不显示图标（D24：界面以原型为准），R039 的验收也只要标题、简介、标签；抓图标还要再向网站发一个请求。T039 步骤里的“站点图标”因此不做，记进 `tasks/IDEAS.md`。
+4. **`listResources`。** R004 的接口，先由 T039 提供（R039 的接口里也有它），T004 照用。
+   - 权限 `resource:read`，令牌或会话；只列自己工作区的。
+   - 过滤，都照合同的参数：
+     - `type`、`subtype`：等于；
+     - `library_state`：等于，默认 `saved`；
+     - `tag`：有这个标签（不论来源）；`category`：在这个分类里；
+     - `read_later`：`pending` 是 `read_later_at` 有值而 `read_later_done_at` 没有；`done` 是两个都有；
+     - `domain`：原始链接的主机是它，或在它下面（与 `filters.domains` 相同：主机转小写、去掉末尾的点；给的域名也一样）；密文不算有链接。
+   - 排序：
+     - `created_desc`（默认）：`created_at` 新的在前；
+     - `updated_desc`：`updated_at` 新的在前；
+     - `read_later_desc`：`read_later_at` 新的在前，没有的排在最后；
+     - `stars_desc`：GitHub 仓库那一行的星标数多的在前，没有的排在最后；
+     - 值一样的按 `id` 排，翻页不重不漏。
+   - 翻页：`limit` 默认 30，至多 100。`next_cursor` 是不透明的字符串，带着排序方式、上一页最后一项的排序值与 id；没有下一页时是 null。游标读不出，或者和这次的排序不符：422 `validation_error`。
+   - 每一项是 `Resource`，字段与 `getResource` 返回的相同。只读，`Cache-Control: private, no-store`。
+   - `tests/contract/test_auth_contract.py` 把 `listResources` 记为先于 R004 提供的接口。
+5. **网址页（`/links`，原型 `w14-links`）。**
+   - 地址 `/links`，可以带 `q`（要找的词）、`domain`（只看这个域名）、`all=1`（包含其他收藏的链接）。
+   - 标题是“网址”（`links.title`）。标题下面的说明：没有 `q` 时是 `links.intro`；有 `q` 时是 `links.found`（词与条数）。
+   - 开关“包含其他收藏的链接”（`links.include_all`，`role="switch"`）：关着只列 website；开着列所有有原始链接的资源。
+   - 读：
+     - 没有 `q`：`listResources`，开关关着带 `type=website`，开着不带 `type`、只留有原始链接的；每页 100 条，读到没有下一页为止，至多 20 页（2000 条），更多的不列。
+     - 有 `q`：`searchKnowledge`（`scope=urls`，`mode=keyword`）；开关关着只留 `resource_type` 是 website 的结果。
+   - 按域名分组：域名是原始链接的主机名去掉开头的 `www.`。组按条数从多到少排，一样多的按域名；组头是域名（等宽字）与条数；组里照读到的顺序。
+   - 域名筛选：一排按钮，“全部域名”（`links.all_domains`）与条数最多的 8 个域名，各带条数；按下的那个 `aria-pressed`。按一个域名只显示那一组，地址带上 `domain`。
+   - 每一行：
+     - 列出时：类型的标记，标题，副行（简介；没有就是模型的简介；再没有就是备注），脚注（使用者的标签与模型的标签、域名），右边是类型名。
+     - 查找时：类型的标记，标题，副行是结果的摘录，脚注是域名，右边是类型名。
+     - 点一行打开它的阅读页。
+   - 什么都没有：`links.empty` 与 `links.empty_hint`。读失败：`links.failed` 与“重试”（`error.retry`）。
+   - `/网址`：命令栏里打 `/网址` 加词按回车，打开 `/links?q=<词>`；只有 `/网址` 按回车，打开 `/links`（原型 `submit` 的做法）。打字时首页的实时搜索照旧（`scope=urls`）。
+6. **文案键**（`contracts/i18n/zh-CN.json` 与 `en.json`，7 个，中英文照原型）：
+
+   | 键 | 中文 | 英文 |
+   |---|---|---|
+   | `links.intro` | 只存了链接、标题、简介的书签。想在所有收藏的原始链接里找，打开右边的开关，或输入 /网址 加关键词。 | Bookmarks: link, title and description only. To search the source links of everything you saved, flip the switch or type /link and a word. |
+   | `links.include_all` | 包含其他收藏的链接 | Include links of other items |
+   | `links.all_domains` | 全部域名 | All sites |
+   | `links.found` | 在存过的链接里找“{query}”：{count} 条。 | {count} links matching “{query}”. |
+   | `links.empty` | 没有网址 | No links |
+   | `links.empty_hint` | 粘贴一个网站首页的链接，或在扩展里点“收藏网址”。 | Paste a site address, or use “Save link” in the extension. |
+   | `links.failed` | 没能读到网址，请再试一次。 | The links could not be loaded. Try again. |
+
+   `links.failed` 原型里没有（原型没有后端），照 `reader.failed` 的说法。
+7. **不在 T039 的。**
+   - “抓取正文”（原型里书签行右边的按钮，把网址改成文章并抓正文）。合同里 `refreshResource` 的 `content` 目标现在只重试抓取或读取失败的文章（ADR-052、ADR-063）；把网址改成文章要先定类型怎么改、抓取任务怎么接到存入早已结束的资源上（ADR-050 的抓取任务跟着存入项走）。留给以后的任务，记进 `tasks/IDEAS.md`；网址页的书签行右边因此只有类型名。
+   - 重新抓元数据（`refreshResource` 的 `metadata` 目标）：仍是 409，归 T017。
+   - 视频（T060）：第 1 条的元数据任务对视频同样适用；T060 补它自己的验收（`contracts/vectors/url_kind.json`）。
+8. **分片。** 第 1 片：本条，列与 `Resource.description`（`getResource` 返回它），文案键（合同）。第 2 片：元数据任务、短页面的简介、迁移 0003。第 3 片：`listResources`。第 4 片：网址页与 `/网址` 的回车。第 5 片：端到端测试（J18）。
+
+**代价。**
+- 网址页一次最多列 2000 条，更多的只能用 `/网址` 加词去找。
+- 存入以后到元数据任务做完以前，网址的标题是链接本身。
+- 抓不到的网站只有链接作标题、没有简介，也没有重新抓的办法，直到 T017。
+- 简介不参与搜索。
+
+**验收。**
+- 合同：规格校验的 db 档（PostgreSQL 17 实机）：`page_description` 能写 null 与 1 到 1000 个字符，空串与 1001 个字符被拒。`getResource` 的回应按 OpenAPI 校验，带 `description`。
+- 元数据（集成测试，真实 PostgreSQL，页面替身，不上网）：只收藏网址的链接得到页面的标题与简介，`ready`；`og:description` 的退路；空白与截断；不是 HTML、抓不到、读不出时标题仍是链接、`ready`；不写原件、不建版本；别的类型不排任务；短页面也有简介；迁移 0003 补列、给旧的网址排任务、再跑不重复。
+- `listResources`（按 OpenAPI 校验）：各个过滤、四种排序、翻页每页不重不漏、坏游标 422、别的工作区的看不到、令牌要 `resource:read`。
+- 网址页（jsdom，与原型对照）：分组与条数、域名筛选、开关、查找与条数、空、读失败与重试、`/网址` 的回车。
+- 端到端（J18）：存一个只收藏网址的工具站链接，带一个 `#标签`，得到页面的标题与简介；`/网址` 加词按回车到网址页找到它；按域名筛选也能找到。
+
+变更测试：去掉上面每一条规则，都有测试失败。
+
+**影响的文件。**
+- 合同：`database/001_initial.sql`、`validation/test_database_live.py`、`contracts/openapi.yaml`、`contracts/openapi.json`、`contracts/i18n/zh-CN.json`、`contracts/i18n/en.json`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`；`tasks/IDEAS.md`。不新增接口、命令、枚举值、令牌。
+- 实现：`backend/app/` 下的存入、新的元数据任务、子进程的 `meta` 入口、清洗、资源接口与迁移 0003 及其测试；`frontend/apps/web/src/` 下的网址页（新）、`Root.tsx`、`App.tsx` 及其测试；`tests/e2e/`。
