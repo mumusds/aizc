@@ -37,6 +37,7 @@ from test_fetch_job import (
 )
 from test_ingestions_api import Saver
 
+from app import jobs, pipeline, worker
 from app.api.jobs import ATTEMPTS_MAX
 
 __all__ = ["alone", "config", "dns", "engine", "run", "saver", "site", "sites"]  # fixtures
@@ -274,6 +275,57 @@ def test_only_the_resource_s_fetch_job_is_queued_again(saver: Saver, site: Site,
         "SELECT state, max_attempts FROM jobs WHERE workspace_id = %s AND type = 'usage_rollup'",
         saver.account.workspace_id,
     ) == [("failed", 3)]
+
+
+def fetch_rows(saver: Saver) -> list[tuple[Any, ...]]:
+    """The workspace's fetch jobs, oldest first: the resource each is for, its id, state, attempt, max_attempts and
+    error code."""
+    return saver.rows(
+        """SELECT payload->>'resource_id', id, state, attempt, max_attempts, error_code FROM jobs
+           WHERE workspace_id = %s AND type = 'fetch' ORDER BY created_at""",
+        saver.account.workspace_id,
+    )
+
+
+def test_of_two_blocked_articles_only_the_one_asked_for_is_fetched_again(
+    saver: Saver, site: Site, run: Callable[..., None]
+) -> None:
+    """Two articles of the workspace, saved one after the other, both blocked: the earlier one fetched again is its
+    own job queued again; the later one's job stays as it was."""
+    _, _, first = blocked(saver, site, run, "/a")
+    _, _, second = blocked(saver, site, run, "/b")
+    (a, a_job, *_), later = fetch_rows(saver)
+    assert (a, later[0]) == (str(first), str(second))
+    answered = refresh(saver, first)
+    assert (answered.status_code, answered.json()["job_id"]) == (202, str(a_job))
+    assert fetch_rows(saver) == [(a, a_job, "queued", 1, 4, None), later]
+    assert later[2:] == ("blocked", 1, 3, "http_404")
+
+
+def test_an_article_of_a_cancelled_save_is_invalid_state_and_its_job_left_as_the_cancel_left_it(
+    saver: Saver, site: Site, engine: Engine, run: Callable[..., None]
+) -> None:
+    """Two articles: the first's fetch failed for good, the second's still to come; the save cancelled by a token
+    without resource:delete, which keeps both resources and the first's failed job (ADR-040). Fetching the first again
+    is 409: its save is over (the worker would end the job at once, sending nothing, and show it succeeded)."""
+    site.routes["/a"] = reply(200, PAGE, HTML)
+    site.routes["/b"] = reply(200, PAGE, HTML)
+    ingestion = str(saver.save(f"{link(site, '/a')} {link(site, '/b')}")["ingestion_id"])
+    run(fetches=0)
+    (_, first, *_), (_, second, *_) = fetch_rows(saver)
+    saver.rows("UPDATE jobs SET next_run_at = now() + interval '1 hour' WHERE id = %s RETURNING id", second)
+    claimed = jobs.claim(engine, saver.account.workspace_id, [pipeline.FETCH])
+    assert claimed is not None and claimed.id == first
+    jobs.fail(engine, claimed, worker.HANDLER_ERROR, retryable=False)
+    assert cancel(saver, ingestion, issue(saver, ["ingest:write"])[1]).status_code == 200
+    before = fetch_rows(saver)
+    assert before[0][2] == "failed"
+    resource = resource_of(saver, link(site, "/a"))
+    assert resource[4] is None  # kept, not in the trash
+    assert code(refresh(saver, resource[0])) == (409, "invalid_state")
+    assert fetch_rows(saver) == before
+    run()
+    assert site.requests == []
 
 
 @pytest.mark.parametrize(
