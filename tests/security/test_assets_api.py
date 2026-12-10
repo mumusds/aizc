@@ -690,6 +690,63 @@ def test_an_original_of_another_size_is_found_so_before_any_of_it_is_read_and_wi
     assert looked[-1] == 0  # its size, once that transaction had ended
 
 
+def test_a_client_gone_while_the_size_is_looked_at_has_none_of_the_original_read(
+    user: User, stash: Callable[..., storage.Stored], store: Path, app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The client goes while the check looks at the file's size (its own step, in a worker thread): the size found
+    right, nothing of the file is read after it, nothing is sent, the file is closed."""
+    stored = stash(user.account, secrets.token_bytes(2 * storage.CHUNK), "application/octet-stream")
+    scope = asgi_get(user, stored)
+    path = path_of(store, user.account, stored)
+    inode, real_fstat, real_read = path.stat().st_ino, os.fstat, os.read
+    looking, gone = threading.Event(), threading.Event()
+    looks, reads = 0, 0
+
+    def fstat(fd: int) -> os.stat_result:
+        nonlocal looks
+        found = real_fstat(fd)
+        if found.st_ino == inode:
+            looks += 1
+            if looks == 2:  # the check's (the first is the route's, opening it): waits for the client to have gone
+                looking.set()
+                gone.wait(10)
+        return found
+
+    def read(fd: int, n: int) -> bytes:
+        nonlocal reads
+        reads += real_fstat(fd).st_ino == inode
+        return real_read(fd, n)
+
+    sent: list[MutableMapping[str, Any]] = []
+
+    async def run() -> None:
+        asked = 0
+
+        async def send(message: MutableMapping[str, Any]) -> None:
+            sent.append(message)
+
+        async def receive() -> MutableMapping[str, Any]:
+            nonlocal asked
+            asked += 1
+            if asked == 1:
+                return {"type": "http.request", "body": b"", "more_body": False}
+            while not looking.is_set():
+                await asyncio.sleep(0.01)
+            gone.set()
+            return {"type": "http.disconnect"}
+
+        await app(scope, receive, send)
+
+    monkeypatch.setattr(os, "fstat", fstat)
+    monkeypatch.setattr(os, "read", read)
+    before = open_files()
+    asyncio.run(run())
+    assert gone.is_set()
+    assert (looks, reads) == (2, 0)
+    assert sent == []
+    assert open_files() == before
+
+
 @pytest.mark.parametrize("failing", [2, 4], ids=["while it is checked", "while its first piece is read"])
 def test_a_client_gone_while_a_read_fails_is_sent_no_error(
     user: User,

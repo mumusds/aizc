@@ -326,14 +326,15 @@ def read(conn: Executes, config: AppConfig, workspace_id: UUID, artifact_id: UUI
 
 
 def checked(found: Opened) -> Generator[bool, None, None]:
-    """Finds the open file to be of the artifact's size before any of it is read, then reads it once, a piece at a
-    time, one step each (a caller may stop between steps), and finds it to hold exactly the artifact's bytes (at most
-    one byte past its size is read); then leaves it at its start. Raises Corrupt when it does not hold them,
-    StorageUnavailable when it cannot be read."""
+    """Finds the open file to be of the artifact's size before any of it is read (a step of its own), then reads it
+    once, a piece at a time, one step each (a caller may stop between steps), and finds it to hold exactly the
+    artifact's bytes (at most one byte past its size is read); then leaves it at its start. Raises Corrupt when it does
+    not hold them, StorageUnavailable when it cannot be read."""
     digest, read, size = hashlib.sha256(), 0, found.artifact.size_bytes
     try:
         if os.fstat(found.fd).st_size != size:
             raise Corrupt(str(found.artifact.id))
+        yield True  # a step of its own: a caller gone meanwhile has nothing read
         while read <= size:
             piece = os.read(found.fd, min(CHUNK, size + 1 - read))
             if not piece:
