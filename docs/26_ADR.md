@@ -3359,3 +3359,103 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
 **影响的文件。**
 - 合同：`contracts/openapi.yaml`、`contracts/openapi.json`、`contracts/examples.json`（`IngestionItem` 的示例加 `link`，预览的两个示例）、`contracts/requirements.json`（R003 的接口加 `previewIngestion`）、`contracts/i18n/zh-CN.json`、`contracts/i18n/en.json`、`validation/test_contracts.py` 与 `validation/test_drift.py`（操作数 112 → 113）、`README.md` 与 `docs/07_API.md`（操作数，生成的接口表）、`docs/24_REQUIREMENTS_TRACEABILITY.md`（生成）、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。不新增表、列、命令、枚举值、令牌权限。
 - 实现：`backend/app/api/ingestions.py` 与它的测试；`frontend/apps/web/src/` 下的命令栏、回执与新的预览对话框及其测试；`tests/e2e/`。
+
+## ADR-083｜T033：上传文档，转成清洁正文，存为笔记｜接受
+
+**背景。**
+- T033（M2）的验收：MD、HTML、TXT、DOCX、文本型 PDF 上传后统一转成清洁正文，归入“笔记”（内部 `document`，D04 的界面对应）；扫描件、加密 PDF、旧版 DOC 明确提示不支持或降级；原文件始终可下载。步骤：服务端探测真实类型，不信扩展名；限额与压缩炸弹防护；各格式转换器输出同一 AST；错误提示用用户能看懂的话。
+- 规格里已有的：
+  - `uploadAsset`（`POST /api/v1/assets`，`multipart/form-data`，字段 `file`、`purpose`，权限 `ingest:write`，回 `Asset`），没有实现。docs/07 第 3 节：先检查限制和文件签名，再建私有 artifact；单文件 25 MiB，一批至多 20 个，合计 100 MiB（`contracts/enums.json` 的 `file_max_bytes`、`files_per_batch`、`batch_files_max_bytes`）；没有被存入引用的暂存文件 24 小时后回收。
+  - `createIngestion` 的 `asset_ids`（至多 20 个），现在不为空就 422。`artifacts` 表（状态 `staged`、`available`、`quarantined`、`deleted`，`original_filename`），`ingestion_items.asset_id`，`resources.source_artifact_id`。
+  - 对象存储（ADR-048：同一工作区相同的字节只有一行），下载原件 `getAsset`（ADR-051），受限的子进程解析（ADR-055），清洗（ADR-056）、Markdown（ADR-064）都已经有。
+  - docs/10 第 6 节：DOCX 用 Mammoth 转 HTML，再统一消毒与转 AST，外部文件访问关闭；文本型 PDF 输出块与页码，版式复杂时优先原文件；Markdown 用真正的解析器；HTML 去掉脚本、按白名单留节点与属性；旧 `.doc` 不当 DOCX。docs/17 第 4 节：扩展名不是 MIME；DOCX 压缩炸弹、外部关系与实体、PDF 嵌入脚本、加密文件、路径穿越都要有测试；解析进程不带令牌、不访问网络。
+- 缺的：
+  - 读者拿不到资源的原件：`Resource` 没有原件的 artifact。
+  - 转换在哪一步做、转不出来时项与资源是什么状态、回执说什么，都没有写。
+  - 多部分请求体的解析：后端没有能流式解析 `multipart/form-data` 的依赖。
+
+**决定。**
+
+1. **上传 `uploadAsset`。**
+   - 只认 `purpose=upload`。`capture`（扩展捕获的页面）归 T005、T028，`generated` 没有用到它的地方：都回 422（`invalid_request`，字段 `body.purpose`）。
+   - 请求体必须是 `multipart/form-data`，恰好一个 `file` 部分（带文件名）、一个 `purpose` 部分；别的部分、重复的部分、没有边界、写坏的多部分格式都是 422。请求体按收到的字节数计，超过 `file_max_bytes` 加 64 KiB（边界与各部分的头）立刻 413，不再读；文件部分超过 `file_max_bytes` 也是 413（`details.limit: "file_max_bytes"`）；文件是空的 422。解析用 `python-multipart` 的流式解析器（FastAPI 与 Starlette 用的同一个；每部分的头至多 8 个、每个头连同语法至多 4224 字节，都是它的默认；边界至多 256 字节），整个文件留在内存里（至多 25 MiB），不写临时文件。
+   - 类型只按内容认，文件名与请求里声明的类型都不作数：
+     - PDF：开头 1024 字节内有 `%PDF-`：`application/pdf`。
+     - DOCX：ZIP（`PK\x03\x04` 开头），中央目录里有 `[Content_Types].xml` 与 `word/document.xml`：`application/vnd.openxmlformats-officedocument.wordprocessingml.document`。只读中央目录，不解压；条目多于 10,000 个是 415。
+     - 旧版 DOC：OLE2 复合文档（`D0 CF 11 E0 A1 B1 1A E1` 开头）：`application/msword`，收下，转换时按第 3 条“不支持”处理（原件可下载）。
+     - 文本：是合法的 UTF-8（可以有 BOM），没有 NUL：开头（去掉 BOM 与空白）是 `<!doctype html` 或 `<html`（不分大小写）的是 `text/html`；否则文件名以 `.html`、`.htm` 结尾的是 `text/html`，以 `.md`、`.markdown` 结尾的是 `text/markdown`；其余 `text/plain`。文件名只在“已经认定是文本”以后，用来分 Markdown、HTML 与纯文本。
+     - 别的（图片归 T048，压缩包、可执行文件、别的编码的文本……）：415（`unsupported_media_type`）。
+   - 存进对象存储（ADR-048 的 `put`）。新的行是 `staged`，文件名是请求里的文件名（去掉路径部分与控制字符，至多 255 个字符）；同样的字节已有 `staged` 的行，文件名与类型按这次的改写；已有 `available` 的行照旧（第一次的文件名与类型）；`deleted` 的行回到 `staged`；`quarantined` 的 409（`invalid_state`）。回 201 与 `Asset`（`purpose` 是 `upload`）。不要 `Idempotency-Key`：同样的字节就是同一行，重发不会多存。
+   - 暂存的文件由以后的回收任务按 docs/07 第 3 节清理（ADR-048 第 5 条）；在那之前，上传了没存入的文件占着空间。
+   - 配额（`storage_bytes`）由用量的任务做，本条不计。
+
+2. **存入文件：`createIngestion` 的 `asset_ids`。**
+   - 检查（都在写任何行以前，与别的 422 同一处）：每个都是本工作区的、`staged` 或 `available` 的、类型是第 1 条认的五种之一（抓取存下的原件不行）；同一个不能写两次；合计不超过 `batch_files_max_bytes`（`details.limit: "batch_files_max_bytes"`）。不合要求的 422（`invalid_request`，字段 `body.asset_ids`）。`previewIngestion`（ADR-082）照做同样的检查。
+   - 项：文字里的链接照旧各一项，然后每个文件一项，按 `asset_ids` 的次序。有文件时，链接与标签以外的文字是每一项的备注（与链接项相同，ADR-044），#标签是每一项的用户标签；文字不再单独成一项。
+   - 文件的身份是它的 artifact：本工作区已有 `source_artifact_id` 是它的 `document`（不论在资料库、归档还是回收站），这一项是 `duplicate`，合并进它并放回资料库（标签、备注、来源照链接的合并规则）；预览里是 `existing`。否则建一份 `document`：标题是文件名去掉最后一个扩展名（没有文件名时是 artifact 的类型名，如 `PDF`），`source_artifact_id` 是这个文件，`ai_policy` 照存入的选项（与链接项相同，默认 `inherit`，`document` 类型的默认是 `local_only`：不发给远端模型）；项 `processing`，排转换任务。存入时 artifact 变成 `available`。
+   - 预览里文件项的类型是 `document`，标题按上面的规则。
+
+3. **转换任务 `convert`。**
+   - 去重键 `convert:<项>:<文件的 SHA-256>`。在受限的子进程里转换（ADR-055：不带令牌与密钥、不访问网络、内存与时间有上限），读文件时核对哈希（ADR-048）。
+   - 各类型：
+     - `text/markdown`：ADR-064 的 Markdown 转块。
+     - `text/html`：ADR-056 的清洗，没有页面地址：相对的链接与图片地址不留；不排图片任务，图片块只留它写的地址，不去取（取别处的图会让对方知道这份私人文档被打开）。
+     - `text/plain`：每个不空的行是一段，按原来的次序。
+     - DOCX：先查 ZIP：条目至多 10,000 个，解压后合计至多 50 MiB、每个条目的压缩比至多 100，条目名不能是绝对路径、不能含 `..`；不合的是“不支持”。再用 Mammoth（`external_file_access=False`，不用文档里嵌的样式表）转 HTML，按 `text/html` 一样清洗。文档里的图片这一版不留：图片块不建，项的警告加 `PARTIAL_MEDIA`（docs/09 第 6 节，“正文已保存，部分图片不可用”）。
+     - PDF：用 `pypdf`（它自己的解压与对象数上限照默认）。加密的是“不支持”（`PDF_ENCRYPTED`）。每页 `extract_text()`；全部页面的非空白字符少于每页 20 个，是扫描件（`PDF_NO_TEXT`），“不支持”。否则每页按空行分段，段内的换行：两边都是中日韩文字时直接相连，否则换成一个空格；每段记下页码（块的 `origin`）。PDF 的版式靠推断，项的警告加 `CONTENT_REVIEW_REQUIRED`（“已保留原文件，排版需检查”）。
+     - `application/msword`：“不支持”（`DOC_LEGACY`）。
+   - 转出来的块按 ADR-054 的规范 AST 校验（深度、块数、每块的长度，docs/10 第 8 节）；不合的、子进程拒绝的、超时以外的失败，都是“不支持”（`FILE_UNREADABLE`）。超时重试（与抽取任务相同），用完次数也是 `FILE_UNREADABLE`。
+   - 转出来了：建一个内容版本（作者 `parser`，生产者写明转换器与版本），作为当前版本；资源 `ready`；项 `succeeded`（带上面的警告）。与抽取任务转出来以后一样，按 ADR-062 的条件排结构任务。
+   - “不支持”：资源只有原件，没有版本，`partial`；项 `succeeded`，警告是原因（`DOC_LEGACY`、`PDF_ENCRYPTED`、`PDF_NO_TEXT`、`FILE_UNREADABLE`）。没有要使用者做的事，所以不是 `needs_action`；原件照样可以下载。
+   - 撤销存入（ADR-040）对文件项与链接项相同。
+
+4. **原件可以下载。** `Resource` 加 `original_asset_id`（`[string, null]`，`uuid`）：资源的原件（`source_artifact_id`，`available` 时），没有就是 null。上传的文档是那个文件，抓取的文章是它的 WARC。阅读器的“原文”视图对有 `original_asset_id` 的资源给出“下载原文件”（`getAsset`，ADR-051 的头部：非图片都是附件下载）。
+
+5. **网页：命令栏存文件。**
+   - 带附件回车（存入模式）：先在本地查数量与大小（多于 20 个、单个超过 25 MiB、合计超过 100 MiB 的说明哪一条，不发请求，输入与附件都留着），再逐个 `uploadAsset`（一个回答了再发下一个；回执的“正在存入”这一行显示“正在上传 第 n / N 个”）。
+   - 都传上了、项不多于 20：直接存入（`asset_ids` 是上传回的 id，按附件的次序）。有文件被拒绝（415、413）或项多于 20：显示 ADR-082 的预览，文件逐个列出，被拒绝的标“不支持”与原因（“这种文件存不了”“超过 25 MB”），三个数之外多一个“不支持”的数；确认只存能存的。上传没有回答（断网、5xx）：说明没能上传，输入与附件都留着，可以再按回车。
+   - 回执：文件项是“笔记”的类型标记，标题是文件名；警告各有一句（第 6 条）。
+
+6. **文案。** 新加的键（中文、英文）见下表。
+
+   | 键 | 中文 | English |
+   | --- | --- | --- |
+   | `command.upload.progress` | 正在上传 第 {n} / {total} 个 | Uploading {n} of {total} |
+   | `command.upload.failed` | 没能上传，你的输入与附件还在，可以再按回车。 | The upload failed. Your input and files are still here; press Enter to try again. |
+   | `command.upload.too_many` | 一次最多存 {max} 个文件。 | At most {max} files can be saved at once. |
+   | `command.upload.too_big` | 单个文件不能超过 {limit}。 | Each file must be at most {limit}. |
+   | `command.upload.too_much` | 文件合计不能超过 {limit}。 | Files together must be at most {limit}. |
+   | `batch.preview.unsupported` | 不支持 | Not supported |
+   | `batch.unsupported.type` | 这种文件存不了 | This kind of file cannot be saved |
+   | `batch.unsupported.size` | 超过 {limit} | Over {limit} |
+   | `receipt.file.partial_media` | 正文已保存，部分图片不可用 | Saved; some images are not available |
+   | `receipt.file.review` | 已保留原文件，排版需检查 | Original kept; check the layout |
+   | `receipt.file.doc_legacy` | 已保留原文件；旧版 Word（.doc）读不出正文，可另存为 .docx 再存 | Original kept; old Word files (.doc) cannot be read; save it as .docx and try again |
+   | `receipt.file.pdf_encrypted` | 已保留原文件；加密的 PDF 读不出正文 | Original kept; an encrypted PDF cannot be read |
+   | `receipt.file.pdf_no_text` | 已保留原文件；这个 PDF 没有文字（可能是扫描件） | Original kept; this PDF has no text (perhaps a scan) |
+   | `receipt.file.unreadable` | 已保留原文件；读不出正文 | Original kept; its text could not be read |
+   | `reader.download_original` | 下载原文件 | Download the original |
+
+   `command.hint.files`（“附件暂时不能存入”）在网页存文件的那一片不再用，同一片从两个文案目录里删去（只删这个键；那一片因此照改合同的流程由人合并）。
+
+**代价。**
+- 三个新的生产依赖：`python-multipart`（多部分请求体）、`mammoth`（DOCX）、`pypdf`（PDF），都是纯 Python；DOCX 与 PDF 只在子进程里导入。
+- 只认 UTF-8 的文本；GBK 等编码的文本文件要先转成 UTF-8。
+- DOCX 的图片这一版不留（警告说明）；PDF 只取文字，表格、多栏、公式按文字的次序成段，排版要对照原文件。扫描件不做 OCR（docs/10 第 6 节：OCR 是显式可选的另一件事）。
+- 同样的字节在工作区里是同一个文件（ADR-048），已经存入过的文件的名字以第一次为准；文档的标题是文件名，不用文档里写的标题。
+- 上传了没存入的文件在回收任务做出来以前占着空间；配额不在本条。
+
+**验收。**
+- `uploadAsset`（按 OpenAPI 校验）：五种类型各认对，扩展名与声明的类型骗不过（改名的可执行文件、PNG、ZIP 是 415；`.txt` 的 PDF 是 PDF）；25 MiB 可以、多一个字节 413，请求体太大时不读完就 413；空文件、缺部分、多部分、写坏的格式 422；`purpose` 不是 `upload` 422；同样的字节两次是同一个 id；令牌没有 `ingest:write` 403；没有写任何临时文件。
+- `createIngestion` 与 `previewIngestion` 的 `asset_ids`：别的工作区的、抓取的原件、写两次的、合计超过 100 MiB 的 422；项的次序、备注与标签、已存过的文件合并（含回收站里的）、新文档的标题与策略。
+- 转换任务（真实子进程，`tests/security`）：MD、HTML、TXT、DOCX、PDF 各转出预期的块与页码；DOCX 的压缩炸弹（压缩比、合计、条目数）、外部关系（链接的图片与外部文件不读）、路径穿越的条目名；PDF 的加密、扫描件、带 JavaScript 的 PDF（脚本不执行，只取文字）；旧版 DOC；“不支持”的资源、项与警告；超时重试。
+- `getResource` 的 `original_asset_id`，与经它下载到的字节相同。
+- 网页（jsdom）：带附件回车的本地检查、逐个上传与进度、被拒绝的文件进预览、确认只存能存的、没回答时都留着；回执的文件项与警告文案；阅读器的下载链接。
+- 端到端：拖入 MD、DOCX、PDF 与一个 PNG，PNG 在预览里不支持，其余三个存成笔记，打开能读、能下载原文件。
+
+变更测试：去掉上面每一条规则，都有测试失败。
+
+**影响的文件。**
+- 合同：`contracts/openapi.yaml` 与 `contracts/openapi.json`（`Resource.original_asset_id`）、`contracts/examples.json`、`contracts/i18n/zh-CN.json`、`contracts/i18n/en.json`、`docs/07_API.md`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。不新增接口、表、列、命令、枚举值。
+- 依赖：`pyproject.toml`、`uv.lock`。
+- 实现：`backend/app/api/assets.py`、`backend/app/api/ingestions.py`、`backend/app/pipeline.py`、`backend/app/storage.py`、新的转换任务与子进程入口；`frontend/apps/web/src/` 的命令栏、预览、回执、阅读器；测试与 `tests/e2e/`。

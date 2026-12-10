@@ -2,6 +2,16 @@
 
 > 知藏 · TechVault｜开发规格 2.1｜2026-11-24｜文档状态：实施基线，不是已上线的产品。
 
+## 2.1 第六十五批：上传文档，转成清洁正文，存为笔记（2026-12-10）
+
+按 [ADR-083](26_ADR.md)（T033 上传 MD、HTML、TXT、DOCX、文本型 PDF）：
+
+- `uploadAsset` 实现：只按内容认类型（PDF、DOCX、旧版 DOC、UTF-8 的 HTML、Markdown、纯文本），别的 415；25 MiB 上限、请求体太大不读完就 413；同样的字节是同一个文件。
+- `createIngestion` 与 `previewIngestion` 接受 `asset_ids`：每个文件一项，存成笔记（`document`），已经存过的文件合并进原来的笔记。
+- 新的转换任务在受限的子进程里把文件转成规范块，建正文版本；扫描件、加密的 PDF、旧版 DOC 与读不出的文件只留原件，回执说明原因。
+- `Resource` 加 `original_asset_id`，阅读器可以下载原文件。命令栏带附件回车时逐个上传，被拒绝的文件在预览里标“不支持”。文案目录加 15 个键；`command.hint.files` 在网页那一片不再用时删去。
+- 新的生产依赖：`python-multipart`、`mammoth`、`pypdf`。
+
 ## 2.1 第六十四批：批量链接的预览、逐项结果与只重试失败项（2026-12-09）
 
 按 [ADR-082](26_ADR.md)（T003 批量链接与拖放文件）：
