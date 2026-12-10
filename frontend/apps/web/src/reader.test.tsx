@@ -586,6 +586,21 @@ test('a retry that leaves images missing says so, and can be asked again; a 409 
   }
 });
 
+test("a document's image not fetched has no retry: a document's images are never fetched (ADR-083 point 3)", async () => {
+  const document_ = { ...RESOURCE, type: 'document', original_url: null };
+  const { container, asked } = await reader(`/item/${ID}`, {
+    resource: () => json(200, document_),
+    content: () => page(missing(), missing()),
+  });
+  const figures = [...prose(container).querySelectorAll('.figure__missing')];
+  assert.deepEqual(
+    figures.map((figure) => figure.querySelector('span')?.textContent),
+    [zh['reader.image_missing'], zh['reader.image_missing']],
+  );
+  assert.equal(container.querySelectorAll('.figure__missing button').length, 0);
+  assert.ok(!asked.includes(REFRESH));
+});
+
 test('leaving the page stops following the retry; an image with no address has no retry', async (t) => {
   const { container, asked, click } = await reader(`/item/${ID}`, {
     content: () => page(missing(), unaddressed()),
