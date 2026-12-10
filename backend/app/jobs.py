@@ -111,6 +111,16 @@ class DuplicateJob(Exception):
     """The dedupe key already names a job with a different type or payload."""
 
 
+class Refused(Exception):
+    """Raised by a success's write-back that finds its job cannot succeed after all (a file lost since it was read:
+    ADR-083 point 3, R5-02): what it wrote is rolled back with the transaction, and the job fails for good with `code`
+    (worker: jobs.fail, its type's when_failed in that transaction), as when its handler returns that failure."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
 # What a job type does once one of its jobs has failed for good (its retries spent, its last lease lost): runs in the
 # transaction that records `failed`, with the workspace, the payload and the error code (T001: the ingestion it was
 # to make says so, as the job may later be cleaned away).
