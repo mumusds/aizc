@@ -71,3 +71,18 @@
 各片修改以后的检查与变异测试见 `reports/evidence/T033/README.md` 的“合同审核第 3 轮以后的修改”各节：第 2 片 5/5（2a 4 个、2b 1 个）、第 3 片 2/2、第 4a 片 2/2、第 4b 片 6/6。第 5a、5b 片与端到端片没有修改，只合并了下面各片。端到端片合并以后（`f311c1a`，工作区干净）：`tests/e2e/uploads.spec.ts` 在三个浏览器里通过；`tests/unit` 与 `tests/contract` 1566 个、`tests/security` 2457 个、`tests/integration` 393 个通过（分开的 pytest 进程，都带 `-W error`，真实 PostgreSQL 17）。日志在 `reports/runtime/t033-review/regress-r3-f311c1a/`，SHA-256：`summary.txt` `173a44fe919db1579f35b0588f38060ffda18057fc40706fb5b81cd5901bb82c`、`e2e.out` `c68a28bd406bfacbf05caff7c0f6d4e2f976d330efd610c114da132ebfa45487`、`unit-contract.out` `ea1bbe35f27ce4aaba7d65c7f9831a464e41ce1a4f79e0da96a0d44890e3f9ec`、`security.out` `1c39374720bf6788b994990843d27eced9df4d2a369fed67ae65fffc0af17d89`、`integration.out` `58bf31c3e311b9cabd3f638f24978e4188112d8e7b097dd1169ffad4bbae7d5f`。
 
 第 3 轮：高、中级 7 条，误报 0。
+
+## 第 4 轮
+
+审核 `9e8b183...429191d`（xhigh，重点是第 3 轮以后的修复提交 `4d595a1..429191d`）。`reports/runtime/t033-review/contract-r4-review.json`（审核目录里的 `review.json` 的副本，SHA-256 `312d614df975dc1bc703696e29a6032a588635d7589db95bfcd57077c5ee3994`）：要修改，2 高 4 中 0 低。6 条都核实成立。规则的改写在 ADR-083 与 OpenAPI（`bf41d1c`），实现的修改落在各条所在的片上：
+
+- **R4-01（高）单元格用了标题样式，整张 Word 数据表就拆成段落。** 第 3 轮只把按单元格字数认排版表格的那一条对 Word 停用，单元格里有标题的那一条还在，表头用了标题样式的数据表照样拆成段落，各列的值对不上表头。改写第 3 条：ADR-057 第 2 条按单元格内容认排版表格的两条（超过 1000 个字符、单元格里有标题）对 Word 的表格都不用，标题的文字就是单元格的文字；只有一格的、单元格里套着表格的照旧按容器读（表格块的单元格只有文字，放不下里面的表格）。实现：第 4b 片（`by_content`）；用例是表头用标题样式又有合并单元格的表格。
+- **R4-02（高）同样字节的两个附件只剩一项结果。** 同样的字节上传回同一个 id，原来第 2 条把写两次当 422、网页端去掉重复，第二个附件在预览与回执里都没有自己的一项。改写第 2 条：同一个文件写了几次就是几项，次序照 `asset_ids`，后面的项与文字里重复的链接一样，预览里 `repeated`，存入时合并进前一项的文档，只建一份文档；合计的字节只算一次。实现：第 3 片（`_files`、预览）、第 4a 片（只有一个版本，后一项 `duplicate`）、第 5a 片（每个附件一项，失败的各自放回）。
+- **R4-03（中）取消一个转换任务的验收与存入的汇总规则相反。** 验收写的是项与存入都 `cancelled`，第 3 条与代码是 ADR-058 按各项汇总。改写验收：回执里这一项 `cancelled`，存入按各项汇总（只有这一项时 `partial`；同批还有项在处理时 `processing`，都结束以后 `partial`）。代码本来就这样（`pipeline.state_of`）；第 4a 片加了同批两项的用例。撤销整次存入（`cancelIngestion`）的预期在 ADR-040，这一轮没有改。
+- **R4-04（中）存入收的类型写成五种，漏了旧版 DOC。** 改写第 2 条：类型是第 1 条收下的六种之一（五种转换，旧版 DOC 只保留原件）。代码本来就收六种（`uploads.TYPES`）；第 3 片加了旧版 DOC 预览与存入的用例，第 4a 片的用例加上下载原件、核对字节。
+- **R4-05（中）链接清单带文件的请求在 OpenAPI 里仍然合格。** `IngestionRequest` 加了条件：`asset_ids` 不为空时，`options.link_extract` 只能是 `none`，`command` 不能是 `open_source`、`web`；`link_extract` 的说明写明文本附件按行拆链接是 T049 的；`contracts/examples.json` 的 `command_open_source_with_link_file` 改为不合格的例子，另加只有文字的链接清单 `command_open_source_link_list_in_text` 作合格的例子；docs/07 照此加了说明。接口的检查本来就照 ADR-083 第 2 条做（第 3 片 R2-02、R3-04 的用例）。
+- **R4-06（中）根元素在开头 1024 字节以后的 SVG 仍当文本收下。** 改写第 1 条：去掉 BOM 以后跳过 XML 的序言（空白、XML 声明、注释、处理指令与 `<!doctype …>` 连同内部子集），第一个元素是 `svg`（可以带命名空间前缀，不分大小写）的是 SVG，序言多长都往后读，不限于开头 1024 字节，从头到尾只读一遍，不解析实体。实现：第 2a 片（`uploads._svg`）；第 2b 片的接口用例（根元素前有长注释的 SVG 也是 415，什么都不存）。
+
+各片修改以后的检查与变异测试见 `reports/evidence/T033/README.md` 的“合同审核第 4 轮以后的修改”各节：第 2 片 9/9（2a 8 个、2b 1 个）、第 3 片 4/4、第 4a 片 1/1、第 4b 片 5/5、第 5a 片 1/1。第 5b 片与端到端片没有修改，只合并了下面各片。端到端片合并以后（`6544fb6`，工作区干净）：`tests/e2e/uploads.spec.ts` 在三个浏览器里通过；`tests/unit` 与 `tests/contract` 1607 个、`tests/security` 2463 个、`tests/integration` 393 个通过（分开的 pytest 进程，都带 `-W error`，真实 PostgreSQL 17）。日志在 `reports/runtime/t033-review/regress-r4-6544fb6/`，SHA-256：`summary.txt` `173a44fe919db1579f35b0588f38060ffda18057fc40706fb5b81cd5901bb82c`、`e2e.out` `482a500ac737f2cfe408046e19dac9e9e64dd8ccd9a000a2bf462ff34deadca7`、`unit-contract.out` `2188464c4348c918a346616c746fa1b855231373743a0857ab9ffef3e152e5d5`、`security.out` `7db9f56684b769bbbd5a7c42b33f1a9d320a638d360077a1be5fdaa7c1441dda`、`integration.out` `77e61c138db06ebab5564c36a6a26385d2efdcea9d084220e957049a812886e4`。
+
+第 4 轮：高、中级 6 条，误报 0。
