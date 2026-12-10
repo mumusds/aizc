@@ -10,8 +10,9 @@ T033 按 ADR-083 分片做，每片一个分支，叠在前一片上：
 | `agent/T033-route` | 第 2b 片：`uploadAsset` 路由（先认证、读请求体期间不占数据库连接、两种 413、422 的字段、415、409、503） | 代理 |
 | `agent/T033-save-files` | 第 3 片：`createIngestion` 与 `previewIngestion` 的 `asset_ids`，文件项建文档、排转换任务（第 2 条） | 代理 |
 | `agent/T033-convert` | 第 4a 片：转换任务（第 3 条）的 Markdown、HTML、TXT 与旧版 DOC；文档的图片不去取 | 代理 |
+| `agent/T033-convert-docs` | 第 4b 片：转换任务的 DOCX 与 PDF；依赖 `mammoth`、`pypdf` | 代理 |
 
-以后的片：DOCX 与 PDF 的转换（第 3 条，第 4b 片）、网页（命令栏上传、预览、回执、阅读器的下载）、端到端。
+以后的片：网页（命令栏上传与预览、回执的警告、阅读器的下载）、端到端。
 
 ## 第 2 片（2a、2b）审核以前的检查
 
@@ -39,3 +40,12 @@ T033 按 ADR-083 分片做，每片一个分支，叠在前一片上：
 - `987178a` 只加用例（转换期间文档变了不写版本；写回先锁存入再锁文档；子进程的块数上限在编号以前、U+0000、不是 UTF-8）：在它上面（工作区干净）`tests/security/test_convert_job.py` 与 `tests/unit` 1339 个通过，退出码 0，输出 `reports/runtime/t033-mutants/t033s4a-tests.out`（SHA-256 `b22ba88ae9e3ee44cff4226d9cff110e2ed1ea8473bc69c5afb65bdb85ae74a1`）。`ruff check`、`ruff format --check`、`mypy`（182 个文件）通过；`verify.py --write-manifest`、`gen_docs.py --check`，docs、reference、design、manifest PASS。
 - 变异测试：脚本 `reports/runtime/t033-mutants/mutants-t033s4a.py`（SHA-256 `be3e1017f746250177863edd9f64640376216ebbe5e5e920d52c89e2d676f25e`）有 30 个变异体，每个去掉一条规则（转换任务：结构任务、来源 artifact、设为当前版本、语言、版本的标题是文件名、DOC 不进子进程、超时与存储不可用重试、回答的键与警告的类型、已有正文与不再是文档的不转换、写回时再看文档、先锁存入、租约丢失；文件项：失败到底的 `FILE_UNREADABLE`、之后转出来的换掉它、存入状态重算、警告写入；文本：空行、三种行尾、两头空白、BOM、U+0000、块数在编号以前的上限、一行的上限；没有自己的地址；HTML 的入口；文档的图片任务不排、`refreshResource` 不排），每个只跑对应的测试（`-x -W error`）。在 `987178a`（工作区干净）：未变异 19 个通过；30 个全部被杀（都是断言失败，没有导入或语法错误）。日志 `reports/runtime/t033-mutants/t033s4a-mutants-987178a2.log`（SHA-256 `dd309e48ed7561176dce6dc1a45a8e28282b77e834e8a1461ddb02f168ec9224`）。
 - 没有变异的一条：文件项结束只改 `processing` 的项（`END_FILE`）。撤销在同一个事务里把项与它的转换任务一起取消，取消了的任务不能重试（`admin_job_action` 只重试 `failed` 的），能写回的转换遇不到撤销结束了的项；去掉这个条件在能到达的状态里与原来相同（与抽取任务的 `END_FETCH` 一样留着它防万一）。
+
+## 第 4b 片（转换任务：DOCX、PDF）审核以前的检查
+
+`agent/T033-convert-docs`：ADR-083 第 3 条补写 DOCX 与 PDF（`3c90d9d`），子进程里的 `file_docx`（先只读中央目录查 ZIP：条目数、合计、压缩比、条目名；Mammoth 不开外部文件、不用文件自带的样式表，图片不留、有图片时警告 `PARTIAL_MEDIA`）与 `file_pdf`（pypdf；加密的 `PDF_ENCRYPTED`、平均每页不到 20 个非空白字符的 `PDF_NO_TEXT`，都是项成功、文档留在 `partial`、原件可下载；按页、按空行分段，段内的行按 CJK 规则相接，来源是页码；警告 `CONTENT_REVIEW_REQUIRED`），新的生产依赖 `mammoth` 1.13.0 与 `pypdf` 7.1.0（`95a5a04`），清单（`e2a6678`），补的用例（`b7455f6`：文件自带的样式表不用）。
+
+- 在 `e2a6678`（工作区干净）按门禁的范围分开跑：`tests/unit` 与 `tests/contract` 1476 个通过；`tests/integration` 393 个通过；`tests/security` 2412 个通过；三次退出码都是 0。输出 `reports/runtime/t033-mutants/t033s4b-related.out`（SHA-256 `b5d94abe11b8b5ab90bbb3f283a9a5ab611886545fd0b019fb825e57b0567071`）。`ruff check`、`ruff format --check`、`mypy`（182 个文件）通过；`verify.py --write-manifest`、`gen_docs.py --check`，docs、reference、design、manifest PASS。
+- `b7455f6` 只加用例：在它上面（工作区干净）`tests/security/test_convert_job.py` 与 `tests/unit` 1378 个通过，退出码 0，输出 `reports/runtime/t033-mutants/t033s4b-tests.out`（SHA-256 `93854fb72a27381560cb9f9b7eeb35393350ff8a7dd5cd417515d8d9485a7ed4`）。
+- 变异测试：脚本 `reports/runtime/t033-mutants/mutants-t033s4b.py`（SHA-256 `b452ef9bc8513134d621db4f6c91129cc701363d4e11940b4f5b0de195b0b25c`）有 21 个变异体，每个去掉一条规则（ZIP：不查、条目数、合计、压缩比、反斜杠当分隔符、绝对路径、盘符、`..`，以及把名字里任意位置的 `..` 都当越界（过严）；DOCX：入口、图片的警告、文件自带的样式表；PDF：入口、加密、不支持的项按失败处理、没有字的下限、下限按平均而不是每页、来源里的页码、排版要检查的警告、CJK 相接、只有空白的行也分段），每个只跑对应的测试（`-x -W error`）。在 `b7455f6`（工作区干净）：未变异 27 个通过；21 个全部被杀（都是断言失败，没有导入或语法错误）。日志 `reports/runtime/t033-mutants/t033s4b-mutants-b7455f60.log`（SHA-256 `74604b5d563fc72422b1b9fcd1132c84bd524ef10ca5d3e97514e713855d0a82`）。
+- 没有写变异体的两条：`external_file_access=False` 与外部实体。前者在 `convert_image` 不打开任何图片时是等价变异（外部的图片只在打开时才读），留作第二道防线；后者是 Mammoth 自己的 XML 解析（用例 `test_a_docx_file_s_external_entity_is_not_read` 验它不解析外部实体），不是本片的代码。
