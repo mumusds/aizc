@@ -49,8 +49,11 @@ ORIGINAL_UNAVAILABLE = "original_unavailable"
 ORIGINAL_CORRUPT = "original_corrupt"
 OUTPUT = "PARSER_OUTPUT"  # an answer that is not what the entry gives (sandbox.answer's code for it)
 ANSWER = frozenset(
-    {"url", "captured_at", "encoding", "title", "language", "author", "published_at", "blocks", "report"}
+    {"url", "captured_at", "encoding", "title", "language", "author", "published_at", "description", "blocks", "report"}
 )  # what child._extract answers
+# resources.page_description's CHECK (ADR-081 point 2); the child's bound too (extract.DESCRIPTION_MAX), not imported
+# here: the parser's modules stay in the child
+DESCRIPTION_MAX = 1000
 # docs/09 2.0: a page with less body than this, in characters, is kept as a link (Readability's charThreshold; ADR-060)
 SHORT_CHARS = 500
 
@@ -95,7 +98,7 @@ MAKE_CURRENT = text(
 )
 # A page with too little body: a link, no version (docs/09 2.0, ADR-060).
 AS_LINK = text(
-    f"""UPDATE resources SET type = 'website', subtype = 'bookmark', {READ_PAGE}
+    f"""UPDATE resources SET type = 'website', subtype = 'bookmark', page_description = :description, {READ_PAGE}
         WHERE workspace_id = :ws AND id = :id"""  # noqa: S608  # only the constant above is put in
 )
 FAIL_RESOURCE = text(
@@ -159,6 +162,12 @@ def _scope(conn: Connection, ws: UUID) -> None:
     conn.execute(text("SELECT set_config(:name, :ws, true)"), {"name": WORKSPACE_SETTING, "ws": str(ws)})
 
 
+def described(value: Any) -> bool:
+    """Whether the child's description is one resources.page_description holds: none, or 1 to 1000 characters with no
+    U+0000 (ADR-081 point 2)."""
+    return value is None or (isinstance(value, str) and 0 < len(value) <= DESCRIPTION_MAX and "\x00" not in value)
+
+
 def document(found: Any, kind: str) -> tuple[dict[str, Any], dict[str, Any]]:
     """The child's answer as a document checked whole (canonical.checked), and the cleaning report; Invalid with
     PARSER_OUTPUT for an answer not of the entry's shape, with the check's code for a document that fails it."""
@@ -167,6 +176,7 @@ def document(found: Any, kind: str) -> tuple[dict[str, Any], dict[str, Any]]:
         or set(found) != ANSWER
         or not isinstance(found["report"], dict)
         or not isinstance(found["encoding"], str)
+        or not described(found["description"])
     ):
         raise Invalid(OUTPUT)
     source = {"kind": kind, "url": found["url"], "author": found["author"], "published_at": found["published_at"],
@@ -186,12 +196,14 @@ def body_length(made: Mapping[str, Any]) -> int:
 @dataclass(frozen=True)
 class Cleaned:
     """What an attempt made of the original: the checked document and the cleaning report; the title the save gave the
-    resource (its link's, ADR-059); and whether the page is kept as a link (ADR-060)."""
+    resource (its link's, ADR-059); whether the page is kept as a link (ADR-060), and then its own description
+    (ADR-081)."""
 
     made: dict[str, Any]
     report: dict[str, Any]
     saved: str | None
     as_link: bool
+    description: str | None = None
     saver: UUID | None = None  # who saved the page: the structure job's calls are theirs (ADR-062)
 
 
@@ -212,7 +224,7 @@ def _kept(ws: UUID, item: UUID, resource: UUID, original: storage.Stored, cleane
             page = {"ws": ws, "id": resource, "language": cleaned.made["language"], "saved": cleaned.saved,
                     "title": page_title(cleaned.made)}  # fmt: skip
             if cleaned.as_link:
-                w.execute(AS_LINK, page)
+                w.execute(AS_LINK, page | {"description": cleaned.description})
             else:
                 _version(w, ws, resource, original, cleaned, page)
         pipeline.end_fetch(w, ws, item, resource, blocked=False)
@@ -271,7 +283,7 @@ def run(engine: Engine, config: AppConfig, job: jobs.Claimed, lost: threading.Ev
     written, named, saver = (asked.input_url, asked.named, asked.saver) if asked is not None else (None, None, None)
     saved = None if written is None else pipeline.title_of({}, "", written)  # the save's title (pipeline._resource)
     as_link = body_length(made) < SHORT_CHARS and named != "article"  # /网页 is kept as an article (ADR-060 point 3)
-    cleaned = Cleaned(made, report, saved, as_link, None if saver is None else UUID(str(saver)))
+    cleaned = Cleaned(made, report, saved, as_link, found["description"], None if saver is None else UUID(str(saver)))
     return worker.Done(write=_kept(ws, item, resource, original, cleaned))
 
 

@@ -253,6 +253,36 @@ def test_a_page_with_too_little_body_is_kept_as_a_link(
     assert status["status"] == "completed"
 
 
+def described(saver: Saver, url: str) -> Any:
+    ((found,),) = saver.rows(
+        "SELECT page_description FROM resources WHERE workspace_id = %s AND original_url = %s",
+        saver.account.workspace_id,
+        url,
+    )
+    return found
+
+
+@pytest.mark.parametrize(
+    ("body", "description"),
+    [("<p>短</p>", "页面 自己的简介"), (FILLER, None)],
+    ids=["kept as a link", "an article"],
+)
+def test_a_page_kept_as_a_link_has_its_own_description_an_article_none(
+    saver: Saver, site: Site, run: Callable[..., None], body: str, description: str | None
+) -> None:
+    """ADR-081 point 1: a short page kept as a link takes its <meta name="description"> (whitespace collapsed); an
+    article keeps none, its body is what it has."""
+    head = "<title>短页</title><meta name='description' content=' 页面\n自己的简介 '>"
+    site.routes["/a"] = reply(200, f"<html><head>{head}</head><body>{body}</body></html>".encode(), HTML)
+    url = link(site, "/a")
+    saver.save(url)
+    run(extracts_run=0)
+    assert described(saver, url) is None  # fetched, not yet cleaned
+    run()
+    assert [(row[1], row[3]) for row in jobs_of(saver)] == [("succeeded", None)]
+    assert (kept(saver, url)[0], described(saver, url)) == ("website" if description else "article", description)
+
+
 def test_the_body_counted_is_every_block_s_nested_ones_too(saver: Saver, site: Site, run: Callable[..., None]) -> None:
     half = extracting.SHORT_CHARS // 2
     site.routes["/a"] = reply(200, page_of(f"<ul><li>{'甲' * half}<ul><li>{'乙' * half}</li></ul></li></ul>"), HTML)
@@ -445,9 +475,16 @@ def test_an_original_that_cannot_be_had_fails_the_job(
         (lambda found: found.update(report=[]), "PARSER_OUTPUT"),
         (lambda found: found.update(encoding=None), "PARSER_OUTPUT"),
         (lambda found: found.update(more=1), "PARSER_OUTPUT"),
+        (lambda found: found.pop("description"), "PARSER_OUTPUT"),
+        (lambda found: found.update(description=""), "PARSER_OUTPUT"),
+        (lambda found: found.update(description="简" * (extracting.DESCRIPTION_MAX + 1)), "PARSER_OUTPUT"),
+        (lambda found: found.update(description="有\x00"), "PARSER_OUTPUT"),
+        (lambda found: found.update(description=["简介"]), "PARSER_OUTPUT"),
     ],
-    ids=["hash", "duplicate id", "date", "no report", "report not an object", "no encoding", "more keys"],
-)
+    ids=["hash", "duplicate id", "date", "no report", "report not an object", "no encoding", "more keys",
+         "no description", "empty description", "description too long", "description with U+0000",
+         "description not text"],
+)  # fmt: skip
 def test_an_answer_that_is_not_a_document_is_not_trusted(
     saver: Saver,
     site: Site,

@@ -50,6 +50,7 @@ TEXT_MAX = 200_000  # a block's text
 REPORT_MAX = 1_000  # drops recorded one by one; past it, counted
 TITLE_MAX = 500
 AUTHOR_MAX = 200
+DESCRIPTION_MAX = 1000  # resources.page_description's CHECK (ADR-081 point 2)
 URL_MAX = 4_096  # a link's or an image's address; a longer one is not kept
 PROMO_MAX = 120  # a paragraph longer than this is no such call, whatever it says
 
@@ -705,6 +706,17 @@ def _meta(soup: BeautifulSoup, key: str, value: str) -> str:
     return str(found.get("content") or "").strip() if isinstance(found, Tag) else ""
 
 
+def _description(soup: BeautifulSoup) -> str | None:
+    """The page's own description (ADR-081 point 1): <meta name="description">, else og:description, its whitespace
+    collapsed; at most DESCRIPTION_MAX characters, a longer one cut to one less and ended with an ellipsis; none when
+    both are missing or empty."""
+    for key, value in (("name", "description"), ("property", "og:description")):
+        found = _collapsed(_meta(soup, key, value))
+        if found:
+            return found if len(found) <= DESCRIPTION_MAX else found[: DESCRIPTION_MAX - 1] + "…"
+    return None
+
+
 def _published(value: str) -> str | None:
     if not DATE_TIME.fullmatch(value):
         return None
@@ -716,8 +728,8 @@ def _published(value: str) -> str | None:
 
 
 def extract(html: str, url: str) -> dict[str, Any]:
-    """The page at `url` as blocks, with its title, language, author, publication time and what cleaning removed and
-    folded (see the module's docstring)."""
+    """The page at `url` as blocks, with its title, language, author, publication time, own description (ADR-081) and
+    what cleaning removed and folded (see the module's docstring)."""
     sys.setrecursionlimit(max(sys.getrecursionlimit(), 4 * DOM_DEPTH + 1000))  # a block per element, nested
     # U+0000 left out: a browser ignores it in a page's body, and a version's jsonb cannot hold it (ADR-058 point 4)
     soup = BeautifulSoup(html.replace("\x00", ""), "html.parser")
@@ -729,6 +741,7 @@ def extract(html: str, url: str) -> dict[str, Any]:
     base = (_url(url, base_tag.get("href"), ("http", "https")) if isinstance(base_tag, Tag) else None) or url
     author = _meta(soup, "name", "author")
     published = _published(_meta(soup, "property", "article:published_time"))
+    description = _description(soup)
     title = _collapsed(title_tag.get_text()) if title_tag else ""
     _unnest(soup)
     cleaner = _Cleaner(soup, base)
@@ -745,6 +758,7 @@ def extract(html: str, url: str) -> dict[str, Any]:
         "language": language if len(language) <= 32 and LANGUAGE.fullmatch(language) else "",
         "author": author[:AUTHOR_MAX] or None,
         "published_at": published,
+        "description": description,
         "blocks": blocks,
         "report": {
             "removed": cleaner.removed,

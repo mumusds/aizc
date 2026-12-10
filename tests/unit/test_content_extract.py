@@ -437,6 +437,33 @@ def test_language_author_and_publication_time_are_kept_only_when_well_formed(
     assert (found["language"], found["author"], found["published_at"]) == (language, author, published)
 
 
+LONG = "简" * (extracting.DESCRIPTION_MAX + 1)
+
+
+@pytest.mark.parametrize(
+    ("head", "description"),
+    [
+        ("<meta name=description content=' 一页\n\t的   简介 '>", "一页 的 简介"),
+        ("<meta property='og:description' content='社交的'><meta name=description content='自己的'>", "自己的"),
+        ("<meta name=description content=' \n '><meta property='og:description' content='社交的'>", "社交的"),
+        ("<meta property='og:description' content='只有社交的'>", "只有社交的"),
+        ("<meta name=description content='" + "简" * extracting.DESCRIPTION_MAX + "'>",
+         "简" * extracting.DESCRIPTION_MAX),
+        ("<meta name=description content='" + LONG + "'>", "简" * (extracting.DESCRIPTION_MAX - 1) + "…"),
+        ("<meta name=description content=''><meta property='og:description' content='  '>", None),
+        ("<meta name=keywords content='不是简介'>", None),
+    ],
+    ids=["collapsed", "description first", "empty passed over", "og only", "at the bound", "past it", "empty", "none"],
+)  # fmt: skip
+def test_the_page_s_own_description_is_its_meta_description_then_og_description(
+    head: str, description: str | None
+) -> None:
+    """ADR-081 point 1: whitespace collapsed and trimmed, an empty one passed over, a longer one cut to 999 and an
+    ellipsis; the page's body is not looked at for it."""
+    found = cleaned(f"<html><head>{head}</head><body><p>正文不是简介</p></body></html>")
+    assert found["description"] == description
+
+
 def limited(html: str) -> None:
     with pytest.raises(Invalid) as caught:
         extracting.extract(html, URL)

@@ -7,6 +7,7 @@ from typing import Any
 
 import pytest
 
+from app import markdowning
 from app.content import canonical, extract
 from app.content import markdown as converting
 from app.content.canonical import Invalid
@@ -157,6 +158,13 @@ def test_html_written_in_markdown_is_its_text(markdown: str, text: str) -> None:
 )
 def test_the_title_is_the_one_given_then_the_first_heading(title: str, markdown: str, expected: str) -> None:
     assert converted(markdown, title)["title"] == expected
+
+
+def test_markdown_gives_no_description_only_what_the_markdown_job_reads() -> None:
+    """ADR-081: the description is a fetched page's own; a Markdown original's page has none, and the answer keeps the
+    markdown entry's keys (markdowning.ANSWER)."""
+    found = converted("<meta name=description content='写在正文里的'>\n\n正文")
+    assert set(found) == markdowning.ANSWER
 
 
 def test_with_no_title_and_no_heading_the_title_is_left_empty() -> None:

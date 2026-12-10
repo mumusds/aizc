@@ -57,6 +57,9 @@ def read(data: bytes) -> tuple[str, str]:
 
 
 def blocks(data: bytes) -> dict[str, Any]:
-    """The input's Markdown as extract.extract gives a page: its title, blocks and what cleaning folded."""
+    """The input's Markdown as extract.extract gives a page: its title, blocks and what cleaning folded; no description
+    (the page made of it has none of its own, only its title)."""
     title, markdown = read(data)
-    return extract.extract(page(title, markdown), "")
+    found = extract.extract(page(title, markdown), "")
+    del found["description"]
+    return found
