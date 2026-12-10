@@ -200,8 +200,8 @@ UNBLOCK_RESOURCE = text(
 )
 REOPEN_SAVE = text(
     """UPDATE ingestions SET state = 'processing', updated_at = now()
-       WHERE workspace_id = :ws AND id = :id AND state = 'partial'"""
-)
+       WHERE workspace_id = :ws AND id = :id AND state IN ('partial', 'failed')"""
+)  # failed: every item failed, one of them a file's whose original was lost, converted since (end_file)
 # The save's row locked before anything of it is written: the order its first job and cancelIngestion take (the save,
 # then its jobs, items and resources), so a fetch's write and a cancel never wait on each other in a circle.
 LOCK_SAVE_OF_ITEM = text(
@@ -392,26 +392,55 @@ RECONVERTED = text(
     """UPDATE ingestion_items SET warnings = CAST(:warnings AS jsonb)
        WHERE workspace_id = :ws AND id = :item AND state = 'succeeded' AND warnings = CAST(:unreadable AS jsonb)"""
 )
+# The codes a convert job fails with when its file can no longer be had: no longer available (quarantined, deleted),
+# or its bytes not its hash. Its item fails (FAIL_FILE): the original cannot be downloaded, so it is not said kept.
+ORIGINAL_UNAVAILABLE, ORIGINAL_CORRUPT = "original_unavailable", "original_corrupt"
+ORIGINAL_LOST = frozenset({ORIGINAL_UNAVAILABLE, ORIGINAL_CORRUPT})
+FAIL_FILE = text(
+    """UPDATE ingestion_items SET state = 'failed', error_code = :failed
+       WHERE workspace_id = :ws AND id = :item AND state = 'processing' RETURNING ingestion_id"""
+)
+# A file's item failed for its original (FAIL_FILE), its file converted since by the job run again, while its save is
+# not cancelled: succeeded, with what that run found.
+RECOVERED = text(
+    """UPDATE ingestion_items i SET state = 'succeeded', error_code = NULL, warnings = CAST(:warnings AS jsonb)
+       WHERE i.workspace_id = :ws AND i.id = :item AND i.state = 'failed' AND i.error_code = :failed
+         AND EXISTS (SELECT 1 FROM ingestions g WHERE g.workspace_id = i.workspace_id AND g.id = i.ingestion_id
+                     AND g.state <> 'cancelled')
+       RETURNING i.ingestion_id"""
+)
 
 
 def end_file(w: jobs.Writes, ws: UUID, item: UUID, warnings: Sequence[str], converted: bool = False) -> None:
     """A file's item ends (ADR-083 point 3): succeeded, converted or not, with its warnings; its ingestion's state
     follows. The save's row first (lock_save), the order a fetch's end and a cancel take. An item a cancel ended first
-    stays as the cancel left it; one that ended unreadable takes the warnings of a conversion made since (RECONVERTED).
+    stays as the cancel left it. Converted by its job run again: one that ended unreadable takes this run's warnings
+    (RECONVERTED); one that failed for its original succeeds with them (RECOVERED), its save's state worked out again.
     """
     lock_save(w, ws, item)
     params = {"ws": ws, "item": item, "warnings": json.dumps(list(warnings))}
     ended = w.execute(END_FILE, params).one_or_none()
+    if ended is None and converted:
+        w.execute(RECONVERTED, params | {"unreadable": json.dumps([FILE_UNREADABLE])})
+        ended = w.execute(RECOVERED, params | {"failed": ITEM_FAILED}).one_or_none()
+        if ended is not None:
+            w.execute(REOPEN_SAVE, {"ws": ws, "id": ended.ingestion_id})
     if ended is not None:
         settle(w, ws, ended.ingestion_id)
-    elif converted:
-        w.execute(RECONVERTED, params | {"unreadable": json.dumps([FILE_UNREADABLE])})
 
 
 def _convert_failed(w: jobs.Writes, ws: UUID, payload: Mapping[str, Any], code: str) -> None:
-    """A convert job failed for good (out of time each attempt, a file it could not read, a child's answer refused, its
-    handler raising): the document keeps its original alone, its item ends with FILE_UNREADABLE (ADR-083 point 3)."""
-    end_file(w, ws, UUID(str(payload["item_id"])), [FILE_UNREADABLE])
+    """A convert job failed for good (ADR-083 point 3). Its file no longer to be had (ORIGINAL_LOST): its item fails
+    (ITEM_FAILED). Otherwise (out of time each attempt, a child's answer refused, its handler raising): the document
+    keeps its original alone, its item ends succeeded with FILE_UNREADABLE."""
+    item = UUID(str(payload["item_id"]))
+    if code not in ORIGINAL_LOST:
+        end_file(w, ws, item, [FILE_UNREADABLE])
+        return
+    lock_save(w, ws, item)
+    failed = w.execute(FAIL_FILE, {"ws": ws, "item": item, "failed": ITEM_FAILED}).one_or_none()
+    if failed is not None:
+        settle(w, ws, failed.ingestion_id)
 
 
 jobs.register(
@@ -678,11 +707,27 @@ def _join(
     resource: UUID,
     made: Mapping[str, Any],
 ) -> UUID:
-    """An item whose link's resource is there already: that one given what this save brings (_merge), its source
-    recorded, the item marked duplicate."""
+    """An item whose link's resource, or file's document, is there already: that one given what this save brings
+    (_merge), its source recorded, the item marked duplicate. A document still without its body (the save that made
+    it cancelled, its convert job with it, say) gets a convert job of this item's (ADR-083 point 2); the item stays
+    duplicate whatever the job finds."""
     _merge(w, ws, resource, made, raw.get("options") or {})
     _source(w, ws, ingestion, raw, capture, item, resource, "duplicate")
+    if item.asset_id is not None:
+        sha256 = w.execute(BODILESS, {"ws": ws, "id": resource, "file": item.asset_id}).scalar_one_or_none()
+        if sha256 is not None:
+            jobs.enqueue(
+                w, ws, CONVERT, {"resource_id": str(resource), "item_id": str(item.id)},
+                dedupe_key=convert_key(item.id, sha256), ingestion_id=ingestion, item_id=item.id,
+            )  # fmt: skip
     return resource
+
+
+# A file's document with no content version yet: its file's hash (the convert job's key), else nothing.
+BODILESS = text(
+    """SELECT a.sha256 FROM resources r JOIN artifacts a ON a.workspace_id = r.workspace_id AND a.id = :file
+       WHERE r.workspace_id = :ws AND r.id = :id AND r.current_version_id IS NULL"""
+)
 
 
 def _source(
