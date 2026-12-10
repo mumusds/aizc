@@ -127,3 +127,13 @@ ADR-052 的验收照此补写（`08f3f4a`）。
 变异测试：脚本 `reports/runtime/t006-mutants/mutants-s6-r7.py`（SHA-256 `4fbe63b7a1c06e2f38de9ecb02608981274799b2741cf5d33e5799085a075560`）在 `cbec990`、工作区干净时：未变异 3 passed；4 个变异（`refreshResource` 的路径只查声明的长度、分块的照样读完；上限小一个字节；路径只按开头匹配；路径任意位置匹配）都被杀死，日志 `s6-r7-mutants-cbec9908.log`（SHA-256 `d0e0ad51dadca54306b1219f20717f8d85800740fe3302a4685c33698d571e7b`）。
 
 第 7 轮：高、中级 1 条（第 1 至 6 轮 2、2、1、2、1、2 条），误报 0，比上一轮少。修复在 `10302f5`（ADR-052 的验收）、`1b2b9ca`（用例）、`cbec990`（清单）。下一轮是第 8 轮（上限）：没有高、中级就通过；仍有就停审、做收口复核。
+
+## 第 8 轮（上限）
+
+审核 `agent/T006-assets` 到 `eff38de`，重点是第 7 轮的修复 `332d277..eff38de`。`reports/runtime/codex-review-20261210T130121Z-r8.yrxUCW/review.json`（SHA-256 `2b65adad6753917e60fc431b35b91e215cb20784e839731282c1aab74b21fdd1`）：要修改，1 中，另有 1 条跟进（同第 6、7 轮：别的 JSON 接口的 2 MiB）。核实成立，只改用例。
+
+- **R8-01（中）路径匹配的用例要求搜索接口放过超过 2 MiB 的请求体。** 第 7 轮给中间件的用例加的反例里有真实的 JSON 接口 `/api/v1/search`，断言它的 3 MiB 分块原样交给路由：这把已记下的跟进（别的 JSON 接口也应受 2 MiB 约束）写成了相反的验收，以后照跟进把中间件用到搜索上，正确的 413 会让这条断言失败。修复：去掉搜索，只留只差一段、不是合同里任何接口的路径（后面多一段、前面多一段），验的是整条路径匹配；ADR-052 的验收照此改写（`5f874a7`）。
+
+检查（`0b4cf82`，工作区干净）：`tests/security/test_refresh_api.py`、`tests/security/test_ingestions_api.py`、`tests/contract`、`tests/unit` 977 passed，退出码 0，输出 `reports/runtime/t006-mutants/s6-r8-related.out`（SHA-256 `622b1a8be7ff9205ec74b8fef0b5c5dabeff8a6d4c04391deb749f6d83639c83`）；`ruff check`、`ruff format --check` 通过；`verify.py --write-manifest`，docs、reference、design、manifest PASS。第 7 轮的变异脚本在 `0b4cf82` 上重跑：未变异 3 passed，4 个变异（含按开头、按任意位置匹配路径）仍都被杀死，日志 `s6-r8-mutants-0b4cf82f.log`（SHA-256 `03cc22751695b8b3e4357ea2833c427cbfb758c675d2c577436cbac6515fdc9c`）。
+
+第 8 轮：高、中级 1 条（第 1 至 7 轮 2、2、1、2、1、2、1 条），误报 0。到了 8 轮上限、仍有中级问题：按 codex-review 第 4、6 条，对第 8 轮之后的修复（`5f874a7`、`bdc1d1d`、`0b4cf82` 与这份记录）做收口复核。
