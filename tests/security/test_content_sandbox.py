@@ -231,6 +231,12 @@ def test_a_captured_page_is_cleaned_in_the_child_by_its_address() -> None:
     assert image["attrs"]["src"] == "https://e.org/i.png"
 
 
+def test_a_captured_page_s_byte_order_mark_is_no_text() -> None:
+    """A page taken by its .html name may begin with no <html>: a BOM left in would be a paragraph (ADR-084 point 4)."""
+    found = sandbox.run("capture", b"https://e.org/a\n" + codecs.BOM_UTF8 + "<p>正文</p>".encode())
+    assert [(block["type"], block["text"]) for block in found["blocks"]] == [("paragraph", "正文")]
+
+
 @pytest.mark.parametrize(
     "data",
     [b"<html><p>no address</p>", b"\n<p>an empty address</p>", "https://例子.org/a\n<p>x</p>".encode()],
