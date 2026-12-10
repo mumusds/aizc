@@ -1,4 +1,4 @@
-import { dom } from './dom.testing.ts';
+import { appearanceRead, dom } from './dom.testing.ts';
 import assert from 'node:assert/strict';
 import { afterEach, test } from 'node:test';
 import { act } from 'react';
@@ -24,11 +24,12 @@ const json = (status: number, body: unknown) =>
   new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 const ME = { username: 'lin', csrf_token: 't', locale: 'zh-CN' };
 
-/** Answers currentUser, then each other request with the next of `answers`. */
+/** Answers currentUser and the appearance's read (nothing saved), then each other request with the next of `answers`. */
 function server(...answers: (() => Response)[]) {
   const asked: string[] = [];
   globalThis.fetch = (async (url: string, init?: RequestInit) => {
     if (url.endsWith('/auth/me')) return json(200, ME);
+    if (appearanceRead(url, init)) return json(200, {});
     asked.push(`${init?.method} ${url}`);
     const next = answers.shift();
     if (!next) throw new Error(`unexpected ${url}`);
@@ -133,11 +134,15 @@ interface Asked {
 /** What `me()` gives for a currentUser that waits in `asked` like any other request. */
 const WAIT = Symbol('wait');
 
-/** Answers currentUser at once (with `me()` at the time); every other request waits in `asked` for the test. */
+/**
+ * Answers currentUser at once (with `me()` at the time), and the appearance's read (nothing saved); every other request
+ * waits in `asked` for the test.
+ */
 function waitingServer(me: () => unknown = () => ME) {
   const asked: Asked[] = [];
   globalThis.fetch = (async (url: string, init?: RequestInit) => {
     if (init?.signal?.aborted) throw new DOMException('given up', 'AbortError'); // given up before it was sent
+    if (appearanceRead(url, init)) return json(200, {});
     const who = url.endsWith('/auth/me') ? me() : undefined;
     if (who !== undefined && who !== WAIT) return json(200, who);
     return new Promise<Response>((answer, fail) => {

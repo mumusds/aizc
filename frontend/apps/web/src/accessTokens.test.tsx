@@ -1,4 +1,4 @@
-import { dom } from './dom.testing.ts';
+import { appearanceRead, dom } from './dom.testing.ts';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { afterEach, mock, test } from 'node:test';
@@ -76,11 +76,15 @@ const CONTRACT_SCOPES = (
 ).components.schemas.TokenRequest.properties.scopes.items.enum;
 
 type Answer = (body: unknown, init?: RequestInit) => Response | Promise<Response>;
-/** Answers currentUser, then each request by its method and path; `asked` records each with its body. */
+/**
+ * Answers currentUser and the appearance's read (nothing saved), then each request by its method and path; `asked`
+ * records each with its body.
+ */
 function server(routes: Record<string, Answer | Answer[]>, locale: Locale = 'zh-CN') {
   const asked: { call: string; body: unknown }[] = [];
   globalThis.fetch = (async (url: string, init?: RequestInit) => {
     if (url.endsWith('/auth/me')) return json(200, { username: 'lin', csrf_token: 't', locale });
+    if (appearanceRead(url, init)) return json(200, {});
     const call = `${init?.method ?? 'GET'} ${url}`;
     const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
     asked.push({ call, body });

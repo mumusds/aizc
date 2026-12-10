@@ -1,5 +1,6 @@
 import { useEffect } from 'react';
 import { App } from './App.tsx';
+import { useAppearanceSync } from './AppearanceRows.tsx';
 import { keepOnlyFor } from './modelSaves.ts';
 import { ITEM, Reader } from './Reader.tsx';
 import { navigate, usePath } from './router.ts';
@@ -16,6 +17,7 @@ export function Root() {
   const { session, check } = useSession();
   const path = usePath();
   const user = session.state === 'in' ? session.user : null;
+  useAppearanceSync(); // signed in: the server's appearance, once a session (ADR-080)
   useEffect(() => {
     // A save of the models section whose outcome is not known is the user's and workspace's that sent it (ADR-042
     // point 7): a session of anyone else drops it as it starts, whatever page it opens, so it is never sent if they

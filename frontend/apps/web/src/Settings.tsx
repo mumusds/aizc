@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { AccessTokens } from './AccessTokens.tsx';
+import { AppearanceRows } from './AppearanceRows.tsx';
 import { useText } from './I18nProvider.tsx';
 import type { MessageKey } from './i18n.ts';
 import { LanguageSwitcher } from './LanguageSwitcher.tsx';
@@ -24,8 +25,8 @@ const NAMES: Record<Section, MessageKey> = {
 };
 
 /**
- * Settings (w18-settings). Preferences: the interface language, and the account, where the sign-in password is changed
- * and this device signs out. Models (T029): the workspace's model entries. Access tokens (T015): the tokens for the
+ * Settings (w18-settings). Preferences: the interface language and the appearance (T023), and the account, where the
+ * sign-in password is changed and this device signs out. Models (T029): the workspace's model entries. Access tokens (T015): the tokens for the
  * extension, the CLI and MCP, and the signed-in devices.
  */
 export function Settings({ section }: { section: Section }) {
@@ -82,6 +83,7 @@ export function Settings({ section }: { section: Section }) {
                   <div>{text('settings.pref.language')}</div>
                   <LanguageSwitcher />
                 </div>
+                <AppearanceRows />
               </div>
             </section>
             <section className="panel">

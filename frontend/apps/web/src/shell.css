@@ -11,17 +11,22 @@
   color: var(--text-2);
   font-size: var(--fs-lg);
 }
-/* The prototype's segmented control (design/app.css .seg): the chosen one is bold too, not only coloured. */
-.language-switcher {
+/* The prototype's segmented control (design/app.css .seg): the chosen one is bold too, not only coloured. The language
+   switcher is one, and so is each appearance row's choice (ADR-080). */
+.language-switcher,
+.seg {
   display: inline-flex;
   gap: var(--s-1);
-  margin-top: var(--s-4);
   padding: var(--s-1);
   border: 1px solid var(--line);
   border-radius: var(--r-control);
   background: var(--bg-sunken);
 }
-.language-switcher button {
+.language-switcher {
+  margin-top: var(--s-4);
+}
+.language-switcher button,
+.seg button {
   font: inherit;
   font-size: var(--fs-sm);
   padding: var(--s-1) var(--s-3);
@@ -31,7 +36,8 @@
   color: var(--text-2);
   cursor: pointer;
 }
-.language-switcher button[aria-pressed='true'] {
+.language-switcher button[aria-pressed='true'],
+.seg button[aria-pressed='true'] {
   background: var(--bg-raised);
   color: var(--text);
   font-weight: 600;
@@ -39,7 +45,8 @@
 }
 /* docs/14 §6: a touch target is at least 44px; wherever touch is possible each button is (--s-7 is 48px). */
 @media (any-pointer: coarse) {
-  .language-switcher button {
+  .language-switcher button,
+  .seg button {
     min-height: var(--s-7);
   }
 }

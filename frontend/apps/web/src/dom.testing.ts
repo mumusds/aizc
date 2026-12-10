@@ -29,3 +29,10 @@ const globals: Record<string, unknown> = {
 for (const [name, value] of Object.entries(globals)) {
   Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
 }
+
+/**
+ * Whether a request is the read of the appearance a session starts with (Root, ADR-080). The tests of pages that do not
+ * read the preferences themselves answer it with nothing saved, and leave it out of the requests they count.
+ */
+export const appearanceRead = (url: string, init?: RequestInit) =>
+  url.endsWith('/settings/preferences') && (init?.method ?? 'GET') === 'GET';

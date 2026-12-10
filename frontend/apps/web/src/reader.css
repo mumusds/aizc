@@ -101,6 +101,13 @@
   line-height: var(--lh-read);
   overflow-wrap: break-word;
 }
+/* The reading size chosen (ADR-080): the type scale's 16 and 20 beside the text's 17. */
+[data-reading='16'] .prose {
+  font-size: var(--fs-lg);
+}
+[data-reading='20'] .prose {
+  font-size: var(--fs-xl);
+}
 .prose ::selection {
   background: var(--info-soft);
   color: var(--text);

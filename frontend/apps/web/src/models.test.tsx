@@ -1,4 +1,4 @@
-import { dom } from './dom.testing.ts';
+import { appearanceRead, dom } from './dom.testing.ts';
 import assert from 'node:assert/strict';
 import { afterEach, mock, test } from 'node:test';
 import { act, StrictMode } from 'react';
@@ -96,12 +96,13 @@ const settings = (providers: Provider[], fields: Partial<Read> = {}): Read => ({
   ...fields,
 });
 
-/** Answers currentUser, then each other request with the next of `answers`. */
+/** Answers currentUser and the appearance's read (nothing saved), then each other request with the next of `answers`. */
 type Answer = (init?: RequestInit) => Response | Promise<Response>;
 function server(...answers: Answer[]) {
   const asked: string[] = [];
   globalThis.fetch = (async (url: string, init?: RequestInit) => {
     if (url.endsWith('/auth/me')) return json(200, whoami);
+    if (appearanceRead(url, init)) return json(200, {});
     asked.push(`${init?.method} ${url}`);
     const answer = answers.shift();
     if (!answer) throw new Error(`unexpected ${url}`);
@@ -2598,7 +2599,6 @@ test('a save kept for u1 is dropped as u2 signs in, though the home page opens; 
     () => json(200, read),
     () => json(401, { error: { code: 'not_authenticated' } }),
     () => json(200, { ...ME, id: 'u2', csrf_token: 't2' }), // signing in as u2 on this page
-    () => json(200, {}), // the home page's preferences
   );
   const container = await open();
   await click(switches(container)[0]);
@@ -2618,7 +2618,8 @@ test('a save kept for u1 is dropped as u2 signs in, though the home page opens; 
   await click(container.querySelector<HTMLButtonElement>('button[type="submit"]') ?? undefined);
   await flush();
   assert.equal(dom.window.location.pathname, '/');
-  assert.deepEqual(asked.slice(4), ['POST /api/v1/auth/login', 'GET /api/v1/settings/preferences']);
+  assert.ok(container.querySelector('h1.shell-title'), 'the home page');
+  assert.deepEqual(asked.slice(4), ['POST /api/v1/auth/login']); // the home page's preferences: server() answers them
   assert.ok(pendingSave() === null, 'dropped as u2 signed in');
   // u1 signs in again later and opens the models section: their settings are read, nothing is sent.
   for (const root of mounted.splice(0)) await act(async () => root.unmount());

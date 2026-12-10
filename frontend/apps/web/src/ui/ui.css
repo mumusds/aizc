@@ -798,6 +798,14 @@ body:has(.statusbar) {
   padding-right: var(--s-1);
   padding-left: var(--s-1);
 }
+/* Compact lists (ADR-080): rows 8 pixels high above and below, their summaries one line. */
+[data-density='compact'] .row {
+  padding-top: var(--s-2);
+  padding-bottom: var(--s-2);
+}
+[data-density='compact'] .row__sub {
+  -webkit-line-clamp: 1;
+}
 .row__body {
   min-width: 0;
 }
