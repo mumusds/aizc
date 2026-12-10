@@ -2,8 +2,8 @@
 test's own directory: an uploaded Markdown, HTML or text file becomes its document's first content version (checked
 whole, validated, by the parser, titled by the file's name), the document ready and its item succeeded; an old Word
 file is kept and not read; what the child or the store cannot do is tried again or fails the job, and a conversion
-failed for good leaves the document its original alone, its item succeeded with FILE_UNREADABLE. A document's images
-are never fetched."""
+failed for good leaves the document its original alone, its item succeeded with FILE_UNREADABLE (failed, when the
+original can no longer be had). A document's images are never fetched."""
 
 import threading
 import time
@@ -13,6 +13,7 @@ from datetime import UTC, timedelta
 from pathlib import Path
 from typing import Any
 
+import compound_files
 import pytest
 from sqlalchemy import Engine
 from test_cancel_retry_api import Background, cancel
@@ -26,7 +27,6 @@ from app.config import AppConfig
 from app.content import canonical, sandbox
 
 __all__ = ["app", "engine", "saver"]  # fixtures
-OLE2 = bytes.fromhex("d0cf11e0a1b11ae1") + b"\x00" * 504  # an old Word file's first bytes (ADR-083 point 1)
 MARKDOWN = "# 标题\n\n正文第一段。\n\n- 一\n- 二\n\n[相对](notes/a.md) 与 [绝对](https://example.org/x)\n"
 
 
@@ -198,7 +198,7 @@ def test_a_text_file_s_lines_that_are_not_blank_are_its_paragraphs(saver: Saver,
 def test_an_old_word_file_is_kept_and_not_read(
     saver: Saver, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    ingestion, file = saved(saver, run, OLE2, "旧版.doc")
+    ingestion, file = saved(saver, run, compound_files.doc(), "旧版.doc")
 
     def no_child(entry: str, data: bytes, wall_s: float) -> Any:
         raise AssertionError("an old Word file went to the child")
@@ -262,13 +262,56 @@ def test_a_store_that_cannot_be_read_is_tried_again_then_ends_unreadable(
         ("UPDATE artifacts SET state = 'quarantined' WHERE id = %s", "original_unavailable"),
     ],
 )
-def test_a_file_that_cannot_be_had_ends_its_item_unreadable(
+def test_a_file_that_cannot_be_had_fails_its_item(
     saver: Saver, run: Callable[..., None], change: str, code: str
 ) -> None:
+    """ADR-083 point 3: the original can no longer be downloaded, so the item does not say it was kept: failed
+    (ITEM_FAILED), the document partial with no version, the save failed (its one item); a file no longer available
+    is no original to give."""
     ingestion, file = saved(saver, run, b"words", "a.txt")
     admin(saver, change, uuid.UUID(file))
     run()
-    unreadable(saver, ingestion, code)
+    assert job_of(saver)[1:] == ("failed", 1, code)
+    assert (document_of(saver)[1:3], versions(saver)) == (("partial", None), [])
+    assert item_of(saver, ingestion) == ("failed", "failed", [pipeline.ITEM_FAILED])  # its code, its warning
+    assert items_of(saver) == [("failed", pipeline.ITEM_FAILED, [])]
+    shown = saver.page.get(f"/api/v1/resources/{document_of(saver)[0]}")
+    given = saver.contract.check("getResource", shown)["original_asset_id"]
+    assert given == (None if code == "original_unavailable" else file)  # corrupt bytes: found so when read (ADR-051)
+
+
+def items_of(saver: Saver) -> list[tuple[Any, ...]]:
+    """The workspace's items, in the order made: state, error code, warnings."""
+    return saver.rows(
+        "SELECT state, error_code, warnings FROM ingestion_items WHERE workspace_id = %s ORDER BY ordinal",
+        saver.account.workspace_id,
+    )
+
+
+@pytest.mark.parametrize("others", [0, 1], ids=["its one item", "beside another"])
+def test_an_administrator_s_retry_that_converts_a_file_once_lost_makes_its_item_succeed(
+    saver: Saver, run: Callable[..., None], others: int
+) -> None:
+    """The file had again (an administrator's), its failed job retried and converted: the item succeeded with that
+    run's warnings, the save's state worked out again (failed, or partial beside another item, to completed)."""
+    files = [uploaded(saver, f"words {n}".encode(), f"{n}.txt") for n in range(1 + others)]
+    response = save(saver, files)
+    assert response.status_code == 202, response.text
+    ingestion = str(response.json()["ingestion_id"])
+    run(converts_run=0)
+    admin(saver, "UPDATE artifacts SET state = 'quarantined' WHERE id = %s", uuid.UUID(files[0]))
+    run()
+    assert saver.status(ingestion)["status"] == ("partial" if others else "failed")
+    lost = saver.rows(
+        "SELECT id FROM jobs WHERE workspace_id = %s AND type = 'convert' AND state = 'failed'",
+        saver.account.workspace_id,
+    )
+    assert len(lost) == 1
+    admin(saver, "UPDATE artifacts SET state = 'available' WHERE id = %s", uuid.UUID(files[0]))
+    admin_job(saver, lost[0][0], "retry")
+    run()
+    assert items_of(saver) == [("succeeded", None, [])] * (1 + others)
+    assert saver.status(ingestion)["status"] == "completed"
 
 
 @pytest.mark.parametrize(
@@ -424,6 +467,39 @@ def test_a_cancel_of_the_save_cancels_its_convert_job(saver: Saver, run: Callabl
     run()
     assert (job_of(saver)[1], versions(saver), documents(saver)[0][6]) == ("cancelled", [], True)  # in the trash
     assert item_of(saver, ingestion) == ("cancelled", "cancelled", [])
+
+
+def test_a_cancel_of_the_save_that_made_a_document_leaves_the_conversion_to_the_one_merged_into_it(
+    saver: Saver, run: Callable[..., None]
+) -> None:
+    """ADR-083 points 2 and 3 (R1-01): a second save of the file merges into the document before it was converted, with
+    a convert job of its own; the first save cancelled (its job with it), the document is kept for the second and
+    converted by its job, once: one version, the second's item still duplicate."""
+    first, file = saved(saver, run, b"words", "a.txt")
+    second = save(saver, [file]).json()["ingestion_id"]
+    run(converts_run=0)
+    assert cancel(saver, first).status_code == 200
+    run()
+    assert item_of(saver, first) == ("cancelled", "cancelled", [])
+    ((made_id, *_),) = versions(saver)
+    assert document_of(saver)[1:3] == ("ready", made_id)
+    assert documents(saver)[0][6] is False  # not in the trash: the second save has it
+    assert item_of(saver, second) == ("completed", "duplicate", [])
+    assert sorted(row[0] for row in saver.rows(
+        "SELECT state FROM jobs WHERE workspace_id = %s AND type = 'convert'", saver.account.workspace_id
+    )) == ["cancelled", "succeeded"]  # fmt: skip
+
+
+def test_a_file_merged_into_its_converted_document_is_not_converted_again(
+    saver: Saver, run: Callable[..., None]
+) -> None:
+    _, file = saved(saver, run, b"words", "a.txt")
+    run()
+    second = save(saver, [file]).json()["ingestion_id"]
+    run()
+    assert len(versions(saver)) == 1
+    assert job_of(saver)[1] == "succeeded"  # the one job: the first save's
+    assert item_of(saver, second) == ("completed", "duplicate", [])
 
 
 def test_a_conversion_cancelled_while_it_runs_writes_nothing(
