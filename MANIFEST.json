@@ -1,11 +1,11 @@
 {
   "format_version": "2.0",
   "spec_version": "2.1",
-  "created_at": "2026-12-10T15:53:51Z",
+  "created_at": "2026-12-10T16:15:51Z",
   "root": "techvault-devkit",
   "self_hash_excluded": true,
   "file_count": 288,
-  "total_bytes": 15059906,
+  "total_bytes": 15062086,
   "files": [
     {
       "path": ".gitignore",
@@ -104,13 +104,13 @@
     },
     {
       "path": "contracts/openapi.json",
-      "bytes": 506232,
-      "sha256": "4319975ef0eb6df1349b5a5e02364df8e4efb4cdf8c32e002aaa00e56658d688"
+      "bytes": 506402,
+      "sha256": "31ed6826a785c8b05521563d494b88a99da3b91db7daa006974837e60466d548"
     },
     {
       "path": "contracts/openapi.yaml",
-      "bytes": 318864,
-      "sha256": "03d2dfdb47f2eb69df347c03406afc0d89667414256255a147c6cf36d69a6c96"
+      "bytes": 319034,
+      "sha256": "c520bdb1463f9755ad424a01e90a3ea4d1d98f85506d1ed432123c4ab58b31fe"
     },
     {
       "path": "contracts/requirements.json",
@@ -649,8 +649,8 @@
     },
     {
       "path": "docs/07_API.md",
-      "bytes": 27923,
-      "sha256": "0c6cf30852470ddea8e2838f56d1f0d26ae325aad87a6caab3947677cef8ee0f"
+      "bytes": 28033,
+      "sha256": "691b9b8ffda289b33c012625585e95256db37d253d468c48d28ae225db3f6f32"
     },
     {
       "path": "docs/08_MCP_INTEGRATION.md",
@@ -744,8 +744,8 @@
     },
     {
       "path": "docs/26_ADR.md",
-      "bytes": 583780,
-      "sha256": "11255a04677da635473c5fa561fbdb561faadb469dfcd4d757e4a86368bd91eb"
+      "bytes": 585510,
+      "sha256": "9dd6c5c0f01b5e2e1730a5ada42257e4611f36d5bca74f52270cc413016b4c48"
     },
     {
       "path": "docs/27_RELEASE_CHECKLIST.md",

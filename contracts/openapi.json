@@ -12846,7 +12846,7 @@
               "discover",
               "review"
             ],
-            "description": "触发本次存入的斜杠命令 id（contracts/commands.json）；自动识别时不传。只用于审计与统计。"
+            "description": "触发本次存入的斜杠命令 id（contracts/commands.json）；自动识别时不传。用于审计与统计；另外 open_source、web 的附件是链接清单（按行拆链接归 T049），这两个命令带 asset_ids 的请求 422（字段 body.asset_ids，ADR-083 第 2 条）。"
           },
           "client": {
             "type": "string",
