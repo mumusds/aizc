@@ -9,7 +9,7 @@ import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { bytes, type PreviewItem } from './batch.ts';
 import { catalogs } from './i18n.ts';
-import { forgetReceipts } from './ingest.ts';
+import { backFiles, backText, forgetReceipts, type IngestionItem, type Receipt } from './ingest.ts';
 import { Providers } from './Providers.tsx';
 import { Root } from './Root.tsx';
 import { FILE_MAX_BYTES, FILES_MAX, FILES_MAX_BYTES, overFiles, UPLOAD_WAIT_MS } from './uploads.ts';
@@ -423,4 +423,39 @@ test('a save of files refused: its draft comes back into the bar with its files'
   assert.equal(page.saves.length, 1);
   assert.equal(page.field.value, '说明');
   assert.deepEqual(page.held(), ['a.md']);
+});
+
+test('a file quarantined (409) or empty (422) is not supported either; too many requests (429) is no answer', async (t) => {
+  const answers = [refused(409, 'invalid_state'), refused(422, 'invalid_request'), refused(429, 'rate_limited')];
+  const page = await home(t, {
+    uploaded: (_, n) => answers[n - 1] ?? assert.fail('three uploads'),
+    previewed: () => json(200, { items: [{ ...documentItem('说明'), resource_type: 'note' }] }),
+  });
+  await page.type('说明');
+  await page.attach(fileOf('a.md'), fileOf('empty.md'));
+  await page.enter();
+  const subs = [...(page.dialog()?.querySelectorAll('.row .row__sub') ?? [])].map((sub) => sub.textContent);
+  assert.deepEqual(subs, [zh['batch.unsupported.type'], zh['batch.unsupported.type']]);
+  assert.deepEqual(page.previews, [{ input_text: '说明', source_kind: 'manual', client: 'web' }], 'the text alone');
+  await page.press(zh['common.cancel']);
+  await page.removeFile(1);
+  await page.enter();
+  assert.equal(page.uploads.length, 3);
+  assert.equal(page.hint(), zh['command.upload.failed']);
+});
+
+test("a draft's files come back with its text as typed; not with the failed links of a save that made items", () => {
+  const files = [fileOf('a.md')];
+  const made = (status: IngestionItem['status'], link: string | null) =>
+    ({ status, link, resource_id: status === 'failed' ? null : 'r' }) as IngestionItem;
+  const receipt = (items: IngestionItem[] | null) =>
+    ({
+      draft: { text: `${link(1)} ${link(2)}`, forced: null, files },
+      status: items === null ? null : { items },
+    }) as unknown as Receipt;
+  assert.equal(backFiles(receipt(null)), files);
+  assert.equal(backFiles(receipt([made('failed', link(1))])), files, 'nothing made: the draft as it was');
+  assert.deepEqual(backFiles(receipt([made('succeeded', link(1)), made('failed', link(2))])), []);
+  assert.equal(backText(receipt([made('succeeded', link(1)), made('failed', link(2))])), link(2));
+  assert.equal(backFiles(receipt([made('succeeded', link(1)), made('failed', null)])), files, 'no failed link');
 });
