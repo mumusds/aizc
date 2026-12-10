@@ -937,6 +937,6 @@ def test_a_link_carries_a_credential_by_its_user_information_fields_or_webhook_p
 
 
 def test_a_save_without_text_is_asked_nothing() -> None:
-    """A save of files alone (asset_ids: refused until a later task takes them) has no text for a model."""
+    """A save of files alone (asset_ids, ADR-083 point 2) has no text for a model."""
     assert not pipeline._askable("")
     assert pipeline._askable("看看")  # its control

@@ -138,7 +138,7 @@ def test_text_without_a_link_and_a_link_only_save_are_previewed_as_the_worker_wo
     [
         {"input_text": PEM, "source_kind": "manual"},  # a plaintext secret
         {"input_text": " ".join(f"https://e.org/{i}" for i in range(201)), "source_kind": "api"},  # 201 links
-        {"asset_ids": [str(uuid.uuid4())], "source_kind": "manual"},  # uploads, not yet
+        {"asset_ids": [str(uuid.uuid4())], "source_kind": "manual"},  # a file that is not the workspace's upload
         {"input_text": REPO, "source_kind": "manual", "hints": {"type_hint": "note", "subtype": "bookmark"}},
         {"source_kind": "manual"},  # nothing to save
         {"input_text": "x", "source_kind": "manual", "generated_content": {"title": "t", "markdown": "m"}},

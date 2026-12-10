@@ -324,7 +324,7 @@ def test_a_long_text_is_not_held_back_by_the_rule_for_short_input(saver: Saver) 
 @pytest.mark.parametrize(
     ("body", "field"),
     [
-        ({"asset_ids": [str(uuid.uuid4())], "source_kind": "manual"}, "body.asset_ids"),
+        ({"asset_ids": [str(uuid.uuid4())], "source_kind": "manual"}, "body.asset_ids"),  # not the workspace's upload
         ({"input_text": " ".join(f"https://e.org/{i}" for i in range(201)), "source_kind": "api"}, "body.input_text"),
     ],
 )

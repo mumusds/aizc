@@ -18,6 +18,13 @@ An item without a link is the text itself: a note, subtype snippet (docs/02 sect
 (at most TITLE_MAX characters), and its text, #tags and all, is the raw input the search reads (T037); its note is
 hints.note alone. It is ready.
 
+An item with a file (an upload, T033, ADR-083 point 2) is a document. Its identity is the file (its artifact): a
+document of the workspace's with that file as its source, wherever it is (the trash, the archive), gets the save, as a
+link already saved does; else a new document, titled by the file's name less its extension, its source the file
+(available since the save was taken, app.api.ingestions), is processing, its convert job (CONVERT) queued with it. Its
+note is that of a link's item. The file's row is held while its document is looked for and made, so two saves of one
+file make one document.
+
 Every item the save makes gets the user tags its text's #tags and hints.tags name (ADR-044).
 
 Generated content (T015, ADR-039) is one item without a link: an article titled by its own title, source kind
@@ -46,7 +53,7 @@ from uuid import UUID
 from sqlalchemy import Connection, text
 from sqlalchemy.exc import DataError, IntegrityError
 
-from app import intent, jobs, links, markdowning, worker
+from app import intent, jobs, links, markdowning, uploads, worker
 from app.ai import policy
 from app.detect import LIMITS, detect_secret, names_a_key
 
@@ -368,6 +375,23 @@ def _resource(raw: Mapping[str, Any], link: str | None, note: str) -> dict[str, 
             "url": url, "note": note, "state": "ready" if ready else "partial"}  # fmt: skip
 
 
+CONVERT = "convert"  # a file's job: its text made into the document's body (ADR-083 point 3)
+jobs.register(jobs.JobType(CONVERT, {"resource_id": "uuid", "item_id": "uuid"}, frozenset({"resource_id", "item_id"})))
+FILE = text(
+    """SELECT id, state, media_type, original_filename, sha256 FROM artifacts
+       WHERE workspace_id = :ws AND id = :id FOR UPDATE"""
+)  # an item's file, held: one save at a time looks for, or makes, its document
+DOCUMENT_OF = text(
+    """SELECT id FROM resources WHERE workspace_id = :ws AND type = 'document' AND source_artifact_id = :file
+       ORDER BY created_at, id LIMIT 1"""
+)
+
+
+def convert_key(item: UUID, sha256: str) -> str:
+    """A convert job's dedupe key: its item and its file's content (ADR-083 point 3)."""
+    return f"{CONVERT}:{item}:{sha256}"
+
+
 def _make(w: jobs.Writes, ws: UUID, ingestion: UUID) -> None:
     head = w.execute(
         text("SELECT raw_payload, state, created_by FROM ingestions WHERE workspace_id = :ws AND id = :id FOR UPDATE"),
@@ -398,7 +422,7 @@ def _make(w: jobs.Writes, ws: UUID, ingestion: UUID) -> None:
     capture = CAPTURE.get(str(raw.get("client")), "api" if raw.get("source_kind") == "api" else "command_bar")
     items = w.execute(
         text(
-            """SELECT id, ordinal, input_url FROM ingestion_items
+            """SELECT id, ordinal, input_url, asset_id FROM ingestion_items
                WHERE workspace_id = :ws AND ingestion_id = :id AND state = 'queued' ORDER BY ordinal FOR UPDATE"""
         ),
         {"ws": ws, "id": ingestion},
@@ -412,14 +436,17 @@ def _make(w: jobs.Writes, ws: UUID, ingestion: UUID) -> None:
     digests = {key: None if url is None else hashlib.sha256(url.encode()).hexdigest() for key, url in known.items()}
     made: list[UUID] = []
     merges: list[tuple[UUID, Any, dict[str, Any]]] = []
-    # Two saves of the same links, in whatever orders, never wait on each other in turn (T011): their aliases are
-    # claimed in their hashes' order; the resources already there are then taken in their ids' order, the order every
-    # other reader of several resources takes them in (app.ai.egress); tags come after every item. The receipt keeps
-    # the order written (ordinal).
-    for item in sorted(items, key=lambda item: (digests[item.id] or "", item.ordinal)):
-        note = linked if item.input_url is not None else unlinked
+
+    # Two saves of the same links and files, in whatever orders, never wait on each other in turn (T011): their aliases
+    # are claimed, and their files' rows taken, in the order of their hashes and the files' ids; the resources already
+    # there are then taken in their ids' order, the order every other reader of several resources takes them in
+    # (app.ai.egress); tags come after every item. The receipt keeps the order written (ordinal).
+    for item in sorted(items, key=lambda item: (digests[item.id] or str(item.asset_id or ""), item.ordinal)):
+        note = unlinked if item.input_url is None and item.asset_id is None else linked
         if generated:  # its one item: an article, no alias (ADR-039)
             found = _item(w, item, _article, w, ws, ingestion, raw, capture, item, note)
+        elif item.asset_id is not None:
+            found = _item(w, item, _document, w, ws, ingestion, raw, capture, item, note)
         else:
             found = _item(w, item, _claim, w, ws, ingestion, raw, capture, item, note, known[item.id], digests[item.id])
         if isinstance(found, UUID):
@@ -515,19 +542,23 @@ def _claim(
     return resource
 
 
-def _insert(w: jobs.Writes, ws: UUID, raw: Mapping[str, Any], made: Mapping[str, Any], ai_policy: str) -> UUID:
-    """The resource an item makes (_resource), with the request's source kind and Later, and this AI policy."""
+def _insert(
+    w: jobs.Writes, ws: UUID, raw: Mapping[str, Any], made: Mapping[str, Any], ai_policy: str, file: UUID | None = None
+) -> UUID:
+    """The resource an item makes (_resource), with the request's source kind and Later, this AI policy, and the file
+    it is made from, if any."""
     resource: UUID = w.execute(
         text(
             """INSERT INTO resources(workspace_id, type, subtype, title, source_kind, processing_state,
-                                     original_url, user_note, ai_policy, read_later_at)
+                                     original_url, user_note, ai_policy, read_later_at, source_artifact_id)
                VALUES (:ws, :type, :subtype, :title, :source_kind, :state, :url, :note, :ai_policy,
-                       CASE WHEN :later THEN now() END)
+                       CASE WHEN :later THEN now() END, :file)
                RETURNING id"""
         ),
         {
             "ws": ws,
             **made,
+            "file": file,
             "source_kind": raw.get("source_kind", "manual"),
             "ai_policy": ai_policy,
             "later": bool((raw.get("options") or {}).get("read_later", False)),
@@ -567,6 +598,30 @@ def _article(
         )
     _source(w, ws, ingestion, raw, capture, item, resource, "succeeded")
     markdowning.queue(w, ws, ingestion, resource, str(raw["generated_content"]["markdown"]))  # its body (ADR-066)
+    return resource
+
+
+def _document(
+    w: jobs.Writes, ws: UUID, ingestion: UUID, raw: Mapping[str, Any], capture: str, item: Any, note: str
+) -> UUID | tuple[UUID, dict[str, Any]]:
+    """A file's item (ADR-083 point 2), its file's row held: made into a document of its own, its source recorded, the
+    item processing and its convert job queued: gives the document. Or, when a document of the workspace's has this
+    file as its source already (wherever it is), nothing made: gives that one and what this save brings to it (_join).
+    A file no longer there to be saved (gone, quarantined or deleted since the request was taken) fails the item."""
+    file = w.execute(FILE, {"ws": ws, "id": item.asset_id}).one_or_none()
+    if file is None or file.state not in ("staged", "available"):
+        raise ValueError("the item's file is no longer there to be saved")
+    title = _title(uploads.title_of(file.original_filename, file.media_type))
+    made = {"type": "document", "subtype": None, "title": title, "url": None, "note": note, "state": "partial"}
+    there = w.execute(DOCUMENT_OF, {"ws": ws, "file": file.id}).scalar_one_or_none()
+    if there is not None:
+        return there, made
+    resource = _insert(w, ws, raw, made, (raw.get("options") or {}).get("ai_policy", "inherit"), file.id)
+    _source(w, ws, ingestion, raw, capture, item, resource, "processing")
+    jobs.enqueue(
+        w, ws, CONVERT, {"resource_id": str(resource), "item_id": str(item.id)},
+        dedupe_key=convert_key(item.id, file.sha256), ingestion_id=ingestion, item_id=item.id,
+    )  # fmt: skip
     return resource
 
 

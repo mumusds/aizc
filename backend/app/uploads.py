@@ -39,6 +39,9 @@ DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 DOC = "application/msword"
 HTML, MARKDOWN, TEXT = "text/html", "text/markdown", "text/plain"
 TYPES = frozenset({PDF, DOCX, DOC, HTML, MARKDOWN, TEXT})  # what an upload may be (createIngestion's asset_ids too)
+# a document's title when its file has no name (ADR-083 point 2)
+TYPE_NAMES = {PDF: "PDF", DOCX: "DOCX", DOC: "DOC", HTML: "HTML", MARKDOWN: "Markdown", TEXT: "TXT"}
+BATCH_MAX_BYTES: int = LIMITS["batch_files_max_bytes"]  # the files of one save together, 100 MiB
 OLE2 = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 ZIP = b"PK\x03\x04"
 EOCD, EOCD64, LOCATOR = b"PK\x05\x06", b"PK\x06\x06", b"PK\x06\x07"
@@ -234,3 +237,12 @@ def _docx(data: bytes) -> bool:
     except (zipfile.BadZipFile, ValueError, OSError, EOFError, struct.error):
         return False
     return len(names) <= MAX_ENTRIES and {"[Content_Types].xml", "word/document.xml"} <= names
+
+
+def title_of(name: str | None, media_type: str) -> str:
+    """A saved file's document title (ADR-083 point 2): its name less its last extension (a name that is all
+    extension, as .bashrc, kept whole); with no name, or nothing but spaces left, its type's name."""
+    stem = (name or "").strip()
+    dot = stem.rfind(".")
+    stem = stem[:dot].strip() if dot > 0 else stem
+    return stem or TYPE_NAMES[media_type]

@@ -271,3 +271,25 @@ def test_a_zip_of_more_entries_than_a_docx_may_have_is_no_type_and_is_not_listed
     assert listed == []  # the end record's count was enough: nothing listed
     assert uploads.sniff(at_limit, None) == uploads.DOCX
     assert listed == [len(at_limit)]
+
+
+@pytest.mark.parametrize(
+    ("name", "media_type", "title"),
+    [
+        ("report.final.pdf", uploads.PDF, "report.final"),
+        ("会议记录.md", uploads.MARKDOWN, "会议记录"),
+        ("notes", uploads.TEXT, "notes"),
+        (".bashrc", uploads.TEXT, ".bashrc"),  # all extension: kept whole
+        ("draft .docx", uploads.DOCX, "draft"),
+        (None, uploads.PDF, "PDF"),
+        (None, uploads.DOC, "DOC"),
+        ("   ", uploads.HTML, "HTML"),
+        (None, uploads.MARKDOWN, "Markdown"),
+        (None, uploads.TEXT, "TXT"),
+    ],
+)
+def test_a_saved_file_s_document_is_titled_by_its_name_less_its_extension_or_else_its_type(
+    name: str | None, media_type: str, title: str
+) -> None:
+    """ADR-083 point 2."""
+    assert uploads.title_of(name, media_type) == title

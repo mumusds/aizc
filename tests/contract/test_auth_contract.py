@@ -42,8 +42,9 @@ SERVED_AHEAD: dict[str, str] = {"liveness": "R036"}
 # R004's getResource and listResources are both served (T008, T039), its GitHub numbers not yet (stars and
 # metadata_fetched_at come from samples T004 takes): R004 is served whole by operation, not by task (ADR-081 point 4).
 # uploadAsset came with T033's uploads (ADR-083 point 1), for purpose upload only: capture is T005's and T028's; with
-# it, every operation of R003 is served, but previewIngestion and createIngestion take no asset_ids yet (T033's next
-# slice): R003 is served in part, by previewIngestion (T003's preview of a batch of links, ADR-082).
+# it, every operation of R003 is served, and previewIngestion and createIngestion take asset_ids (ADR-083 point 2), but
+# a file's text is not yet made into its document (the convert job, point 3) nor dropped onto the command bar: R003 is
+# served in part, by previewIngestion (T003's preview of a batch of links, ADR-082).
 SERVED_IN_PART: dict[str, str] = {
     "refreshResource": "R017",
     "getResource": "R004",

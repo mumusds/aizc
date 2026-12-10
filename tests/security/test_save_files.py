@@ -1,0 +1,277 @@
+"""Saving uploaded files (T033, ADR-083 point 2) against the live database and an object store in the test's own
+directory: createIngestion's asset_ids, each file an item after the links, made into a document by the first job (a
+file saved before merged into its document), the receipt and the preview of a file's item; what the save does not
+take is refused by its field before anything is written."""
+
+import functools
+import threading
+import time
+import uuid
+from collections.abc import Callable, Iterator
+from datetime import timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+from conftest import Account, Contract, LiveDatabase, browser, sign_in, writes
+from fastapi import FastAPI
+from sqlalchemy import Engine, text
+from test_cancel_retry_api import Background, blockers, issue, waiting
+from test_ingestion_preview import preview
+from test_ingestions_api import Saver
+
+from app import jobs, pipeline, storage, uploads, worker
+from app.config import AppConfig
+from app.db import WORKSPACE_SETTING, create_db_engine
+from app.main import create_app
+
+REPO = "https://github.com/acme/tool"
+PDF = b"%PDF-1.7\n1 0 obj"
+
+
+@pytest.fixture
+def app(live_config: AppConfig, tmp_path: Path) -> Iterator[FastAPI]:
+    root = tmp_path / "objects"
+    root.mkdir(mode=0o700)
+    made = create_app(live_config.model_copy(update={"object_store_path": root}))
+    yield made
+    made.state.engine.dispose()
+
+
+@pytest.fixture
+def saver(app: FastAPI, live_db: LiveDatabase, make_account: Callable[..., Account], contract: Contract) -> Saver:
+    page = browser(app)
+    account = make_account()
+    return Saver(page, sign_in(page, account), account, live_db, contract)
+
+
+@pytest.fixture
+def engine(live_db: LiveDatabase) -> Iterator[Engine]:
+    made = create_db_engine(live_db.app_url, pool_size=2)
+    yield made
+    made.dispose()
+
+
+@pytest.fixture
+def run(engine: Engine) -> Callable[[], None]:
+    """Runs the save's first job (pipeline.HANDLERS) until none is left to take."""
+
+    def run() -> None:
+        while worker.cycle(engine, pipeline.HANDLERS, timedelta(seconds=30)):
+            pass
+
+    return run
+
+
+def uploaded(saver: Saver, data: bytes, name: str) -> str:
+    response = saver.page.post(
+        "/api/v1/assets", files={"file": (name, data, "application/octet-stream")}, data={"purpose": "upload"},
+        headers=writes(saver.csrf),
+    )  # fmt: skip
+    assert response.status_code == 201, response.text
+    return str(response.json()["id"])
+
+
+def save(saver: Saver, files: list[str], text: str | None = None, **fields: Any) -> Any:
+    body = {"source_kind": "manual", "client": "web", "asset_ids": files, **fields}
+    return saver.post(body if text is None else {**body, "input_text": text})
+
+
+def documents(saver: Saver) -> list[tuple[Any, ...]]:
+    """The workspace's documents by title (code points): id, title, source file, state, note, AI policy, whether in
+    the trash."""
+    return saver.rows(
+        """SELECT id, title, source_artifact_id, processing_state, user_note, ai_policy, deleted_at IS NOT NULL
+           FROM resources WHERE workspace_id = %s AND type = 'document'
+           ORDER BY title COLLATE "C" """,
+        saver.account.workspace_id,
+    )
+
+
+def file_state(saver: Saver, file: str) -> str:
+    ((state,),) = saver.rows("SELECT state FROM artifacts WHERE id = %s", uuid.UUID(file))
+    return str(state)
+
+
+def test_files_are_items_after_the_links_each_a_document_noted_and_tagged_as_a_link_s_item(
+    saver: Saver, run: Callable[[], None]
+) -> None:
+    notes, report = uploaded(saver, b"# notes", "会议记录.md"), uploaded(saver, PDF, "report.final.pdf")
+    response = save(saver, [notes, report], f"{REPO} 看看这两份 #资料", options={"ai_policy": "remote_allowed"})
+    assert response.status_code == 202, response.text
+    ingestion = saver.contract.check("createIngestion", response)["ingestion_id"]
+    assert [file_state(saver, f) for f in (notes, report)] == ["available", "available"]  # saved: no longer waiting
+    before = saver.status(ingestion)["items"]  # the first job not run: a file's item is its document to be
+    assert [(i["status"], i["resource_type"], i["title"]) for i in before] == [
+        ("queued", "project", REPO), ("queued", "document", "会议记录"), ("queued", "document", "report.final"),
+    ]  # fmt: skip
+    run()
+    after = saver.status(ingestion)
+    assert after["status"] == "processing"
+    assert [(i["status"], i["resource_type"], i["title"], i["tags"]) for i in after["items"][1:]] == [
+        ("processing", "document", "会议记录", ["资料"]), ("processing", "document", "report.final", ["资料"]),
+    ]  # fmt: skip
+    made = documents(saver)
+    assert [row[1:] for row in made] == [
+        ("report.final", uuid.UUID(report), "partial", "看看这两份", "remote_allowed", False),
+        ("会议记录", uuid.UUID(notes), "partial", "看看这两份", "remote_allowed", False),
+    ]
+    items = {i["resource_id"]: i["id"] for i in after["items"][1:]}
+    sha = {f: saver.rows("SELECT sha256 FROM artifacts WHERE id = %s", uuid.UUID(f))[0][0] for f in (notes, report)}
+    assert saver.rows(
+        """SELECT dedupe_key, payload, ingestion_id, item_id, state FROM jobs
+           WHERE workspace_id = %s AND type = 'convert' ORDER BY dedupe_key""",
+        saver.account.workspace_id,
+    ) == sorted(
+        (
+            f"convert:{items[str(row[0])]}:{sha[str(row[2])]}",
+            {"resource_id": str(row[0]), "item_id": items[str(row[0])]},
+            uuid.UUID(ingestion),
+            uuid.UUID(items[str(row[0])]),
+            "queued",
+        )
+        for row in made
+    )
+
+
+def test_files_alone_make_no_item_of_the_text_whose_words_are_their_note(saver: Saver, run: Callable[[], None]) -> None:
+    only = uploaded(saver, b"plain words", "words.txt")
+    ingestion = save(saver, [only], "只是备注", hints={"note": "另写的"}).json()["ingestion_id"]
+    run()
+    (item,) = saver.status(ingestion)["items"]
+    assert (item["resource_type"], item["title"]) == ("document", "words")
+    assert [row[4] for row in documents(saver)] == ["只是备注\n\n另写的"]
+    bare = uploaded(saver, b"<!doctype html><p>x</p>", "pages/")  # no name left once its path goes: its type's
+    assert [i["title"] for i in saver.status(save(saver, [bare]).json()["ingestion_id"])["items"]] == ["HTML"]
+
+
+def test_a_file_saved_before_is_merged_into_its_document_wherever_it_is(saver: Saver, run: Callable[[], None]) -> None:
+    file = uploaded(saver, PDF, "a.pdf")
+    save(saver, [file], "第一次")
+    run()
+    ((document, *_),) = documents(saver)
+    saver.rows(
+        "UPDATE resources SET library_state = 'deleted', deleted_at = now() WHERE id = %s RETURNING id", document
+    )  # in the trash
+    (shown,) = saver.contract.check("previewIngestion", preview(saver, {"asset_ids": [file], "source_kind": "manual"}))[
+        "items"
+    ]
+    assert (shown["status"], shown["resource_id"], shown["title"]) == ("existing", str(document), "a")
+    again = save(saver, [file], "第二次").json()["ingestion_id"]
+    run()
+    (item,) = saver.status(again)["items"]
+    assert (item["status"], item["resource_id"]) == ("duplicate", str(document))
+    assert [row[4:] for row in documents(saver)] == [("第一次\n\n第二次", "inherit", False)]  # back from the trash
+    assert saver.rows("SELECT count(*) FROM jobs WHERE type = 'convert' AND ingestion_id = %s", uuid.UUID(again)) == [
+        (0,)
+    ]
+
+
+def test_a_new_file_is_previewed_as_its_document_titled_for_a_browser_session_only(saver: Saver) -> None:
+    file = uploaded(saver, b"# x", "x.md")
+    body = {"input_text": REPO, "asset_ids": [file], "source_kind": "manual"}
+    shown = saver.contract.check("previewIngestion", preview(saver, body))["items"]
+    assert [(i["status"], i["resource_type"], i["resource_id"], i["title"]) for i in shown] == [
+        ("new", "project", None, REPO), ("new", "document", None, "x"),
+    ]  # fmt: skip
+    tokened = preview(saver, body, issue(saver, ["ingest:write"])[1])
+    assert [i["title"] for i in saver.contract.check("previewIngestion", tokened)["items"]] == [None, None]
+    assert saver.rows("SELECT count(*) FROM ingestions WHERE workspace_id = %s", saver.account.workspace_id) == [(0,)]
+
+
+def stashed(saver: Saver, app: FastAPI, data: bytes, media_type: str) -> str:
+    """An original stored as the fetch job stores one (available, not an upload)."""
+    ws = saver.account.workspace_id
+    with app.state.engine.begin() as conn:
+        conn.execute(text("SELECT set_config(:name, :ws, true)"), {"name": WORKSPACE_SETTING, "ws": str(ws)})
+        return str(storage.put(conn, app.state.config, ws, data, media_type).id)
+
+
+@pytest.mark.parametrize("which", ["another workspace's", "none", "quarantined", "deleted", "a fetched page", "twice"])
+def test_a_file_the_save_does_not_take_is_refused_by_its_field_and_nothing_is_written(
+    saver: Saver, app: FastAPI, make_account: Callable[..., Account], contract: Contract, which: str
+) -> None:
+    mine = uploaded(saver, b"mine", "mine.txt")
+    if which == "another workspace's":
+        page = browser(app)
+        other = make_account()
+        files = [mine, uploaded(Saver(page, sign_in(page, other), other, saver.db, contract), b"theirs", "t.txt")]
+    elif which == "none":
+        files = [mine, str(uuid.uuid4())]
+    elif which in ("quarantined", "deleted"):
+        saver.rows("UPDATE artifacts SET state = %s WHERE id = %s RETURNING id", which, uuid.UUID(mine))
+        files = [mine]
+    elif which == "a fetched page":
+        files = [mine, stashed(saver, app, b"WARC/1.1\r\n\r\n", "application/warc")]
+    else:
+        files = [mine, mine]
+    for answered in (save(saver, files, "说明"), preview(saver, {"asset_ids": files, "source_kind": "manual"})):
+        assert answered.status_code == 422
+        assert answered.json()["error"]["details"] == {"fields": ["body.asset_ids"]}
+    assert saver.counts() == (0, 0, 0)
+    assert file_state(saver, mine) == ("staged" if which not in ("quarantined", "deleted") else which)
+
+
+def test_files_together_at_most_100_mib(saver: Saver) -> None:
+    size = uploads.FILE_MAX_BYTES  # four of the largest make the limit exactly
+    assert 4 * size == uploads.BATCH_MAX_BYTES
+    big = [uploaded(saver, bytes([ord("a") + n]) * size, f"{n}.txt") for n in range(4)]
+    one_more = uploaded(saver, b"e", "e.txt")
+    refused = save(saver, [*big, one_more])
+    assert refused.status_code == 422
+    error = saver.contract.check("createIngestion", refused)["error"]
+    assert error["details"] == {"fields": ["body.asset_ids"], "limit": "batch_files_max_bytes"}
+    assert save(saver, big).status_code == 202
+
+
+def test_a_file_gone_before_the_first_job_fails_its_item_alone(saver: Saver, run: Callable[[], None]) -> None:
+    kept, gone = uploaded(saver, b"kept", "kept.txt"), uploaded(saver, b"gone", "gone.txt")
+    ingestion = save(saver, [kept, gone]).json()["ingestion_id"]
+    saver.rows("UPDATE artifacts SET state = 'quarantined' WHERE id = %s RETURNING id", uuid.UUID(gone))
+    run()
+    assert [(i["status"], i["warnings"]) for i in saver.status(ingestion)["items"]] == [
+        ("processing", []), ("failed", [pipeline.ITEM_FAILED]),
+    ]  # fmt: skip
+    assert [row[1] for row in documents(saver)] == ["kept"]
+
+
+def behind(saver: Saver, holder_pid: int) -> int:
+    """The backends waiting on the holder's lock, directly or behind another that waits on it (a row's second waiter
+    waits on the first one's place in the queue)."""
+    stuck, pids = {holder_pid}, waiting(saver)
+    while more := {pid for pid in pids if pid not in stuck and set(blockers(saver, pid)) & stuck}:
+        stuck |= more
+    return len(stuck) - 1
+
+
+def first_job(engine: Engine, job: jobs.Claimed) -> None:
+    """A save's first job run and written back, as the worker does."""
+    done = pipeline._ingest(job, threading.Event())
+    assert isinstance(done, worker.Done)
+    jobs.complete(engine, job, done.write)
+
+
+def test_two_saves_of_one_file_at_once_make_one_document(saver: Saver, engine: Engine) -> None:
+    """Each save's first job holds the file's row while it looks for its document and makes one: the second waits,
+    then finds the first's and merges into it."""
+    file = uploaded(saver, PDF, "a.pdf")
+    first, second = (save(saver, [file], note).json()["ingestion_id"] for note in ("一", "二"))
+    made = []
+    with saver.db.admin() as holder:
+        holder.autocommit = False
+        holder.execute("SELECT 1 FROM artifacts WHERE id = %s FOR UPDATE", (uuid.UUID(file),))
+        (holder_pid,) = holder.execute("SELECT pg_backend_pid()").fetchone() or (0,)
+        for waiters in (1, 2):  # the first save's job, then the second's, each once it waits for the file
+            job = jobs.claim(engine, saver.account.workspace_id, [pipeline.INGEST])
+            assert job is not None
+            made.append(Background(functools.partial(first_job, engine, job)))
+            deadline = time.monotonic() + 10
+            while behind(saver, holder_pid) < waiters:
+                assert time.monotonic() < deadline, "the save never waited for the file"
+                time.sleep(0.05)
+        holder.commit()
+    for call in made:
+        call.finish()
+    assert [row[4] for row in documents(saver)] == ["一\n\n二"]
+    states = sorted(i["status"] for key in (first, second) for i in saver.status(key)["items"])
+    assert states == ["duplicate", "processing"]

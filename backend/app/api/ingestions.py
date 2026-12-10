@@ -11,11 +11,15 @@ the items become is the worker's (app.pipeline).
 - A short input_text (5 lines and 300 characters at most) holding a strong signal is refused with 422
   secret_in_plaintext before anything is written or queued, and the text goes into no log (docs/07, docs/32 section
   5; detect_secret is T037's, shared with the command bar).
-- Assets (uploads, T048 and T006) are refused with 422 naming the field until their tasks take them; a link list
-  longer than a batch may hold (200 links, docs/09 section 5) too, its details naming the limit (ADR-082).
+- Files (asset_ids, uploads: T033, ADR-083 point 2) are checked with the rest, by the request whose creation holds the
+  key (as cited resources are, below), before anything is written: each the workspace's own, staged or available, of a
+  type an upload is (a fetched page's original is not), none twice, together at most batch_files_max_bytes; else 422
+  naming body.asset_ids (and the limit, for the total). The save makes them available. A link list longer than a
+  batch may hold (200 links, docs/09 section 5) is 422, its details naming the limit (ADR-082).
 
-Items, in M1: each link in the text is an item, in the order written; text with no link is one item. The text around
-the links is kept as the note of each (docs/02 section 2.2).
+Items: each link in the text is an item, in the order written, then each file, in the order of asset_ids; text with
+no link and no file is one item. The text around the links is kept as the note of each, a file's too (docs/02 section
+2.2, ADR-083 point 2).
 
 Generated content (T015, ADR-039) is one item without a link, made into one article: what would split it, keep only
 its address, name another type or bring assets is refused with 422 naming each field at fault, and its title and
@@ -25,7 +29,8 @@ gets its receipt whatever happened to them since, and a refusal rolls the whole 
 
 previewIngestion (T003, ADR-082) takes the same request, checks it as createIngestion does and refuses what it
 refuses, and writes nothing: it says what each item the save would make now is, new, merged into a resource there
-already (existing), or merged into an earlier item's (repeated).
+already (existing), or merged into an earlier item's (repeated). A file's item is a document: existing when one of the
+workspace's has that file as its source (ADR-083 point 2).
 """
 
 import hashlib
@@ -38,7 +43,7 @@ from sqlalchemy import Connection, text
 from starlette.datastructures import Headers
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from app import detect, idempotency, jobs
+from app import detect, idempotency, jobs, uploads
 from app.api import schemas
 from app.auth import AuthContext, authenticated_transaction, policy, still_signed_in
 from app.errors import ApiError, error_response
@@ -97,8 +102,9 @@ def _check(body: schemas.IngestionRequest) -> list[str]:
         # a subtype goes with its type (resources' CHECK), and needs it named (F03): a rule across two fields the
         # contract's schema does not write, so it comes after the secret, naming the subtype (ADR-039)
         raise ApiError("invalid_request", "子类型要与它的类型一起给出。", details={"fields": ["body.hints.subtype"]})
-    if "asset_ids" in given and body.asset_ids:
-        raise ApiError("invalid_request", "上传的文件还不能存入。", details={"fields": ["body.asset_ids"]})
+    files = body.asset_ids if "asset_ids" in given else []
+    if len(set(files)) != len(files):
+        raise ApiError("invalid_request", "同一个文件只能存一次。", details={"fields": ["body.asset_ids"]})
     links = links_in(text_in, LINKS_MAX)  # stops looking at the 201st (R4-04)
     if len(links) > LINKS_MAX:
         raise ApiError(
@@ -145,10 +151,38 @@ def _cited(conn: Connection, ws: UUID, sources: list[UUID]) -> None:
         )
 
 
+FILES = text("SELECT id, state, media_type, size_bytes FROM artifacts WHERE workspace_id = :ws AND id = ANY(:ids)")
+SAVED_FILES = text(
+    "UPDATE artifacts SET state = 'available' WHERE workspace_id = :ws AND id = ANY(:ids) AND state = 'staged'"
+)
+
+
+def _files(conn: Connection, ws: UUID, files: list[UUID]) -> None:
+    """The request's files are the workspace's uploads still there, together at most batch_files_max_bytes (ADR-083
+    point 2); else 422 naming body.asset_ids. Which one is at fault goes unsaid, as for cited resources. One quarantined
+    or deleted after this and before the save's first job fails its item there (app.pipeline)."""
+    if not files:
+        return
+    rows = conn.execute(FILES, {"ws": ws, "ids": files}).all()
+    if len(rows) != len(files) or any(
+        row.state not in ("staged", "available") or row.media_type not in uploads.TYPES for row in rows
+    ):
+        raise ApiError("invalid_request", "文件须是本工作区上传的、还在的。", details={"fields": ["body.asset_ids"]})
+    if sum(row.size_bytes for row in rows) > uploads.BATCH_MAX_BYTES:
+        raise ApiError(
+            "invalid_request",
+            "一次存入的文件合计至多 100 MiB。",
+            details={"fields": ["body.asset_ids"], "limit": "batch_files_max_bytes"},
+        )
+
+
 def _create(conn: Connection, ctx: AuthContext, key: str, body: schemas.IngestionRequest, links: list[str]) -> UUID:
     ws, user = ctx.principal.workspace_id, ctx.principal.user_id
 
+    files = body.asset_ids if "asset_ids" in body.model_fields_set else []
+
     def create(payload_hash: str) -> UUID:
+        _files(conn, ws, files)  # only now, with the key held, as for cited resources
         ingestion: UUID = conn.execute(
             text(
                 """INSERT INTO ingestions(workspace_id, idempotency_key, payload_hash, raw_payload, created_by)
@@ -166,14 +200,16 @@ def _create(conn: Connection, ctx: AuthContext, key: str, body: schemas.Ingestio
             # only now, with the key held: a request waiting on it replays this one's receipt once it commits, or, if
             # this refusal rolls it back, creates (and checks) for itself (ADR-039)
             _cited(conn, ws, body.generated_content.source_resource_ids)
-        for ordinal, link in enumerate(links or [None]):
+        items: list[tuple[str | None, UUID | None]] = [*((link, None) for link in links), *((None, f) for f in files)]
+        for ordinal, (link, file) in enumerate(items or [(None, None)]):
             conn.execute(
                 text(
-                    """INSERT INTO ingestion_items(workspace_id, ingestion_id, ordinal, input_url)
-                       VALUES (:ws, :ingestion, :ordinal, :url)"""
+                    """INSERT INTO ingestion_items(workspace_id, ingestion_id, ordinal, input_url, asset_id)
+                       VALUES (:ws, :ingestion, :ordinal, :url, :file)"""
                 ),
-                {"ws": ws, "ingestion": ingestion, "ordinal": ordinal, "url": link},
+                {"ws": ws, "ingestion": ingestion, "ordinal": ordinal, "url": link, "file": file},
             )
+        conn.execute(SAVED_FILES, {"ws": ws, "ids": files})  # saved: no longer uploads waiting (ADR-083 point 2)
         jobs.enqueue(
             conn,
             ws,
@@ -269,6 +305,16 @@ KNOWN = text(
 )
 
 
+# Each file with the document that has it as its source, if any (the first made, as the save merges into: pipeline).
+DOCUMENTS = text(
+    """SELECT DISTINCT ON (f.id) f.id AS file, f.original_filename, f.media_type, r.id, r.type, r.subtype, r.title
+       FROM artifacts f
+       LEFT JOIN resources r ON r.workspace_id = f.workspace_id AND r.source_artifact_id = f.id AND r.type = 'document'
+       WHERE f.workspace_id = :ws AND f.id = ANY(:ids)
+       ORDER BY f.id, r.created_at, r.id"""
+)
+
+
 @router.post(PREVIEW_PATH, operation_id="previewIngestion")
 def preview_ingestion(
     body: schemas.IngestionRequest,
@@ -284,8 +330,11 @@ def preview_ingestion(
     ws = ctx.principal.workspace_id
     if "generated_content" in body.model_fields_set:
         _cited(ctx.conn, ws, body.generated_content.source_resource_ids)
+    files = body.asset_ids if "asset_ids" in body.model_fields_set else []
+    _files(ctx.conn, ws, files)
     raw = body.model_dump(mode="json", exclude_unset=True)
-    asked: list[str | None] = [*links] or [None]  # text without a link, and generated content, is one item
+    # text without a link or a file, and generated content, is one item
+    asked: list[str | None] = [*links] or ([] if files else [None])
     known = [None if link is None else identity(link) for link in asked]
     hashes = sorted({hashlib.sha256(url.encode()).hexdigest() for url in known if url is not None})
     found = {row.normalized_url: row for row in ctx.conn.execute(KNOWN, {"ws": ws, "hashes": hashes})}
@@ -312,6 +361,22 @@ def preview_ingestion(
                 }
             )
         )
+    documents = {row.file: row for row in ctx.conn.execute(DOCUMENTS, {"ws": ws, "ids": files})}
+    for file in files:
+        row = documents[file]
+        items.append(
+            schemas.IngestionPreviewItem.model_validate(
+                {
+                    "status": "new" if row.id is None else "existing",
+                    "resource_id": row.id,
+                    "resource_type": "document",
+                    "resource_subtype": row.subtype,
+                    "title": (uploads.title_of(row.original_filename, row.media_type) if row.id is None else row.title)
+                    if titles
+                    else None,
+                }
+            )
+        )
     return schemas.IngestionPreview(items=items)
 
 
@@ -323,7 +388,8 @@ def preview_ingestion(
 #
 # Each item's type, subtype and title are its resource's once made; before, the worker's own (ADR-037), worked out from
 # the request's hints and options and the item's link, and, for a title of text not yet made (browser sessions only),
-# the input text, read only then (it may be 2 MiB). Generated content is an article titled by its own title (ADR-039),
+# the input text, read only then (it may be 2 MiB); a file's, a document titled by its file's name (ADR-083 point 2),
+# read from its file's row only then. Generated content is an article titled by its own title (ADR-039),
 # read without its Markdown or its input text (? and #> look into the payload in place, copying no part of it). The
 # payload is read only while an item is not made: once every item is, each shows its resource's own. Its tags are its
 # resource's user tags, none (null) before it has one (ADR-044): no part of the payload is read for them. An item's
@@ -360,6 +426,10 @@ READ_STATUS = """
                                                                            || a.sha256 || :extract_tail
                                                        WHERE a.workspace_id = r.workspace_id
                                                          AND a.id = r.source_artifact_id),
+                                                      (SELECT json_build_array(f.original_filename, f.media_type)
+                                                       FROM artifacts f
+                                                       WHERE i.resource_id IS NULL AND f.workspace_id = i.workspace_id
+                                                         AND f.id = i.asset_id),
                                                       r.type, r.subtype, r.title, CASE WHEN :titles THEN
                                                           (SELECT COALESCE(json_agg(t.name ORDER BY
                                                                    t.normalized_name COLLATE "C"), '[]')
@@ -416,7 +486,7 @@ def get_ingestion(
     else:
         follows = None
     shown_states, caught_up = [], True
-    for item_id, stored, resource_id, warnings, error_code, link, fetch_job, extract_job, *made in row.items:
+    for item_id, stored, resource_id, warnings, error_code, link, fetch_job, extract_job, file, *made in row.items:
         made_type, made_subtype, made_title, made_tags = made  # the resource's, once made
         state = fetching_now(stored, error_code, *(extract_job or fetch_job or (None, None)))  # the latest stage's
         caught_up = caught_up and state == stored
@@ -429,8 +499,12 @@ def get_ingestion(
         ):
             state, notes = follows, list(warnings)
         shown_states.append(state)
-        kind = (made_type, made_subtype) if resource_id is not None else kind_of(row.asked, link)
-        shown = made_title if resource_id is not None else title_of(row.asked, row.input_text or "", link)
+        if resource_id is not None:
+            kind, shown = (made_type, made_subtype), made_title
+        elif file is not None:  # a file's, its document not made yet (ADR-083 point 2)
+            kind, shown = ("document", None), uploads.title_of(*file)
+        else:
+            kind, shown = kind_of(row.asked, link), title_of(row.asked, row.input_text or "", link)
         title = shown if titles else None
         tags = made_tags if resource_id is not None else None  # read for a browser session only
         # checked by the model
