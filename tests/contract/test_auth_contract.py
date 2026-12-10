@@ -35,16 +35,21 @@ SERVED = (
 # R037's searchKnowledge came with T037, its createIngestion with T001; R006's getAsset with T006's fifth slice,
 # ADR-051, ahead of its getContent, ADR-069; R004's getResource with the reader's first slice, T008, ADR-073, ahead of
 # its listResources, which came with T039, ADR-081.)
-SERVED_AHEAD: dict[str, str] = {
-    "liveness": "R036",
-    "previewIngestion": "R003",  # T003's preview of a batch of links (ADR-082), ahead of its uploads (with T033)
-}
+SERVED_AHEAD: dict[str, str] = {"liveness": "R036"}
 # Operations served for part of what they take before their requirement's task, which serves the rest: refreshResource's
 # content target, for an article whose fetch was blocked, came with T006's sixth slice (ADR-052); its other targets, and
 # R017's metadata refresh, come with T017. R017 has no other operation, so it is served whole by operation, not by task.
 # R004's getResource and listResources are both served (T008, T039), its GitHub numbers not yet (stars and
 # metadata_fetched_at come from samples T004 takes): R004 is served whole by operation, not by task (ADR-081 point 4).
-SERVED_IN_PART: dict[str, str] = {"refreshResource": "R017", "getResource": "R004"}
+# uploadAsset came with T033's uploads (ADR-083 point 1), for purpose upload only: capture is T005's and T028's; with
+# it, every operation of R003 is served, but previewIngestion and createIngestion take no asset_ids yet (T033's next
+# slice): R003 is served in part, by previewIngestion (T003's preview of a batch of links, ADR-082).
+SERVED_IN_PART: dict[str, str] = {
+    "refreshResource": "R017",
+    "getResource": "R004",
+    "uploadAsset": "R033",
+    "previewIngestion": "R003",
+}
 MODELS: dict[str, type[BaseModel]] = {
     name: getattr(schemas, name)
     for name in (
@@ -88,6 +93,7 @@ MODELS: dict[str, type[BaseModel]] = {
         "Annotations",
         "VersionInfo",
         "Versions",
+        "Asset",
     )
 }
 CONSTRAINTS = ("format", "minimum", "maximum", "minLength", "maxLength", "minItems", "maxItems", "uniqueItems", "const")

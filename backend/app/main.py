@@ -27,6 +27,7 @@ from app.api import (
     resources,
     search,
     tokens,
+    uploads,
     versions,
 )
 from app.api import commands as commands_api
@@ -76,6 +77,7 @@ def create_app(config: AppConfig | None = None, *, engine: Engine | None = None,
             *ingestions.router.routes,
             *jobs_api.router.routes,
             *assets.router.routes,
+            *uploads.router.routes,
             *resources.router.routes,
             *resource.router.routes,
             *resource_list.router.routes,

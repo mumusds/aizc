@@ -1,0 +1,299 @@
+"""uploadAsset (T033, ADR-083 point 1) against the live database and an object store in the test's own directory: each
+kind of file is taken by its bytes, whatever its name and declared type say, and kept staged; anything else is 415;
+the limits are 413 without the rest being read; a body that is not the form is 422 with the field at fault; the same
+bytes are the same file; nothing is written to a temporary file; a credential revoked while the body came writes
+nothing."""
+
+import asyncio
+import io
+import json
+import tempfile
+import uuid
+import zipfile
+from collections.abc import Callable, Iterator, MutableMapping
+from pathlib import Path
+from typing import Any
+
+import pytest
+from conftest import Account, Contract, LiveDatabase, browser, writes
+from fastapi import FastAPI
+from test_assets_api import User
+
+from app import uploads
+from app.config import AppConfig
+from app.main import create_app
+
+PATH = "/api/v1/assets"
+
+
+@pytest.fixture
+def store(tmp_path: Path) -> Path:
+    root = tmp_path / "objects"
+    root.mkdir(mode=0o700)
+    return root
+
+
+@pytest.fixture
+def app(live_config: AppConfig, store: Path) -> Iterator[FastAPI]:
+    made = create_app(live_config.model_copy(update={"object_store_path": store}))
+    yield made
+    made.state.engine.dispose()
+
+
+@pytest.fixture
+def user(app: FastAPI, make_account: Callable[..., Account]) -> User:
+    return User(app, make_account())
+
+
+def docx() -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("[Content_Types].xml", "<Types/>")
+        archive.writestr("word/document.xml", "<w:document/>")
+    return buffer.getvalue()
+
+
+def upload(user: User, data: bytes, filename: str = "file.bin", declared: str = "application/octet-stream",
+           purpose: str = "upload", headers: dict[str, str] | None = None) -> Any:  # fmt: skip
+    return user.page.post(
+        PATH,
+        files={"file": (filename, data, declared)},
+        data={"purpose": purpose},
+        headers=writes(user.csrf) if headers is None else headers,
+    )
+
+
+def kept(live_db: LiveDatabase, account: Account) -> list[tuple[Any, ...]]:
+    with live_db.admin() as su:
+        return su.execute(
+            "SELECT id, state, media_type, original_filename, size_bytes FROM artifacts WHERE workspace_id = %s",
+            (account.workspace_id,),
+        ).fetchall()
+
+
+@pytest.mark.parametrize(
+    ("data", "filename", "declared", "found"),
+    [
+        (b"%PDF-1.7\n1 0 obj", "scan.txt", "text/plain", uploads.PDF),  # a PDF named as text
+        (docx(), "report.docx", "application/zip", uploads.DOCX),
+        (uploads.OLE2 + b"\0" * 504, "old.doc", "application/msword", uploads.DOC),
+        (b"<!DOCTYPE html><p>page</p>", "page.md", "text/markdown", uploads.HTML),
+        ("# 标题\n\n正文".encode(), "C:\\notes\\笔记.md", "application/pdf", uploads.MARKDOWN),
+        (b"plain words", "words.txt", "image/png", uploads.TEXT),
+    ],
+)
+def test_each_kind_is_taken_by_its_bytes_and_kept_staged(
+    user: User, live_db: LiveDatabase, store: Path, contract: Contract, data: bytes, filename: str, declared: str,
+    found: str,
+) -> None:  # fmt: skip
+    response = upload(user, data, filename, declared)
+    assert response.status_code == 201, response.text
+    asset = contract.check("uploadAsset", response)
+    assert (asset["size_bytes"], asset["media_type"], asset["purpose"]) == (len(data), found, "upload")
+    name = filename.replace("\\", "/").rsplit("/", 1)[-1]
+    assert kept(live_db, user.account) == [(uuid_of(asset), "staged", found, name, len(data))]
+    assert [p.read_bytes() for p in store.rglob("*") if p.is_file()] == [data]
+
+
+def uuid_of(asset: dict[str, Any]) -> uuid.UUID:
+    return uuid.UUID(asset["id"])
+
+
+@pytest.mark.parametrize(
+    "data",
+    [b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR", b"\x7fELF\x02\x01\x01\0", b"MZ\x90\0\x03\0\0\0", b"text\0with a NUL",
+     b"\xc3\x28 not UTF-8"],
+)  # fmt: skip
+def test_bytes_of_no_kind_taken_are_unsupported_whatever_the_name_says(
+    user: User, live_db: LiveDatabase, contract: Contract, data: bytes
+) -> None:
+    response = upload(user, data, "report.pdf", "application/pdf")
+    assert response.status_code == 415
+    assert contract.check("uploadAsset", response)["error"]["code"] == "unsupported_media_type"
+    assert kept(live_db, user.account) == []
+
+
+def test_a_token_needs_ingest_write_a_session_its_csrf_token_and_no_credential_is_unauthenticated(
+    user: User, app: FastAPI, contract: Contract
+) -> None:
+    refused = upload(user, b"words", headers=user.token(["resource:read"]))
+    assert refused.status_code == 403
+    assert contract.check("uploadAsset", refused)["error"]["code"] == "insufficient_scope"
+    assert upload(user, b"words", headers=user.token(["ingest:write"])).status_code == 201
+    no_csrf = upload(user, b"words", headers={"Origin": writes(user.csrf)["Origin"]})
+    assert (no_csrf.status_code, no_csrf.json()["error"]["code"]) == (403, "csrf_failed")
+    stranger = browser(app).post(PATH, files={"file": ("a.txt", b"words", "text/plain")}, data={"purpose": "upload"})
+    assert stranger.status_code == 401
+    assert contract.check("uploadAsset", stranger)["error"]["code"] == "unauthenticated"
+
+
+@pytest.mark.parametrize(
+    ("body", "content_type", "field"),
+    [
+        (b'{"file": "x"}', "application/json", "body"),
+        (b"--b\r\nContent-Disposition: form-data; name=\"purpose\"\r\n\r\nupload\r\n--b--\r\n",
+         "multipart/form-data; boundary=b", "body.file"),
+        (b"--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a\"\r\n\r\n\r\n--b\r\n"
+         b"Content-Disposition: form-data; name=\"purpose\"\r\n\r\nupload\r\n--b--\r\n",
+         "multipart/form-data; boundary=b", "body.file"),  # an empty file
+        (b"--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a\"\r\n\r\nx\r\n--b\r\n"
+         b"Content-Disposition: form-data; name=\"purpose\"\r\n\r\ncapture\r\n--b--\r\n",
+         "multipart/form-data; boundary=b", "body.purpose"),
+        (b"--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a\"\r\n\r\nx\r\n--b\r\n"
+         b"Content-Disposition: form-data; name=\"note\"\r\n\r\nhi\r\n--b--\r\n",
+         "multipart/form-data; boundary=b", "body"),
+    ],
+)  # fmt: skip
+def test_a_body_that_is_not_the_form_is_invalid_naming_its_field(
+    user: User, live_db: LiveDatabase, contract: Contract, body: bytes, content_type: str, field: str
+) -> None:
+    response = user.page.post(PATH, content=body, headers={**writes(user.csrf), "Content-Type": content_type})
+    assert response.status_code == 422
+    error = contract.check("uploadAsset", response)["error"]
+    assert (error["code"], error["details"]["fields"]) == ("invalid_request", [field])
+    assert kept(live_db, user.account) == []
+
+
+def test_a_file_at_its_limit_is_taken_and_one_byte_more_is_too_large(
+    user: User, live_db: LiveDatabase, contract: Contract
+) -> None:
+    taken = upload(user, b"a" * uploads.FILE_MAX_BYTES, "big.txt")
+    assert taken.status_code == 201
+    refused = upload(user, b"b" * (uploads.FILE_MAX_BYTES + 1), "big.txt")
+    assert refused.status_code == 413
+    error = contract.check("uploadAsset", refused)["error"]
+    assert (error["code"], error["details"]) == ("payload_too_large", {"limit": "file_max_bytes"})
+    assert [row[4] for row in kept(live_db, user.account)] == [uploads.FILE_MAX_BYTES]
+
+
+def asgi(
+    user: User, app: FastAPI, chunks: list[bytes], declared: int | None, ended: bool = True
+) -> tuple[list[Any], int]:
+    """The request sent straight to the application with an access token, its body in the given chunks, then (`ended`
+    false) the client gone; the messages sent back, and how many times it asked for the body."""
+    token = user.token(["ingest:write"])["Authorization"].encode()
+    form = b"multipart/form-data; boundary=b"
+    headers = [(b"host", b"testserver"), (b"content-type", form), (b"authorization", token)]
+    if declared is not None:
+        headers.append((b"content-length", str(declared).encode()))
+    scope = {
+        "type": "http", "asgi": {"version": "3.0", "spec_version": "2.3"}, "http_version": "1.1", "method": "POST",
+        "scheme": "http", "path": PATH, "raw_path": PATH.encode(), "query_string": b"", "root_path": "",
+        "headers": headers, "client": ("127.0.0.1", 50000), "server": ("testserver", 80),
+    }  # fmt: skip
+    sent: list[MutableMapping[str, Any]] = []
+    asked = 0
+
+    async def receive() -> MutableMapping[str, Any]:
+        nonlocal asked
+        asked += 1
+        if asked > len(chunks):
+            return {"type": "http.disconnect"}
+        return {"type": "http.request", "body": chunks[asked - 1], "more_body": asked < len(chunks) or not ended}
+
+    async def send(message: MutableMapping[str, Any]) -> None:
+        sent.append(message)
+
+    asyncio.run(app(scope, receive, send))
+    return sent, asked
+
+
+def answer(sent: list[Any]) -> tuple[int, Any]:
+    return sent[0]["status"], json.loads(b"".join(m.get("body", b"") for m in sent[1:]))
+
+
+def test_a_body_declared_past_its_limit_is_too_large_with_none_of_it_read(user: User, app: FastAPI) -> None:
+    sent, asked = asgi(user, app, [b"x" * 1024] * 3, declared=uploads.BODY_MAX_BYTES + 1)
+    assert asked == 0
+    status, body = answer(sent)
+    assert (status, body["error"]["details"]) == (413, {"limit": "file_max_bytes"})
+
+
+def test_a_body_that_goes_past_its_limit_as_it_comes_is_too_large_the_rest_not_read(user: User, app: FastAPI) -> None:
+    piece = 1024 * 1024
+    head = b'--b\r\nContent-Disposition: form-data; name="file"; filename="a.txt"\r\n\r\n'
+    chunks = [head] + [b"a" * piece] * 40  # 40 MiB on its way, no length declared
+    sent, asked = asgi(user, app, chunks, declared=None)
+    assert answer(sent)[0] == 413
+    assert asked == 1 + uploads.FILE_MAX_BYTES // piece + 1  # the piece that went past is the last one asked for
+
+
+def test_a_client_gone_before_the_body_ended_stores_nothing(user: User, app: FastAPI, live_db: LiveDatabase) -> None:
+    head = b'--b\r\nContent-Disposition: form-data; name="file"; filename="a.txt"\r\n\r\nsome words'
+    sent, _ = asgi(user, app, [head], declared=None, ended=False)
+    assert answer(sent)[0] == 422
+    assert kept(live_db, user.account) == []
+
+
+def test_the_same_bytes_uploaded_again_are_the_same_file_named_as_the_last_upload(
+    user: User, live_db: LiveDatabase
+) -> None:
+    first = upload(user, b"# the same", "first.md").json()
+    second = upload(user, b"# the same", "second.txt").json()
+    assert second["id"] == first["id"]
+    assert (first["media_type"], second["media_type"]) == (uploads.MARKDOWN, uploads.TEXT)
+    assert kept(live_db, user.account) == [(uuid_of(first), "staged", uploads.TEXT, "second.txt", 10)]
+
+
+def test_quarantined_bytes_are_refused(user: User, live_db: LiveDatabase, contract: Contract) -> None:
+    asset = upload(user, b"flagged words").json()
+    with live_db.admin() as su:
+        su.execute("UPDATE artifacts SET state = 'quarantined' WHERE id = %s", (uuid_of(asset),))
+    refused = upload(user, b"flagged words")
+    assert refused.status_code == 409
+    assert contract.check("uploadAsset", refused)["error"]["code"] == "invalid_state"
+
+
+def test_no_object_store_is_unavailable(
+    live_config: AppConfig, make_account: Callable[..., Account], contract: Contract
+) -> None:
+    unstored = create_app(live_config.model_copy(update={"object_store_path": None}))
+    try:
+        response = upload(User(unstored, make_account()), b"words")
+    finally:
+        unstored.state.engine.dispose()
+    assert response.status_code == 503
+    assert contract.check("uploadAsset", response)["error"]["code"] == "unavailable"
+
+
+def test_nothing_is_written_to_a_temporary_file(user: User, monkeypatch: pytest.MonkeyPatch) -> None:
+    def refused(*_: Any, **__: Any) -> Any:
+        raise AssertionError("a temporary file")
+
+    for name in ("SpooledTemporaryFile", "TemporaryFile", "NamedTemporaryFile", "mkstemp", "mkdtemp"):
+        monkeypatch.setattr(tempfile, name, refused)
+    assert upload(user, b"%PDF-1.4 " + b"x" * (2 * 1024 * 1024), "big.pdf").status_code == 201
+
+
+def test_a_token_revoked_while_the_body_came_writes_nothing(user: User, app: FastAPI, live_db: LiveDatabase) -> None:
+    """Authenticated before the body was read, the credential is found still valid before anything is stored."""
+    head = b'--b\r\nContent-Disposition: form-data; name="file"; filename="a.txt"\r\n\r\nwords\r\n'
+    tail = b'--b\r\nContent-Disposition: form-data; name="purpose"\r\n\r\nupload\r\n--b--\r\n'
+
+    class Revoking(list[bytes]):
+        def __getitem__(self, at: Any) -> Any:
+            if at == 1:  # the body half sent: the token revoked meanwhile
+                with live_db.admin() as su:
+                    su.execute("UPDATE api_tokens SET revoked_at = now() WHERE workspace_id = %s",
+                               (user.account.workspace_id,))  # fmt: skip
+            return super().__getitem__(at)
+
+    sent, _ = asgi(user, app, Revoking([head, tail]), declared=None)
+    assert answer(sent)[0] == 401
+    assert kept(live_db, user.account) == []
+
+
+def test_no_database_connection_is_held_while_the_body_comes(user: User, app: FastAPI) -> None:
+    """Authenticated in a transaction of its own that has ended before the body is asked for."""
+    head = b'--b\r\nContent-Disposition: form-data; name="file"; filename="a.txt"\r\n\r\nwords\r\n'
+    tail = b'--b\r\nContent-Disposition: form-data; name="purpose"\r\n\r\nupload\r\n--b--\r\n'
+    held: list[int] = []
+
+    class Watched(list[bytes]):
+        def __getitem__(self, at: Any) -> Any:
+            held.append(app.state.engine.pool.checkedout())
+            return super().__getitem__(at)
+
+    sent, _ = asgi(user, app, Watched([head, tail]), declared=None)
+    assert answer(sent)[0] == 201
+    assert held == [0, 0]

@@ -23,7 +23,7 @@ from pydantic import (
     model_validator,
 )
 
-from app import links
+from app import links, uploads
 
 Scope = Literal[
     "ingest:write",
@@ -756,3 +756,12 @@ class VersionInfo(Body):
 
 class Versions(Body):
     items: list[VersionInfo]
+
+
+class Asset(Body):
+    """An uploaded file (uploadAsset, ADR-083 point 1): staged until a save takes it."""
+
+    id: UUID
+    size_bytes: Annotated[int, Field(ge=0, le=uploads.FILE_MAX_BYTES)]
+    media_type: str
+    purpose: Literal["upload", "capture", "generated"]
