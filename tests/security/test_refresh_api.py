@@ -336,15 +336,18 @@ def test_an_article_of_a_cancelled_save_is_invalid_state_and_its_job_left_as_the
     assert site.requests == []
 
 
+@pytest.mark.parametrize("by", ["a token with ingest:write alone", "the browser session"])
 def test_a_cancel_committed_while_a_refresh_waited_for_the_job_s_row_is_seen(
-    saver: Saver, site: Site, engine: Engine, run: Callable[..., None]
+    saver: Saver, site: Site, engine: Engine, run: Callable[..., None], by: str
 ) -> None:
     """The cancel takes its save's jobs' rows (in their ids' order) and the refresh waits for the failed one; the cancel
     commits, keeping that job failed; the refresh then reads the save's state after the row's lock (ADR-052 point 2),
     finds it cancelled and changes nothing. One read before the lock would find the save still going and queue the
-    job again."""
+    job again. The session's cancel has resource:delete: after the jobs it locks the resources the save made, which
+    the refresh read with no lock (one that locked the resource while it waited for the job would wait on the cancel
+    as the cancel waits on it)."""
     ingestion, resource, job = one_failed_of_two(saver, site, engine, run)
-    token = issue(saver, ["ingest:write"])[1]
+    token = issue(saver, ["ingest:write"])[1] if by.startswith("a token") else None
     with saver.db.admin() as holder:
         holder.autocommit = False
         # the save's last job in the cancel's order: the cancel waits there, every other row of its save taken
@@ -362,6 +365,7 @@ def test_a_cancel_committed_while_a_refresh_waited_for_the_job_s_row_is_seen(
     assert cancelling.finish().status_code == 200
     assert code(refreshing.finish()) == (409, "invalid_state")
     assert [row[2:] for row in fetch_rows(saver) if row[1] == job] == [("failed", 1, 3, worker.HANDLER_ERROR)]
+    assert (resource_of(saver, link(site, "/a"))[4] is None) == (token is not None)  # the session's put it in the trash
     run()
     assert site.requests == []
 
@@ -535,9 +539,12 @@ def test_two_refreshes_at_once_queue_the_job_once(
 
 
 @pytest.mark.parametrize("via", ["session", "token"])
+@pytest.mark.parametrize("job", ["blocked", "cancelled"])
 def test_a_credential_ended_while_its_request_waited_for_the_job_s_row_changes_nothing(
-    saver: Saver, site: Site, run: Callable[..., None], via: str
+    saver: Saver, site: Site, run: Callable[..., None], via: str, job: str
 ) -> None:
+    """The credential is looked at again once the job's row is had, before anything found under it is answered: 401,
+    even when the job changed meanwhile so that it would be 409 (ADR-052 point 3)."""
     _, _, resource = blocked(saver, site, run)
     headers = issue(saver, ["resource:write"])[1] if via == "token" else None
     with saver.db.admin() as holder:
@@ -545,6 +552,7 @@ def test_a_credential_ended_while_its_request_waited_for_the_job_s_row_changes_n
         holder.execute("SELECT 1 FROM jobs WHERE id = %s FOR UPDATE", (fetch_job_id(saver),))
         (asked,) = held(saver, holder, [lambda: refresh(saver, resource, headers=headers)])
         end(saver, via)
+        holder.execute("UPDATE jobs SET state = %s WHERE id = %s", (job, fetch_job_id(saver)))
         holder.commit()
     assert code(asked.finish()) == (401, "unauthenticated")
-    assert job_row(saver)[:4] == ("blocked", 1, 3, "http_404")
+    assert job_row(saver)[:4] == (job, 1, 3, "http_404")
