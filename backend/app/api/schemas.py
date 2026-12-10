@@ -764,4 +764,4 @@ class Asset(Body):
     id: UUID
     size_bytes: Annotated[int, Field(ge=0, le=uploads.FILE_MAX_BYTES)]
     media_type: str
-    purpose: Literal["upload", "capture", "generated"]
+    purpose: Literal["upload"]  # what uploadAsset takes, all the contract lists (R5-05)
