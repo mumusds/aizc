@@ -348,6 +348,9 @@ def test_files_with_a_link_list_are_refused_until_t049(saver: Saver, extract: st
         assert answered.json()["error"]["details"] == {"fields": ["body.asset_ids"]}
     assert saver.counts() == (0, 0, 0)
     assert file_state(saver, file) == "staged"
+    text_only = {key: value for key, value in asked.items() if key != "asset_ids"} | {"input_text": REPO}
+    assert preview(saver, text_only).status_code == 200  # a link list in the text alone: taken, as before
+    assert saver.post(text_only).status_code == 202
     plain = {**asked, "options": {**asked["options"], "link_extract": "none"}}
     assert saver.post(plain).status_code == 202
 
