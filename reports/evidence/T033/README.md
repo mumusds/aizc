@@ -63,3 +63,14 @@ T033 按 ADR-083 分片做，每片一个分支，叠在前一片上：
 在 `d17f002`（合并了合同片的第二部分 `d1dfa30` 以后，工作区干净）：`tests/unit` 与 `tests/contract` 1500 个通过；`tests/security/test_uploads_api.py`、`test_assets_api.py`、`test_resource_api.py` 79 个通过（都带 `-W error`，真实 PostgreSQL 17）；`ruff check`、`ruff format --check`、`mypy`（178 个文件）通过。
 
 变异测试：脚本 `reports/runtime/t033-mutants/mutants-t033s2b-r2.py`（SHA-256 `d1168b1fd0f87ba767e6d3719b174ff57e565c6e8f881350c218af85c52970b9`）有 1 个变异体（已存为别的类型的字节当上传收下），在 `d17f002`（工作区干净）跑 `tests/security/test_uploads_api.py`（`-x -W error`）。日志 `reports/runtime/t033-mutants/t033s2b-r2-mutants-d17f002.log`（SHA-256 `1438a213b72c01b0b517387696b6791fd200578c028e3dd506ec55109071fe5e`）：未变异 33 个通过；1 个被杀。
+
+## 合同审核第 2 轮以后的修改（第 3 片）
+
+合同第 2 轮审核的 R2-02、R2-04 落在第 3 片（`agent/T033-save-files`，`7671d50`；先合并了第 2b 片的修改 `3ef2834`）：
+
+- R2-02：`command` 是 `contracts/commands.json` 里把文件当链接清单的命令（`/开源`、`/网页`：`ingestions.LINK_LISTS`）时，带文件的请求 422（`body.asset_ids`），不论 `options.link_extract`；命令栏发 `/开源` 不带 `link_extract`，第 1 轮只看 `link_extract` 的检查拦不住它。两个命令各一个用例。
+- R2-04：文件合并进还没有内容版本的文档时，这一项先是 `processing`（不是 `duplicate`；同一个文件的两次存入同时处理时，后一次也是），它的转换任务的载荷带 `merged: "yes"`（`pipeline.MERGED`）；任务结束时按转换的结果结束这一项（转换任务的那一片），存入的回执因此有这次转换的警告或失败。已有内容版本的照旧 `duplicate`、不排任务。
+
+在 `7671d50` 提交以前、改动与提交相同的工作区上：`test_ingestions_api.py`、`test_ingestion_preview.py`、`test_generated_content_api.py`、`test_cancel_retry_api.py` 226 个通过；`ruff check`、`ruff format --check`、`mypy`（179 个文件）通过。在 `3ef2834`（工作区干净）：`tests/security/test_save_files.py` 26 个通过，`tests/unit` 与 `tests/contract` 1510 个通过。都带 `-W error`，真实 PostgreSQL 17。
+
+变异测试：脚本 `reports/runtime/t033-mutants/mutants-t033s3-r2.py`（SHA-256 `7b884216482d3c3e6166caeeedb4a28ce8697a6e96cce51da5501fffee491d28`）有 3 个变异体（链接清单命令的文件存成笔记、合并的项一开始就是 `duplicate`、合并排的任务不带 `merged`），在 `3ef2834`（工作区干净）每个跑 `tests/security/test_save_files.py`（`-x -W error`）。日志 `reports/runtime/t033-mutants/t033s3-r2-mutants-3ef2834.log`（SHA-256 `57d905e9cbd8ba87c9ef1578ab745fcea18a25f532a44efeb13c2bf5d6d011f2`）：未变异 26 个通过；3 个全部被杀。
