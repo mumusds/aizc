@@ -398,6 +398,15 @@ def preview_ingestion(
     return schemas.IngestionPreview(items=items)
 
 
+# The convert job of an item (i) that getIngestion reads and cancelIngestion goes by: of the keys its file's hash and
+# each convert version there has been make, the last queued (ADR-083 point 3, R7-04, R8-04), found through the jobs'
+# unique (workspace_id, dedupe_key) index; one queued before the service was upgraded is still found. Its job is j.
+CONVERT_JOB = """FROM artifacts a
+                 JOIN jobs j ON j.workspace_id = a.workspace_id
+                  AND j.dedupe_key = ANY(SELECT :convert_head || i.id::text || ':' || a.sha256 || ':' || v::text
+                                         FROM unnest(CAST(:convert_versions AS integer[])) v)
+                 WHERE a.workspace_id = i.workspace_id AND a.id = i.asset_id
+                 ORDER BY j.created_at DESC, j.id DESC LIMIT 1"""
 # One statement, so the ingestion and its items come from one snapshot (F07). A first job that failed for good has
 # already marked them failed (app.pipeline), so what is stored is what is shown, after the job is cleaned away too.
 # A first job an administrator cancelled or retried (admin_job_action, in the database) is read too (below); the
@@ -413,9 +422,9 @@ def preview_ingestion(
 # resource's user tags, none (null) before it has one (ADR-044): no part of the payload is read for them. An item's
 # fetch job (ADR-050) is read by its key too, and so is its extract job once its page is kept (ADR-058: the key has the
 # hash of the original its resource points at): what an administrator did to them shows before the worker catches up
-# (fetching_now). So is a file's convert job, by the key of each convert version there has been, the last queued taken:
-# one queued before the service was upgraded is still found (ADR-083 point 3, R7-04).
-READ_STATUS = """
+# (fetching_now). So is a file's convert job (CONVERT_JOB).
+READ_STATUS = (
+    """
     SELECT g.state,
            (SELECT j.state FROM jobs j WHERE j.workspace_id = g.workspace_id AND j.dedupe_key = :job_key) AS job,
            CASE WHEN EXISTS (SELECT 1 FROM ingestion_items t
@@ -445,15 +454,9 @@ READ_STATUS = """
                                                                            || a.sha256 || :extract_tail
                                                        WHERE a.workspace_id = r.workspace_id
                                                          AND a.id = r.source_artifact_id),
-                                                      (SELECT json_build_array(j.state, j.error_code)
-                                                       FROM artifacts a
-                                                       JOIN jobs j ON j.workspace_id = a.workspace_id
-                                                        AND j.dedupe_key = ANY(
-                                                            SELECT :convert_head || i.id::text || ':' || a.sha256
-                                                                   || ':' || v::text
-                                                            FROM unnest(CAST(:convert_versions AS integer[])) v)
-                                                       WHERE a.workspace_id = i.workspace_id AND a.id = i.asset_id
-                                                       ORDER BY j.created_at DESC, j.id DESC LIMIT 1),
+                                                      (SELECT json_build_array(j.state, j.error_code) """  # noqa: S608
+    + CONVERT_JOB  # only the constant CONVERT_JOB is put in
+    + """),
                                                       (SELECT json_build_array(f.original_filename, f.media_type)
                                                        FROM artifacts f
                                                        WHERE i.resource_id IS NULL AND f.workspace_id = i.workspace_id
@@ -473,14 +476,18 @@ READ_STATUS = """
                      WHERE i.workspace_id = g.workspace_id AND i.ingestion_id = g.id), '[]') AS items
     FROM ingestions g
     WHERE g.workspace_id = :ws AND g.id = :id"""
+)
+
+
+def convert_keys() -> dict[str, object]:
+    """CONVERT_JOB's: its keys' head, and the convert versions there have been, read when called (R7-04)."""
+    return {"convert_head": CONVERT_KEY_HEAD, "convert_versions": convert_versions()}
 
 
 def key_ends() -> dict[str, object]:
-    """READ_STATUS's job keys around an item's (and its original's hash), with the convert versions there have been,
-    read when called (R7-04)."""
+    """READ_STATUS's job keys around an item's (and its original's hash), CONVERT_JOB's with them."""
     return {"fetch_head": FETCH_KEY_HEAD, "fetch_tail": FETCH_KEY_TAIL, "extract_head": EXTRACT_KEY_HEAD,
-            "extract_tail": EXTRACT_KEY_TAIL, "convert_head": CONVERT_KEY_HEAD,
-            "convert_versions": convert_versions()}  # fmt: skip
+            "extract_tail": EXTRACT_KEY_TAIL, **convert_keys()}  # fmt: skip
 
 
 @router.get("/api/v1/ingestions/{id}", operation_id="getIngestion")
@@ -586,9 +593,14 @@ def fetching_now(state: str, error_code: str | None, fetch_job: str | None, job_
 AGAIN = ("queued", "retry_wait", "running")  # the first job queued again after a failure, as getIngestion shows it
 LOCK_SAVE = text("SELECT state FROM ingestions WHERE workspace_id = :ws AND id = :id FOR UPDATE")
 LOCK_JOBS = text(
-    """SELECT id, state, type, item_id, error_code, created_at FROM jobs WHERE workspace_id = :ws AND ingestion_id = :id
+    """SELECT id, state, type, item_id, error_code FROM jobs WHERE workspace_id = :ws AND ingestion_id = :id
        ORDER BY id FOR UPDATE"""
 )  # every job of the save, whatever its state: one a retry is queuing is waited for, then seen queued
+# The convert job each item of the save shows on its receipt (CONVERT_JOB): the one the cancel goes by (R8-04).
+SHOWN_CONVERTS = text(
+    "SELECT i.id AS item_id, (SELECT j.id " + CONVERT_JOB + ") AS job FROM ingestion_items i"  # noqa: S608
+    " WHERE i.workspace_id = :ws AND i.ingestion_id = :id"  # only the constant CONVERT_JOB is put in
+)
 # Its items as they stand, read under the save's row, which every writer of them takes first.
 ITEMS = text("SELECT id, state, error_code FROM ingestion_items WHERE workspace_id = :ws AND ingestion_id = :id")
 # Their times on the clock, after the locks: a worker that changed a job while this waited wrote its own time then,
@@ -664,8 +676,13 @@ def cancel_ingestion(
     states = {row.id: row.state for row in held}
     fetches = {row.item_id: (row.state, row.error_code) for row in held if row.type == FETCH}
     fetches |= {row.item_id: (row.state, row.error_code) for row in held if row.type == EXTRACT}  # the latest stage's
-    converts = sorted((row for row in held if row.type == CONVERT), key=lambda row: (row.created_at, row.id))
-    fetches |= {row.item_id: (row.state, row.error_code) for row in converts}  # a file's, the last queued (R7-04)
+    receipts = {row.item_id: row.job for row in conn.execute(SHOWN_CONVERTS, params | convert_keys())}
+    # a file's, the one its receipt reads (CONVERT_JOB, R8-04)
+    fetches |= {
+        row.item_id: (row.state, row.error_code)
+        for row in held
+        if row.type == CONVERT and receipts.get(row.item_id) == row.id
+    }
     items = conn.execute(ITEMS, params).all()
     now = [fetching_now(item.state, item.error_code, *fetches.get(item.id, (None, None))) for item in items]
     shown = save.state

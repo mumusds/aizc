@@ -165,9 +165,12 @@ def test_a_markdown_file_becomes_its_document_s_first_version_titled_by_its_name
     ]  # the next stage (ADR-062)
 
 
-def test_an_html_file_is_cleaned_with_no_address_of_its_own(saver: Saver, run: Callable[..., None]) -> None:
+@pytest.mark.parametrize("base", ["", '<base href="https://e.org/dir/">'], ids=["no base", "an absolute base"])
+def test_an_html_file_is_cleaned_with_no_address_of_its_own(saver: Saver, run: Callable[..., None], base: str) -> None:
+    """ADR-083 point 3: an uploaded HTML file has no address of its own, its <base> none either (round 8's
+    follow-up): a relative link or image has no address; an absolute one is kept."""
     page = (
-        '<html lang="en"><head><title>Its own title</title><script>alert(1)</script></head><body>'
+        f'<html lang="en"><head>{base}<title>Its own title</title><script>alert(1)</script></head><body>'
         '<p>Body <a href="rel.html">near</a> and <a href="https://example.org/far">far</a></p>'
         '<img src="pic.png" alt="near one"><img src="https://img.example.org/a.png" alt="far one"></body></html>'
     )
@@ -178,6 +181,9 @@ def test_an_html_file_is_cleaned_with_no_address_of_its_own(saver: Saver, run: C
     assert parser == converting.ENTRIES["text/html"][1]
     assert (made["title"], made["language"]) == ("page", "en")
     assert shape(made) == [("paragraph", "Body near and far"), ("image", ""), ("image", "")]
+    assert made["blocks"][0]["attrs"]["marks"] == [
+        {"type": "link", "start": 14, "end": 17, "href": "https://example.org/far"}
+    ]
     near, far = (block["attrs"] for block in made["blocks"][1:])
     assert (near, far) == (
         {"image_state": "missing", "artifact_id": None, "alt": "near one"},
@@ -401,6 +407,31 @@ def test_a_cancelled_save_s_item_failed_for_its_original_stays_failed_when_conve
     assert saver.status(ingestion)["status"] == "cancelled"
     assert (ran, versions(saver), structure_jobs(saver)) == ([], [], 0)
     assert saver.rows("SELECT state FROM jobs WHERE id = %s", convert_job_of(saver, lost)) == [("succeeded",)]
+
+
+def test_an_item_failed_for_its_original_ends_succeeded_once_another_save_converted_its_file(
+    saver: Saver, run: Callable[..., None]
+) -> None:
+    """ADR-083 point 3 (round 8's follow-up): the file quarantined before its conversion, the item fails (ITEM_FAILED);
+    back, another save of it merges into the document and its own job converts it. An administrator's retry of the
+    first job finds the body there: the job succeeds and its item with it, no warning, its save completed (a job never
+    succeeds with its item failed, R5-02)."""
+    file = uploaded(saver, b"words", "a.txt")
+    first = str(save(saver, [file]).json()["ingestion_id"])
+    run(converts_run=0)
+    admin(saver, "UPDATE artifacts SET state = 'quarantined' WHERE id = %s", uuid.UUID(file))
+    run()
+    assert item_of(saver, first)[1:] == ("failed", [pipeline.ITEM_FAILED])
+    admin(saver, "UPDATE artifacts SET state = 'available' WHERE id = %s", uuid.UUID(file))
+    second = str(save(saver, [file]).json()["ingestion_id"])
+    run()
+    assert (document_of(saver)[1], item_of(saver, second)) == ("ready", ("completed", "duplicate", []))
+    job = convert_job_of(saver, file, first)
+    admin_job(saver, job, "retry")
+    run()
+    assert saver.rows("SELECT state FROM jobs WHERE id = %s", job) == [("succeeded",)]
+    assert item_of(saver, first) == ("completed", "succeeded", [])
+    assert len(versions(saver)) == 1
 
 
 def test_a_save_cancelled_while_its_file_was_converted_gets_nothing_written(
@@ -872,6 +903,21 @@ def test_the_receipt_and_the_cancel_read_an_item_s_last_queued_conversion(
     saver.contract.check("cancelIngestion", taken)
     assert saver.rows("SELECT state FROM jobs WHERE id = %s", newer) == [("cancelled",)]
     assert documents(saver)[0][6] is True  # in the trash
+
+
+def test_the_receipt_and_the_cancel_go_by_the_same_convert_job(saver: Saver, run: Callable[..., None]) -> None:
+    """ADR-083 point 3 (R8-04): cancelIngestion goes by the convert job getIngestion reads: of the keys its file's hash
+    and each convert version there has been make, the last queued. One that no such key names (its file's row changed
+    since it was queued, which only an edit of the database does) is in neither: the item is as its row has it,
+    processing, and so is the save; its cancel is taken, as the receipt shows it still going."""
+    ingestion, file = saved(saver, run, b"words", "a.txt")
+    admin_job(saver, convert_job_of(saver, file), "cancel")
+    admin(saver, "UPDATE artifacts SET sha256 = repeat('0', 64) WHERE id = %s", uuid.UUID(file))
+    run()
+    assert item_of(saver, ingestion) == ("processing", "processing", [])
+    taken = cancel(saver, ingestion)
+    assert taken.status_code == 200, taken.text
+    saver.contract.check("cancelIngestion", taken)
 
 
 def test_an_administrator_s_cancel_of_one_conversion_is_summed_up_with_the_save_s_other_items(
