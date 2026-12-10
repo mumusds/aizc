@@ -3391,7 +3391,7 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
    - 配额（`storage_bytes`）由用量的任务做，本条不计。
 
 2. **存入文件：`createIngestion` 的 `asset_ids`。**
-   - 检查（都在写任何行以前）：同一个不能写两次（与别的请求检查一起）；每个都是本工作区的、`staged` 或 `available` 的、类型是第 1 条认的五种之一（抓取存下的原件不行）；合计不超过 `batch_files_max_bytes`（`details.limit: "batch_files_max_bytes"`）。不合要求的 422（`invalid_request`，字段 `body.asset_ids`；哪一个不合不说，与引用的资源相同）。后三条与生成内容引用的资源一样，由持有幂等键、真正建存入的请求查（重放照旧回第一次的回执）；存入时它们变成 `available`。`previewIngestion`（ADR-082）照做同样的检查，什么都不改。
+   - 检查（都在写任何行以前）：同一个不能写两次（查到的文件比写的少，与找不到的同样处理）；每个都是本工作区的、`staged` 或 `available` 的、类型是第 1 条认的五种之一（抓取存下的原件不行）；合计不超过 `batch_files_max_bytes`（`details.limit: "batch_files_max_bytes"`）。不合要求的 422（`invalid_request`，字段 `body.asset_ids`；哪一个不合不说，与引用的资源相同）。这些检查与生成内容引用的资源一样，由持有幂等键、真正建存入的请求做（重放照旧回第一次的回执）；存入时它们变成 `available`。`previewIngestion`（ADR-082）照做同样的检查，什么都不改。
    - 项：文字里的链接照旧各一项，然后每个文件一项，按 `asset_ids` 的次序。有文件时，链接与标签以外的文字是每一项的备注（与链接项相同，ADR-044），#标签是每一项的用户标签；文字不再单独成一项。
    - 文件的身份是它的 artifact：本工作区已有 `source_artifact_id` 是它的 `document`（不论在资料库、归档还是回收站；有几份时取最早建的），这一项是 `duplicate`，合并进它并放回资料库（标签、备注、来源照链接的合并规则），不再排转换任务；预览里是 `existing`。否则建一份 `document`：标题是文件名去掉最后一个扩展名（只有扩展名的名字如 `.bashrc` 整个留下；没有文件名、或去掉以后只剩空白时是类型名：`PDF`、`DOCX`、`DOC`、`HTML`、`Markdown`、`TXT`），`source_artifact_id` 是这个文件，`ai_policy` 照存入的选项（与链接项相同，默认 `inherit`，`document` 类型的默认是 `local_only`：不发给远端模型）；项 `processing`，排转换任务（载荷是 `resource_id` 与 `item_id`，任务行带 `ingestion_id` 与 `item_id`）。第一个任务找文档、建文档期间锁住文件的行，同一个文件的两次存入同时处理时，后一次等前一次提交、合并进它建的文档；各项按链接的哈希与文件的 id 排成的次序处理（回执仍按写下的次序），两次存入不互等成环。存入以后、第一个任务处理以前文件被隔离或删除的，这一项 `failed`（`ITEM_FAILED`），别的项照做。
    - 预览里文件项的类型是 `document`，标题按上面的规则（`existing` 的是那份文档的标题）。回执（`getIngestion`）在第一个任务处理以前同样显示文件项：类型 `document`，标题按上面的规则（只给浏览器会话，ADR-037）。
