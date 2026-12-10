@@ -326,11 +326,14 @@ def read(conn: Executes, config: AppConfig, workspace_id: UUID, artifact_id: UUI
 
 
 def checked(found: Opened) -> Generator[bool, None, None]:
-    """Reads the open file once, a piece at a time, one step each (a caller may stop between steps), and finds it to
-    hold exactly the artifact's bytes (at most one byte past its size is read); then leaves it at its start. Raises
-    Corrupt when it does not hold them, StorageUnavailable when it cannot be read."""
+    """Finds the open file to be of the artifact's size before any of it is read, then reads it once, a piece at a
+    time, one step each (a caller may stop between steps), and finds it to hold exactly the artifact's bytes (at most
+    one byte past its size is read); then leaves it at its start. Raises Corrupt when it does not hold them,
+    StorageUnavailable when it cannot be read."""
     digest, read, size = hashlib.sha256(), 0, found.artifact.size_bytes
     try:
+        if os.fstat(found.fd).st_size != size:
+            raise Corrupt(str(found.artifact.id))
         while read <= size:
             piece = os.read(found.fd, min(CHUNK, size + 1 - read))
             if not piece:
@@ -347,8 +350,9 @@ def checked(found: Opened) -> Generator[bool, None, None]:
 
 
 def opened(conn: Executes, config: AppConfig, workspace_id: UUID, artifact_id: UUID) -> Opened:
-    """The artifact, and its file open at its start: a regular file at the artifact's key, of its size. Its bytes are
-    `checked` next, before any is used. Raises as `read` does; nothing is left open then."""
+    """The artifact, and its file open at its start: a regular file at the artifact's key. Its size and bytes are
+    `checked` next, before any is used (by getAsset, once the request's transaction has ended). Raises as `read`
+    does, but for a file of another size; nothing is left open then."""
     row = conn.execute(
         text(
             """SELECT id, object_key, sha256, size_bytes, media_type, original_filename FROM artifacts
@@ -365,8 +369,6 @@ def opened(conn: Executes, config: AppConfig, workspace_id: UUID, artifact_id: U
         with _directories(config, workspace_id, row.sha256, create=False) as (*_, shard):
             fd = _regular(shard, row.sha256)
         if fd is None:
-            raise Corrupt(str(artifact_id))
-        if os.fstat(fd).st_size != row.size_bytes:
             raise Corrupt(str(artifact_id))
     except BaseException as error:
         if fd is not None:

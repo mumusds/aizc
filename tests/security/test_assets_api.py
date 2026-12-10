@@ -626,6 +626,121 @@ def test_a_client_gone_while_the_original_is_checked_stops_the_check_and_holds_n
     assert open_files() == before
 
 
+def test_a_first_piece_read_short_is_followed_by_the_rest(
+    user: User, stash: Callable[..., storage.Stored], store: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A read may give fewer bytes than asked without the file having ended: the first piece read short (64 bytes) is
+    sent, and the rest after it, whole."""
+    data = secrets.token_bytes(2 * storage.CHUNK)
+    stored = stash(user.account, data, "application/octet-stream")
+    inode, real = path_of(store, user.account, stored).stat().st_ino, os.read
+    reads = 0
+
+    def read(fd: int, n: int) -> bytes:
+        nonlocal reads
+        if os.fstat(fd).st_ino != inode:
+            return real(fd, n)
+        reads += 1
+        return real(fd, 64 if reads == 4 else n)  # the check reads both pieces and finds nothing past them
+
+    monkeypatch.setattr(os, "read", read)
+    response = get(user.page, stored.id)
+    assert reads == 6  # the first piece's 64 bytes, then a piece, then what is left
+    assert response.status_code == 200
+    assert response.content == data
+
+
+def test_an_original_of_another_size_is_found_so_before_any_of_it_is_read_and_with_no_database_connection_held(
+    user: User,
+    stash: Callable[..., storage.Stored],
+    store: Path,
+    app: FastAPI,
+    contract: Contract,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Its size is the check's first step, so it too is made once the request's transaction has ended: a file a byte
+    longer than the artifact is corrupt (500) with none of it read, and no connection of the application's pool was
+    held when its size was looked at."""
+    data = secrets.token_bytes(storage.CHUNK)
+    stored = stash(user.account, data, "application/octet-stream")
+    path = path_of(store, user.account, stored)
+    path.write_bytes(data + b"\0")
+    inode, real_fstat, real_read = path.stat().st_ino, os.fstat, os.read
+    looked: list[int] = []  # the connections held at each look at the file
+    reads = 0
+
+    def fstat(fd: int) -> os.stat_result:
+        found = real_fstat(fd)
+        if found.st_ino == inode:
+            looked.append(app.state.engine.pool.checkedout())
+        return found
+
+    def read(fd: int, n: int) -> bytes:
+        nonlocal reads
+        reads += real_fstat(fd).st_ino == inode
+        return real_read(fd, n)
+
+    monkeypatch.setattr(os, "fstat", fstat)
+    monkeypatch.setattr(os, "read", read)
+    response = get(user.page, stored.id)
+    assert response.status_code == 500
+    assert contract.check("getAsset", response)["error"]["code"] == "internal_error"
+    assert reads == 0
+    assert looked[0] == 1  # opened in the request's transaction: a regular file
+    assert looked[-1] == 0  # its size, once that transaction had ended
+
+
+@pytest.mark.parametrize("failing", [2, 4], ids=["while it is checked", "while its first piece is read"])
+def test_a_client_gone_while_a_read_fails_is_sent_no_error(
+    user: User,
+    stash: Callable[..., storage.Stored],
+    store: Path,
+    app: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+    failing: int,
+) -> None:
+    """The client goes while a read before the reply began is under way, and the read then fails (EIO): what the
+    failure would have said (503) is not sent; nothing is; the file is closed."""
+    stored = stash(user.account, secrets.token_bytes(2 * storage.CHUNK), "application/octet-stream")
+    scope = asgi_get(user, stored)
+    reading, gone = threading.Event(), threading.Event()
+
+    def on(count: int) -> None:
+        if count == failing:  # in a worker thread: waits for the client to have gone (or long enough to fail)
+            reading.set()
+            gone.wait(10)
+            raise OSError(5, "Input/output error")
+
+    sent: list[MutableMapping[str, Any]] = []
+
+    async def run() -> None:
+        asked = 0
+
+        async def send(message: MutableMapping[str, Any]) -> None:
+            sent.append(message)
+
+        async def receive() -> MutableMapping[str, Any]:
+            nonlocal asked
+            asked += 1
+            if asked == 1:
+                return {"type": "http.request", "body": b"", "more_body": False}
+            while not reading.is_set():
+                await asyncio.sleep(0.01)
+            gone.set()
+            return {"type": "http.disconnect"}
+
+        await app(scope, receive, send)
+
+    reads = Reads(path_of(store, user.account, stored), on)
+    monkeypatch.setattr(os, "read", reads)
+    before = open_files()
+    asyncio.run(run())
+    assert gone.is_set()
+    assert reads.count == failing
+    assert sent == []
+    assert open_files() == before
+
+
 def test_a_slow_client_has_one_piece_in_memory_through_the_whole_application(
     user: User, stash: Callable[..., storage.Stored], app: FastAPI
 ) -> None:

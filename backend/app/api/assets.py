@@ -2,11 +2,12 @@
 
 A session or an access token with resource:read reads an available artifact of its own workspace; anything else is
 the same 404. The route finds the artifact and opens its file (storage.opened); the reply then reads the file once,
-in pieces, and finds it to hold the artifact's bytes (storage.checked), and reads its first piece, before it begins:
-a corrupt original sends none of its bytes (500), one that cannot be read sends none either (503). Then it is sent
-from the same open file in pieces, one in memory at a time; a piece that cannot be read once the reply has begun ends
-it short (its Content-Length not reached). A client gone away, from the check on, stops the reply (its file closed);
-the request's database transaction ended before the check began. The media type is the recorded one when it is a
+in pieces, and finds it to be of the artifact's size and hold its bytes (storage.checked), and reads its first piece
+(which may come short: the rest comes in the pieces after), before it begins: a corrupt original sends none of its
+bytes (500), one that cannot be read sends none either (503). Then it is sent from the same open file in pieces, one
+in memory at a time; a piece that cannot be read once the reply has begun ends it short (its Content-Length not
+reached). A client gone away, from the check on, stops the reply (its file closed) and is sent no error either; the
+request's database transaction ended before the check began. The media type is the recorded one when it is a
 valid type/subtype; raster images the reader shows are inline, everything else an attachment; the reply may not be
 sniffed, framed by another site, run anything or be cached, nor may this operation's own errors be cached.
 """
@@ -104,8 +105,8 @@ class Original(Response):
             steps.close()
         first = await run_in_threadpool(os.read, self.fd, min(storage.CHUNK, self.size)) if self.size else b""
         await anyio.lowlevel.checkpoint_if_cancelled()  # and for an empty file, which reads nothing more
-        if len(first) < min(storage.CHUNK, self.size):  # never: the file was checked and is not rewritten
-            raise storage.Corrupt(str(self.found.artifact.id))
+        if self.size and not first:  # never: the file was checked and is not rewritten (a read short of a piece is
+            raise storage.Corrupt(str(self.found.artifact.id))  # not its end: the rest comes in the pieces after)
         return first
 
     async def _send(self, scope: Scope, receive: Receive, send: Send) -> None:
@@ -137,7 +138,9 @@ class Original(Response):
 
 async def failed(scope: Scope, receive: Receive, send: Send, code: str) -> None:
     """The operation's error reply (the contract's Error, not to be cached), for a failure found before the reply
-    began."""
+    began; nothing to a client gone meanwhile (a read in a worker thread that fails ends whatever is cancelled
+    meanwhile with its error, not with the cancel)."""
+    await anyio.lowlevel.checkpoint_if_cancelled()
     await error_response(Request(scope), ApiError(code, headers=NO_STORE))(scope, receive, send)
 
 
