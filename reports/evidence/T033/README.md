@@ -326,3 +326,11 @@ T033 按 ADR-083 分片做，每片一个分支，叠在前一片上：
 在 `d5cb4dd`（工作区干净）：`npm test --workspace frontend/apps/web` 900 个通过；`npm run lint`、`npm run format:check`、`npm run typecheck` 通过。检查的脚本与输出同第 3 片一节（`checks-r6/`）。
 
 变异测试：同一个脚本。`upload` 组 5 个变异体（同名同大小的只算一次、同一个附件只算一次、放回丢了命令词、没有选中命令的词也留、命令词后面没有空格），在 `d5cb4dd`（工作区干净）跑 `node --import tsx --test src/uploads.test.tsx`（在 `frontend/apps/web`）；日志 `reports/runtime/t033-mutants/mutants-t033-r6-upload.log`（SHA-256 `11f37aa78a08488f50fcffa179ee268815f49cdac5a8f3f6064074fc2fdf6e66`）：未变异的运行通过（退出码 0），5 个全部被杀。
+
+## 合同审核第 6 轮以后的修改（第 5b 片）
+
+合同第 6 轮审核（`reports/evidence/T033/review-contract.md`）的后续事项落在第 5b 片（`agent/T033-file-receipts`，`1094c96`；先合并了第 5a 片 `1f8f691`）：文档的图片从不去取（ADR-083 第 3 条，`refreshResource` 对文档的图片 409），阅读器对 `document` 不给图片的重试（`Retry` 是 null）。用例：文档的正文里两张缺的图片只说“这张图片没取到”（`reader.image_missing`），没有按钮，没有发 `refreshResource`。
+
+在 `1094c96`（工作区干净）：`npm test --workspace frontend/apps/web` 903 个通过；`npm run lint`、`npm run format:check`、`npm run typecheck` 通过。检查的脚本与输出同第 3 片一节（`checks-r6/`）。
+
+变异测试：同一个脚本。`file-receipts` 组 1 个变异体（文档也给图片的重试），在 `1094c96`（工作区干净）跑 `node --import tsx --test src/reader.test.tsx`（在 `frontend/apps/web`）；日志 `reports/runtime/t033-mutants/mutants-t033-r6-file-receipts.log`（SHA-256 `eb7a432f32e37cb0ba661111d781f731a248889316a650cf4bdbe8c501ce0ff9`）：未变异的运行通过（退出码 0），1 个被杀。
