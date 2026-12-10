@@ -14,6 +14,7 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
+import compound_files
 import pytest
 from conftest import ROOT, Account, Contract, LiveDatabase, browser, sign_in, writes
 from fastapi import FastAPI
@@ -127,7 +128,7 @@ def test_files_are_items_after_the_links_each_a_document_noted_and_tagged_as_a_l
         saver.account.workspace_id,
     ) == sorted(
         (
-            f"convert:{items[str(row[0])]}:{sha[str(row[2])]}",
+            f"convert:{items[str(row[0])]}:{sha[str(row[2])]}:1",  # the convert version (R6-03)
             {"resource_id": str(row[0]), "item_id": items[str(row[0])]},
             uuid.UUID(ingestion),
             uuid.UUID(items[str(row[0])]),
@@ -199,9 +200,9 @@ def test_a_file_merged_into_its_document_still_without_a_body_queues_its_own_con
     (mine,), (theirs,) = item_ids(saver, first), item_ids(saver, second)
     sha = hashlib.sha256(data).hexdigest()
     assert [row[:4] for row in converts(saver)] == [
-        (uuid.UUID(first), mine, {"resource_id": str(document), "item_id": str(mine)}, f"convert:{mine}:{sha}"),
+        (uuid.UUID(first), mine, {"resource_id": str(document), "item_id": str(mine)}, f"convert:{mine}:{sha}:1"),
         (uuid.UUID(second), theirs, {"resource_id": str(document), "item_id": str(theirs), "merged": "yes"},
-         f"convert:{theirs}:{sha}"),
+         f"convert:{theirs}:{sha}:1"),
     ]  # fmt: skip
     (item,) = saver.status(second)["items"]
     assert (item["status"], item["resource_id"]) == ("processing", str(document))
@@ -290,7 +291,7 @@ def stashed(saver: Saver, app: FastAPI, data: bytes, media_type: str) -> str:
         return str(storage.put(conn, app.state.config, ws, data, media_type).id)
 
 
-@pytest.mark.parametrize("which", ["another workspace's", "none", "quarantined", "deleted", "a fetched page", "twice"])
+@pytest.mark.parametrize("which", ["another workspace's", "none", "quarantined", "deleted", "a fetched page"])
 def test_a_file_the_save_does_not_take_is_refused_by_its_field_and_nothing_is_written(
     saver: Saver, app: FastAPI, make_account: Callable[..., Account], contract: Contract, which: str
 ) -> None:
@@ -304,10 +305,8 @@ def test_a_file_the_save_does_not_take_is_refused_by_its_field_and_nothing_is_wr
     elif which in ("quarantined", "deleted"):
         saver.rows("UPDATE artifacts SET state = %s WHERE id = %s RETURNING id", which, uuid.UUID(mine))
         files = [mine]
-    elif which == "a fetched page":
-        files = [mine, stashed(saver, app, b"WARC/1.1\r\n\r\n", "application/warc")]
     else:
-        files = [mine, mine]
+        files = [mine, stashed(saver, app, b"WARC/1.1\r\n\r\n", "application/warc")]
     for answered in (save(saver, files, "说明"), preview(saver, {"asset_ids": files, "source_kind": "manual"})):
         assert answered.status_code == 422
         assert answered.json()["error"]["details"] == {"fields": ["body.asset_ids"]}
@@ -368,7 +367,8 @@ def test_files_with_the_bar_s_link_list_command_are_refused_until_t049(
 ) -> None:
     """ADR-083 point 2 (R2-02): the command bar sends /开源's and /网页's command, with the hints and options
     contracts/commands.json gives it (App.saveOf), and no link_extract; their files are link lists all the same. The
-    request as the bar builds it is refused, naming body.asset_ids, and no document is made."""
+    request as the bar builds it is refused, naming body.asset_ids, and no document is made; the same request less its
+    command is previewed and saved as before (R3-04: the command alone decides)."""
     commands = json.loads((ROOT / "contracts/commands.json").read_text(encoding="utf-8"))["commands"]
     (entry,) = [each for each in commands if each["id"] == command]
     assert "link_extract" not in entry["options"]
@@ -382,6 +382,11 @@ def test_files_with_the_bar_s_link_list_command_are_refused_until_t049(
     assert documents(saver) == []
     assert saver.counts() == (0, 0, 0)
     assert file_state(saver, file) == "staged"
+    plain = {key: value for key, value in asked.items() if key != "command"}
+    assert preview(saver, plain).status_code == 200
+    assert saver.post(plain).status_code == 202
+    run()
+    assert [(source, state) for _, _, source, state, *_ in documents(saver)] == [(uuid.UUID(file), "partial")]
 
 
 def test_files_together_at_most_100_mib(saver: Saver) -> None:
@@ -394,6 +399,70 @@ def test_files_together_at_most_100_mib(saver: Saver) -> None:
     error = saver.contract.check("createIngestion", refused)["error"]
     assert error["details"] == {"fields": ["body.asset_ids"], "limit": "batch_files_max_bytes"}
     assert save(saver, big).status_code == 202
+
+
+def test_a_file_named_again_counts_again_in_the_total(saver: Saver, run: Callable[[], None]) -> None:
+    """ADR-083 point 2 (R6-02): batch_files_max_bytes bounds the bytes of one drop (docs/31); the same bytes dropped
+    five times were sent five times, one upload though they are. Four namings of a 25 MiB file make 100 MiB exactly;
+    a fifth is over, in the preview and the save alike, and nothing is written."""
+    one = uploaded(saver, b"a" * uploads.FILE_MAX_BYTES, "big.txt")
+    other = uploaded(saver, b"b", "small.txt")
+    for named in ([one] * 5, [one] * 4 + [other], [*[one] * 2, other, *[one] * 2]):
+        asked = {"source_kind": "manual", "asset_ids": named}
+        for answered in (preview(saver, asked), saver.post(asked)):
+            assert answered.status_code == 422, named
+            assert answered.json()["error"]["details"] == {
+                "fields": ["body.asset_ids"],
+                "limit": "batch_files_max_bytes",
+            }
+    run()
+    assert saver.counts() == (0, 0, 0)
+    assert file_state(saver, one) == "staged"
+    asked = {"source_kind": "manual", "asset_ids": [one] * 4}
+    assert preview(saver, asked).status_code == 200
+    assert saver.post(asked).status_code == 202
+
+
+def test_the_same_bytes_dropped_twice_are_two_items_and_one_document(saver: Saver, run: Callable[[], None]) -> None:
+    """ADR-083 point 2 (R4-02): two files of the same bytes are one upload; named twice in asset_ids, each naming is an
+    item, in order, as a link written twice is: the preview has the second repeated, the save makes one document and
+    merges the second item into it (its body still to come: a convert job of its own, marked merged, R2-04)."""
+    first, again = uploaded(saver, b"# same", "a.md"), uploaded(saver, b"# same", "copy of a.md")
+    assert first == again
+    asked = {"source_kind": "manual", "client": "web", "asset_ids": [first, again]}
+    items = saver.contract.check("previewIngestion", preview(saver, asked))["items"]
+    assert [(i["status"], i["resource_id"], i["resource_type"], i["title"]) for i in items] == [
+        ("new", None, "document", "a"), ("repeated", None, "document", "a"),
+    ]  # fmt: skip
+    response = saver.post(asked)
+    assert response.status_code == 202, response.text
+    run()
+    ((document, *_),) = documents(saver)
+    received = saver.status(response.json()["ingestion_id"])["items"]
+    assert [(i["status"], i["resource_id"]) for i in received] == [("processing", str(document))] * 2
+    converts = saver.rows(
+        """SELECT i.ordinal, j.payload ->> 'merged' FROM jobs j
+           JOIN ingestion_items i ON i.workspace_id = j.workspace_id AND i.id = j.item_id
+           WHERE j.workspace_id = %s AND j.type = 'convert' ORDER BY i.ordinal""",
+        saver.account.workspace_id,
+    )
+    assert converts == [(0, None), (1, pipeline.MERGED)]
+    later = saver.contract.check("previewIngestion", preview(saver, asked))["items"]
+    assert [(i["status"], i["resource_id"]) for i in later] == [
+        ("existing", str(document)), ("repeated", str(document)),
+    ]  # fmt: skip
+
+
+def test_an_old_word_file_is_previewed_and_saved_as_a_document(saver: Saver, run: Callable[[], None]) -> None:
+    """ADR-083 point 2 (R4-04): old DOC is among the types a save takes; its original is kept and not converted
+    (DOC_LEGACY: the convert job's)."""
+    doc = uploaded(saver, compound_files.doc(), "旧报告.doc")
+    asked = {"source_kind": "manual", "client": "web", "asset_ids": [doc]}
+    (item,) = saver.contract.check("previewIngestion", preview(saver, asked))["items"]
+    assert (item["status"], item["resource_type"], item["title"]) == ("new", "document", "旧报告")
+    assert saver.post(asked).status_code == 202
+    run()
+    assert [(str(row[2]), row[3]) for row in documents(saver)] == [(doc, "partial")]
 
 
 def test_a_file_gone_before_the_first_job_fails_its_item_alone(saver: Saver, run: Callable[[], None]) -> None:

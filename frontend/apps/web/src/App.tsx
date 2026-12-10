@@ -327,7 +327,7 @@ export function App() {
     setNotice(null);
     void (async () => {
       const stored: string[] = [];
-      const itemFiles: File[] = []; // the file each id came from (its first)
+      const itemFiles: File[] = []; // the file each id came from: an item each, the same bytes too (R4-02)
       const unsupported: Unsupported[] = [];
       const sending = held.filter((file) => !tooBig(file)); // one over 25 MiB is refused alone, not sent (R2-06)
       for (const file of held) {
@@ -345,8 +345,8 @@ export function App() {
           return;
         }
         if (answer.kind === 'unsupported') unsupported.push({ name: file.name, why: answer.why });
-        else if (!stored.includes(answer.id)) {
-          stored.push(answer.id); // the same bytes twice are one file
+        else {
+          stored.push(answer.id); // the same bytes twice are one file, named twice: two items, the second merged
           itemFiles.push(file);
         }
       }

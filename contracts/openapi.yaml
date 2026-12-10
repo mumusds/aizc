@@ -374,8 +374,7 @@ paths:
                   enum:
                   - upload
                   - capture
-                  - generated
-                  description: 收 upload（ADR-083）与 capture（ADR-084：客户端捕获的页面，只收 HTML，别的 415）；generated 没有用到它的地方，回 422（字段 body.purpose）。用途不存：同样的字节无论以哪种用途上传都是同一个文件。
+                  description: 收 upload（ADR-083）与 capture（ADR-084：客户端捕获的页面，只收 HTML，别的 415）；generated 没有用到它的地方，不列在这里，回 422（字段 body.purpose）。用途不存：同样的字节无论以哪种用途上传都是同一个文件。
               required:
               - file
               - purpose
@@ -7595,7 +7594,7 @@ components:
           - any
           - github
           default: none
-          description: 把输入文本和文本附件当作链接清单逐行解析：any 用于 /网页，github 用于 /开源。每行链接前后的文字作为该条的备注。
+          description: 把输入文本当作链接清单逐行解析：any 用于 /网页，github 用于 /开源。每行链接前后的文字作为该条的备注。文本附件按行拆链接是 T049 的；在那以前，不是 none 时带非空 asset_ids 的请求 422（字段 body.asset_ids，ADR-083 第 2 条）。
         fetch_content:
           type: boolean
           default: true
@@ -7681,7 +7680,7 @@ components:
           - recent
           - discover
           - review
-          description: 触发本次存入的斜杠命令 id（contracts/commands.json）；自动识别时不传。只用于审计与统计。
+          description: 触发本次存入的斜杠命令 id（contracts/commands.json）；自动识别时不传。用于审计与统计；另外 open_source、web 的附件是链接清单（按行拆链接归 T049），这两个命令带 asset_ids 的请求 422（字段 body.asset_ids，ADR-083 第 2 条）。
         client:
           type: string
           enum:
@@ -7708,6 +7707,24 @@ components:
       - required:
         - generated_content
       allOf:
+      - if:
+          required:
+          - asset_ids
+          properties:
+            asset_ids:
+              minItems: 1
+        then:
+          description: 附件是链接清单的请求不带文件（ADR-083 第 2 条）：文本附件按行拆链接是 T049 的，在那以前 422（字段 body.asset_ids）。
+          properties:
+            options:
+              properties:
+                link_extract:
+                  const: none
+            command:
+              not:
+                enum:
+                - open_source
+                - web
       - if:
           required:
           - generated_content
@@ -8275,7 +8292,7 @@ components:
           enum:
           - upload
           - capture
-          - generated
+          description: 上传时给的用途；uploadAsset 收 upload（ADR-083 第 1 条）与 capture（ADR-084 第 1 条）。
       required:
       - id
       - size_bytes

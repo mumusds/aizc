@@ -577,7 +577,10 @@ export function Reader({ id }: { id: string }) {
           ) : shown ? (
             <Retry.Provider
               value={
-                viewing ? null : { busy: images === 'busy', tried: images === 'tried', retry: () => void retryImages() }
+                // a document's images are never fetched (ADR-083 point 3): no retry for them
+                viewing || resource.type === 'document'
+                  ? null
+                  : { busy: images === 'busy', tried: images === 'tried', retry: () => void retryImages() }
               }
             >
               <Highlights.Provider value={{ byBlock: paint, open: setEditing, under: toolbar }}>

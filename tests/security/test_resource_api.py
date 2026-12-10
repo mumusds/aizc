@@ -8,7 +8,7 @@ from datetime import datetime
 from typing import Any
 
 import httpx2 as httpx
-from conftest import Contract, bearer, writes
+from conftest import Contract, bearer, browser, sign_in, writes
 from sqlalchemy import Engine, text
 from test_content_api import made, other
 from test_fetch_job import alone, config, dns, engine, saver, site, sites
@@ -19,6 +19,7 @@ from test_markdown_job import admin, agent, run
 from app import storage
 from app.config import AppConfig
 from app.db import WORKSPACE_SETTING
+from app.main import create_app
 
 __all__ = ["agent", "alone", "config", "dns", "engine", "other", "run", "saver", "site", "sites"]  # fixtures
 
@@ -196,18 +197,28 @@ def test_a_resource_names_its_original_while_it_is_available(
     config: AppConfig,
 ) -> None:
     """original_asset_id (ADR-083 point 4): the resource's original (source_artifact_id) while it is available, the
-    file getAsset gives; null with none, and null once it is not available (quarantined, deleted)."""
+    file getAsset gives, byte for byte, the same session asking for both (R3-07); null with none, and null once it is
+    not available (quarantined, deleted)."""
     resource, _ = made(agent, run)
-    assert contract.check("getResource", resource_of(saver, resource))["original_asset_id"] is None
-    data = b"WARC/1.1\r\nWARC-Type: resource\r\nContent-Length: 2\r\n\r\nok\r\n\r\n"
-    with engine.begin() as conn:
-        conn.execute(
-            text("SELECT set_config(:name, :ws, true)"),
-            {"name": WORKSPACE_SETTING, "ws": str(saver.account.workspace_id)},
-        )
-        stored = storage.put(conn, config, saver.account.workspace_id, data, "application/warc")
-    admin(saver, "UPDATE resources SET source_artifact_id = %s WHERE id = %s", stored.id, resource)
-    assert contract.check("getResource", resource_of(saver, resource))["original_asset_id"] == str(stored.id)
-    for state in ("quarantined", "deleted"):
-        admin(saver, "UPDATE artifacts SET state = %s WHERE id = %s", state, stored.id)
-        assert contract.check("getResource", resource_of(saver, resource))["original_asset_id"] is None
+    app = create_app(config)  # the object store the original is written to below
+    try:
+        page = browser(app)
+        sign_in(page, saver.account)
+        assert contract.check("getResource", page.get(f"/api/v1/resources/{resource}"))["original_asset_id"] is None
+        data = b"WARC/1.1\r\nWARC-Type: resource\r\nContent-Length: 2\r\n\r\nok\r\n\r\n"
+        with engine.begin() as conn:
+            conn.execute(
+                text("SELECT set_config(:name, :ws, true)"),
+                {"name": WORKSPACE_SETTING, "ws": str(saver.account.workspace_id)},
+            )
+            stored = storage.put(conn, config, saver.account.workspace_id, data, "application/warc")
+        admin(saver, "UPDATE resources SET source_artifact_id = %s WHERE id = %s", stored.id, resource)
+        found = contract.check("getResource", page.get(f"/api/v1/resources/{resource}"))["original_asset_id"]
+        assert found == str(stored.id)
+        download = page.get(f"/api/v1/assets/{found}")
+        assert (download.status_code, download.content) == (200, data)
+        for state in ("quarantined", "deleted"):
+            admin(saver, "UPDATE artifacts SET state = %s WHERE id = %s", state, stored.id)
+            assert contract.check("getResource", page.get(f"/api/v1/resources/{resource}"))["original_asset_id"] is None
+    finally:
+        app.state.engine.dispose()

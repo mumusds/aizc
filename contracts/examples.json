@@ -329,7 +329,7 @@
   {
     "name": "command_open_source_with_link_file",
     "schema": "IngestionRequest",
-    "valid": true,
+    "valid": false,
     "value": {
       "source_kind": "manual",
       "asset_ids": [
@@ -343,6 +343,97 @@
       "options": {
         "discovery_policy": "save",
         "link_extract": "github"
+      }
+    }
+  },
+  {
+    "name": "command_open_source_link_list_in_text",
+    "schema": "IngestionRequest",
+    "valid": true,
+    "value": {
+      "source_kind": "manual",
+      "input_text": "https://github.com/example-org/vector-db 向量库\nhttps://github.com/example-org/tool",
+      "command": "open_source",
+      "client": "web",
+      "hints": {
+        "type_hint": "project"
+      },
+      "options": {
+        "discovery_policy": "save",
+        "link_extract": "github"
+      }
+    }
+  },
+  {
+    "name": "files_with_command_open_source_only",
+    "schema": "IngestionRequest",
+    "valid": false,
+    "value": {
+      "source_kind": "manual",
+      "asset_ids": [
+        "00000001-0000-4000-8000-000000000000"
+      ],
+      "client": "web",
+      "command": "open_source"
+    }
+  },
+  {
+    "name": "files_with_command_web_only",
+    "schema": "IngestionRequest",
+    "valid": false,
+    "value": {
+      "source_kind": "manual",
+      "asset_ids": [
+        "00000001-0000-4000-8000-000000000000"
+      ],
+      "client": "web",
+      "command": "web"
+    }
+  },
+  {
+    "name": "files_with_link_extract_github_only",
+    "schema": "IngestionRequest",
+    "valid": false,
+    "value": {
+      "source_kind": "manual",
+      "asset_ids": [
+        "00000001-0000-4000-8000-000000000000"
+      ],
+      "client": "web",
+      "options": {
+        "link_extract": "github"
+      }
+    }
+  },
+  {
+    "name": "files_with_link_extract_any_only",
+    "schema": "IngestionRequest",
+    "valid": false,
+    "value": {
+      "source_kind": "manual",
+      "asset_ids": [
+        "00000001-0000-4000-8000-000000000000"
+      ],
+      "client": "web",
+      "options": {
+        "link_extract": "any"
+      }
+    }
+  },
+  {
+    "name": "files_saved_as_notes",
+    "schema": "IngestionRequest",
+    "valid": true,
+    "value": {
+      "source_kind": "manual",
+      "asset_ids": [
+        "00000001-0000-4000-8000-000000000000"
+      ],
+      "client": "web",
+      "input_text": "读完再整理 #论文",
+      "options": {
+        "discovery_policy": "suggest",
+        "link_extract": "none"
       }
     }
   },

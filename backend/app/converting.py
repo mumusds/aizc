@@ -13,7 +13,8 @@ processing until it ends. An attempt:
    (canonical.checked): the child's answer is not trusted;
 4. ends. Under the save's lock, then the file's (FOR SHARE: the order the first job takes a file's row and then its
    document's), then the document's (the order a cancel takes): a file no longer available or no longer these bytes
-   (quarantined, deleted or changed since it was read) gives no version and fails the item as below (R2-03). While the
+   (quarantined, deleted or changed since it was read) rolls the write-back back and fails the job as below, as when
+   the file was read so (jobs.Refused: R2-03, R5-02), for an administrator to retry once the file is back. While the
    document still wants its body: the version written (validated, by the parser, the file its source artifact, its
    hash the source hash, the converter and its version the parser's) and made current, the document ready, its
    revision one more, its language the file's, and its structure job queued (app.structuring, ADR-062). The item
@@ -24,11 +25,12 @@ A file it does not take (DOC_LEGACY; a PDF the child finds encrypted, PDF_ENCRYP
 leaves the document partial, its original alone, and the item succeeded with that warning: nothing is left for the
 user to do. A child out of time (PARSER_TIMEOUT) and a store that cannot be read are tried again; any other failure
 fails the job with its code (pipeline._convert_failed). A file no longer available or corrupt (ORIGINAL_UNAVAILABLE,
-ORIGINAL_CORRUPT) fails its item (ITEM_FAILED): its original can no longer be downloaded. Otherwise (a child that
-refuses the file, an answer that is not the entry's or not a document, attempts used up) the item ends with
-FILE_UNREADABLE, the document partial, its original kept. Run again by an administrator and converted, an item ended
-either way succeeds with that run's warnings (pipeline.end_file). A file kept and not read is checked under its lock
-in its write-back too: the item says its original is kept only while it is.
+ORIGINAL_CORRUPT), or a store still unread once the tries are used up (STORAGE_UNAVAILABLE, R3-05), fails its item
+(ITEM_FAILED): its original cannot be downloaded now. Otherwise (a child that refuses the file, an answer that is not
+the entry's or not a document, a child out of time each attempt) the item ends with FILE_UNREADABLE, the document
+partial, its original kept. Run again by an administrator and converted, an item ended either way succeeds with that
+run's warnings (pipeline.end_file). A file kept and not read is checked under its lock in its write-back too, and fails
+its job the same way: the item says its original is kept only while it is.
 """
 
 import json
@@ -49,7 +51,7 @@ from app.content.canonical import Invalid
 from app.db import WORKSPACE_SETTING
 
 CONVERT = pipeline.CONVERT
-CONVERT_VERSION = 1
+CONVERT_VERSION = pipeline.CONVERT_VERSION  # the producers' convert/<n>, the one its jobs' dedupe key has (R6-03)
 BS4 = f"bs4/{version('beautifulsoup4')}"
 # Each kind the child converts: its entry (child.ENTRIES) and the version's parser (the converter and its version).
 ENTRIES: Mapping[str, tuple[str, str]] = {
@@ -65,8 +67,9 @@ UNSUPPORTED = frozenset({"PDF_ENCRYPTED", "PDF_NO_TEXT"})
 PIPELINE_VERSION = "rules/1"  # no model's operations on it
 WALL_S = sandbox.WALL_S
 RETRIED = frozenset({"PARSER_TIMEOUT"})
-STORAGE_UNAVAILABLE = "storage_unavailable"
-ORIGINAL_UNAVAILABLE, ORIGINAL_CORRUPT = pipeline.ORIGINAL_UNAVAILABLE, pipeline.ORIGINAL_CORRUPT  # its item fails
+# Its item fails on these (pipeline.ORIGINAL_LOST), the store's once its tries are used up.
+STORAGE_UNAVAILABLE = pipeline.STORAGE_UNAVAILABLE
+ORIGINAL_UNAVAILABLE, ORIGINAL_CORRUPT = pipeline.ORIGINAL_UNAVAILABLE, pipeline.ORIGINAL_CORRUPT
 OUTPUT = "PARSER_OUTPUT"  # an answer that is not what the entry gives (sandbox.answer's code for it)
 ANSWER = frozenset({"language", "author", "published_at", "blocks", "report", "warnings"})  # what the entries answer
 
@@ -155,24 +158,28 @@ def _scope(conn: Connection, ws: UUID) -> None:
     conn.execute(text("SELECT set_config(:name, :ws, true)"), {"name": WORKSPACE_SETTING, "ws": str(ws)})
 
 
-def held(w: jobs.Writes, ws: UUID, original: storage.Stored) -> bool:
-    """Whether the file read is still there to be its document's original, its row held (HELD)."""
+def held(w: jobs.Writes, ws: UUID, original: storage.Stored) -> None:
+    """Nothing when the file read is still there to be its document's original, its row held (HELD); else jobs.Refused
+    with what it is now, as storage.read would say: ORIGINAL_UNAVAILABLE no longer available (quarantined, deleted),
+    ORIGINAL_CORRUPT not the hash read (R5-02)."""
     row = w.execute(HELD, {"ws": ws, "id": original.id}).one_or_none()
-    return row is not None and row.state == "available" and row.sha256 == original.sha256
+    if row is None or row.state != "available":
+        raise jobs.Refused(ORIGINAL_UNAVAILABLE)
+    if row.sha256 != original.sha256:
+        raise jobs.Refused(ORIGINAL_CORRUPT)
 
 
 def _ended(
     ws: UUID, item: UUID, merged: bool, warnings: Sequence[str] = (), original: storage.Stored | None = None
 ) -> jobs.WriteBack:
     """The item ended with no version written, with these warnings; when the file was read (`original`), only while it
-    is still there (held), else the item fails for it (pipeline.fail_file)."""
+    is still there (held), else the job fails for it."""
 
     def write(w: jobs.Writes) -> None:
         pipeline.lock_save(w, ws, item)
-        if original is not None and not held(w, ws, original):
-            pipeline.fail_file(w, ws, item)
-        else:
-            pipeline.end_file(w, ws, item, warnings, merged=merged)
+        if original is not None:
+            held(w, ws, original)
+        pipeline.end_file(w, ws, item, warnings, merged=merged)
 
     return write
 
@@ -180,14 +187,12 @@ def _ended(
 def _kept(
     ws: UUID, item: UUID, resource: UUID, original: storage.Stored, converted: Converted, merged: bool
 ) -> jobs.WriteBack:
-    """The version written and made the document's current one, when its file is still there (held) and it still
-    wants its body (wanted); the item ends either way, failed for its file when that is gone."""
+    """The version written and made the document's current one, when its file is still there (held: else the job
+    fails for it) and it still wants its body (wanted); the item ends either way."""
 
     def write(w: jobs.Writes) -> None:
         pipeline.lock_save(w, ws, item)
-        if not held(w, ws, original):  # quarantined, deleted or changed since it was read: no body from it (R2-03)
-            pipeline.fail_file(w, ws, item)
-            return
+        held(w, ws, original)  # quarantined, deleted or changed since it was read: no body from it (R2-03, R5-02)
         made = wanted(w.execute(LOCK_RESOURCE, {"ws": ws, "id": resource}).one_or_none(), original.id)
         if made:
             _version(w, ws, resource, original, converted)
