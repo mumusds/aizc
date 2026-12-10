@@ -115,6 +115,7 @@ async function home(t: TestContext, previewed: (body: Record<string, unknown>, n
     });
     await settle();
   };
+  // compared with ===, never printed by a failing assert: a jsdom element is too big to inspect
   const dialog = () => document.querySelector<HTMLElement>('[role="dialog"]');
   const press = async (name: string) => {
     const button = [...(dialog()?.querySelectorAll('button') ?? [])].find((b) => b.textContent === name);
@@ -157,7 +158,7 @@ test('more than 20 places but no more than 20 items: previewed, not shown, saved
   await page.type(text);
   await page.enter();
   assert.deepEqual(page.previews, [BODY(text)]);
-  assert.equal(page.dialog(), null);
+  assert.ok(page.dialog() === null, 'no preview open');
   assert.deepEqual(page.saves, [BODY(text)]);
   assert.equal(page.field.value, '');
 });
@@ -198,7 +199,7 @@ test('more than 20 items: the preview shows how many are new, saved already, rep
   assert.deepEqual(rows[23], ['xxx/xxx', zh['batch.preview.existing']]);
   assert.equal(page.field.value, text, 'the bar keeps the text while the preview is open');
   await page.press(zh['batch.preview.confirm'].replace('{count}', '24'));
-  assert.equal(page.dialog(), null);
+  assert.ok(page.dialog() === null, 'no preview open');
   assert.deepEqual(page.saves, [BODY(text)]);
   assert.equal(page.field.value, '');
 });
@@ -209,7 +210,7 @@ test('Cancel sends nothing and leaves the text in the bar', async (t) => {
   await page.type(text);
   await page.enter();
   await page.press(zh['common.cancel']);
-  assert.equal(page.dialog(), null);
+  assert.ok(page.dialog() === null, 'no preview open');
   assert.equal(page.saves.length, 0);
   assert.equal(page.field.value, text);
 });
@@ -286,7 +287,7 @@ test('an answer for a text the bar no longer holds is dropped', async (t) => {
   await page.type(`${text} 还有`);
   await act(async () => answer(json(200, { items: links(25).map(fresh) })));
   await settle();
-  assert.equal(page.dialog(), null);
+  assert.ok(page.dialog() === null, 'no preview open');
   assert.equal(page.saves.length, 0);
   assert.equal(page.hint(), null);
 });
