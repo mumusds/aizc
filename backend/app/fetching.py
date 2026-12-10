@@ -16,7 +16,9 @@ processing. An attempt:
    nothing was fetched. Before each request is written, the first and every redirect's, the job's row is taken and
    its lease checked again, and held until the request is out (_leased): a cancel committed before sends nothing
    more, and one that comes meanwhile waits for the request it could not stop. A lease the worker has found lost
-   sends nothing more either; the wait for the row is part of TIMEOUT, and one that outlasts it is a timeout;
+   sends nothing more either; the wait for the row is part of TIMEOUT, and one that outlasts it is a timeout. A
+   redirect to a video site's page (url_kind.json) is not followed: the item ends as for a video (D09). Whatever the
+   fetch ends with, nothing is written once the worker has found the lease lost;
 4. ends. A page is kept as one WARC 1.1 resource record (warc_record) and the resource points at it, its item
    succeeded, in the transaction that ends the job. A transient failure (TRANSIENT, TRANSIENT_STATUSES) waits for
    another attempt while attempts are left, at least as long as a 429 or 503's Retry-After asks. Any other failure,
@@ -42,7 +44,7 @@ from uuid import UUID
 from sqlalchemy import Connection, Engine, text
 from sqlalchemy.exc import OperationalError
 
-from app import fetch, jobs, pipeline, storage, worker
+from app import fetch, jobs, links, pipeline, storage, worker
 from app.config import AppConfig
 from app.db import WORKSPACE_SETTING
 
@@ -164,12 +166,15 @@ def _counted(engine: Engine, job: jobs.Claimed, item: UUID, resource: UUID) -> b
 
 
 @contextlib.contextmanager
-def _leased(engine: Engine, job: jobs.Claimed, lost: threading.Event, end: float) -> Iterator[None]:
-    """Around the writing of one request: the job's row taken (LOCK_JOB, as a cancel's FOR UPDATE waits for it) and
-    its lease checked after it, the row held until the request is out. LeaseLost, nothing written, when the lease is
-    gone, or the worker has found it lost (`lost`: on its own clock, which may be before the database's). The wait for
-    the row counts against the fetch's deadline (`end`, time.monotonic's): one that outlasts it (a cancel holding the
-    row while it waits for the save's resources) is the fetch timing out."""
+def _leased(engine: Engine, job: jobs.Claimed, lost: threading.Event, url: str, end: float) -> Iterator[None]:
+    """Around the writing of one request, to `url`: the job's row taken (LOCK_JOB, as a cancel's FOR UPDATE waits for
+    it) and its lease checked after it, the row held until the request is out. LeaseLost, nothing written, when the
+    lease is gone, or the worker has found it lost (`lost`: on its own clock, which may be before the database's). The
+    wait for the row counts against the fetch's deadline (`end`, time.monotonic's): one that outlasts it (a cancel
+    holding the row while it waits for the save's resources) is the fetch timing out. A video site's page (a redirect
+    leads there) is not asked for: unwanted_media, as a reply that is a video (D09)."""
+    if links.classify_url(url) == "video":
+        raise fetch.Failed("unwanted_media")
     row = {"ws": job.workspace_id, "id": job.id}
     with engine.begin() as conn:
         _scope(conn, job.workspace_id)
@@ -237,26 +242,37 @@ def run(
             timeout=TIMEOUT,
             trust=trust,
             unwanted=UNWANTED,
-            sending=lambda end: _leased(engine, job, lost, end),
+            sending=lambda url, end: _leased(engine, job, lost, url, end),
         )
     except jobs.LeaseLost:
         return worker.Drop("lease lost before a request was written")
-    except fetch.Refused as refused:
-        return _blocked(ws, item, resource, refused.reason)
-    except fetch.Failed as failed:
-        if failed.reason == "unwanted_media":
-            return worker.Done(write=_ended(ws, item, resource))  # a video: its link only (D09)
-        code = f"http_{failed.status}" if failed.reason == "http_status" else failed.reason
-        transient = failed.reason in TRANSIENT or (
-            failed.reason == "http_status" and failed.status in TRANSIENT_STATUSES
-        )
-        if transient and job.attempt < job.max_attempts:
-            return worker.Retry(code, _wait(job, failed.retry_after))
-        return _blocked(ws, item, resource, code)
-    if lost.is_set():
+    except (fetch.Refused, fetch.Failed) as error:
+        failure: fetch.Refused | fetch.Failed | None = error
+    else:
+        failure = None
+    if lost.is_set():  # the worker gave the lease up meanwhile, on its own clock: nothing is written, whatever came
         return worker.Drop("lease lost while fetching")
+    if failure is not None:
+        return _unfetched(job, item, resource, failure)
     record = warc_record(page, fetch.request_uri(config, page.url), started)
     return worker.Done(write=_kept(config, ws, item, resource, record))
+
+
+def _unfetched(job: jobs.Claimed, item: UUID, resource: UUID, failure: fetch.Refused | fetch.Failed) -> worker.Outcome:
+    """What a fetch that gave no page ends in: a video, its link only (D09); a transient failure with attempts left,
+    another attempt; anything else, blocked with the fetch's reason."""
+    ws = job.workspace_id
+    if isinstance(failure, fetch.Refused):
+        return _blocked(ws, item, resource, failure.reason)
+    if failure.reason == "unwanted_media":
+        return worker.Done(write=_ended(ws, item, resource))
+    code = f"http_{failure.status}" if failure.reason == "http_status" else failure.reason
+    transient = failure.reason in TRANSIENT or (
+        failure.reason == "http_status" and failure.status in TRANSIENT_STATUSES
+    )
+    if transient and job.attempt < job.max_attempts:
+        return worker.Retry(code, _wait(job, failure.retry_after))
+    return _blocked(ws, item, resource, code)
 
 
 def handler(

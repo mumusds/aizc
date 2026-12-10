@@ -21,7 +21,7 @@ import pytest
 import test_fetch
 from conftest import Account, Contract, LiveDatabase, browser, sign_in
 from fastapi import FastAPI
-from sqlalchemy import Engine
+from sqlalchemy import Engine, event
 from test_cancel_retry_api import PID, Background, behind, blockers, cancel, code, issue, waiting
 from test_fetch import Site, reply
 from test_ingestions_api import Saver
@@ -792,24 +792,44 @@ def test_an_administrator_s_cancel_of_a_fetch_queued_again_before_it_ran_shows_i
     assert cancel(saver, receipt["ingestion_id"]).status_code == 409  # ended, as shown
 
 
-def test_a_fetch_queued_again_whose_lease_ran_out_before_it_took_its_item_back_shows_cancelled_once_cancelled(
-    saver: Saver, site: Site, engine: Engine, config: AppConfig, run: Callable[..., None]
+@pytest.mark.parametrize("ended", ["its worker gone", "its handler failed"])
+def test_a_fetch_queued_again_that_failed_before_it_took_its_item_back_shows_cancelled_once_cancelled(
+    saver: Saver,
+    site: Site,
+    engine: Engine,
+    config: AppConfig,
+    run: Callable[..., None],
+    monkeypatch: pytest.MonkeyPatch,
+    ended: str,
 ) -> None:
-    """A failed fetch queued again by an administrator, taken by a worker that went away before it took the item back
-    (the item still needs action as stored; reaping leaves lease_expired on the job), then cancelled by an
-    administrator: the item shows cancelled, not needing action again, and nothing more is sent."""
+    """A failed fetch queued again by an administrator, taken by a worker that went away, or whose handler failed (a
+    database error, say), before it took the item back (the item still needs action as stored; the job waits again,
+    lease_expired or handler_error), then cancelled by an administrator: the item shows cancelled, not needing action
+    again, and nothing more is sent."""
     site.routes["/a"] = reply(200, PAGE, HTML)
     receipt = saver.save(link(site, "/a"))
     run(fetches=0)
     fail_three_times(saver, engine, config)
     job = fetch_job_id(saver)
     admin_job(saver, job, "retry")
-    claimed = jobs.claim(engine, saver.account.workspace_id, [pipeline.FETCH])
-    assert claimed is not None and claimed.id == job
-    with saver.db.admin() as su:  # its worker gone: the lease ran out before anything was counted
-        su.execute("UPDATE jobs SET lease_expires_at = clock_timestamp() - interval '1 second' WHERE id = %s", (job,))
-    assert jobs.reap(engine, saver.account.workspace_id) == [job]
-    assert fetch_jobs(saver)[0][0:3:2] == ("retry_wait", "lease_expired")
+    if ended == "its worker gone":
+        claimed = jobs.claim(engine, saver.account.workspace_id, [pipeline.FETCH])
+        assert claimed is not None and claimed.id == job
+        with saver.db.admin() as su:  # the lease ran out before anything was counted
+            su.execute(
+                "UPDATE jobs SET lease_expires_at = clock_timestamp() - interval '1 second' WHERE id = %s", (job,)
+            )
+        assert jobs.reap(engine, saver.account.workspace_id) == [job]
+    else:
+
+        def unreachable(*_: Any) -> bool:
+            raise RuntimeError("the database went away")  # before the count's transaction commits
+
+        monkeypatch.setattr(fetching, "_counted", unreachable)
+        assert worker.cycle(engine, {pipeline.FETCH: fetching.handler(config, engine)}, timedelta(seconds=30))
+        monkeypatch.undo()
+    code = "lease_expired" if ended == "its worker gone" else "handler_error"
+    assert fetch_jobs(saver)[0][0:3:2] == ("retry_wait", code)
     assert saver.status(receipt["ingestion_id"])["items"][0]["status"] == "processing"
     admin_job(saver, job, "cancel")
     sent = len(site.requests)
@@ -1244,7 +1264,23 @@ def test_a_request_waits_for_its_job_s_row_no_longer_than_the_fetch_has_left(
 
     def redirect_once_held(out: Any) -> None:
         assert held.wait(30)
+        time.sleep(1.0)  # a second of the fetch's time spent on the first hop
         out.write(reply(302, b"", ("Location", "/b")))
+
+    ends: list[float] = []  # each request's deadline, as the fetcher gives it
+    waits: list[tuple[float, int]] = []  # each wait for the job's row: when it was set, and its milliseconds
+    leased = fetching._leased
+
+    def spied(engine: Engine, job: jobs.Claimed, lost: threading.Event, url: str, end: float) -> Any:
+        ends.append(end)
+        return leased(engine, job, lost, url, end)
+
+    def watched(conn: Any, cursor: Any, statement: str, parameters: Any, *_: Any) -> None:
+        if "lock_timeout" in statement:
+            waits.append((time.monotonic(), int(str(parameters["left"]).removesuffix("ms"))))
+
+    monkeypatch.setattr(fetching, "_leased", spied)
+    event.listen(engine, "before_cursor_execute", watched)
 
     site.routes["/a"] = redirect_once_held
     site.routes["/b"] = reply(200, PAGE, HTML)
@@ -1261,8 +1297,15 @@ def test_a_request_waits_for_its_job_s_row_no_longer_than_the_fetch_has_left(
         held.set()
         wait_until(lambda: any(row[0] in blockers(saver, pid) for pid in waiting(saver)), "the request never waited")
         outcome = attempt.finish()  # the row still held
+    event.remove(engine, "before_cursor_execute", watched)
     assert outcome == worker.Retry("timed_out", outcome.after)
     assert [path for _, path, _ in site.requests] == ["/a"]
+    # one deadline for the whole fetch; each wait at most what was left of it, the second's less than the second
+    # spent on the first hop takes from the fetch's five
+    assert len(ends) == 2 and ends[0] == ends[1]
+    assert len(waits) == 2
+    assert all(left <= (ends[0] - at) * 1000 + 1 for at, left in waits)
+    assert waits[1][1] < 4000
 
 
 def test_a_lease_the_worker_finds_lost_while_a_redirect_is_held_back_sends_nothing_to_where_it_points(
@@ -1287,6 +1330,62 @@ def test_a_lease_the_worker_finds_lost_while_a_redirect_is_held_back_sends_nothi
     lost.set()
     assert isinstance(attempt.finish(), worker.Drop)
     assert [path for _, path, _ in site.requests] == ["/a"]
+
+
+def test_a_redirect_to_a_video_site_s_page_is_not_followed(
+    saver: Saver,
+    site: Site,
+    sites: Callable[..., Site],
+    dns: dict[str, list[list[str]]],
+    engine: Engine,
+    config: AppConfig,
+    run: Callable[..., None],
+) -> None:
+    """D09: a link that redirects to a video site's page (url_kind.json; a short link, say) keeps its link only, as a
+    video's own link does: the page it points at is not asked for, nothing is kept, the item is done."""
+    other = sites()
+    dns["www.youtube.com"] = [["127.0.0.1"]]
+    listed = (*config.fetch_test_allow, RecordingEndpoint(ip="127.0.0.1", port=other.port))  # type: ignore[arg-type]
+    both = config.model_copy(update={"fetch_test_allow": listed})
+    site.routes["/s"] = reply(302, b"", ("Location", f"http://www.youtube.com:{other.port}/watch?v=abc"))
+    other.routes["/watch?v=abc"] = reply(200, PAGE, HTML)
+    url = link(site, "/s")
+    receipt = saver.save(url)
+    run(fetches=0)
+    claimed = jobs.claim(engine, saver.account.workspace_id, [pipeline.FETCH])
+    assert claimed is not None
+    outcome = fetching.run(engine, both, claimed, threading.Event())
+    assert isinstance(outcome, worker.Done)
+    jobs.complete(engine, claimed, outcome.write)
+    assert other.requests == []
+    assert receipt_of(saver, receipt["ingestion_id"]) == ("completed", [("succeeded", [])])
+    assert resource_of(saver, url)[2] is None
+
+
+@pytest.mark.parametrize("answer", [(403, HTML), (503, HTML), (200, ("Content-Type", "video/mp4"))])
+def test_a_lease_the_worker_finds_lost_while_the_reply_comes_writes_nothing_whatever_it_is(
+    saver: Saver, site: Site, engine: Engine, config: AppConfig, run: Callable[..., None], answer: tuple[int, Any]
+) -> None:
+    """The request written, the worker finds the lease lost (its own clock) before the reply comes: a refusal that
+    would block the job, a failure that would wait for another attempt, a video that would end the item: nothing of
+    it is written (Drop), the job and the item left to whoever holds the lease, or to reaping."""
+    lost, answered = threading.Event(), threading.Event()
+    status, header = answer
+
+    def held_back(out: Any) -> None:
+        assert answered.wait(30)
+        out.write(reply(status, PAGE, header))
+
+    site.routes["/a"] = held_back
+    saver.save(link(site, "/a"))
+    run(fetches=0)
+    claimed = jobs.claim(engine, saver.account.workspace_id, [pipeline.FETCH])
+    assert claimed is not None
+    attempt = Background(lambda: fetching.run(engine, config, claimed, lost))
+    wait_until(lambda: len(site.requests) == 1, "the site was never asked")
+    lost.set()
+    answered.set()
+    assert isinstance(attempt.finish(), worker.Drop)
 
 
 def wait_until(condition: Callable[[], bool], what: str) -> None:

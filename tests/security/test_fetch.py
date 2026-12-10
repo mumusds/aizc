@@ -55,7 +55,10 @@ class Site:
 
         class Handler(socketserver.StreamRequestHandler):
             def handle(self) -> None:
-                method, path, _ = self.rfile.readline(65537).decode("latin-1").split(" ", 2)
+                first = self.rfile.readline(65537)
+                if not first:  # a connection the fetcher made and wrote nothing on (its caller stopped it): no request
+                    return
+                method, path, _ = first.decode("latin-1").split(" ", 2)
                 headers: dict[str, str] = {}
                 while (line := self.rfile.readline(65537)) not in (b"\r\n", b""):
                     name, _, value = line.decode("latin-1").partition(":")

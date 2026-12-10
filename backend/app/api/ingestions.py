@@ -33,7 +33,7 @@ from sqlalchemy import Connection, text
 from starlette.datastructures import Headers
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from app import detect, idempotency, jobs
+from app import detect, idempotency, jobs, worker
 from app.api import schemas
 from app.auth import AuthContext, authenticated_transaction, policy, still_signed_in
 from app.errors import ApiError, error_response
@@ -371,15 +371,15 @@ def fetching_now(state: str, error_code: str | None, fetch_job: str | None, job_
     state and error code given. An administrator (admin_job_action) cancelled the job while the item waited for its
     page: cancelled. Or queued it again after it failed for good, and the worker has not taken it back yet
     (pipeline.reopen_fetch): processing; and cancelled it then, before the worker did: cancelled. A retry clears the
-    job's error code, which a cancel leaves as it is, and a job taken again that lost its lease before it took its item
-    back has lease_expired (jobs.reap); a job that blocked and was cancelled keeps the reason it blocked with (a
-    fetch's, never lease_expired), and its item, which had ended, keeps its state."""
+    job's error code, which a cancel leaves as it is; a job taken again that failed before it took its item back has
+    a code no handler gives (the worker's handler_error, or reaping's lease_expired). A job that blocked and was
+    cancelled keeps the reason it blocked with, a fetch's, and its item, which had ended, keeps its state."""
     if state == "processing" and fetch_job == "cancelled":
         return "cancelled"
     if state == "needs_action" and error_code == FETCH_BLOCKED:
         if fetch_job in AGAIN:
             return "processing"
-        if fetch_job == "cancelled" and job_code in (None, jobs.LEASE_EXPIRED):
+        if fetch_job == "cancelled" and job_code in (None, worker.HANDLER_ERROR, jobs.LEASE_EXPIRED):
             return "cancelled"
     return state
 
