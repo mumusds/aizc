@@ -5,14 +5,17 @@ processing. An attempt:
 
 1. reads the resource and its item: one gone, deleted, no longer an article, with an original already, or whose save
    was cancelled, is not fetched; its item ends succeeded (the link is there, as the save made it);
-2. counts the request (usage_counters fetch_requests, this month) in a transaction of its own, before anything is sent,
-   so attempts that fail count too; after the count (which may wait for another's), with the save's row locked, it
-   checks the job still holds its lease, so a cancel committed meanwhile sends nothing and counts nothing; a job an
-   administrator queued again after it failed for good takes its item back there (pipeline.reopen_fetch);
+2. counts the request (usage_counters fetch_requests, this month in UTC: MONTH) in a transaction of its own, before
+   anything is sent, so attempts that fail count too; after the count (which may wait for another's), with the save's
+   row locked, it checks the job still holds its lease, so a cancel committed meanwhile sends nothing and counts
+   nothing; a job an administrator queued again after it failed for good takes its item back there
+   (pipeline.reopen_fetch);
 3. fetches the item's link as written (ingestion_items.input_url, not the resource's original_url, which is rewritten
    for browsers: the fetcher judges an address as it was given, ADR-047 point 2) through app.fetch (and the egress
    proxy when one is set), within TIMEOUT; a final reply that is a video is not read (D09) and the item ends as when
-   nothing was fetched;
+   nothing was fetched. Before each request is written, the first and every redirect's, the job's row is taken and
+   its lease checked again, and held until the request is out (_leased): a cancel committed before sends nothing
+   more, and one that comes meanwhile waits for the request it could not stop;
 4. ends. A page is kept as one WARC 1.1 resource record (warc_record) and the resource points at it, its item
    succeeded, in the transaction that ends the job. A transient failure (TRANSIENT, TRANSIENT_STATUSES) waits for
    another attempt while attempts are left, at least as long as a 429 or 503's Retry-After asks. Any other failure,
@@ -24,10 +27,11 @@ Every write first locks the save's row (pipeline.lock_save), the order cancelIng
 job's lease, so a write that comes after it is rolled back whole.
 """
 
+import contextlib
 import random
 import threading
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -68,9 +72,12 @@ ATTACH = text(
 # the row took is counted: as the worker's write-back does it (jobs.LOCK, then the check).
 LOCK_JOB = text("SELECT 1 FROM jobs WHERE workspace_id = :ws AND id = :id FOR SHARE")
 UNWANTED = ("video/",)  # D09: a video's link is kept, its body not downloaded
+# The month an instant is counted in (MONTH, as COUNT writes it for now()): UTC's, whatever the session's time zone, as
+# a model call's tokens are (app.ai.egress.COUNT_TOKENS), so the metrics of one month are of the same instants.
+MONTH = "date_trunc('month', {} AT TIME ZONE 'UTC')::date"
 COUNT = text(
     """INSERT INTO usage_counters(workspace_id, period, metric, value)
-       VALUES (:ws, date_trunc('month', now())::date, 'fetch_requests', 1)
+       VALUES (:ws, date_trunc('month', now() AT TIME ZONE 'UTC')::date, 'fetch_requests', 1)
        ON CONFLICT (workspace_id, period, metric)
        DO UPDATE SET value = usage_counters.value + 1, updated_at = now()"""
 )
@@ -146,6 +153,19 @@ def _counted(engine: Engine, job: jobs.Claimed, item: UUID, resource: UUID) -> b
     return True
 
 
+@contextlib.contextmanager
+def _leased(engine: Engine, job: jobs.Claimed) -> Iterator[None]:
+    """Around the writing of one request: the job's row taken (LOCK_JOB, as a cancel's FOR UPDATE waits for it) and
+    its lease checked after it (LeaseLost when it is gone, nothing written), the row held until the request is out."""
+    row = {"ws": job.workspace_id, "id": job.id}
+    with engine.begin() as conn:
+        _scope(conn, job.workspace_id)
+        conn.execute(LOCK_JOB, row)
+        if conn.execute(jobs.STILL_HELD, row | {"token": job.lease_token}).one_or_none() is None:
+            raise jobs.LeaseLost
+        yield
+
+
 def _wait(job: jobs.Claimed, retry_after: float | None) -> timedelta:
     """The wait before the next attempt: the job's backoff, spread (SPREAD), at least what Retry-After asks."""
     waited = jobs.backoff(job.attempt) * (1 + SPREAD * spread())
@@ -165,7 +185,7 @@ def _kept(config: AppConfig, ws: UUID, item: UUID, resource: UUID, record: bytes
     return write
 
 
-Get = Callable[..., fetch.Page]  # fetch.fetch's signature: (config, url, *, accept, timeout, trust, unwanted)
+Get = Callable[..., fetch.Page]  # fetch.fetch's signature: (config, url, *, accept, timeout, trust, unwanted, sending)
 
 
 def run(
@@ -188,7 +208,17 @@ def run(
         return worker.Drop("lease lost before the request")
     started = datetime.now(UTC)
     try:  # the link as written: the fetcher judges an address as it was given (ADR-047 point 2)
-        page = get(config, row.input_url, accept=ACCEPT, timeout=TIMEOUT, trust=trust, unwanted=UNWANTED)
+        page = get(
+            config,
+            row.input_url,
+            accept=ACCEPT,
+            timeout=TIMEOUT,
+            trust=trust,
+            unwanted=UNWANTED,
+            sending=lambda: _leased(engine, job),
+        )
+    except jobs.LeaseLost:
+        return worker.Drop("lease lost before a request was written")
     except fetch.Refused as refused:
         return _blocked(ws, item, resource, refused.reason)
     except fetch.Failed as failed:

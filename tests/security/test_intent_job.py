@@ -19,6 +19,7 @@ import test_egress
 from conftest import ROOT, LiveDatabase, Stages
 from sqlalchemy import Engine, text
 from test_ai_settings_api import add_connector
+from test_cancel_retry_api import cancel, issue
 from test_egress import entry, routing, settings
 from test_egress_settlement import add_entry
 from test_ingestions_api import Saver
@@ -28,6 +29,7 @@ from app import jobs, pipeline, worker
 from app.ai import adapter, egress, generate, suggest
 from app.ai.fake import Fake, Request
 from app.config import AppConfig
+from app.db import set_context
 from app.detect import detect_secret
 
 engine, remote_allowed = test_egress.engine, test_egress.remote_allowed  # fixtures
@@ -87,9 +89,12 @@ def alone(saver: Saver, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture
-def work(engine: Engine, live_config: AppConfig, fake: Recording, alone: None) -> Iterator[Callable[[], None]]:
-    """Runs the worker's pipeline and intent handlers until no job is left to take."""
-    handlers = {**pipeline.HANDLERS, pipeline.INTENT: suggest.handler(live_config, engine, fake=fake)}
+def work(
+    engine: Engine, live_config: AppConfig, fake: Recording, alone: None, stages: Stages
+) -> Iterator[Callable[[], None]]:
+    """Runs the worker's handlers, the save's stages (the fetch stage's pages the test double's) and the intent job,
+    until no job is left to take."""
+    handlers = {**stages(engine), pipeline.INTENT: suggest.handler(live_config, engine, fake=fake)}
 
     def run() -> None:
         while worker.cycle(engine, handlers, timedelta(seconds=30)):
@@ -334,6 +339,40 @@ def test_a_model_that_answers_no_has_the_job_tried_again_until_it_fails_the_user
     assert [row[1:] for row in intent_jobs(saver, receipt["ingestion_id"])] == [("failed", "http_status")]
     assert saver.rows("SELECT attempt = max_attempts FROM jobs WHERE id = %s", job) == [(True,)]
     kept_as_written(saver, receipt["ingestion_id"])
+
+
+def test_an_intent_job_retried_after_its_save_was_cancelled_asks_nothing_and_stores_nothing(
+    saver: Saver, fake: Recording, engine: Engine, work: Callable[[], None]
+) -> None:
+    """The article's page still to be fetched, the intent job failed: a cancel by a caller who may only save keeps the
+    resource and the failed job (ADR-050 point 5); an administrator retries the job. It ends with nothing asked of the
+    model and no tag stored; nor does its tags' write-back store any, the save found cancelled under its lock."""
+    fake.reply_for("intent", reply())
+    receipt = saver.save(LINK + "看看")
+    ingest_only(engine)
+    claimed = jobs.claim(engine, saver.account.workspace_id, [pipeline.INTENT])
+    assert claimed is not None
+    jobs.fail(engine, claimed, "handler_error", retryable=False)
+    assert cancel(saver, receipt["ingestion_id"], issue(saver, ["ingest:write"])[1]).status_code == 200
+    (item,) = saver.status(receipt["ingestion_id"])["items"]
+    assert (item["status"], [row[1] for row in intent_jobs(saver, receipt["ingestion_id"])]) == (
+        "cancelled",
+        ["failed"],
+    )
+    with saver.db.admin() as su:
+        su.execute("SELECT set_config('app.instance_admin', 'on', false)")
+        su.execute("SELECT * FROM admin_job_action(%s, 'retry')", (claimed.id,))
+    work()
+    assert fake.bodies == []
+    assert [row[1:] for row in intent_jobs(saver, receipt["ingestion_id"])] == [("succeeded", None)]
+    assert tags_of(saver, item["resource_id"]) == []
+    tag = suggest.Suggested(value="阅读", confidence=Decimal("0.9"), evidence_start=0, evidence_end=1)
+    with engine.begin() as conn:
+        set_context(conn, workspace_id=claimed.workspace_id, user_id=saver.account.user_id)
+        made = [uuid.UUID(item["resource_id"])]
+        suggest._store(jobs.Writes(conn), claimed.workspace_id, uuid.UUID(receipt["ingestion_id"]), None, made, [tag])
+    assert tags_of(saver, item["resource_id"]) == []
+    assert saver.status(receipt["ingestion_id"])["status"] == "cancelled"
 
 
 # The egress's codes for a call that gave no reply to read (ADR-036's outcomes: no answer, an HTTP status, a reply cut
@@ -782,6 +821,19 @@ LINK = "https://e.org/long "
 PEM = "-----BEGIN PRIVATE KEY-----\n" + "QUJD" * 16 + "\n-----END PRIVATE KEY-----"
 
 
+# The inputs below whose one link the fetcher refuses before it sends anything (ADR-047, the test double as it does,
+# ADR-050 point 7): the item made, its page not had. Every other input's items each end succeeded, with no warning.
+BLOCKED = [("needs_action", ["FETCH_BLOCKED"])]
+REFUSED: dict[str, list[tuple[str, list[str]]]] = {
+    "看看 https://example.org:70000/doc": BLOCKED,  # a port out of range
+    "看看 https://example.123/doc": BLOCKED,  # a host that ends in a number and is no IPv4 address
+    "看看 https://example.org:8443/doc": BLOCKED,  # not https's default port
+    "看看 https://[fe80::1%25eth0]/doc": BLOCKED,  # an IPv6 zone
+    "看看 https://[v1.example]/doc": BLOCKED,  # an IPvFuture
+    "看看 https://[2001:db8::1]/doc": BLOCKED,  # a documentation address: not public
+}
+
+
 @pytest.mark.parametrize(
     ("text", "asked"),
     [
@@ -865,9 +917,9 @@ def test_only_a_short_input_with_no_sensitive_signal_is_asked_about(
     while worker.cycle(engine, handlers, timedelta(seconds=30)):
         pass
     items = saver.status(receipt["ingestion_id"])["items"]
-    # each made: a link the fetcher refuses keeps its resource, the page not had (ADR-050)
-    assert items and all(item["resource_id"] for item in items)
-    assert {item["status"] for item in items} <= {"succeeded", "needs_action"}
+    assert items and all(item["resource_id"] for item in items)  # each made
+    shown = [(item["status"], item["warnings"]) for item in items]
+    assert shown == REFUSED.get(text, [("succeeded", [])] * len(items))
     assert len(intent_jobs(saver, receipt["ingestion_id"])) == (1 if asked else 0)
 
 

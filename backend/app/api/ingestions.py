@@ -338,7 +338,8 @@ def get_ingestion(
     shown_states, caught_up = [], True
     for item_id, stored, resource_id, warnings, error_code, link, fetch_job, *made in row.items:
         made_type, made_subtype, made_title, made_tags = made  # the resource's, once made
-        state = fetching_now(stored, error_code, *(fetch_job or (None, None)))
+        # a save cancelled (cancelIngestion) shows its items as the cancel ended them, whatever their jobs do after
+        state = stored if row.state == "cancelled" else fetching_now(stored, error_code, *(fetch_job or (None, None)))
         caught_up = caught_up and state == stored
         notes = list(warnings) + ([error_code] if error_code and state == stored else [])  # its code is its warning
         if (
@@ -399,9 +400,11 @@ CANCEL_JOBS = text(
     """UPDATE jobs SET state = 'cancelled', lease_token = NULL, lease_expires_at = NULL, updated_at = clock_timestamp()
        WHERE workspace_id = :ws AND ingestion_id = :id AND state IN ('queued', 'retry_wait', 'running', 'blocked')"""
 )
-# The items with work left: not made yet, made and waiting for their page (ADR-050), blocked but with their fetch job
-# queued again (:again), or failed with their job (its code), waiting for the job queued again. An item's own result,
-# once committed, stays: made, merged, blocked, or failed for its data (ITEM_FAILED).
+# The items with work left: not made yet, made and waiting for their page (ADR-050), shown otherwise than stored as
+# their fetch jobs stand (:again: queued again by an administrator, or cancelled by one, fetching_now), or failed
+# with their job (its code), waiting for the job queued again. An item's own result, once committed, stays: made,
+# merged, blocked, or failed for its data (ITEM_FAILED). What they are then is what getIngestion shows of a save
+# cancelled, whatever an administrator does to their jobs after.
 CANCEL_ITEMS = text(
     """UPDATE ingestion_items SET state = 'cancelled', error_code = NULL
        WHERE workspace_id = :ws AND ingestion_id = :id
@@ -465,7 +468,7 @@ def cancel_ingestion(
     shown = save.state
     if save.state in ("processing", "partial") and now != [item.state for item in items]:
         shown = state_of(now)  # as getIngestion shows it
-    again = [item.id for item, state in zip(items, now, strict=True) if state != item.state and state == "processing"]
+    again = [item.id for item, state in zip(items, now, strict=True) if state != item.state]
     first = states.get(first_job_id(ingestion_id))
     in_progress = shown in ("accepted", "processing") or (save.state == "failed" and first in AGAIN)
     # Its first job cancelled by an administrator: getIngestion shows the save cancelled already, and the user's cancel
@@ -478,6 +481,7 @@ def cancel_ingestion(
     conn.execute(CANCEL_ITEMS, params | {"own": ITEM_FAILED, "again": again})
     if DELETE_SCOPE in p.scopes:  # a caller that may only save leaves what was made (ADR-040)
         made = list(conn.execute(MADE, params).scalars())
+        still_signed_in(conn, p)  # again: the rows of what it made may have been waited for too
         if made:
             conn.execute(TRASH, params | {"made": made})
     return schemas.OK(ok=True)
