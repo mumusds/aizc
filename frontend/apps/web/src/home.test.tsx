@@ -89,6 +89,7 @@ async function home(t: TestContext, preferences: Record<string, unknown> = {}, h
     }
     if (path === '/settings/preferences') return json(200, { ...preferences, ...(body as object) });
     if (path === '/ingestions') return json(503, { error: { code: 'unavailable' } }); // a save is asked, not kept
+    if (path.startsWith('/resources?')) return json(200, { items: [], next_cursor: null }); // the links page's list
     if (path === '/search') {
       searches.push(request);
       const query = (body as { query: string }).query;
@@ -295,9 +296,9 @@ test('Enter searches at once in search mode, exactly once, and sends nothing in 
     [{ query: '向量数据库', mode: 'keyword', scope: 'all' }],
   );
   assert.deepEqual(page.titles(), [`${HIT.title}：向量数据库`]);
-  await page.type('/网址 github');
+  await page.type('/搜 github');
   await page.press('Enter');
-  assert.deepEqual(page.searches[1]?.body, { query: 'github', mode: 'keyword', scope: 'urls' });
+  assert.deepEqual(page.searches[1]?.body, { query: 'github', mode: 'keyword', scope: 'all' }); // what follows /搜
   for (const text of ['name@example.com', '/加密 公司 VPN', 'root Abc@123']) {
     const before = page.asked.length;
     await page.type(text);
@@ -440,17 +441,43 @@ test('Retry sends the failed search again, and its answer takes the failure’s 
   assert.equal(page.alert(), null, 'and only for the scope it was in');
 });
 
-test('Retry searches again in the scope that failed', async (t) => {
+test('Retry searches again what a command searched, as it was sent', async (t) => {
   const page = await home(t);
-  await page.type('/网址 一次出错');
+  await page.type('/搜 一次出错');
   await page.press('Enter');
   await act(async () => page.alert()?.querySelector('button')?.click());
   await settle();
   assert.deepEqual(
     page.searches.map((s) => s.body),
-    [1, 2].map(() => ({ query: '一次出错', mode: 'keyword', scope: 'urls' })),
+    [1, 2].map(() => ({ query: '一次出错', mode: 'keyword', scope: 'all' })),
   );
   assert.equal(page.alert(), null);
+});
+
+test('/网址 and Enter open the links page, which looks there for what follows it; /网址 alone opens it (ADR-081)', async (t) => {
+  let page = await home(t);
+  await page.type('/网址 C# & .NET');
+  await page.press('Enter');
+  const at = () => `${dom.window.location.pathname}${dom.window.location.search}`;
+  assert.equal(at(), '/links?q=C%23%20%26%20.NET'); // the word whole, not cut at # or &
+  await settle();
+  assert.equal(page.container.querySelector('h1')?.textContent, zh['links.title']);
+  assert.deepEqual(
+    page.searches.map((s) => s.body),
+    [{ query: 'C# & .NET', mode: 'keyword', scope: 'urls', limit: 100 }],
+    'the links page searches, once; the home page does not',
+  );
+  await unmount();
+  page = await home(t);
+  await page.type('/网址');
+  await page.press('Enter');
+  assert.equal(at(), '/links');
+  await settle();
+  assert.deepEqual(page.searches, [], 'nothing to look for: the links are listed');
+  assert.deepEqual(
+    page.asked.filter((each) => each.path.startsWith('/resources')).map((each) => each.path),
+    ['/resources?limit=100&type=website'],
+  );
 });
 
 test('an older search’s failure that comes late changes nothing: the results are the latest search’s', async (t) => {
@@ -973,28 +1000,28 @@ function heldBack() {
 test('Enter pressed before the preferences come searches once they have, if the text and the action are the same', async (t) => {
   const held = heldBack();
   const page = await home(t, {}, { preferences: held.preferences });
-  await page.type('/网址 github');
+  await page.type('/搜 github');
   assert.equal(page.label(), zh['command.mode.search']);
   await page.press('Enter');
   assert.equal(page.searches.length, 0, 'not yet');
   await held.come();
   assert.deepEqual(
     page.searches.map((s) => s.body),
-    [{ query: 'github', mode: 'keyword', scope: 'urls' }],
+    [{ query: 'github', mode: 'keyword', scope: 'all' }],
   );
   await page.wait(LIVE_SEARCH_DEBOUNCE_MS * 2);
   assert.equal(page.searches.length, 1, 'once');
-  await page.type('/网址 gitlab');
-  await page.type('/网址 github');
+  await page.type('/搜 gitlab');
+  await page.type('/搜 github');
   assert.equal(page.searches.length, 1, 'once only: the same text again is not that Enter again');
 });
 
 test('Enter pressed before the preferences come is dropped if the text changed, or the preferences make it a memo', async (t) => {
   const changed = heldBack();
   let page = await home(t, {}, { preferences: changed.preferences });
-  await page.type('/网址 github');
+  await page.type('/搜 github');
   await page.press('Enter');
-  await page.type('/网址 gitlab');
+  await page.type('/搜 gitlab');
   await changed.come();
   await page.wait(LIVE_SEARCH_DEBOUNCE_MS * 2);
   assert.equal(page.searches.length, 0, 'the text Enter was pressed on is gone');

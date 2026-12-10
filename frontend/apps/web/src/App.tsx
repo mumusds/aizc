@@ -10,6 +10,7 @@ import enums from '../../../../contracts/enums.json' with { type: 'json' };
 import { useText } from './I18nProvider.tsx';
 import { type Draft, reopen, type Sent, setDropBar, useReceipts } from './ingest.ts';
 import { LanguageSwitcher } from './LanguageSwitcher.tsx';
+import { LINKS } from './Links.tsx';
 import { ReceiptList } from './Receipts.tsx';
 import { itemPath, navigate } from './router.ts';
 import { type Scope, useKeywordSearch } from './search.ts';
@@ -248,6 +249,14 @@ export function App() {
     const chosen = activeIndex < 0 ? undefined : shown?.results[activeIndex];
     if (chosen && !chosen.is_encrypted) {
       navigate(itemPath(chosen.resource_id));
+      return;
+    }
+    // ADR-081 point 5: /网址 and Enter open the links page, which looks there for what follows it (the prototype's
+    // submit). A command's mode is its own, whatever the preferences say: this need not wait for them.
+    const links = modeOf(value, preferences ?? DEFAULTS, forced, files.length > 0);
+    if (links.found.command === 'urls' && links.mode === 'search') {
+      const { query } = searchOf(value, 'urls');
+      if (!tooLong(query)) navigate(query === '' ? LINKS : `${LINKS}?q=${encodeURIComponent(query)}`);
       return;
     }
     if (!preferences) {

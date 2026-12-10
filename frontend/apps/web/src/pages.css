@@ -402,3 +402,95 @@
   margin: 0;
   overflow-wrap: anywhere;
 }
+
+/* The links page (w14-links, T039): the prototype's page head, filter chips, site groups and empty state
+   (design/app.css .page__head, .chip, .day, .empty), in tokens: a chip's gap and padding the nearest steps (6px and
+   10px there, --s-1 and --s-3 here), its count's size --fs-xs (11px there), the description's gap --s-1 (2px there). */
+.page__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: var(--s-4);
+}
+.page__desc {
+  margin: var(--s-1) 0 0;
+  color: var(--text-2);
+}
+.filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s-2);
+}
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s-1);
+  height: 28px;
+  padding: 0 var(--s-3);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-bar);
+  background: transparent;
+  color: var(--text-2);
+  font: inherit;
+  font-size: var(--fs-sm);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.chip.is-on {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  color: var(--accent);
+  font-weight: 600;
+}
+.chip .num {
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+}
+/* docs/14 §6: wherever touch is possible a chip is a touch target (--s-7 is 48px). */
+@media (any-pointer: coarse) {
+  .chip {
+    height: auto;
+    min-height: var(--s-7);
+  }
+}
+.day {
+  margin: 0;
+  padding: var(--s-3) var(--s-1) 0;
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  font-weight: 650;
+}
+.links__site {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-2);
+}
+/* The prototype's text helpers, on this page only: the other pages style their own (reader.css .article__meta .src). */
+.page--links .mono,
+.page--links .num,
+.page--links .src {
+  font-family: var(--font-mono);
+}
+.page--links .num {
+  font-variant-numeric: tabular-nums;
+}
+.page--links .faint,
+.page--links .src {
+  color: var(--text-3);
+}
+.page--links .src {
+  font-size: var(--fs-xs);
+}
+.empty {
+  padding: var(--s-7) var(--s-5);
+  color: var(--text-2);
+  text-align: center;
+}
+.empty b {
+  display: block;
+  margin-bottom: var(--s-1);
+  color: var(--text);
+  font-size: var(--fs-lg);
+}

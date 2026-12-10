@@ -1,6 +1,7 @@
 import { useEffect } from 'react';
 import { App } from './App.tsx';
 import { useAppearanceSync } from './AppearanceRows.tsx';
+import { LINKS, Links } from './Links.tsx';
 import { keepOnlyFor } from './modelSaves.ts';
 import { ITEM, Reader } from './Reader.tsx';
 import { navigate, usePath } from './router.ts';
@@ -11,7 +12,8 @@ import { Unreachable } from './Unreachable.tsx';
 
 /**
  * Signed out, every address shows the sign-in page at /login; signed in, /login moves on to the home page, /settings
- * and its sections (/settings/tokens) are the settings page, /item/<id> is the item's reader, and anything else is home.
+ * and its sections (/settings/tokens) are the settings page, /item/<id> is the item's reader, /links the links page
+ * (T039), and anything else is home.
  */
 export function Root() {
   const { session, check } = useSession();
@@ -38,5 +40,6 @@ export function Root() {
   const item = ITEM.exec(path)?.[1];
   // An item's page is its reader (T008): each item and each session a page of its own.
   if (item) return <Reader key={`${session.since}:${item}`} id={item.toLowerCase()} />;
+  if (path === LINKS) return <Links key={session.since} />;
   return <App key={session.since} />;
 }

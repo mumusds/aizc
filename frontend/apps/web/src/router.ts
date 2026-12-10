@@ -12,14 +12,17 @@ const subscribe = (changed: () => void) => {
   };
 };
 
+/** Moves to `path`, which may carry a query (/links?q=…); the address as it is already, and nothing happens. */
 export function navigate(path: string, { replace = false } = {}) {
-  if (window.location.pathname === path) return;
+  if (window.location.pathname + window.location.search === path) return;
   if (replace) window.history.replaceState(null, '', path);
   else window.history.pushState(null, '', path);
   window.dispatchEvent(new Event(MOVED));
 }
 
 export const usePath = () => useSyncExternalStore(subscribe, () => window.location.pathname);
+/** The address's query (?q=…), as written; "" when it has none. */
+export const useQuery = () => useSyncExternalStore(subscribe, () => window.location.search);
 
 /**
  * A link of the app's own followed in the page (navigate), unless the browser is asked to take it elsewhere: another
