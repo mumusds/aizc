@@ -1,11 +1,11 @@
 {
   "format_version": "2.0",
   "spec_version": "2.1",
-  "created_at": "2026-12-10T16:20:32Z",
+  "created_at": "2026-12-10T16:54:47Z",
   "root": "techvault-devkit",
   "self_hash_excluded": true,
   "file_count": 288,
-  "total_bytes": 15062264,
+  "total_bytes": 15062276,
   "files": [
     {
       "path": ".gitignore",
@@ -649,8 +649,8 @@
     },
     {
       "path": "docs/07_API.md",
-      "bytes": 28033,
-      "sha256": "691b9b8ffda289b33c012625585e95256db37d253d468c48d28ae225db3f6f32"
+      "bytes": 28045,
+      "sha256": "965e5ceae3dcdc5f357fe258e917d96f7bef15a0ca700b5acf6b9f9daf12d2b8"
     },
     {
       "path": "docs/08_MCP_INTEGRATION.md",
