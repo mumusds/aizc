@@ -63,3 +63,15 @@ T033 按 ADR-083 分片做，每片一个分支，叠在前一片上：
 在 `91cf5fe`（工作区干净）：`tests/unit` 与 `tests/contract` 1510 个通过；`tests/security/test_save_files.py` 24 个通过；`ruff check`、`ruff format --check` 通过。在 `b525d12`（只差 `91cf5fe` 加的一条断言）：`test_ingestions_api.py`、`test_ingestion_preview.py`、`test_generated_content_api.py`、`test_cancel_retry_api.py` 226 个通过，`mypy`（179 个文件）通过。都带 `-W error`，真实 PostgreSQL 17。
 
 变异测试：脚本 `reports/runtime/t033-mutants/mutants-t033s3-r1.py`（SHA-256 `abc45efbcb528978b81b506a4438db1dfacee33d7f483eb07a39583627907db4`）有 7 个变异体（文件不算进项数、限额的字段只写文字、带文件的链接清单照收、没有文件的链接清单也拒、合并进没有正文的文档不排任务、有正文的也排、合并不改 AI 策略）。第一次在 `b525d12` 跑（日志 `t033s3-r1-mutants-b525d12.log`，SHA-256 `d030d3cfa13382e8ddaad0ad43611dbb43dea1446d6d8d77e33d993f2777132b`），“没有文件的链接清单也拒”活下来：没有用例说只有文字的链接清单照收，`91cf5fe` 补上。在 `91cf5fe`（工作区干净）：未变异 121 个通过，7 个全部被杀，日志 `reports/runtime/t033-mutants/t033s3-r1-mutants-91cf5fe.log`（SHA-256 `142fcb0347345176423b8a20b8d8396b54f8e0f44aac7437297c530f942929fb`）。
+
+## 合同审核第 1 轮以后的修改（第 4a 片）
+
+合同第 1 轮审核的 R1-03 与 R1-01 的转换一侧落在第 4a 片（`agent/T033-convert`，`31e4b11`、`f5d7ff5`；先合并了第 3 片的修改 `9730e88`）：
+
+- R1-03：转换任务因文件不在（隔离、删除，`original_unavailable`）或字节与哈希不符（`original_corrupt`）失败到底时，这一项 `failed`、错误码 `ITEM_FAILED`（回执上是它的警告），存入的状态随之（只有这一项时 `failed`）：原件已经下载不了，不说“已保留原文件”。别的失败照旧是 `succeeded` 加 `FILE_UNREADABLE`。管理员重试这个任务、转出来以后，这一项回到 `succeeded`、带这次的警告，存入按各项重新算状态（`REOPEN_SAVE` 现在也从 `failed` 重开）；存入已撤销的不动。文件不再 `available` 时阅读器不给原件（`original_asset_id` 为 null）；字节坏了的仍给（读的时候才查出来，ADR-051）。
+- R1-01：先合并、再撤销先建文档的那次存入：撤销的项 `cancelled`、它的任务取消，文档留在资料库，由合并那一项的任务转出来，只有一个版本，那一项仍是 `duplicate`；文档已经转出来以后再合并不排任务；合并那一项的任务因原件不在而失败也不改它的项。
+- 测试里的旧版 DOC 改用 `tests/compound_files.py` 做的真正的复合文档（只有签名的那种现在上传时就是 415）。
+
+在 `31e4b11` 提交以前、改动与提交相同的工作区上：`tests/unit` 与 `tests/contract` 1515 个通过；`test_fetch_job.py`、`test_cancel_retry_api.py`、`test_save_files.py`、`test_ingestions_api.py` 274 个通过；`mypy`（183 个文件）、`ruff check`、`ruff format --check` 通过。在 `f5d7ff5`（工作区干净）：`tests/security/test_convert_job.py` 37 个通过。都带 `-W error`，真实 PostgreSQL 17。
+
+变异测试：脚本 `reports/runtime/t033-mutants/mutants-t033s4a-r1.py`（SHA-256 `dac4b943823a08fa944ab96f86aaba009b80aed450b8b8cd25dbb75dbd1e91d4`）有 7 个变异体（原件不在仍算读不出、转出来也不恢复失败的项、恢复以后存入的状态不动、`failed` 的存入不重开、已撤销的存入的项也恢复、不论项的状态都改成失败、项失败以后存入不重算），在 `f5d7ff5`（工作区干净）每个跑 `tests/security/test_convert_job.py`（`-x -W error`）。日志 `reports/runtime/t033-mutants/t033s4a-r1-mutants-f5d7ff5.log`（SHA-256 `fbec1fe1b3676d7173ff0c39ebfff4a1f8b4ce4f8f460ea19c91990b26f2ad2e`）：未变异 37 个通过；7 个全部被杀。
