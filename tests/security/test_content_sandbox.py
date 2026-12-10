@@ -1,8 +1,9 @@
 """Parsing in a child process with bounds (T007 slice 2, ADR-055; docs/16 section 7): the child bounds itself before it
 reads anything (no socket, no process, no file written, memory, output), runs with none of the worker's environment, in
 a process group of its own that is killed whole when it ends or its time is over, and nothing else is. Its entries: a
-stored page (ADR-056) and Markdown (ADR-064)."""
+stored page (ADR-056), a captured page (ADR-084) and Markdown (ADR-064)."""
 
+import codecs
 import contextlib
 import json
 import os
@@ -213,6 +214,32 @@ def test_a_page_that_is_not_html_is_not_parsed() -> None:
     with pytest.raises(Failed) as caught:
         sandbox.run("extract", stored(b"{}", media_type="application/json"))
     assert caught.value.code == "NOT_HTML"
+
+
+def test_a_captured_page_is_cleaned_in_the_child_by_its_address() -> None:
+    """ADR-084 point 4: the page's address on the first line, then its HTML in UTF-8 (a BOM allowed), cleaned as a
+    stored page is, its relative links and images made whole by that address; when it was captured is the server's."""
+    html = "<html><head><title>标题</title></head><body><p>见 <a href='b?c=1'>链接</a></p><img src='/i.png'></body>"
+    found = sandbox.run("capture", b"https://e.org/dir/a\n" + codecs.BOM_UTF8 + html.encode())
+    assert (found["url"], found["captured_at"], found["encoding"], found["title"]) == (
+        "https://e.org/dir/a", None, "utf-8", "标题",
+    )  # fmt: skip
+    paragraph, image = found["blocks"]
+    assert (paragraph["text"], paragraph["attrs"]["marks"]) == (
+        "见 链接", [{"type": "link", "start": 2, "end": 4, "href": "https://e.org/dir/b?c=1"}],
+    )  # fmt: skip
+    assert image["attrs"]["src"] == "https://e.org/i.png"
+
+
+@pytest.mark.parametrize(
+    "data",
+    [b"<html><p>no address</p>", b"\n<p>an empty address</p>", "https://例子.org/a\n<p>x</p>".encode()],
+    ids=["no line", "an empty line", "not ascii"],
+)
+def test_a_capture_with_no_address_on_its_first_line_is_its_own_code(data: bytes) -> None:
+    with pytest.raises(Failed) as caught:
+        sandbox.run("capture", data)
+    assert caught.value.code == "CAPTURE_INVALID"
 
 
 def test_markdown_is_made_blocks_in_the_child() -> None:

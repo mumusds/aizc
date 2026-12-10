@@ -7,6 +7,7 @@ SIGXFSZ), no bytecode written, and an audit hook that refuses any socket, any pr
 opened to write; what it refuses raises, and the child exits non-zero.
 """
 
+import codecs
 import json
 import os
 import resource
@@ -59,6 +60,21 @@ def _extract(data: bytes) -> dict[str, Any]:
     return {"ok": {"url": captured.url, "captured_at": when, "encoding": encoding, **found}}
 
 
+def _capture(data: bytes) -> dict[str, Any]:
+    """A page a client captured (ADR-084 point 4): its address on the first line (ASCII, ending in LF), then its HTML,
+    read as UTF-8 (a BOM allowed, as app.uploads recognises it), cleaned as a fetched page is (extract.extract), its
+    relative links and images made whole by that address. It answers that address, the encoding read in and what
+    extract.extract gives; when the page was captured is the server's to say (none here)."""
+    from app.content import extract
+
+    head, newline, body = data.partition(b"\n")
+    if not newline or not head or not head.isascii():
+        return {"error": "CAPTURE_INVALID"}
+    url = head.decode("ascii")
+    found = extract.extract(body.removeprefix(codecs.BOM_UTF8).decode("utf-8", errors="replace"), url)
+    return {"ok": {"url": url, "captured_at": None, "encoding": "utf-8", **found}}
+
+
 def _markdown(data: bytes) -> dict[str, Any]:
     """A title and its Markdown (an AI-written article's original, ADR-039) as blocks (markdown.py): what
     extract.extract gives."""
@@ -100,7 +116,7 @@ def _pdf_file(data: bytes) -> dict[str, Any]:
 
 
 ENTRIES: dict[str, Callable[[bytes], dict[str, Any]]] = {
-    "extract": _extract, "markdown": _markdown,
+    "extract": _extract, "capture": _capture, "markdown": _markdown,
     "file_markdown": _markdown_file, "file_html": _html_file, "file_text": _text_file,
     "file_docx": _docx_file, "file_pdf": _pdf_file,
 }  # fmt: skip

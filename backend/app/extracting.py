@@ -1,5 +1,5 @@
 """The extract stage (T007 slice 5, ADR-058): a fetched page's original cleaned into its resource's first content
-version.
+version; a page a client captured (T005, ADR-084 point 4) cleaned the same way into its article's current one.
 
 The fetch job queues one extract job (queue) in the write-back that keeps a page's original, and leaves the page's
 item processing: the extract job ends it, succeeded whatever comes of the extraction (its link and original are
@@ -20,19 +20,29 @@ there), so the receipt follows the save until the page is read (ADR-058 point 2)
    lock. A child out of time (PARSER_TIMEOUT) and a store that cannot be read are tried again; any other failure fails
    the job with its code, and an extraction failed for good leaves the resource failed (when_failed), its link and
    original kept, and ends the item.
+
+A captured page's original is its HTML file (uploads.HTML; a fetched page's is a WARC record), queued by the save that
+captured it (app.pipeline.captured). It differs in that: the child's `capture` entry reads it, given the page's
+address first (the item's source_url); the version's source is that address, the time the file
+was received and the capturing save's source kind, its parser CAPTURE_PARSER; the title replaced (ADR-059) when it is
+still the link of the item that made the article; an article with a version already is read all the same (wanted),
+the new version its current one; and one merged into an article that was there (the job
+marked merged) is never kept as a link, nor failed by an extraction failed for good, and its item, duplicate already,
+is left as it is (pipeline.end_fetch ends a processing one only).
 """
 
 import json
 import threading
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import UTC
 from importlib.metadata import version
 from typing import Any
 from uuid import UUID
 
 from sqlalchemy import Connection, Engine, text
 
-from app import annotating, jobs, pipeline, storage, structuring, worker
+from app import annotating, jobs, pipeline, storage, structuring, uploads, worker
 from app.config import AppConfig
 from app.content import canonical, sandbox
 from app.content.canonical import Invalid
@@ -42,6 +52,9 @@ EXTRACT = "extract"
 EXTRACT_VERSION = 1  # the dedupe key's pipeline version (docs/09 section 3), and the parser's
 PARSER_VERSION = f"extract/{EXTRACT_VERSION} bs4/{version('beautifulsoup4')}"
 PIPELINE_VERSION = "rules/1"  # cleaning by rules alone: no model's structure operations yet
+CAPTURE = "capture"  # the child's entry for a captured page (ADR-084 point 4)
+CAPTURE_VERSION = 1
+CAPTURE_PARSER = f"{CAPTURE}/{CAPTURE_VERSION} bs4/{version('beautifulsoup4')}"
 WALL_S = sandbox.WALL_S
 RETRIED = frozenset({"PARSER_TIMEOUT"})
 STORAGE_UNAVAILABLE = "storage_unavailable"
@@ -57,13 +70,22 @@ DESCRIPTION_MAX = 1000
 # docs/09 2.0: a page with less body than this, in characters, is kept as a link (Readability's charThreshold; ADR-060)
 SHORT_CHARS = 500
 
-RESOURCE = """SELECT type, source_artifact_id, current_version_id, source_kind FROM resources
-              WHERE workspace_id = :ws AND id = :id"""
+# The resource; its original's media type and when that file was received, and the link the earliest item that made
+# it was written with (a captured page's: ADR-084 point 4, the title to replace when it is still that link, ADR-059).
+RESOURCE = """SELECT r.type, r.source_artifact_id, r.current_version_id, r.source_kind, a.media_type AS original_type,
+                     a.created_at AS received,
+                     (SELECT i.input_url FROM ingestion_items i
+                      WHERE i.workspace_id = r.workspace_id AND i.resource_id = r.id AND i.input_url IS NOT NULL
+                      ORDER BY i.created_at, i.ordinal, i.id LIMIT 1) AS made_by
+              FROM resources r LEFT JOIN artifacts a ON a.workspace_id = r.workspace_id AND a.id = r.source_artifact_id
+              WHERE r.workspace_id = :ws AND r.id = :id"""
 READ = text(RESOURCE)
-LOCK_RESOURCE = text(RESOURCE + " FOR UPDATE")
-# The item's link as written, the type its save named (hints.type_hint), if any, and who saved it.
+LOCK_RESOURCE = text(RESOURCE + " FOR UPDATE OF r")
+# The item's link as written (a capture's: its source_url), the type its save named (hints.type_hint), if any, who
+# saved it, and the save's source kind (a captured page's version's, ADR-084 point 4).
 ITEM = text(
-    """SELECT i.input_url, g.raw_payload #>> '{hints,type_hint}' AS named, g.created_by AS saver
+    """SELECT i.input_url, g.raw_payload #>> '{hints,type_hint}' AS named, g.created_by AS saver,
+              g.raw_payload ->> 'source_kind' AS kind
        FROM ingestion_items i JOIN ingestions g ON g.workspace_id = i.workspace_id AND g.id = i.ingestion_id
        WHERE i.workspace_id = :ws AND i.id = :id"""
 )
@@ -110,10 +132,12 @@ FAIL_RESOURCE = text(
 def _failed(w: jobs.Writes, ws: UUID, payload: Mapping[str, Any], code: str) -> None:
     """An extraction failed for good (its own failure, its attempts used up, its handler raising each time): the
     resource has no body it can show, so it is failed while it still has no version (docs/09 section 2); its item ends
-    succeeded, its link and original there."""
+    succeeded, its link and original there. An article a captured page was merged into keeps its versions and state,
+    its original the page (ADR-084 point 4)."""
     item, resource = UUID(str(payload["item_id"])), UUID(str(payload["resource_id"]))
     pipeline.lock_save(w, ws, item)
-    w.execute(FAIL_RESOURCE, {"ws": ws, "id": resource})
+    if payload.get("merged") != pipeline.MERGED:
+        w.execute(FAIL_RESOURCE, {"ws": ws, "id": resource})
     pipeline.end_fetch(w, ws, item, resource, blocked=False)
 
 
@@ -156,12 +180,13 @@ def queue(
 
 
 def wanted(row: Any, artifact: UUID) -> bool:
-    """Whether the resource is there, still an article, pointing at this original, with no version yet."""
+    """Whether the resource is there, still an article, pointing at this original, and wants it read: with no version
+    yet, or the original a captured page, read whatever versions there are (ADR-084 point 4)."""
     return (
         row is not None
         and row.type == "article"
         and row.source_artifact_id == artifact
-        and row.current_version_id is None
+        and (row.current_version_id is None or row.original_type == uploads.HTML)
     )
 
 
@@ -180,9 +205,10 @@ def described(value: Any) -> bool:
     return value is None or (isinstance(value, str) and 0 < len(value) <= DESCRIPTION_MAX and "\x00" not in value)
 
 
-def document(found: Any, kind: str) -> tuple[dict[str, Any], dict[str, Any]]:
+def document(found: Any, kind: str, page: Mapping[str, Any] | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
     """The child's answer as a document checked whole (canonical.checked), and the cleaning report; Invalid with
-    PARSER_OUTPUT for an answer not of the entry's shape, with the check's code for a document that fails it."""
+    PARSER_OUTPUT for an answer not of the entry's shape, with the check's code for a document that fails it. `page`:
+    the source's url and captured_at in place of the child's (a captured page's are the server's, ADR-084 point 4)."""
     if (
         not isinstance(found, dict)
         or set(found) != ANSWER
@@ -192,7 +218,7 @@ def document(found: Any, kind: str) -> tuple[dict[str, Any], dict[str, Any]]:
     ):
         raise Invalid(OUTPUT)
     source = {"kind": kind, "url": found["url"], "author": found["author"], "published_at": found["published_at"],
-              "captured_at": found["captured_at"]}  # fmt: skip
+              "captured_at": found["captured_at"], **(page or {})}  # fmt: skip
     made = {"schema_version": "1.0", "title": found["title"], "language": found["language"], "source": source,
             "blocks": found["blocks"]}  # fmt: skip
     canonical.checked(made)
@@ -217,6 +243,7 @@ class Cleaned:
     as_link: bool
     description: str | None = None
     saver: UUID | None = None  # who saved the page: the structure job's calls are theirs (ADR-062)
+    parser: str = PARSER_VERSION  # the version's parser: a captured page's CAPTURE_PARSER
 
 
 def page_title(made: Mapping[str, Any]) -> str | None:
@@ -251,7 +278,7 @@ def _version(
     what the page gives the resource (`page`: READ_PAGE's)."""
     made, report = cleaned.made, cleaned.report
     params = {"ws": ws, "resource": resource, "artifact": original.id, "source": original.sha256,
-              "parser": PARSER_VERSION, "pipeline": PIPELINE_VERSION}  # fmt: skip
+              "parser": cleaned.parser, "pipeline": PIPELINE_VERSION}  # fmt: skip
     made_id = w.execute(
         ADD_VERSION,
         params | {"ast": json.dumps(made), "hash": canonical.document_hash(made), "report": json.dumps(report)},
@@ -282,20 +309,39 @@ def run(engine: Engine, config: AppConfig, job: jobs.Claimed, lost: threading.Ev
             return worker.Fail(ORIGINAL_UNAVAILABLE)
         except storage.Corrupt:
             return worker.Fail(ORIGINAL_CORRUPT)
+    written, named, saver, kind = (
+        (asked.input_url, asked.named, asked.saver, asked.kind) if asked is not None else (None, None, None, None)
+    )
+    captured = original.media_type == uploads.HTML
     try:
-        found = sandbox.run("extract", data, WALL_S)
+        if captured:  # its address first: source_url, an absolute URI (RFC 3986: ASCII, no line break; an item
+            # with none, an empty line, which the child refuses)
+            found = sandbox.run(CAPTURE, (written or "").encode("ascii") + b"\n" + data, WALL_S)
+        else:
+            found = sandbox.run("extract", data, WALL_S)
     except sandbox.Failed as failed:
         return worker.Retry(failed.code) if failed.code in RETRIED else worker.Fail(failed.code)
     if lost.is_set():
         return worker.Drop("lease lost while the page was cleaned")
     try:
-        made, report = document(found, row.source_kind)
+        if captured:  # from the item's source_url, when its file was received, by the capturing save (ADR-084)
+            page = {"url": written, "captured_at": f"{row.received.astimezone(UTC):%Y-%m-%dT%H:%M:%SZ}"}
+            made, report = document(found, kind or row.source_kind, page)
+        else:
+            made, report = document(found, row.source_kind)
     except Invalid as wrong:
         return worker.Fail(wrong.code)
-    written, named, saver = (asked.input_url, asked.named, asked.saver) if asked is not None else (None, None, None)
-    saved = None if written is None else pipeline.title_of({}, "", written)  # the save's title (pipeline._resource)
-    as_link = body_length(made) < SHORT_CHARS and named != "article"  # /网页 is kept as an article (ADR-060 point 3)
-    cleaned = Cleaned(made, report, saved, as_link, found["description"], None if saver is None else UUID(str(saver)))
+    # the title the save that made the resource gave it (pipeline._resource): this item's link, or for a captured
+    # page, the link of the item that made the article it may have been merged into
+    made_by = row.made_by if captured else written
+    saved = None if made_by is None else pipeline.title_of({}, "", made_by)
+    # /网页 is kept as an article (ADR-060 point 3), and so is an article a captured page was merged into (ADR-084)
+    merged = job.payload.get("merged") == pipeline.MERGED
+    as_link = body_length(made) < SHORT_CHARS and named != "article" and not merged
+    cleaned = Cleaned(
+        made, report, saved, as_link, found["description"], None if saver is None else UUID(str(saver)),
+        CAPTURE_PARSER if captured else PARSER_VERSION,
+    )  # fmt: skip
     return worker.Done(write=_kept(ws, item, resource, original, cleaned))
 
 
