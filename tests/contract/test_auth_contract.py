@@ -37,6 +37,7 @@ SERVED = (
 # its listResources, which came with T039, ADR-081.)
 SERVED_AHEAD: dict[str, str] = {
     "liveness": "R036",
+    "previewIngestion": "R003",  # T003's preview of a batch of links (ADR-082), ahead of its uploads (with T033)
 }
 # Operations served for part of what they take before their requirement's task, which serves the rest: refreshResource's
 # content target, for an article whose fetch was blocked, came with T006's sixth slice (ADR-052); its other targets, and
@@ -71,6 +72,8 @@ MODELS: dict[str, type[BaseModel]] = {
         "GeneratedContent",
         "IngestionReceipt",
         "IngestionItem",
+        "IngestionPreview",
+        "IngestionPreviewItem",
         "IngestionStatus",
         "SearchHit",
         "Citation",

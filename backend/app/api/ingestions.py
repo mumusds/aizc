@@ -12,7 +12,7 @@ the items become is the worker's (app.pipeline).
   secret_in_plaintext before anything is written or queued, and the text goes into no log (docs/07, docs/32 section
   5; detect_secret is T037's, shared with the command bar).
 - Assets (uploads, T048 and T006) are refused with 422 naming the field until their tasks take them; a link list
-  longer than a batch may hold (200 links, docs/09 section 5) too.
+  longer than a batch may hold (200 links, docs/09 section 5) too, its details naming the limit (ADR-082).
 
 Items, in M1: each link in the text is an item, in the order written; text with no link is one item. The text around
 the links is kept as the note of each (docs/02 section 2.2).
@@ -22,8 +22,13 @@ its address, name another type or bring assets is refused with 422 naming each f
 Markdown go through the plaintext-secret rule as input_text does. The resources it cites must be the workspace's own
 and no secret: checked once, after the idempotency decision, by the request whose creation holds the key, so a replay
 gets its receipt whatever happened to them since, and a refusal rolls the whole creation back, the key with it.
+
+previewIngestion (T003, ADR-082) takes the same request, checks it as createIngestion does and refuses what it
+refuses, and writes nothing: it says what each item the save would make now is, new, merged into a resource there
+already (existing), or merged into an earlier item's (repeated).
 """
 
+import hashlib
 import json
 from typing import Annotated
 from uuid import UUID
@@ -48,6 +53,7 @@ from app.pipeline import (
     ITEM_FAILED,
     first_job_id,
     first_job_key,
+    identity,
     kind_of,
     state_of,
     title_of,
@@ -58,10 +64,12 @@ router = APIRouter()
 CREATE = policy("createIngestion", scopes=("ingest:write",))
 READ = policy("getIngestion", scopes=("jobs:read",))
 CANCEL = policy("cancelIngestion", scopes=("ingest:write",))
+PREVIEW = policy("previewIngestion", scopes=("ingest:write",))
 DELETE_SCOPE = "resource:delete"  # a cancel by a caller that has it takes back what the save made (ADR-040)
 LINKS_MAX = 200  # top-level links in one request (docs/09 section 5)
 REQUEST_BYTES_MAX = detect.LIMITS["request_text_max_bytes"]  # contracts/enums.json
 PATH = "/api/v1/ingestions"
+PREVIEW_PATH = f"{PATH}/preview"
 
 
 def _check(body: schemas.IngestionRequest) -> list[str]:
@@ -93,7 +101,11 @@ def _check(body: schemas.IngestionRequest) -> list[str]:
         raise ApiError("invalid_request", "上传的文件还不能存入。", details={"fields": ["body.asset_ids"]})
     links = links_in(text_in, LINKS_MAX)  # stops looking at the 201st (R4-04)
     if len(links) > LINKS_MAX:
-        raise ApiError("invalid_request", f"一次至多存 {LINKS_MAX} 个链接。", details={"fields": ["body.input_text"]})
+        raise ApiError(
+            "invalid_request",
+            f"一次至多存 {LINKS_MAX} 个链接。",
+            details={"fields": ["body.input_text"], "limit": "batch_max_items"},  # contracts/enums.json (ADR-082)
+        )
     return links
 
 
@@ -178,8 +190,9 @@ def _create(conn: Connection, ctx: AuthContext, key: str, body: schemas.Ingestio
 
 
 class BodyLimit:
-    """An ASGI middleware: createIngestion's request body is at most request_text_max_bytes (2 MiB, docs/09 section 5),
-    counted in bytes as received, before anything reads it as JSON (docs/11: bytes and characters are two limits).
+    """An ASGI middleware: createIngestion's request body, and previewIngestion's (ADR-082), is at most
+    request_text_max_bytes (2 MiB, docs/09 section 5), counted in bytes as received, before anything reads it as JSON
+    (docs/11: bytes and characters are two limits).
     A Content-Length over it is answered 413 at once, nothing read; a body sent in chunks is read up to the limit and
     answered 413 the moment it goes past, the rest not read. A body within the limit is handed to the route as it came
     (R2-01)."""
@@ -188,7 +201,7 @@ class BodyLimit:
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http" or scope["method"] != "POST" or scope["path"] != PATH:
+        if scope["type"] != "http" or scope["method"] != "POST" or scope["path"] not in (PATH, PREVIEW_PATH):
             await self.app(scope, receive, send)
             return
         declared = Headers(scope=scope).get("content-length")
@@ -244,6 +257,62 @@ def create_ingestion(
         status="accepted",
         status_url=f"/api/v1/ingestions/{ingestion}",
     )
+
+
+# The resources the links' identities have (their aliases, the unique key a save claims, pipeline._claim): a hash an
+# alias of another link holds is no identity's resource (the save fails that item, docs/06 section 8).
+KNOWN = text(
+    """SELECT a.normalized_url, r.id, r.type, r.subtype, r.title
+       FROM resource_aliases a
+       JOIN resources r ON r.workspace_id = a.workspace_id AND r.id = a.resource_id
+       WHERE a.workspace_id = :ws AND a.url_hash = ANY(:hashes)"""
+)
+
+
+@router.post(PREVIEW_PATH, operation_id="previewIngestion")
+def preview_ingestion(
+    body: schemas.IngestionRequest,
+    ctx: Annotated[AuthContext, Depends(authenticated_transaction(PREVIEW), scope="function")],
+) -> schemas.IngestionPreview:
+    """What createIngestion would make of the request now, item by item in its order (ADR-082), refusing what it
+    refuses: a link whose identity an earlier item has is repeated (the save merges it into that one's resource); else
+    one whose identity has a resource in the workspace, wherever it is (the trash, the archive, discovered: the save
+    merges into it and brings it back), is existing; else new, as a link without an identity and an item without a
+    link always are. Read only: nothing is written, queued, fetched or asked of a model. The titles are a browser
+    session's only, as getIngestion's (ADR-037)."""
+    links = _check(body)
+    ws = ctx.principal.workspace_id
+    if "generated_content" in body.model_fields_set:
+        _cited(ctx.conn, ws, body.generated_content.source_resource_ids)
+    raw = body.model_dump(mode="json", exclude_unset=True)
+    asked: list[str | None] = [*links] or [None]  # text without a link, and generated content, is one item
+    known = [None if link is None else identity(link) for link in asked]
+    hashes = sorted({hashlib.sha256(url.encode()).hexdigest() for url in known if url is not None})
+    found = {row.normalized_url: row for row in ctx.conn.execute(KNOWN, {"ws": ws, "hashes": hashes})}
+    titles = ctx.principal.session_id is not None
+    seen: set[str] = set()
+    items = []
+    for link, url in zip(asked, known, strict=True):
+        there = None if url is None else found.get(url)
+        status = "repeated" if url in seen else "new" if there is None else "existing"
+        if url is not None:
+            seen.add(url)
+        if there is not None:
+            kind, title = (there.type, there.subtype), there.title
+        else:
+            kind, title = kind_of(raw, link), title_of(raw, str(raw.get("input_text") or ""), link)
+        items.append(
+            schemas.IngestionPreviewItem.model_validate(
+                {
+                    "status": status,
+                    "resource_id": None if there is None else there.id,
+                    "resource_type": kind[0],
+                    "resource_subtype": kind[1],
+                    "title": title if titles else None,
+                }
+            )
+        )
+    return schemas.IngestionPreview(items=items)
 
 
 # One statement, so the ingestion and its items come from one snapshot (F07). A first job that failed for good has
@@ -365,7 +434,8 @@ def get_ingestion(
         title = shown if titles else None
         tags = made_tags if resource_id is not None else None  # read for a browser session only
         # checked by the model
-        fields = {"resource_type": kind[0], "resource_subtype": kind[1], "title": title, "tags": tags}
+        fields = {"resource_type": kind[0], "resource_subtype": kind[1], "title": title, "tags": tags,
+                  "link": link if titles else None}  # fmt: skip
         items.append(
             schemas.IngestionItem.model_validate(
                 {"id": item_id, "status": state, "resource_id": resource_id, "warnings": notes, **fields}

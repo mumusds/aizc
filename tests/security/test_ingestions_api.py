@@ -331,7 +331,9 @@ def test_a_long_text_is_not_held_back_by_the_rule_for_short_input(saver: Saver) 
 def test_what_t001_does_not_save_yet_is_refused_by_its_field(saver: Saver, body: dict[str, Any], field: str) -> None:
     response = saver.post(body)
     assert response.status_code == 422
-    assert saver.contract.check("createIngestion", response)["error"]["details"] == {"fields": [field]}
+    details = saver.contract.check("createIngestion", response)["error"]["details"]
+    assert details.pop("fields") == [field]
+    assert details == ({"limit": "batch_max_items"} if "input_text" in body else {})  # the limit passed (ADR-082)
     assert saver.counts() == (0, 0, 0)
 
 
@@ -875,7 +877,8 @@ def test_many_markdown_links_side_by_side_are_counted_fast_and_refused_past_200(
     text = ",".join(f"[{i}](https://e.org/{i})" for i in range(5000))  # 5,000 targets, no space between them
     started = time.perf_counter()
     response = saver.post({"input_text": text, "source_kind": "api"})
-    assert response.status_code == 422 and response.json()["error"]["details"] == {"fields": ["body.input_text"]}
+    refused = {"fields": ["body.input_text"], "limit": "batch_max_items"}  # the limit it went past (ADR-082)
+    assert response.status_code == 422 and response.json()["error"]["details"] == refused
     assert time.perf_counter() - started < 2.0 and saver.counts() == (0, 0, 0)
 
 

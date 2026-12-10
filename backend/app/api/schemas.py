@@ -635,6 +635,7 @@ class IngestionItem(Body):
         Literal["memo", "snippet", "bookmark", "video", None], Field(json_schema_extra={"type": ["string", "null"]})
     ]
     title: Annotated[str | None, Field(min_length=1, max_length=500)]  # browser sessions only (ADR-037)
+    link: str | None  # its link as written in the input (ADR-082): None for text, and for a token
     # its resource's user tags (ADR-044): None before it has a resource, and for a token
     tags: list[Annotated[str, Field(min_length=1, max_length=80)]] | None
 
@@ -643,6 +644,35 @@ class IngestionItem(Body):
         if self.resource_id is None and self.tags is not None:  # the contract's if/then (ADR-044 point 2)
             raise ValueError("an item without a resource has no tags")
         return self
+
+
+class IngestionPreviewItem(Body):
+    """An item a save would make now (ADR-082): repeated when an earlier item of the request has its link's identity;
+    else existing when the identity has a resource in the workspace; else new. The resource it would be merged into,
+    and that resource's type, subtype and title; else the worker's own, as an item shows them before it is made."""
+
+    status: Literal["new", "existing", "repeated"]
+    resource_id: UUID | None
+    resource_type: Annotated[
+        Literal["project", "article", "website", "document", "note", "image", "secret", None],
+        Field(json_schema_extra={"type": ["string", "null"]}),
+    ]
+    resource_subtype: Annotated[
+        Literal["memo", "snippet", "bookmark", "video", None], Field(json_schema_extra={"type": ["string", "null"]})
+    ]
+    title: Annotated[str | None, Field(min_length=1, max_length=500)]  # browser sessions only, as IngestionItem's
+
+    @model_validator(mode="after")
+    def _resource_as_its_status_says(self) -> "IngestionPreviewItem":
+        if (self.status == "new" and self.resource_id is not None) or (
+            self.status == "existing" and self.resource_id is None
+        ):
+            raise ValueError("a new item has no resource, an existing one has one")  # the contract's if/then
+        return self
+
+
+class IngestionPreview(Body):
+    items: list[IngestionPreviewItem] = Field(max_length=200)
 
 
 class IngestionStatus(Body):
