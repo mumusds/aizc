@@ -82,13 +82,14 @@ def test_a_page_is_the_contract_s_resource_list_each_item_as_get_resource_gives_
 ) -> None:
     first = put(saver, 1, type="website", subtype="bookmark", original_url="https://e.org/", page_description="简介")
     second = put(saver, 2)
+    named(saver, "tags", "甲", first)
     response = listed(saver)
     assert response.status_code == 200, response.text
     assert response.headers["cache-control"] == "private, no-store"
     found = contract.check("listResources", response)
     alone = [contract.check("getResource", saver.page.get(f"{PATH}/{each}")) for each in (second, first)]
     assert found == {"items": alone, "next_cursor": None}
-    assert found["items"][1]["description"] == "简介"
+    assert [(item["description"], item["ai_tags"]) for item in found["items"]] == [(None, []), ("简介", ["甲"])]
 
 
 @pytest.fixture
@@ -103,10 +104,12 @@ def library(saver: Saver) -> dict[str, str]:
         "archived": put(saver, 4, type="note", subtype="snippet", library_state="archived"),
         "trash": put(saver, 5, library_state="deleted", deleted_at=T0, original_url="https://example.org/t"),
         "secret": put(saver, 6, type="secret", ai_policy="disabled", original_url="https://example.org/s"),
-        "no link": put(saver, 7, original_url="example.org/not a link"),
+        "no link": put(saver, 7, original_url="https://example.org/not a link"),  # a space: no URI
     }  # fmt: skip
     named(saver, "tags", "标签", made["bookmark"])
     named(saver, "categories", "分类", made["video"])
+    named(saver, "tags", "别的标签", made["article"])
+    named(saver, "categories", "别的分类", made["article"])
     return made
 
 

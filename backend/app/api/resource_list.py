@@ -166,8 +166,9 @@ def _after(cursor: str, sort: str, keys: tuple[Key, ...]) -> dict[str, Any]:
     try:
         content = json.loads(base64.urlsafe_b64decode(cursor.encode("ascii")))
         values = content["k"]
-        if content["s"] != sort or not isinstance(values, list) or len(values) != len(keys):
+        if content["s"] != sort or not isinstance(values, list):
             raise ValueError("not this sort's cursor")
+        # strict: as many values as the sort has keys, or ValueError
         return {f"after{i}": key.read(value) for i, (key, value) in enumerate(zip(keys, values, strict=True))}
     except (ValueError, TypeError, KeyError, UnicodeError, OverflowError, RecursionError):
         raise ApiError("invalid_request", details={"fields": ["cursor"]}) from None
