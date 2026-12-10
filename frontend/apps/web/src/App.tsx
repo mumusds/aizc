@@ -59,6 +59,15 @@ function modeOf(value: string, preferences: Preferences, forced: AutoMode | null
   return { found, switchable, mode };
 }
 
+/** A save's draft: the bar's text as typed, Tab's choice and its files (ADR-037). */
+function draftOf(value: string, chosen: AutoMode | null, held: File[]): Draft {
+  return {
+    text: value,
+    forced: chosen === 'save' || chosen === 'search' || chosen === 'memo' ? chosen : null,
+    files: held,
+  };
+}
+
 /**
  * What Enter in save mode sends (T001): the text as written, or what follows a save command (/开源 …) with the
  * command's own hints and options from the registry (contracts/commands.json); no text with files alone (T033); null
@@ -338,6 +347,13 @@ export function App() {
         setProgress({ n: sending.indexOf(file) + 1, total: sending.length });
         const answer = await upload(call, file, going.controller.signal);
         if (uploading.current !== going) return; // given up: the bar changed, Enter again, or the page went
+        if (answer.kind === 'signed_out') {
+          // the session ended (the page goes to the sign-in page): the draft waits in the page's receipts, as a save
+          // refused for its session does, for the same user and workspace to sign in again (ADR-037, R7-01)
+          uploading.current = null;
+          receipts.keep(draftOf(value, chosen, held), sent);
+          return;
+        }
         if (answer.kind === 'failed') {
           uploading.current = null;
           setProgress(null);
@@ -395,12 +411,7 @@ export function App() {
     });
   };
   const send = (value: string, chosen: AutoMode | null, sent: Sent, held: File[] = [], itemFiles: File[] = []) => {
-    const draft: Draft = {
-      text: value,
-      forced: chosen === 'save' || chosen === 'search' || chosen === 'memo' ? chosen : null,
-      files: held,
-      itemFiles,
-    };
+    const draft: Draft = { ...draftOf(value, chosen, held), itemFiles };
     barNow.current = { typed: '', files: [] }; // first: a draft that is not saved comes back after this (ADR-037)
     const from = fromReceipt.current;
     if (from !== null && (from.text !== value || from.files !== held)) reopen(from.id);
