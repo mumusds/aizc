@@ -670,9 +670,12 @@ def _exchange(
     trust: Path | None,
     unwanted: tuple[str, ...],
     sending: Sending | None,
+    unwanted_url: Callable[[str], bool] | None,
 ) -> Page | str:
     """One hop: the page, or where a redirect points."""
     scheme, host, port, path = _target(config, url)
+    if unwanted_url is not None and unwanted_url(url):  # before its name is looked up or anything is connected
+        raise Failed("unwanted_media")
     try:
         candidates = outbound.resolve(host, port, end, "fetch")
     except outbound.Unavailable:
@@ -754,16 +757,19 @@ def fetch(
     trust: Path | None = None,
     unwanted: tuple[str, ...] = (),
     sending: Sending | None = None,
+    unwanted_url: Callable[[str], bool] | None = None,
 ) -> Page:
     """GETs a public address, following redirects. Raises Refused for an address the fetcher does not reach (the
     first hop's or a redirect's) and Failed when no usable reply came in `timeout` seconds, or when the final reply's
     media type starts with one of `unwanted` ("unwanted_media": its body is not read). `trust` is a PEM file of the
     certificates a test trusts, in place of the system's. `sending`, when given, is entered before each request is
     written, given the address it is for and the deadline, and left once it has been: what it raises on entering
-    ends the fetch, as it is, nothing sent."""
+    ends the fetch, as it is, nothing sent. `unwanted_url`, when given, says which addresses are not to be asked for
+    (a video site's page): a hop to one ends the fetch as an unwanted media type does, before its name is looked
+    up."""
     end = time.monotonic() + timeout
     for _ in range(MAX_REDIRECTS + 1):
-        got = _exchange(config, url, end, accept, trust, unwanted, sending)
+        got = _exchange(config, url, end, accept, trust, unwanted, sending, unwanted_url)
         if isinstance(got, Page):
             return got
         url = got

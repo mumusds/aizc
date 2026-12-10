@@ -4,6 +4,7 @@ within three attempts, a 429 or 503's Retry-After honoured; other failures, and 
 and leave the item and the resource needing action (FETCH_BLOCKED); a cancel while the page is fetched stops the job,
 rolls back its late write, and takes back what only this save made when the caller may delete."""
 
+import dataclasses
 import hashlib
 import ipaddress
 import socket
@@ -27,7 +28,7 @@ from test_fetch import Site, reply
 from test_ingestions_api import Saver
 
 from app import fetch, fetching, jobs, pipeline, storage, worker
-from app.ai import egress, suggest
+from app.ai import egress, outbound, suggest
 from app.config import AppConfig, RecordingEndpoint
 from app.db import create_db_engine
 
@@ -825,9 +826,10 @@ def test_a_fetch_queued_again_that_failed_before_it_took_its_item_back_shows_can
         def unreachable(*_: Any) -> bool:
             raise RuntimeError("the database went away")  # before the count's transaction commits
 
-        monkeypatch.setattr(fetching, "_counted", unreachable)
-        assert worker.cycle(engine, {pipeline.FETCH: fetching.handler(config, engine)}, timedelta(seconds=30))
-        monkeypatch.undo()
+        with monkeypatch.context() as patch:  # this one patch only: the test's own (its workspace, its names) stay
+            patch.setattr(fetching, "_counted", unreachable)
+            assert worker.cycle(engine, {pipeline.FETCH: fetching.handler(config, engine)}, timedelta(seconds=30))
+    assert worker._workspaces(engine) == [uuid.UUID(str(saver.account.workspace_id))]  # its cycles take its jobs only
     code = "lease_expired" if ended == "its worker gone" else "handler_error"
     assert fetch_jobs(saver)[0][0:3:2] == ("retry_wait", code)
     assert saver.status(receipt["ingestion_id"])["items"][0]["status"] == "processing"
@@ -1332,6 +1334,7 @@ def test_a_lease_the_worker_finds_lost_while_a_redirect_is_held_back_sends_nothi
     assert [path for _, path, _ in site.requests] == ["/a"]
 
 
+@pytest.mark.parametrize("answered", [True, False], ids=["its name answered", "its name not found"])
 def test_a_redirect_to_a_video_site_s_page_is_not_followed(
     saver: Saver,
     site: Site,
@@ -1340,11 +1343,23 @@ def test_a_redirect_to_a_video_site_s_page_is_not_followed(
     engine: Engine,
     config: AppConfig,
     run: Callable[..., None],
+    monkeypatch: pytest.MonkeyPatch,
+    answered: bool,
 ) -> None:
     """D09: a link that redirects to a video site's page (url_kind.json; a short link, say) keeps its link only, as a
-    video's own link does: the page it points at is not asked for, nothing is kept, the item is done."""
+    video's own link does: the page it points at is not asked for, nor its name looked up (a name not found would
+    otherwise be a retry, then a blocked fetch), nothing is kept, the item is done at the first attempt."""
     other = sites()
-    dns["www.youtube.com"] = [["127.0.0.1"]]
+    if answered:
+        dns["www.youtube.com"] = [["127.0.0.1"]]
+    looked_up: list[str] = []
+    resolve = outbound.resolve
+
+    def recorded(host: str, *args: Any, **kwargs: Any) -> Any:
+        looked_up.append(host)
+        return resolve(host, *args, **kwargs)
+
+    monkeypatch.setattr(outbound, "resolve", recorded)
     listed = (*config.fetch_test_allow, RecordingEndpoint(ip="127.0.0.1", port=other.port))  # type: ignore[arg-type]
     both = config.model_copy(update={"fetch_test_allow": listed})
     site.routes["/s"] = reply(302, b"", ("Location", f"http://www.youtube.com:{other.port}/watch?v=abc"))
@@ -1357,8 +1372,46 @@ def test_a_redirect_to_a_video_site_s_page_is_not_followed(
     outcome = fetching.run(engine, both, claimed, threading.Event())
     assert isinstance(outcome, worker.Done)
     jobs.complete(engine, claimed, outcome.write)
+    assert looked_up == ["pages.test"]
     assert other.requests == []
+    assert fetch_jobs(saver)[0][0:2] == ("succeeded", 1)
     assert receipt_of(saver, receipt["ingestion_id"]) == ("completed", [("succeeded", [])])
+    assert resource_of(saver, url)[2] is None
+
+
+@pytest.mark.parametrize("when", ["before its write-back", "while it is written back"])
+def test_a_result_whose_lease_the_worker_gives_up_before_it_commits_writes_nothing(
+    saver: Saver, site: Site, engine: Engine, config: AppConfig, run: Callable[..., None], when: str
+) -> None:
+    """The page fetched, the heartbeat gives the lease up (on the worker's own clock: the database still has it)
+    before the write-back begins, or while it runs (waiting for a row lock, say): nothing is committed. The job is
+    still running under its lease, the item processing, the resource without an original; a write-back not yet begun
+    is not begun."""
+    site.routes["/a"] = reply(200, PAGE, HTML)
+    url = link(site, "/a")
+    receipt = saver.save(url)
+    run(fetches=0)
+    fetching_ = fetching.handler(config, engine)
+    began: list[bool] = []
+
+    def giving_up(job: jobs.Claimed, lost: threading.Event) -> worker.Outcome:
+        outcome = fetching_.run(job, lost)
+        assert isinstance(outcome, worker.Done) and outcome.write is not None
+        write = outcome.write
+
+        def written(conn: jobs.Writes) -> None:
+            began.append(True)
+            write(conn)
+            lost.set()  # the lease given up while the write-back ran
+
+        if when == "before its write-back":
+            lost.set()
+        return worker.Done(write=written)
+
+    assert worker.cycle(engine, {pipeline.FETCH: dataclasses.replace(fetching_, run=giving_up)}, timedelta(seconds=30))
+    assert began == ([] if when == "before its write-back" else [True])
+    assert fetch_jobs(saver)[0][0] == "running"
+    assert receipt_of(saver, receipt["ingestion_id"]) == ("processing", [("processing", [])])
     assert resource_of(saver, url)[2] is None
 
 

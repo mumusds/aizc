@@ -165,16 +165,19 @@ def _counted(engine: Engine, job: jobs.Claimed, item: UUID, resource: UUID) -> b
     return True
 
 
+def _a_video_page(url: str) -> bool:
+    """A video site's page (url_kind.json): not asked for, nor its name looked up, when a redirect leads there; the
+    fetch ends as for a reply that is a video (D09: a video keeps its link only)."""
+    return links.classify_url(url) == "video"
+
+
 @contextlib.contextmanager
 def _leased(engine: Engine, job: jobs.Claimed, lost: threading.Event, url: str, end: float) -> Iterator[None]:
     """Around the writing of one request, to `url`: the job's row taken (LOCK_JOB, as a cancel's FOR UPDATE waits for
     it) and its lease checked after it, the row held until the request is out. LeaseLost, nothing written, when the
     lease is gone, or the worker has found it lost (`lost`: on its own clock, which may be before the database's). The
     wait for the row counts against the fetch's deadline (`end`, time.monotonic's): one that outlasts it (a cancel
-    holding the row while it waits for the save's resources) is the fetch timing out. A video site's page (a redirect
-    leads there) is not asked for: unwanted_media, as a reply that is a video (D09)."""
-    if links.classify_url(url) == "video":
-        raise fetch.Failed("unwanted_media")
+    holding the row while it waits for the save's resources) is the fetch timing out."""
     row = {"ws": job.workspace_id, "id": job.id}
     with engine.begin() as conn:
         _scope(conn, job.workspace_id)
@@ -243,6 +246,7 @@ def run(
             trust=trust,
             unwanted=UNWANTED,
             sending=lambda url, end: _leased(engine, job, lost, url, end),
+            unwanted_url=_a_video_page,
         )
     except jobs.LeaseLost:
         return worker.Drop("lease lost before a request was written")
