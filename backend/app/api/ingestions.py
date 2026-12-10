@@ -475,9 +475,12 @@ READ_STATUS = """
     WHERE g.workspace_id = :ws AND g.id = :id"""
 
 
-# READ_STATUS's, around an item's (and its original's hash)
-KEY_ENDS = {"fetch_head": FETCH_KEY_HEAD, "fetch_tail": FETCH_KEY_TAIL, "extract_head": EXTRACT_KEY_HEAD,
-            "extract_tail": EXTRACT_KEY_TAIL, "convert_head": CONVERT_KEY_HEAD}  # fmt: skip
+def key_ends() -> dict[str, object]:
+    """READ_STATUS's job keys around an item's (and its original's hash), with the convert versions there have been,
+    read when called (R7-04)."""
+    return {"fetch_head": FETCH_KEY_HEAD, "fetch_tail": FETCH_KEY_TAIL, "extract_head": EXTRACT_KEY_HEAD,
+            "extract_tail": EXTRACT_KEY_TAIL, "convert_head": CONVERT_KEY_HEAD,
+            "convert_versions": convert_versions()}  # fmt: skip
 
 
 @router.get("/api/v1/ingestions/{id}", operation_id="getIngestion")
@@ -496,8 +499,7 @@ def get_ingestion(
             "ws": ctx.principal.workspace_id,
             "id": ingestion_id,
             "job_key": first_job_key(ingestion_id),
-            **KEY_ENDS,
-            "convert_versions": convert_versions(),
+            **key_ends(),
             "titles": titles,
         },
     ).one_or_none()
