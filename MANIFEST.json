@@ -1,11 +1,11 @@
 {
   "format_version": "2.0",
   "spec_version": "2.1",
-  "created_at": "2026-12-10T10:07:02Z",
+  "created_at": "2026-12-10T13:40:07Z",
   "root": "techvault-devkit",
   "self_hash_excluded": true,
   "file_count": 288,
-  "total_bytes": 15041833,
+  "total_bytes": 15050415,
   "files": [
     {
       "path": ".gitignore",
@@ -744,8 +744,8 @@
     },
     {
       "path": "docs/26_ADR.md",
-      "bytes": 566648,
-      "sha256": "127c5a7068da64d748f756d8e6372c215c8ed0d5ce52bf6bc826c805a54c17f7"
+      "bytes": 575230,
+      "sha256": "fbc76b6bc023fd7e67e7ebc6c838900b33ec3495bd1d52a475ecaeea438068ad"
     },
     {
       "path": "docs/27_RELEASE_CHECKLIST.md",
