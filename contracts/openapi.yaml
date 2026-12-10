@@ -7595,7 +7595,7 @@ components:
           - any
           - github
           default: none
-          description: 把输入文本和文本附件当作链接清单逐行解析：any 用于 /网页，github 用于 /开源。每行链接前后的文字作为该条的备注。
+          description: 把输入文本当作链接清单逐行解析：any 用于 /网页，github 用于 /开源。每行链接前后的文字作为该条的备注。文本附件按行拆链接是 T049 的；在那以前，不是 none 时带非空 asset_ids 的请求 422（字段 body.asset_ids，ADR-083 第 2 条）。
         fetch_content:
           type: boolean
           default: true
@@ -7707,6 +7707,24 @@ components:
       - required:
         - generated_content
       allOf:
+      - if:
+          required:
+          - asset_ids
+          properties:
+            asset_ids:
+              minItems: 1
+        then:
+          description: 附件是链接清单的请求不带文件（ADR-083 第 2 条）：文本附件按行拆链接是 T049 的，在那以前 422（字段 body.asset_ids）。
+          properties:
+            options:
+              properties:
+                link_extract:
+                  const: none
+            command:
+              not:
+                enum:
+                - open_source
+                - web
       - if:
           required:
           - generated_content
