@@ -213,3 +213,11 @@ T033 按 ADR-083 分片做，每片一个分支，叠在前一片上：
 在 `4989466`（工作区干净）：`tests/security/test_convert_job.py`、`test_save_files.py` 75 个通过；`ruff check`、`ruff format --check`、`mypy` 通过。都带 `-W error`，真实 PostgreSQL 17。检查由 `reports/runtime/t033-review/checks-r4/checks.sh`（SHA-256 `4fb57de5319d55c7f1f538e256df845a6cca454355d2ac5d424b3241568ebacc`）逐片切到各片的提交跑，输出在同一目录，`summary.txt` 的 SHA-256 是 `06887c27089f691abb9f12561e60679791a8c98cca4bb7551e21a9e553d48adf`。
 
 变异测试：脚本同上，`convert` 组 1 个变异体（还有项在处理时存入也按结束的汇总），在 `4989466`（工作区干净）跑 `tests/security/test_convert_job.py -k "summed_up or same_bytes_twice"`（`-x -W error`）；日志 `reports/runtime/t033-mutants/mutants-t033-r4-convert.log`（SHA-256 `625eb86b54a779196f581f5f0dcfb6c14b1e2dc6f8824cc3a6ab2f5e1c94d15f`）：未变异 2 个通过，被杀。
+
+## 合同审核第 4 轮以后的修改（第 4b 片）
+
+合同第 4 轮审核的 R4-01 落在第 4b 片（`agent/T033-convert-docs`，`184a043`；先合并了第 4a 片的修改 `b851d2e`）：`extract.extract` 与 `_Cleaner` 的参数 `long_cells` 改名 `by_content`，管 ADR-057 第 2 条按单元格内容认排版表格的两条（超过 `LAYOUT_TEXT` 个字符、单元格里有标题）；`convert.docx_file` 传 `False`，Word 的表格不因单元格里有标题当排版表格，标题的文字成为单元格的文字。只有一格的、单元格里套着表格的照旧拆成容器；网页照旧两条都用。用例（替换原来的 `however_long` 用例）：表头一行用标题样式、带合并单元格（`gridSpan`），中间一行有超过 1000 字符的单元格，最后一行“小计”也用标题样式，是一个表格块，表头与跨度照原文；只有一格的表格成为段落；套着表格的表格拆开，里面的表格是表格块（`里左\t里右`），外面的单元格成为段落（`外右`）。
+
+在 `184a043`（工作区干净）：`tests/security/test_convert_job.py`、`tests/unit/test_content_convert.py`、`test_content_tables_math.py`、`test_uploads.py` 345 个通过；`ruff check`、`ruff format --check`、`mypy` 通过。都带 `-W error`，真实 PostgreSQL 17。检查由 `reports/runtime/t033-review/checks-r4/checks.sh`（SHA-256 `4fb57de5319d55c7f1f538e256df845a6cca454355d2ac5d424b3241568ebacc`）逐片切到各片的提交跑，输出在同一目录，`summary.txt` 的 SHA-256 是 `06887c27089f691abb9f12561e60679791a8c98cca4bb7551e21a9e553d48adf`。
+
+变异测试：脚本同上，`convert-docs` 组 5 个变异体（Word 的表格照网页的规则读、Word 单元格里的标题仍让表格当排版、网页单元格里的标题不再让表格当排版、Word 单元格里套着表格不再拆、Word 只有一格的表格当数据），在 `184a043`（工作区干净）跑 `tests/security/test_convert_job.py` 与 `tests/unit/test_content_tables_math.py`（`-k "whatever_its_cells_hold or tables_math" -x -W error`）；日志 `reports/runtime/t033-mutants/mutants-t033-r4-convert-docs.log`（SHA-256 `44be38e53c629554d920227318ab3e3e930886ab94a7670248d7011ead715aca`）：未变异 37 个通过，5 个全部被杀。
