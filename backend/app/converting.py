@@ -24,11 +24,12 @@ A file it does not take (DOC_LEGACY; a PDF the child finds encrypted, PDF_ENCRYP
 leaves the document partial, its original alone, and the item succeeded with that warning: nothing is left for the
 user to do. A child out of time (PARSER_TIMEOUT) and a store that cannot be read are tried again; any other failure
 fails the job with its code (pipeline._convert_failed). A file no longer available or corrupt (ORIGINAL_UNAVAILABLE,
-ORIGINAL_CORRUPT) fails its item (ITEM_FAILED): its original can no longer be downloaded. Otherwise (a child that
-refuses the file, an answer that is not the entry's or not a document, attempts used up) the item ends with
-FILE_UNREADABLE, the document partial, its original kept. Run again by an administrator and converted, an item ended
-either way succeeds with that run's warnings (pipeline.end_file). A file kept and not read is checked under its lock
-in its write-back too: the item says its original is kept only while it is.
+ORIGINAL_CORRUPT), or a store still unread once the tries are used up (STORAGE_UNAVAILABLE, R3-05), fails its item
+(ITEM_FAILED): its original cannot be downloaded now. Otherwise (a child that refuses the file, an answer that is not
+the entry's or not a document, a child out of time each attempt) the item ends with FILE_UNREADABLE, the document
+partial, its original kept. Run again by an administrator and converted, an item ended either way succeeds with that
+run's warnings (pipeline.end_file). A file kept and not read is checked under its lock in its write-back too: the item
+says its original is kept only while it is.
 """
 
 import json
@@ -65,8 +66,9 @@ UNSUPPORTED = frozenset({"PDF_ENCRYPTED", "PDF_NO_TEXT"})
 PIPELINE_VERSION = "rules/1"  # no model's operations on it
 WALL_S = sandbox.WALL_S
 RETRIED = frozenset({"PARSER_TIMEOUT"})
-STORAGE_UNAVAILABLE = "storage_unavailable"
-ORIGINAL_UNAVAILABLE, ORIGINAL_CORRUPT = pipeline.ORIGINAL_UNAVAILABLE, pipeline.ORIGINAL_CORRUPT  # its item fails
+# Its item fails on these (pipeline.ORIGINAL_LOST), the store's once its tries are used up.
+STORAGE_UNAVAILABLE = pipeline.STORAGE_UNAVAILABLE
+ORIGINAL_UNAVAILABLE, ORIGINAL_CORRUPT = pipeline.ORIGINAL_UNAVAILABLE, pipeline.ORIGINAL_CORRUPT
 OUTPUT = "PARSER_OUTPUT"  # an answer that is not what the entry gives (sandbox.answer's code for it)
 ANSWER = frozenset({"language", "author", "published_at", "blocks", "report", "warnings"})  # what the entries answer
 

@@ -28,7 +28,7 @@ from test_save_files import app, documents, engine, save, saver, uploaded
 
 from app import converting, jobs, pipeline, structuring, uploads, worker
 from app.config import AppConfig
-from app.content import canonical, sandbox
+from app.content import canonical, extract, sandbox
 
 __all__ = ["app", "engine", "saver"]  # fixtures
 MARKDOWN = "# 标题\n\n正文第一段。\n\n- 一\n- 二\n\n[相对](notes/a.md) 与 [绝对](https://example.org/x)\n"
@@ -247,16 +247,27 @@ def test_a_child_out_of_time_is_tried_again_then_ends_unreadable(
     unreadable(saver, ingestion, "PARSER_TIMEOUT", attempt=3)
 
 
-def test_a_store_that_cannot_be_read_is_tried_again_then_ends_unreadable(
+def test_a_store_that_cannot_be_read_is_tried_again_then_fails_its_item(
     saver: Saver, run: Callable[..., None], engine: Engine, config: AppConfig
 ) -> None:
+    """ADR-083 point 3 (R3-05): the store still unread once the tries are used up, the original cannot be downloaded
+    now, so the item does not say it was kept: failed (ITEM_FAILED), the document partial with no version, the save
+    failed. The store back, an administrator's retry converts the file and the item succeeds."""
     ingestion, _ = saved(saver, run, b"words", "a.txt")
     unstored = {converting.CONVERT: converting.handler(config.model_copy(update={"object_store_path": None}), engine)}
     for attempt in (1, 2, 3):
         assert worker.cycle(engine, unstored, timedelta(seconds=30))
         assert job_of(saver)[1:] == ("retry_wait" if attempt < 3 else "failed", attempt, "storage_unavailable")
+        if attempt < 3:
+            assert item_of(saver, ingestion) == ("processing", "processing", [])  # the item waits on
         due_now(saver)
-    unreadable(saver, ingestion, "storage_unavailable", attempt=3)
+    assert (document_of(saver)[1:3], versions(saver)) == (("partial", None), [])
+    assert item_of(saver, ingestion) == ("failed", "failed", [pipeline.ITEM_FAILED])
+    assert items_of(saver) == [("failed", pipeline.ITEM_FAILED, [])]
+    admin_job(saver, job_of(saver)[0], "retry")
+    run()
+    assert items_of(saver) == [("succeeded", None, [])]
+    assert (item_of(saver, ingestion)[0], document_of(saver)[1]) == ("completed", "ready")
 
 
 @pytest.mark.parametrize(
@@ -548,6 +559,42 @@ def test_the_write_back_takes_the_save_s_row_before_the_document_s(saver: Saver,
         holder.commit()
     converting_one.finish()
     assert document_of(saver)[1] == "ready"
+
+
+def waits_behind(saver: Saver, holder_pid: int, count: int, call: Background) -> None:
+    """Until `count` backends wait behind the holder's lock (the call among them, still running)."""
+    deadline = time.monotonic() + 30
+    while behind(saver, holder_pid) < count:
+        assert call.is_alive(), "it never waited"
+        assert time.monotonic() < deadline, "it never waited"
+        time.sleep(0.05)
+
+
+def test_a_write_back_and_another_save_of_its_file_never_wait_on_each_other(
+    saver: Saver, run: Callable[..., None], engine: Engine, config: AppConfig
+) -> None:
+    """ADR-083 point 3 (R3-01): the write-back takes its save's row, then the file's (FOR SHARE), then the document's:
+    the order another save's first job takes its save, the file (FOR UPDATE) and the document in. The write-back held
+    up at the document, holding the file, the other save waits for the file; both then commit, no deadlock: one
+    version, the other save's file merged into the document converted (duplicate, no job of its own)."""
+    first, file = saved(saver, run, b"words", "a.txt")
+    second = str(save(saver, [file]).json()["ingestion_id"])
+    converts = {converting.CONVERT: converting.handler(config, engine)}
+    with saver.db.admin() as holder:
+        holder.autocommit = False
+        holder.execute("SELECT 1 FROM resources WHERE id = %s FOR UPDATE", (document_of(saver)[0],))
+        (holder_pid,) = holder.execute("SELECT pg_backend_pid()").fetchone() or (0,)
+        writing = Background(lambda: worker.cycle(engine, converts, timedelta(seconds=30)))
+        waits_behind(saver, holder_pid, 1, writing)  # at the document, the file held
+        joining = Background(lambda: worker.cycle(engine, pipeline.HANDLERS, timedelta(seconds=30)))
+        waits_behind(saver, holder_pid, 2, joining)  # at the file, behind the write-back
+        holder.commit()
+    assert (writing.finish(), joining.finish()) == (True, True)
+    run()
+    assert len(versions(saver)) == 1
+    assert (job_of(saver)[1], document_of(saver)[1]) == ("succeeded", "ready")  # the one convert job: the first's
+    assert item_of(saver, first) == ("completed", "succeeded", [])
+    assert item_of(saver, second) == ("completed", "duplicate", [])
 
 
 def test_a_document_in_the_trash_is_converted(saver: Saver, run: Callable[..., None]) -> None:
@@ -905,6 +952,50 @@ def test_a_docx_file_s_code_and_tables_are_kept(saver: Saver, run: Callable[...,
         [{"text": "a", "header": False}, {"text": "b", "header": False}],
     ]
     assert item_of(saver, ingestion) == ("completed", "succeeded", [])
+
+
+def test_a_docx_table_is_data_however_long_a_cell(saver: Saver, run: Callable[..., None]) -> None:
+    """ADR-083 point 3 (R3-03): ADR-057's long cell (more text than LAYOUT_TEXT) does not make a Word table one that
+    lays out a page: a table with a merged header and a long note is one table block. A table of one cell, or with a
+    heading in a cell, is still read as containers."""
+    long = "说明文字" * (extract.LAYOUT_TEXT // 4 + 1)
+    header = "<w:trPr><w:tblHeader/></w:trPr>"
+    data = (
+        f"<w:tbl><w:tr>{header}" + cell("项目", '<w:gridSpan w:val="2"/>') + "</w:tr>"
+        "<w:tr>" + cell("备注") + cell(long) + "</w:tr></w:tbl>"
+    )
+    alone = "<w:tbl><w:tr>" + cell("只有一格") + "</w:tr></w:tbl>"
+    titled = (
+        '<w:tbl><w:tr><w:tc><w:tcPr/><w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t>小节</w:t></w:r></w:p>'
+        "</w:tc>" + cell("右栏") + "</w:tr></w:tbl>"
+    )
+    saved(saver, run, docx(data + paragraph("之间") + alone + titled), "table.docx")
+    run()
+    ((*_, made, _, _, _, _, _, _),) = versions(saver)
+    blocks = list(canonical.walk(made["blocks"]))
+    assert [(block["type"], block["text"]) for block in blocks[1:]] == [
+        ("paragraph", "之间"), ("paragraph", "只有一格"), ("heading", "小节"), ("paragraph", "右栏")
+    ]  # fmt: skip
+    assert len(long) > extract.LAYOUT_TEXT
+    assert (blocks[0]["type"], blocks[0]["attrs"]["cells"]) == ("table", [
+        [{"text": "项目", "header": True, "colspan": 2}],
+        [{"text": "备注", "header": False}, {"text": long, "header": False}],
+    ])  # fmt: skip
+
+
+def test_a_docx_file_s_code_is_written_as_a_page_s(saver: Saver, run: Callable[..., None]) -> None:
+    """ADR-083 point 3 (R3-02): Word's code is made raw_code by T046's rule for a page's: a no-break space is a space,
+    blank lines before it and white space after it are dropped, the indents and blank lines within it kept."""
+    code = (
+        paragraph("", "Code") + paragraph("def f():", "Code") + paragraph("\u00a0\u00a0\u00a0\u00a0return 1", "Code")
+        + paragraph("", "Code") + paragraph("f()\u00a0\u00a0", "Code") + paragraph("", "Code")
+    )  # fmt: skip
+    saved(saver, run, docx(paragraph("前言") + code), "code.docx")
+    run()
+    ((*_, made, _, _, _, _, _, _),) = versions(saver)
+    blocks = list(canonical.walk(made["blocks"]))
+    assert [block["type"] for block in blocks] == ["paragraph", "code"]
+    assert blocks[1]["attrs"]["raw_code"] == "def f():\n    return 1\n\nf()"
 
 
 def test_an_encrypted_pdf_quarantined_once_read_is_not_said_kept(
