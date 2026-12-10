@@ -282,18 +282,13 @@ export function App() {
   /**
    * Saves what the bar holds (T001), unless it holds a strong secret, which is never sent in plain text whatever
    * command asks (docs/32 §4.3), or passes a limit: a body over what the API takes, files over theirs (ADR-083 point
-   * 5). Each keeps the bar as it is, its hint saying why. Files are uploaded first. A save that may make more than
-   * PREVIEW_OVER items is previewed first (ADR-082).
+   * 5, checked as they are uploaded: uploadThen). Each keeps the bar as it is, its hint saying why. Files are uploaded
+   * first. A save that may make more than PREVIEW_OVER items is previewed first (ADR-082).
    */
   const saveNow = (value: string, command: string | null, chosen: AutoMode | null) => {
     const held = files;
     const sent = saveOf(value, command, held.length > 0);
     if (!sent || detectSecret(sent.input_text ?? '').strength === 'strong') return;
-    const over = overFiles(held);
-    if (over !== null) {
-      setNotice({ value, files: held, says: `files_${over}` }); // nothing sent, the bar as it is
-      return;
-    }
     // the API would refuse it (docs/09 §5): not sent, the bar as it is; counted with an id for each file
     if (overBody({ ...sent, ...(held.length > 0 && { asset_ids: held.map(() => ID_SIZED) }) })) {
       setNotice({ value, files: held, says: 'too_long' });
@@ -311,10 +306,11 @@ export function App() {
     send(value, chosen, sent, held);
   };
   /**
-   * Uploads the files one at a time (ADR-083 point 5), then, the bar still holding them: saves at once when the server
-   * took each and the save makes no more than PREVIEW_OVER items, else previews it, those not taken listed. An upload
-   * with no answer that says ends it, the bar as it is, its hint saying so. Enter again on what is on its way already
-   * changes nothing.
+   * Checks the files against their limits (overFiles: past one, nothing is sent, the bar as it is, its hint saying
+   * which), uploads them one at a time (ADR-083 point 5), then, the bar still holding them: saves at once when the
+   * server took each and the save makes no more than PREVIEW_OVER items, else previews it, those not taken listed. An
+   * upload with no answer that says ends it, the bar as it is, its hint saying so. Enter again on what is on its way
+   * already changes nothing; what the bar no longer holds is given up, its check too.
    */
   const uploadThen = (value: string, chosen: AutoMode | null, sent: Sent, held: File[]) => {
     const now = uploading.current;
@@ -326,6 +322,13 @@ export function App() {
     uploading.current = going;
     setNotice(null);
     void (async () => {
+      const over = await overFiles(held); // the same contents counted once, as the server counts them (R5-03)
+      if (uploading.current !== going) return; // given up: the bar changed, Enter again, or the page went
+      if (over !== null) {
+        uploading.current = null;
+        setNotice({ value, files: held, says: `files_${over}` }); // nothing sent, the bar as it is
+        return;
+      }
       const stored: string[] = [];
       const itemFiles: File[] = []; // the file each id came from: an item each, the same bytes too (R4-02)
       const unsupported: Unsupported[] = [];

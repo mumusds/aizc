@@ -1,5 +1,6 @@
 // The command bar's files (T033, ADR-083 point 5): checked here against the limits first (nothing sent when one is
-// passed), then uploaded one at a time (uploadAsset), each answered before the next is sent.
+// passed; the same contents counted once, as the server counts asset_ids), then uploaded one at a time (uploadAsset),
+// each answered before the next is sent.
 import enums from '../../../../contracts/enums.json' with { type: 'json' };
 import { ApiFailure } from './api.ts';
 import type { Call } from './session.tsx';
@@ -14,12 +15,29 @@ export type Over = 'too_many' | 'too_much';
 
 /**
  * The first limit the files pass, in this order, or null. Together counts the files within FILE_MAX_BYTES only: one
- * over it is not uploaded but refused alone, in the preview (tooBig; ADR-083 point 5, R2-06).
+ * over it is not uploaded but refused alone, in the preview (tooBig; ADR-083 point 5, R2-06); and each content once,
+ * as the server counts asset_ids (the same bytes are one file, its id named once for each: R5-03). Their sizes answer
+ * when they come to no more; past it, the files that share a size are read and hashed (contents).
  */
-export function overFiles(files: readonly File[]): Over | null {
+export async function overFiles(files: readonly File[]): Promise<Over | null> {
   if (files.length > FILES_MAX) return 'too_many';
-  const together = files.reduce((sum, file) => sum + (tooBig(file) ? 0 : file.size), 0);
+  const counted = files.filter((file) => !tooBig(file));
+  if (counted.reduce((sum, file) => sum + file.size, 0) <= FILES_MAX_BYTES) return null;
+  const bySize = new Map<number, File[]>();
+  for (const file of counted) bySize.set(file.size, [...(bySize.get(file.size) ?? []), file]);
+  let together = 0;
+  for (const [size, same] of bySize) together += size * (same.length === 1 ? 1 : await contents(same));
   return together > FILES_MAX_BYTES ? 'too_much' : null;
+}
+
+/** How many different contents the files hold, told apart by their SHA-256 (WebCrypto), read one at a time. */
+async function contents(files: readonly File[]): Promise<number> {
+  const found = new Set<string>();
+  for (const file of files) {
+    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', await file.arrayBuffer()));
+    found.add(Array.from(digest, (byte) => byte.toString(16).padStart(2, '0')).join(''));
+  }
+  return found.size;
 }
 
 /** A file the server would refuse for its size (413): not sent, refused as that file's. */
