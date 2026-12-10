@@ -366,6 +366,32 @@ def test_a_cancel_committed_while_a_refresh_waited_for_the_job_s_row_is_seen(
     assert site.requests == []
 
 
+def test_a_refresh_reads_its_save_s_state_without_waiting_for_a_cancel_that_holds_the_save(
+    saver: Saver, site: Site, engine: Engine, run: Callable[..., None]
+) -> None:
+    """A cancel takes its save's row first, then its jobs' rows. The refresh takes the job's row, then reads its save's
+    state with no lock (ADR-052 point 2): it does not wait for the cancel that holds the save, which would then wait
+    for the job's row the refresh holds, the two waiting on each other; it finds the save still going and queues the
+    job, which the cancel then ends."""
+    ingestion, resource, job = one_failed_of_two(saver, site, engine, run)
+    with saver.db.admin() as holder:
+        holder.autocommit = False
+        holder.execute("SELECT state FROM ingestions WHERE id = %s FOR UPDATE", (uuid.UUID(ingestion),))  # LOCK_SAVE
+        (holder_pid,) = holder.execute("SELECT pg_backend_pid()").fetchone() or (0,)
+        refreshing = Background(lambda: refresh(saver, resource))
+        deadline = time.monotonic() + 10
+        while refreshing.is_alive() and behind(saver, holder_pid) == 0:
+            assert time.monotonic() < deadline, "the refresh neither ended nor waited"
+            time.sleep(0.05)
+        waited = behind(saver, holder_pid)
+        holder.commit()
+    assert waited == 0, "the refresh waited for the save's row"
+    assert refreshing.finish().status_code == 202
+    assert [row[2:5] for row in fetch_rows(saver) if row[1] == job] == [("queued", 1, 4)]
+    assert cancel(saver, ingestion).status_code == 200
+    assert [row[2] for row in fetch_rows(saver) if row[1] == job] == ["cancelled"]
+
+
 @pytest.mark.parametrize(
     "change",
     [
