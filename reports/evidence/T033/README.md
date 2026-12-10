@@ -127,3 +127,14 @@ T033 按 ADR-083 分片做，每片一个分支，叠在前一片上：
 在 `4d466e4` 提交以前、改动相同的工作区上：`tests/security/test_save_files.py`、`test_ingestion_preview.py`、`test_uploads_api.py` 78 个通过；`ruff check`、`ruff format --check` 通过。都带 `-W error`，真实 PostgreSQL 17。
 
 变异测试：脚本同上，`save-files` 组 2 个变异体（按 `hints` 而不是 `command` 认链接清单、不看 `command`），在 `4d466e4`（工作区干净）跑 `tests/security/test_save_files.py -k link_list`（`-x -W error`）；日志 `reports/runtime/t033-mutants/mutants-t033-r3-save-files.log`（SHA-256 `a7ef2055d267106b9df2f7bf3f0bd9bec8d0c69b07f98028ae3292bda7453f7e`）：未变异 4 个通过，2 个全部被杀。
+
+## 合同审核第 3 轮以后的修改（第 4a 片）
+
+合同第 3 轮审核的 R3-01、R3-05 落在第 4a 片（`agent/T033-convert`，`76062f7`；先合并了第 3 片的修改 `be642c7`）：
+
+- R3-01：写回的锁序（存入、`FOR SHARE` 的文件、文档）本来就与另一次存入的第一个任务（存入、`FOR UPDATE` 的文件、文档）一致，写反的是 ADR 正文（合同片已改）。加了真实 PostgreSQL 的并发用例：另一个连接锁住文档的行，转换的写回停在文档上（已持有文件的共享锁），同一个文件的第二次存入的第一个任务停在文件上；放开以后两个都提交，只有一个版本，第二次存入的项是 `duplicate`、不排自己的转换任务。把写回改成先锁文档时，第二次存入的任务死锁（`OperationalError`），用例失败。
+- R3-05：`pipeline.ORIGINAL_LOST` 加上 `storage_unavailable`：对象存储重试用完仍读不了，这一项 `failed`（`ITEM_FAILED`），文档 `partial`、没有版本，存入 `failed`；存储恢复以后管理员重试转出来，项回到 `succeeded`，存入 `completed`，文档 `ready`。原来的用例（重试用完以后项 `succeeded`、带 `FILE_UNREADABLE`）按新规则改写。
+
+在 `76062f7` 提交以前、改动相同的工作区上：`tests/security/test_convert_job.py`、`test_save_files.py` 72 个通过；`ruff check`、`ruff format --check`、`mypy`（183 个文件）通过。都带 `-W error`，真实 PostgreSQL 17。
+
+变异测试：脚本同上，`convert` 组 2 个变异体（存储读不了到底时项仍是 `FILE_UNREADABLE`、写回先锁文档再锁文件），在 `76062f7`（工作区干净）跑 `tests/security/test_convert_job.py -k "store or never_wait_on_each_other"`（`-x -W error`）；日志 `reports/runtime/t033-mutants/mutants-t033-r3-convert.log`（SHA-256 `3bfb4d9ac91f4bbe720f4c49e9ea05fb947e9a4929d8d67e7b1c792051c8dafa`）：未变异 2 个通过，2 个全部被杀。
