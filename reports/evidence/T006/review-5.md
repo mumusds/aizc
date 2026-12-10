@@ -90,3 +90,17 @@ ADR-051 第 2 条、验收按上面改写。
 变异测试：脚本 `reports/runtime/t006-mutants/mutants-s5-r4.py`（SHA-256 `859f0ad8d0d82cf41d8073ad7c7966cc858b56a28cb0cf9b87a77f9e003d4a45`；一个变异可以在同一个文件里替换几处）在 `0fc2a5a`、工作区干净时：不变异 87 个通过，4 个变异（首块短读当成损坏、大小放回接口的事务里比、不比大小就读、断开后仍发错误回复）都被抓到，日志 `s5-r4-mutants-0fc2a5a.log`（SHA-256 `076882dba9fa9b3fe4e1bbf30b7a44e8eea526c8e3867465be7ce25622ef058e`）。
 
 第 4 轮：高、中级 3 条（第 1 至 3 轮 5、3、2 条），误报 0；比上一轮多一条，是第一轮没有减少。按审核规则，第 5 轮再不少于 3 条就停审，做收口复核。修复在 `77bb8b8`（ADR-051）、`724cffb`（代码与用例）、`0fc2a5a`（清单）。
+
+## 第 5 轮
+
+审核 `agent/T006-fetch-job` 到 `6ac6274`。`reports/runtime/codex-review-20261210T091604Z-r5.iJtK2F/review.json`（SHA-256 `75ab5c9b9ba451c06d36abe35678f4c6ed4f0aab43ba298ef4905d22b2298338`）：要修改，0 高 1 中（第 4 轮 0 高 3 中）。核实成立。
+
+- **R5-01（中）看大小的时候客户端断开，仍读第一块。** `storage.checked` 在同一步里先 `fstat`、再读第一块，读完才第一次交回：监听在 `fstat` 期间收到断开、取消了任务组，工作线程在大小对上以后照样读最多 1 MiB，慢存储上多占线程、晚关文件。修复：大小对上以后先交回一步，第一次读在下一次进工作线程时做（进线程先看取消）。用例 `test_a_client_gone_while_the_size_is_looked_at_has_none_of_the_original_read`：经整个应用，核对的 `fstat`（对这个文件的第二次，第一次是接口打开时）等到客户端断开再返回：大小对，对文件一次也没读，什么都不发，文件关闭。
+
+ADR-051 第 2 条、验收按上面改写。
+
+检查（`b78b96d`）：`tests/security/test_assets_api.py`、`tests/integration/test_storage.py` 与 `tests/contract` 共 220 个通过（`-W error`、真实 PostgreSQL 17），输出 `reports/runtime/t006-mutants/s5-r5-related.out`（SHA-256 `3d2787db10949379bf38d3acd782639af32543ae11691f8d6d2ce208d31bb020`）；`ruff check`、`ruff format --check`、`mypy`（120 个文件）通过；`verify.py --write-manifest`，`gen_docs.py --check`，docs、reference、design、manifest PASS。
+
+变异测试：脚本 `reports/runtime/t006-mutants/mutants-s5-r5.py`（SHA-256 `516b35ef6b8e8d370a4289455c42681f374580e9d58d6ad2be1ee404c0e9033f`）在 `b78b96d`、工作区干净时：不变异 88 个通过，变异（大小与第一次读放回同一步）被抓到，日志 `s5-r5-mutants-b78b96d.log`（SHA-256 `63123b439539f3da17ee886fa2af00fe98674e704f8aa8f3a489694b9d072616`）。
+
+第 5 轮：高、中级 1 条（第 1 至 4 轮 5、3、2、3 条），误报 0，又在减少。修复在 `b78431f`（ADR-051）、`4aa433f`（代码与用例）、`b78b96d`（清单）。
