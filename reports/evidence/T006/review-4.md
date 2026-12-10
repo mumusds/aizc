@@ -105,3 +105,28 @@ ADR-050 第 2、4、5 条、代价、验收与影响的文件按上面改写。
 复现（变异）：脚本 `reports/runtime/t006-mutants/mutants-s4-r3.py`（SHA-256 `af15f5e7743128d9e58ccc2fae39e83f82b50675cbcd694f56e7d8c3b889908e`）在 `3376a07` 的干净检出上逐条放回旧行为，每个变异只跑与它对应的用例：不变异时 131 个通过；12 个变异全部被抓到（J3-1 至 J3-7 各至少一个，J3-2、J3-3、J3-4、J3-5 各有两三个方面）。日志 `s4-r3-mutants-3376a07.log`（SHA-256 `afcfbaf05565adefa1ed6553ea2194bbb7e06d4fe82f9217f79e7d0bd26d8e9d`）。
 
 第 3 轮：高、中级 7 条（第 1 轮 10 条，第 2 轮 8 条），误报 0，在减少。修复在 `504bd30`（ADR-050）、`c6f6b6c`（代码与用例）、`3376a07`（清单）。
+
+## 第 4 轮
+
+审核 `agent/T006-egress-proxy` 到 `256e5be`，重点是第 3 轮的修复 `770b595..256e5be`。`reports/runtime/codex-review-20261210T082531Z-r4.5yWG6C/review.json`（SHA-256 `d23d1b164f5f0c48e6e69fec06324c610fdf5c4eac2479190cc68b5c18e18b52`）：要修改，2 高 4 中（第 3 轮 3 高 4 中）。逐条核实都成立，没有误报。
+
+| 编号 | 级别 | 问题 | 处理 |
+| --- | --- | --- | --- |
+| J4-1 | 高 | `/网页` 按命令合同带 `type_hint: article`，`kind_of` 用提示盖过 `classify_url` 的“视频”，存入任务照类型排抓取：YouTube 的播放页回 `text/html`，`video/` 的过滤不起作用，整页存成 WARC，违反 D09 | 已修复：链接按 `url_kind.json` 是视频网站的播放页时不排抓取，不论请求把它说成什么类型（`pipeline` 的 `fetched` 多一个条件）。用例：`https://www.youtube.com/watch?v=abc` 带 `type_hint: article`，没有抓取任务、没有原件，项 `succeeded`、类型仍是 `article` |
+| J4-2 | 高 | 同一次存入里写了两遍的新链接：第二项经 `_join` 调 `_merge`，把 `user_revision` 加到 2，撤销的 `TRASH` 因此不回收它；两个来源都是这次存入的，使用者也没改过 | 已修复：`TRASH` 的条件改为 `user_revision` 等于 1 加上这次存入合并进它的项数（状态 `duplicate`、指向它的项）。用例：同一链接写两遍，撤销以后资源进回收站；另外由使用者改过一次的留下 |
+| J4-3 | 中 | `_leased` 等任务行（`FOR SHARE`）没有上限：撤销拿着任务行、在等资源锁时，抓取线程一直等，`_Deadline` 只能关套接字、打不断数据库的等待，一次抓取可以远超 30 秒 | 已修复：抓取器把截止时刻交给 `sending`（`fetch.Sending` 多一个参数），`_leased` 把剩下的时间设为这个事务的 `lock_timeout`，等不到（`55P03`）就按 `timed_out` 结束这次抓取（暂时失败，照样重试）。用例：总时限调成 5 秒，第二跳等任务行时测试拿着它不放，抓取在锁还被拿着时返回 `Retry("timed_out")`，第二跳的地址没有收到请求 |
+| J4-4 | 中 | 每一跳的 `sending` 只核对数据库里的租约，不看 worker 已经置位的 `lost`：worker 按自己的时钟认定租约丢失、数据库里还有效的窗口里，第二跳照样发出 | 已修复：`_leased` 取到任务行、核对租约以后也看 `lost`，置位就 `LeaseLost`。用例：第一站压着重定向时置位 `lost`，第二跳没有收到请求，结果 `Drop` |
+| J4-5 | 中 | 管理员重试失败的抓取，worker 领到以后、计数（改回项）以前退出，回收把任务记为 `retry_wait`/`lease_expired`；管理员再取消，`fetching_now` 只认错误码为空的取消，这一项又显示“需要处理” | 已修复：`job_code` 为空或 `lease_expired` 都显示 `cancelled`；受阻以后被取消的任务带着抓取的原因码（不会是 `lease_expired`），项照记录显示。用例：重试、领到、租约过期、回收（任务 `retry_wait`、`lease_expired`，回执显示处理中）、管理员取消：worker 一个周期前后，回执都是 `partial`、这一项 `cancelled`，不再发请求 |
+| J4-6 | 中 | WARC 只写 token 形式的字符集名称：`charset="ISO_8859-2:1987"` 这样含冒号的合法名称被丢掉，阅读器失去解码的依据 | 已修复：不是 token 的名称写成带引号的字符串（引号与反斜杠转义，RFC 9110 第 5.6.6 节），含 ASCII 可见字符与空格以外的字符时仍不写。用例：站点回这个字符集时记录里是 `text/html; charset="iso_8859-2:1987"`；`warc_record` 的五种名称（token、冒号、引号与反斜杠、非 ASCII、控制字符） |
+
+后续待办（T057 接入工作区配额时，让 `fetch_requests` 的上限约束抓取的放行）：照办，属于 T057。
+
+写代码时自己发现的：J4-4 起初在取任务行以前、以后各看一次 `lost`；以后那一次已经覆盖前一次（取行期间置位的也看得到），前一次去掉。
+
+ADR-050 第 1、2、3、4、5 条，代价与验收按上面改写。
+
+回归：修复的文件（去掉 J4-4 多余的那次检查以前）上跑 `test_fetch_job.py`、`test_cancel_retry_api.py`、`test_intent_job.py`、`test_intent_retention.py`、`test_fetch.py`、`test_ingestions_api.py` 与 `tests/unit`：1338 个通过，退出码 0；去掉以后在 `c165276` 上再跑 `test_fetch_job.py` 与 `test_intent_job.py`：280 个通过。都是 `-W error`、真实 PostgreSQL 17，输出 `reports/runtime/t006-mutants/s4-r4-related.out`（SHA-256 `fd6720e9b82059c32e313356217e7074cf42ad3bbbe522beb529c95780fe16ad`）。`ruff check`、`ruff format --check`、`mypy`（118 个文件）通过；`verify.py` 的 docs（551）、reference（413）、design（50）、manifest（288 个文件）与 `gen_docs.py --check` 通过。
+
+复现（变异）：脚本 `reports/runtime/t006-mutants/mutants-s4-r4.py`（SHA-256 `b792e3e9354b1da993422f7d6398588952cacd140358bd0ba3ba49b08a35549d`）在 `c165276` 的干净检出上逐条放回旧行为，每个变异只跑与它对应的用例：不变异时 12 个通过；8 个变异全部被抓到（J4-1 至 J4-6 各至少一个，J4-3、J4-6 各两个方面）。日志 `s4-r4-mutants-c165276.log`（SHA-256 `ae560eee498e3dbbd1e61d06926176c61c64b1d326d8f95109ec58f4edaeda9e`）。
+
+第 4 轮：高、中级 6 条（第 1 至 3 轮 10、8、7 条），误报 0，在减少。修复在 `92e00ea`（ADR-050）、`e652c03`（代码与用例）、`c165276`（清单）。
