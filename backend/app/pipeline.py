@@ -477,6 +477,12 @@ CONVERT_VERSION = 1  # the convert job's dedupe key's pipeline version (docs/09 
 CONVERT_KEY_HEAD, CONVERT_KEY_TAIL = f"{CONVERT}:", f":{CONVERT_VERSION}"  # around its item and its file's hash
 
 
+def convert_versions() -> list[int]:
+    """Every convert version there has been, the current one last: a receipt finds a file's convert job queued under
+    any of them (ADR-083 point 3, R7-04)."""
+    return list(range(1, CONVERT_VERSION + 1))
+
+
 def convert_key(item: UUID, sha256: str) -> str:
     """A convert job's dedupe key: its item, its file's content and the convert version (ADR-083 point 3, R6-03): a
     newer version queues a new job, not held back by the old one's end."""
