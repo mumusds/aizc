@@ -207,3 +207,21 @@ ADR-050 第 1 条（播放页只看主机与路径）、第 2 条（取连接以
 复现（变异）：脚本 `reports/runtime/t006-mutants/mutants-s4-r8.py`（SHA-256 `719f3230a64550ea31d331f944622692ccfec6253e88618babb8fe4bb9f1c4ab`）在 `1a51467` 的干净检出上：未变异 16 passed；6 个变异（去掉关系的条件；五种原因各加进 `TRANSIENT`）都被杀死。日志 `s4-r8-mutants-1a51467f.log`（SHA-256 `e27761fab25b900186bf3ca2cd3283a81de8c047f7f634e1346093f366c15bf9`）。
 
 第 8 轮：高、中级 3 条（第 1 至 7 轮 10、8、7、6、4、3、3 条），误报 0。第 6 至 8 轮连续两轮没有减少，又到了 8 轮的上限：按 codex-review 第 4、5 条不再加轮，对第 8 轮之后的修复做收口复核（只审 `cd1e31b` 到复核时的 HEAD）。修复在 `798daf8`（ADR-050）、`f5104c1`（代码与用例）、`1a51467`（清单）。
+
+## 收口复核
+
+审核第 8 轮之后的修复 `cd1e31b..9f2b631`。`reports/runtime/codex-review-20261210T104936Z-rclosing.pSZCeZ/review.json`（SHA-256 `8705e0d240bccd315fbb3ddd8257efa070d18f5d3e9d17f29e8db1cc932195f8`）：要修改，1 高 2 中 1 低。逐条核实，都成立：
+
+| 编号 | 级别 | 问题 | 核实 |
+| --- | --- | --- | --- |
+| JC-1 | 高 | 引用文章 A 的生成文章 B 的存入已经回 202、worker 还没建 B（`derived_from` 关系要等 `pipeline._article` 才建）时撤销 A 的存入，`TRASH` 查不到关系，A 进回收站；B 之后照样建成并引用回收站里的 A。两次都已提交的操作因 worker 先后不同得到不同结果，违反 ADR-040 第 1 条 | 成立：B 的 `source_resource_ids` 只在存入的 `raw_payload` 里，第 8 轮的用例先跑了 B 的 worker 再撤销，只覆盖关系已建的次序 |
+| JC-2 | 中 | 新建的连接也可能超过 ADR-050 第 2 条说的 5 秒：`connect_timeout` 只管建连，建好以后 `db._refuse_privileged_role` 还要查一次角色、回滚，数据库这时停止应答就没有上限 | 成立（`backend/app/db.py` 的 `connect` 回调） |
+| JC-3 | 中 | ADR-050 第 2 条写“租约到期后任务回到队列”，`jobs.REAP` 只把 `attempt < max_attempts` 的放回；第三次抓取随 worker 退出的，回收时 `failed`（`lease_expired`），项 `needs_action` | 成立 |
+| JC-4 | 低 | 验收的“都使任务第一次就 `blocked`”把第 3 次暂时失败也说成第一次 | 成立 |
+
+结论：收口复核没有通过。按 codex-review 第 6 条，第 4 片记为 BLOCKED，不由代理合并，转做别的任务；原因写进 `.ai/state.json` 的 `blockers`。以上 4 条没有在本分支修改（收口复核以后的改动没有审核）。
+
+给人的选择（M1 批准时一起定）：
+
+1. （推荐）人审过本片以后自己合并本 PR；上面 4 条由代理另开一个小 PR（叠在本片上，从第 1 轮审起）修：JC-1 撤销时也查还没建文的存入里引用它的 `source_resource_ids`，或生成文章建文时跳过回收站里的来源；JC-2、JC-3、JC-4 改 ADR-050 的说法。第 5 片以后的各片都叠在本片上，本片不合并它们都合并不了。
+2. 本片不合并：第 5 片以后的 T006、T007、T008、T027、T023、T046、T060、T003、T033 都要改叠到别处重做，代价大，不推荐。
