@@ -6,6 +6,7 @@ failed for good leaves the document its original alone, its item succeeded with 
 are never fetched."""
 
 import threading
+import time
 import uuid
 from collections.abc import Callable
 from datetime import UTC, timedelta
@@ -14,10 +15,10 @@ from typing import Any
 
 import pytest
 from sqlalchemy import Engine
-from test_cancel_retry_api import cancel
+from test_cancel_retry_api import Background, cancel
 from test_fetch_job import admin_job
 from test_ingestions_api import Saver
-from test_refresh_api import code, refresh
+from test_refresh_api import behind, code, refresh
 from test_save_files import app, documents, engine, save, saver, uploaded
 
 from app import converting, jobs, pipeline, structuring, worker
@@ -364,6 +365,47 @@ def test_a_resource_that_no_longer_wants_its_body_is_not_converted(
     run()
     assert (job_of(saver)[1], versions(saver)) == ("succeeded", [])
     assert item_of(saver, ingestion) == ("completed", "succeeded", [])
+
+
+def test_a_document_changed_while_its_file_was_converted_gets_no_version(
+    saver: Saver, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The document is read again under its lock in the write-back: one that no longer wants its body (here, no longer
+    a document) gets no version, and its item ends all the same."""
+    ingestion, _ = saved(saver, run, b"words", "a.txt")
+    real = sandbox.run
+
+    def meanwhile(entry: str, data: bytes, wall_s: float) -> Any:
+        found = real(entry, data, wall_s)
+        admin(saver, "UPDATE resources SET type = 'article' WHERE id = %s", document_of_any(saver))
+        return found
+
+    monkeypatch.setattr(sandbox, "run", meanwhile)
+    run()
+    assert (job_of(saver)[1], versions(saver)) == ("succeeded", [])
+    assert item_of(saver, ingestion) == ("completed", "succeeded", [])
+
+
+def test_the_write_back_takes_the_save_s_row_before_the_document_s(saver: Saver, run: Callable[..., None]) -> None:
+    """The order a cancel takes them in (its save, then what the save made): a write-back waiting for the save's row
+    holds no lock on the document meanwhile, so a cancel and a conversion never wait on each other."""
+    ingestion, _ = saved(saver, run, b"words", "a.txt")
+    resource = document_of(saver)[0]
+    with saver.db.admin() as holder:
+        holder.autocommit = False
+        holder.execute("SELECT state FROM ingestions WHERE id = %s FOR UPDATE", (uuid.UUID(ingestion),))  # LOCK_SAVE
+        (holder_pid,) = holder.execute("SELECT pg_backend_pid()").fetchone() or (0,)
+        converting_one = Background(lambda: run(converts_run=1))
+        deadline = time.monotonic() + 30
+        while behind(saver, holder_pid) == 0:
+            assert converting_one.is_alive(), "the write-back never waited for the save's row"
+            assert time.monotonic() < deadline, "the write-back never waited for the save's row"
+            time.sleep(0.05)
+        with saver.db.admin() as other:  # the document's row is free while the write-back waits
+            other.execute("SELECT 1 FROM resources WHERE id = %s FOR UPDATE NOWAIT", (resource,))
+        holder.commit()
+    converting_one.finish()
+    assert document_of(saver)[1] == "ready"
 
 
 def test_a_document_in_the_trash_is_converted(saver: Saver, run: Callable[..., None]) -> None:
