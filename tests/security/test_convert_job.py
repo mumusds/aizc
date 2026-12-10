@@ -797,9 +797,10 @@ def encrypted(data: bytes) -> bytes:
     [
         (encrypted(pdf(["Text that an encrypted file holds"])), "PDF_ENCRYPTED"),
         (pdf([]), "PDF_NO_TEXT"),  # a page with no text: a scan, most likely
-        (pdf(["x" * 19], ["y" * 20]), "PDF_NO_TEXT"),  # 39 characters on 2 pages: under 20 a page
+        (pdf(["   "], []), "PDF_NO_TEXT"),  # pages of white space alone
+        (pdf(["\x00\x00 \x00"]), "PDF_NO_TEXT"),  # NUL, dropped from any text, and white space
     ],
-    ids=["encrypted", "no text", "under 20 characters a page"],
+    ids=["encrypted", "no text", "white space alone", "NUL and white space"],
 )
 def test_a_pdf_it_does_not_take_is_kept_and_its_item_warned(
     saver: Saver, run: Callable[..., None], data: bytes, warning: str
@@ -811,12 +812,23 @@ def test_a_pdf_it_does_not_take_is_kept_and_its_item_warned(
     assert item_of(saver, ingestion) == ("completed", "succeeded", [warning])
 
 
-def test_a_pdf_of_20_characters_a_page_is_read(saver: Saver, run: Callable[..., None]) -> None:
-    """The bound is an average over its pages: 40 characters on 2 pages is enough, however they are shared."""
-    ingestion, _ = saved(saver, run, pdf(["x" * 25], ["y" * 15]), "a.pdf")
+@pytest.mark.parametrize(
+    ("data", "said"),
+    [
+        (pdf(["OK"]), [("paragraph", "OK")]),  # one page of a word: text however little
+        (pdf(["The text page"], []), [("paragraph", "The text page")]),  # a text page and a blank one
+    ],
+    ids=["a word", "a text page and a blank one"],
+)
+def test_a_pdf_with_any_text_is_read(
+    saver: Saver, run: Callable[..., None], data: bytes, said: list[tuple[str, str]]
+) -> None:
+    """ADR-083 point 3 (R1-06): PDF_NO_TEXT is for a PDF with no text at all; any text is its body, the item warned
+    CONTENT_REVIEW_REQUIRED as any PDF's."""
+    ingestion, _ = saved(saver, run, data, "a.pdf")
     run()
     ((*_, made, _, _, _, _, _, _),) = versions(saver)
-    assert shape(made) == [("paragraph", "x" * 25), ("paragraph", "y" * 15)]
+    assert shape(made) == said
     assert item_of(saver, ingestion) == ("completed", "succeeded", ["CONTENT_REVIEW_REQUIRED"])
 
 
