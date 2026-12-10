@@ -96,6 +96,7 @@ const item = (over: Partial<IngestionItem> = {}): IngestionItem => ({
   resource_type: 'project',
   resource_subtype: null,
   title: 'https://github.com/xxx/xxx',
+  link: 'https://github.com/xxx/xxx',
   tags: null,
   ...over,
 });
@@ -3427,4 +3428,219 @@ test('a save is followed an hour: each second for ten seconds, every three for t
   await page.later(POLL_FOR_MS); // past its hour
   await page.wait(POLL_SLOW_MS);
   assert.equal(page.gets.length, 14, 'its hour over: read no more');
+});
+
+// ---------------------------------------------------------------- a save of more than 20 items (T003, ADR-082 point 3)
+
+/** The n-th item of a batch: an article made, its link `https://e.org/n` (resource(n)). */
+const nth = (n: number, over: Partial<IngestionItem> = {}) =>
+  item({
+    id: `item-${n}`,
+    status: 'succeeded',
+    resource_id: resource(n),
+    resource_type: 'article',
+    title: `https://e.org/${n}`,
+    link: `https://e.org/${n}`,
+    ...over,
+  });
+const pageless: Partial<IngestionItem> = { status: 'needs_action', warnings: ['FETCH_BLOCKED'] }; // no page to be had
+/** 24 items: 1–18 made, 19–20 merged into what was saved, 21–22 without their pages, 23 failed for its data, 24. */
+const batch = (last: Partial<IngestionItem> = {}) => [
+  ...Array.from({ length: 18 }, (_, i) => nth(i + 1)),
+  nth(19, { status: 'duplicate' }),
+  nth(20, { status: 'duplicate' }),
+  nth(21, pageless),
+  nth(22, pageless),
+  nth(23, { status: 'failed', resource_id: null, warnings: ['ITEM_FAILED'] }),
+  nth(24, last),
+];
+const BATCH = 'https://e.org/1 一批'; // what is typed (no preview: one link begins in it); the items are the reads'
+const counted = (key: string, n: number) => zh[key as keyof typeof zh].replace('{count}', String(n));
+const tally = (page: Awaited<ReturnType<typeof home>>) =>
+  [...(page.section()?.querySelectorAll('.batch__tally span') ?? [])].map((span) => span.textContent);
+const RESTORE = zh['receipt.restore'];
+
+test('a save of more than 20 items is one row: how many, each state counted (none of a state not said), its remedy', async (t) => {
+  const page = await home(t, {
+    statuses: [
+      status('processing', batch({ status: 'processing', resource_id: null })),
+      status('partial', batch({ status: 'cancelled', resource_id: null })),
+    ],
+  });
+  await page.type(BATCH);
+  await page.enter();
+  await page.wait(0);
+  assert.equal(page.rows().length, 1, 'one row, not one an item');
+  assert.equal(page.rows()[0]?.title, counted('batch.summary', 24));
+  assert.deepEqual(tally(page), [
+    counted('batch.count.saved', 18),
+    counted('batch.count.existing', 2),
+    counted('batch.count.needs_action', 2),
+    counted('batch.count.failed', 1),
+    counted('batch.count.processing', 1),
+  ]);
+  await page.wait(1000); // read again: the last item cancelled
+  assert.deepEqual(tally(page), [
+    counted('batch.count.saved', 18),
+    counted('batch.count.existing', 2),
+    counted('batch.count.needs_action', 2),
+    counted('batch.count.failed', 1),
+    counted('batch.count.cancelled', 1),
+  ]);
+  assert.deepEqual(metas(page), [RESTORE + counted('batch.retry_blocked', 2) + counted('batch.expand', 24)]);
+  await act(async () => page.button(RESTORE)?.click());
+  await settle();
+  assert.equal(page.bar()?.value, 'https://e.org/23', 'only the failed link: the rest is saved');
+});
+
+test('a batch opened shows its items’ rows under it, each with its own remedies and past twelve; closed, one row', async (t) => {
+  const page = await home(t, { statuses: [status('partial', batch({ status: 'duplicate' }))] });
+  await page.type(BATCH);
+  await page.enter();
+  await page.wait(0);
+  const open = page.button(counted('batch.expand', 24));
+  assert.equal(open?.getAttribute('aria-expanded'), 'false');
+  await act(async () => open?.click());
+  const rows = page.rows();
+  assert.equal(rows.length, 25, 'its row, then all 24 of its items');
+  assert.deepEqual(
+    rows.slice(1).map((row) => row.title),
+    Array.from({ length: 24 }, (_, i) => `https://e.org/${i + 1}`),
+  );
+  assert.deepEqual(metas(page).slice(21, 24), [NEEDS + KEEP + AGAIN, NEEDS + KEEP + AGAIN, FAILED]);
+  assert.equal(
+    [...(page.section()?.querySelectorAll('button') ?? [])].filter((b) => b.textContent === RESTORE).length,
+    1,
+    'its remedy on its own row only',
+  );
+  const close = page.button(zh['batch.collapse']);
+  assert.equal(close?.getAttribute('aria-expanded'), 'true');
+  const [keep] = [...(page.section()?.querySelectorAll('button') ?? [])].filter((b) => b.textContent === KEEP);
+  await act(async () => keep?.click()); // item 21 kept as its link: it counts as saved, and one is left to fetch
+  assert.deepEqual(tally(page), [
+    counted('batch.count.saved', 19),
+    counted('batch.count.existing', 3),
+    counted('batch.count.needs_action', 1),
+    counted('batch.count.failed', 1),
+  ]);
+  assert.equal(metas(page)[0], RESTORE + zh['batch.collapse'], 'one page to fetch: no batch retry for it');
+  await act(async () => close?.click());
+  assert.equal(page.rows().length, 1);
+  assert.equal(page.button(counted('batch.expand', 24))?.getAttribute('aria-expanded'), 'false');
+});
+
+test('the batch retry fetches again only the items without their pages, each asked once the one before is answered', async (t) => {
+  const answers: (() => void)[] = [];
+  const page = await home(t, {
+    statuses: [status('partial', batch(pageless))],
+    refreshed: () =>
+      new Promise<Response>((resolve) =>
+        answers.push(() => resolve(json(202, { job_id: FETCH_JOB, status_url: `/api/v1/jobs/${FETCH_JOB}` }))),
+      ),
+  });
+  await page.type(BATCH);
+  await page.enter();
+  await page.wait(0);
+  await act(async () => page.button(counted('batch.retry_blocked', 3))?.click());
+  await settle();
+  const asked = () => page.refreshes.map((r) => r.resource);
+  assert.deepEqual(asked(), [resource(21)], 'the first, alone');
+  assert.ok(!(page.section()?.textContent ?? '').includes(counted('batch.retry_blocked', 2)), 'not offered meanwhile');
+  for (const [n, next] of [
+    [0, [resource(21), resource(22)]],
+    [1, [resource(21), resource(22), resource(24)]],
+    [2, [resource(21), resource(22), resource(24)]],
+  ] as const) {
+    await act(async () => answers[n]?.());
+    await settle();
+    assert.deepEqual(asked(), next);
+  }
+  assert.ok(page.refreshes.every((r) => JSON.stringify(r.body) === JSON.stringify({ target: 'content' })));
+});
+
+test('a save put back once an item of it was made or merged: only its failed links, as written, one a line', async (t) => {
+  const page = await home(t, {
+    statuses: [
+      status('partial', [
+        nth(1, { status: 'failed', resource_id: null, warnings: ['ITEM_FAILED'], link: 'HTTPS://E.org/1' }),
+        nth(2, { status: 'duplicate' }),
+        nth(3, { status: 'failed', resource_id: null, warnings: ['ITEM_FAILED'], link: 'https://e.org/3?a=1' }),
+      ]),
+    ],
+  });
+  await page.type('HTTPS://E.org/1 https://e.org/2 https://e.org/3?a=1 #读');
+  await page.enter();
+  await page.wait(0);
+  await act(async () => page.button(RESTORE)?.click());
+  await settle();
+  assert.equal(page.bar()?.value, 'HTTPS://E.org/1\nhttps://e.org/3?a=1');
+});
+
+test('a save put back whose only item made has no page: it was made, so only the failed link goes back', async (t) => {
+  const own = item({ id: 'x', status: 'failed', warnings: ['ITEM_FAILED'], link: 'https://e.org/x' });
+  const page = await home(t, { statuses: [status('partial', [own, stuck('b')])] });
+  await page.type('https://e.org/x https://e.org/b 两篇');
+  await page.enter();
+  await page.wait(0);
+  await act(async () => page.button(RESTORE)?.click());
+  await settle();
+  assert.equal(page.bar()?.value, 'https://e.org/x');
+});
+
+test('a save of 20 items is one row an item, as many as twelve show', async (t) => {
+  const page = await home(t, { statuses: [status('completed', batch().slice(0, 20))] });
+  await page.type(BATCH);
+  await page.enter();
+  await page.wait(0);
+  assert.deepEqual(
+    page.rows().map((row) => row.title),
+    Array.from({ length: RECEIPTS_KEPT }, (_, i) => `https://e.org/${i + 1}`),
+  );
+});
+
+test('a batch is one of the twelve rows, shown whole when opened: the twelfth save after it pushes it out', async (t) => {
+  const page = await home(t, {
+    statuses: [
+      status(
+        'completed',
+        Array.from({ length: 24 }, (_, i) => nth(i + 1)),
+      ), // ended, nothing of it waiting
+      status('completed', [item({ status: 'succeeded' })]),
+    ],
+  });
+  await page.type(BATCH);
+  await page.enter();
+  await page.wait(0);
+  await act(async () => page.button(counted('batch.expand', 24))?.click());
+  for (let n = 0; n < RECEIPTS_KEPT - 1; n += 1) {
+    await page.type(`https://e.org/${n}`);
+    await page.enter();
+    await page.wait(0);
+  }
+  assert.equal(page.rows().length, RECEIPTS_KEPT - 1 + 25, 'eleven saves, the batch and its 24 items');
+  await page.type('https://e.org/last');
+  await page.enter();
+  await page.wait(0);
+  assert.equal(page.rows().length, RECEIPTS_KEPT);
+  assert.equal(page.button(zh['batch.collapse']), null, 'pushed out');
+});
+
+test('a batch not yet ended with a failed item waits: the saves after it do not push it out', async (t) => {
+  const page = await home(t, {
+    statuses: [
+      status('partial', batch({ status: 'processing', resource_id: null })),
+      status('completed', [item({ status: 'succeeded' })]),
+    ],
+  });
+  await page.type(BATCH);
+  await page.enter();
+  await page.wait(0);
+  for (let n = 0; n < RECEIPTS_KEPT; n += 1) {
+    await page.type(`https://e.org/${n}`);
+    await page.enter();
+    await page.wait(0);
+  }
+  const rows = page.rows();
+  assert.equal(rows.length, RECEIPTS_KEPT);
+  assert.equal(rows.at(-1)?.title, counted('batch.summary', 24), 'it waits, last as the oldest');
 });

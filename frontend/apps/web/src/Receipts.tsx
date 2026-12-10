@@ -4,8 +4,10 @@
 // saved), titled by the first line of what was typed. The latest save first. A save that ended with items it did not
 // make shows its one remedy (ADR-040) on the first of them: its job's retry, or its draft put back into the bar. An
 // item whose page was not to be had says so, with its own remedies (ADR-053): its link kept as it is, or its page
-// fetched again; kept, it shows saved and done.
-import type { ReactNode } from 'react';
+// fetched again; kept, it shows saved and done. A save of more items than a save shows unpreviewed (ADR-082 point 3)
+// is one row with its counts and remedies, its items' rows under it when opened, then shown whole.
+import { type ReactNode, useState } from 'react';
+import { PREVIEW_OVER } from './batch.ts';
 import { useText } from './I18nProvider.tsx';
 import {
   blocked,
@@ -57,7 +59,36 @@ function stateOf(
   }
 }
 
-function rowsOf(receipt: Receipt, api: ReceiptsApi, text: Text, barEmpty: boolean): ReactNode[] {
+// A batch's counts (ADR-082 point 3), in this order: each item by the state its row shows (a link kept as it is shows
+// saved, ADR-053; queued and processing are in progress).
+const TALLY = ['saved', 'existing', 'needs_action', 'failed', 'processing', 'cancelled'] as const;
+type Tally = (typeof TALLY)[number];
+function tallyOf(item: IngestionItem, receipt: Receipt): Tally {
+  if (blocked(item) && receipt.linkOnly.includes(item.id)) return 'saved';
+  switch (item.status) {
+    case 'succeeded':
+      return 'saved';
+    case 'duplicate':
+      return 'existing';
+    case 'queued':
+    case 'processing':
+      return 'processing';
+    default:
+      return item.status;
+  }
+}
+
+/** Whether a saved receipt is a batch's: more items than a save shows without a preview (ADR-082 point 3). */
+const isBatch = (receipt: Receipt) => receipt.phase === 'saved' && (receipt.status?.items.length ?? 0) > PREVIEW_OVER;
+
+function rowsOf(
+  receipt: Receipt,
+  api: ReceiptsApi,
+  text: Text,
+  barEmpty: boolean,
+  open: boolean,
+  toggle: () => void,
+): ReactNode[] {
   const title = receipt.label; // worked out once, when it was saved
   const one = (sub: string | null, meta: ReactNode) => (
     <Row key={receipt.id} title={title} sub={sub ?? false} meta={meta} />
@@ -109,7 +140,8 @@ function rowsOf(receipt: Receipt, api: ReceiptsApi, text: Text, barEmpty: boolea
           restore
         );
         const first = receipt.status.items.find((item) => item.status === 'failed');
-        return receipt.status.items.map((item) => {
+        const batch = isBatch(receipt);
+        const rows = receipt.status.items.map((item) => {
           const mark = markFor(item.resource_type, item.resource_subtype);
           const { sub, pill, tone } = stateOf(item, receipt, text);
           // an item whose page was not to be had: its link kept as it is, or its page fetched again (ADR-053)
@@ -119,7 +151,7 @@ function rowsOf(receipt: Receipt, api: ReceiptsApi, text: Text, barEmpty: boolea
             </button>
           );
           const again = api.refreshable(receipt, item) && (
-            <button type="button" className="linkish" onClick={() => api.refresh(receipt.id, item.id)}>
+            <button type="button" className="linkish" onClick={() => void api.refresh(receipt.id, item.id)}>
               {text('error.retry')}
             </button>
           );
@@ -148,7 +180,7 @@ function rowsOf(receipt: Receipt, api: ReceiptsApi, text: Text, barEmpty: boolea
               meta={
                 <>
                   <Pill tone={tone}>{pill}</Pill>
-                  {item === first && remedy}
+                  {!batch && item === first && remedy}
                   {keep}
                   {again}
                 </>
@@ -156,6 +188,42 @@ function rowsOf(receipt: Receipt, api: ReceiptsApi, text: Text, barEmpty: boolea
             />
           );
         });
+        if (!batch) return rows;
+        // ADR-082 point 3: one row for the save, its counts, its remedies; its items' rows under it when opened
+        const { items } = receipt.status;
+        const counts = TALLY.map((tally) => ({
+          tally,
+          count: items.filter((item) => tallyOf(item, receipt) === tally).length,
+        })).filter(({ count }) => count > 0);
+        // fetched again one after another: not offered while any of its items is being fetched again
+        const again = receipt.refreshing.length === 0 ? items.filter((item) => api.refreshable(receipt, item)) : [];
+        const summary = (
+          <Row
+            key={`${receipt.id}-batch`}
+            title={text('batch.summary', { count: items.length })}
+            sub={
+              <span className="batch__tally">
+                {counts.map(({ tally, count }) => (
+                  <span key={tally}>{text(`batch.count.${tally}`, { count })}</span>
+                ))}
+              </span>
+            }
+            meta={
+              <>
+                {first !== undefined && remedy}
+                {again.length > 1 && (
+                  <button type="button" className="linkish" onClick={() => void api.refreshAll(receipt.id)}>
+                    {text('batch.retry_blocked', { count: again.length })}
+                  </button>
+                )}
+                <button type="button" className="linkish" aria-expanded={open} onClick={toggle}>
+                  {open ? text('batch.collapse') : text('batch.expand', { count: items.length })}
+                </button>
+              </>
+            }
+          />
+        );
+        return open ? [summary, ...rows] : [summary];
       }
   }
 }
@@ -168,21 +236,36 @@ function rowsOf(receipt: Receipt, api: ReceiptsApi, text: Text, barEmpty: boolea
  */
 function shownRows(all: { rows: ReactNode[]; receipt: Receipt }[]): ReactNode[] {
   const rows = all.flatMap(({ rows, receipt }) =>
-    rows.map((row, at) => ({
-      row,
-      // a saved receipt's rows are its items, in order
-      waits: unsettled(receipt) && (receipt.phase !== 'saved' || receipt.status?.items[at]?.status === 'failed'),
-    })),
+    isBatch(receipt)
+      ? // a batch's rows are one (ADR-082 point 3): its summary, and its items' rows when opened, shown whole
+        [
+          {
+            rows,
+            waits: unsettled(receipt) && (receipt.status?.items.some((item) => item.status === 'failed') ?? false),
+          },
+        ]
+      : rows.map((row, at) => ({
+          rows: [row],
+          // a saved receipt's rows are its items, in order
+          waits: unsettled(receipt) && (receipt.phase !== 'saved' || receipt.status?.items[at]?.status === 'failed'),
+        })),
   );
   const waiting = rows.filter((r) => r.waits).slice(0, RECEIPTS_KEPT);
   const room = RECEIPTS_KEPT - waiting.length;
   const settled = rows.filter((r) => !r.waits).slice(0, room);
-  return rows.filter((r) => waiting.includes(r) || settled.includes(r)).map(({ row }) => row);
+  return rows.filter((r) => waiting.includes(r) || settled.includes(r)).flatMap((r) => r.rows);
 }
 
 export function ReceiptList({ api, barEmpty }: { api: ReceiptsApi; barEmpty: boolean }) {
   const text = useText();
+  const [opened, setOpened] = useState<ReadonlySet<number>>(() => new Set()); // the batches shown whole
   if (api.receipts.length === 0) return null;
+  const toggle = (id: number) =>
+    setOpened((now) => {
+      const next = new Set(now);
+      if (!next.delete(id)) next.add(id);
+      return next;
+    });
   return (
     <section className="receipts" aria-label={text('receipt.title')}>
       <div className="section-title">
@@ -192,7 +275,12 @@ export function ReceiptList({ api, barEmpty }: { api: ReceiptsApi; barEmpty: boo
         </button>
       </div>
       <RowList>
-        {shownRows(api.receipts.map((receipt) => ({ rows: rowsOf(receipt, api, text, barEmpty), receipt })))}
+        {shownRows(
+          api.receipts.map((receipt) => ({
+            rows: rowsOf(receipt, api, text, barEmpty, opened.has(receipt.id), () => toggle(receipt.id)),
+            receipt,
+          })),
+        )}
       </RowList>
     </section>
   );

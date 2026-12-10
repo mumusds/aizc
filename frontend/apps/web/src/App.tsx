@@ -20,7 +20,7 @@ import {
 } from './batch.ts';
 import { BatchPreview } from './BatchPreview.tsx';
 import { useText } from './I18nProvider.tsx';
-import { type Draft, reopen, type Sent, setDropBar, useReceipts } from './ingest.ts';
+import { backText, type Draft, reopen, type Sent, setDropBar, useReceipts } from './ingest.ts';
 import { LanguageSwitcher } from './LanguageSwitcher.tsx';
 import { LINKS } from './Links.tsx';
 import { ReceiptList } from './Receipts.tsx';
@@ -147,10 +147,11 @@ export function App() {
   const fromReceipt = useRef<{ id: number; text: string } | null>(null);
   const receipts = useReceipts(owner, (receipt) => {
     if (barNow.current.typed !== '' || barNow.current.files > 0) return false; // a space or a line break is a draft
-    barNow.current = { typed: receipt.draft.text, files: 0 };
+    const back = backText(receipt); // the draft, or only its failed links once some of its items were made (ADR-082)
+    barNow.current = { typed: back, files: 0 };
     if (fromReceipt.current !== null) reopen(fromReceipt.current.id);
-    fromReceipt.current = { id: receipt.id, text: receipt.draft.text };
-    setTyped(receipt.draft.text);
+    fromReceipt.current = { id: receipt.id, text: back };
+    setTyped(back);
     setForced(receipt.draft.forced);
     return true;
   });

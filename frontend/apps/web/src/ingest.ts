@@ -42,6 +42,7 @@ export interface IngestionItem {
   resource_type: 'project' | 'article' | 'website' | 'document' | 'note' | 'image' | 'secret' | null;
   resource_subtype: 'memo' | 'snippet' | 'bookmark' | 'video' | null;
   title: string | null;
+  link: string | null; // its link as written in the input (ADR-082); null for text, and for a token
   tags: string[] | null; // its resource's user tags; null before it has one, and for a token (ADR-044)
 }
 
@@ -426,6 +427,18 @@ export function setDropBar(drop: (() => void) | null) {
   store.dropBar = drop;
 }
 
+/**
+ * What putting a save's draft back puts into the bar (ADR-082 point 3): once an item of it was made or merged, the
+ * links of the items that failed, one a line, in the save's order (the rest of the text went with the items made);
+ * else, or when no failed item has a link, the draft as it was typed.
+ */
+export function backText(receipt: Receipt): string {
+  const items = receipt.status?.items ?? [];
+  if (!items.some((item) => item.resource_id !== null)) return receipt.draft.text;
+  const failed = items.flatMap((item) => (item.status === 'failed' && item.link !== null ? [item.link] : []));
+  return failed.length > 0 ? failed.join('\n') : receipt.draft.text;
+}
+
 /** The first line that is not blank, read only as far as it, once over (a draft may be 2 MiB). */
 export function firstLine(text: string): string {
   const at = text.search(/\S/);
@@ -462,7 +475,8 @@ export interface Receipts {
   retryable: (receipt: Receipt) => boolean;
   retryJob: (id: number) => void;
   jobRetryable: (receipt: Receipt) => boolean;
-  refresh: (id: number, item: string) => void;
+  refresh: (id: number, item: string) => Promise<void>; // settles once answered, or not asked after all
+  refreshAll: (id: number) => Promise<void>;
   refreshable: (receipt: Receipt, item: IngestionItem) => boolean;
   keepLink: (id: number, item: string) => void;
   linkKeepable: (receipt: Receipt, item: IngestionItem) => boolean;
@@ -862,17 +876,23 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
     (id: number, item: string) => {
       const receipt = find(id);
       const asked = receipt?.status?.items.find((x) => x.id === item);
-      if (!receipt?.ingestion || !asked?.resource_id || !refreshable(receipt, asked)) return;
+      if (!receipt?.ingestion || !asked?.resource_id || !refreshable(receipt, asked)) return Promise.resolve();
       const { ingestion } = receipt;
+      let done: () => void = () => {};
+      const ended = new Promise<void>((resolve) => (done = resolve));
       const resource = asked.resource_id;
       const from = current();
       update(id, (r) => ({ refreshing: [...r.refreshing, { item, after: null }] }));
-      const dropped = () => update(id, (r) => ({ refreshing: r.refreshing.filter((x) => x.item !== item) }));
+      const dropped = () => {
+        update(id, (r) => ({ refreshing: r.refreshing.filter((x) => x.item !== item) }));
+        done();
+      };
       // Answered (queued, refused, or not answered in time): the save is read again and followed an hour from now,
       // the item without its retry till a read begun after this lands; one the server refused has none on this
       // receipt from now on. Either in the session that asked, or one the server has since said these receipts
       // belong to; else once the same user is back (resume).
       const answered = (refused: boolean) => {
+        done();
         if (!find(id)) return;
         update(id, (r) => ({
           refreshing: r.refreshing.map((x) => (x.item === item ? { item, after: begun } : x)),
@@ -885,7 +905,10 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
       };
       inThisSession(() => {
         const now = find(id);
-        if (!now?.refreshing.some((x) => x.item === item)) return;
+        if (!now?.refreshing.some((x) => x.item === item)) {
+          done();
+          return;
+        }
         const wait = new AbortController();
         const timer = setTimeout(() => wait.abort(), SAVE_WAIT_MS);
         call<unknown>(
@@ -911,8 +934,21 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
           )
           .finally(() => clearTimeout(timer));
       }, dropped);
+      return ended;
     },
     [refreshable, inThisSession, call, current, recheck],
+  );
+  // ADR-082 point 3: a batch's items whose page was not to be had, fetched again one after another (the next asked once
+  // the last is answered), each as its own retry asks it; the others not touched.
+  const refreshAll = useCallback(
+    async (id: number) => {
+      for (const { id: item } of find(id)?.status?.items ?? []) {
+        const receipt = find(id);
+        const now = receipt?.status?.items.find((x) => x.id === item);
+        if (receipt && now && refreshable(receipt, now)) await refresh(id, item);
+      }
+    },
+    [refresh, refreshable],
   );
   // The item's link kept as it is: on this receipt only, nothing sent (no operation makes an article a bookmark).
   const keepLink = useCallback(
@@ -952,6 +988,7 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
     retryJob,
     jobRetryable,
     refresh,
+    refreshAll,
     refreshable,
     keepLink,
     linkKeepable,
