@@ -3428,7 +3428,6 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
    | `command.upload.progress` | 正在上传 第 {n} / {total} 个 | Uploading {n} of {total} |
    | `command.upload.failed` | 没能上传，你的输入与附件还在，可以再按回车。 | The upload failed. Your input and files are still here; press Enter to try again. |
    | `command.upload.too_many` | 一次最多存 {max} 个文件。 | At most {max} files can be saved at once. |
-   | `command.upload.too_big` | 单个文件不能超过 {limit}。 | Each file must be at most {limit}. |
    | `command.upload.too_much` | 文件合计不能超过 {limit}。 | Files together must be at most {limit}. |
    | `batch.preview.unsupported` | 不支持 | Not supported |
    | `batch.unsupported.type` | 这种文件存不了 | This kind of file cannot be saved |
@@ -3441,12 +3440,12 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
    | `receipt.file.unreadable` | 已保留原文件；读不出正文 | Original kept; its text could not be read |
    | `reader.download_original` | 下载原文件 | Download the original |
 
-   `command.hint.files`（“附件暂时不能存入”）在网页存文件的那一片不再用，同一片从两个文案目录里删去（只删这个键；那一片因此照改合同的流程由人合并）。
+   单个文件超过 25 MiB 在预览里是那个文件的“不支持”（`batch.unsupported.size`），不另用整批的提示。`command.hint.files`（“附件暂时不能存入”）在网页存文件的那一片不再用，同一片从两个文案目录里删去（只删这个键；那一片因此照改合同的流程由人合并）。
 
 **代价。**
 - 三个新的生产依赖：`python-multipart`（多部分请求体）、`mammoth`（DOCX，1.13.0，带进 `cobble`）、`pypdf`（PDF，7.1.0），都是纯 Python；DOCX 与 PDF 只在子进程里导入。Mammoth 没有类型信息，mypy 对它不查导入。
 - 只认 UTF-8 的文本；GBK 等编码的文本文件要先转成 UTF-8。
-- DOCX 的图片这一版不留（警告说明）；代码只认上面的样式名与等宽字体，用别的方式标出的代码（比如只改了底色）成为普通段落；PDF 只取文字，表格、多栏、公式按文字的次序成段，排版要对照原文件。扫描件不做 OCR（docs/10 第 6 节：OCR 是显式可选的另一件事）。
+- DOCX 的图片这一版不留（警告说明）；代码只认上面的样式名与等宽字体，用别的方式标出的代码（比如只改了底色）成为普通段落，用段落缩进（不是空格、制表符）排的缩进不留，只按字体认出的代码里的空行把它分成两段；PDF 只取文字，表格、多栏、公式按文字的次序成段，排版要对照原文件。扫描件不做 OCR（docs/10 第 6 节：OCR 是显式可选的另一件事）。
 - 同样的字节在工作区里是同一个文件（ADR-048），已经上传过的文件的名字与类型以第一次为准（暂存的也是），以别的名字再传仍是第一次的；文档的标题是文件名，不用文档里写的标题。
 - 合并进还没有正文的文档的存入各排一个转换任务：先转出来的写版本，别的只读一下文档就结束；转不出来的文件（旧版 DOC、加密的 PDF）每次合并都在子进程里再试一次（旧版 DOC 不进子进程）。同一份文档的几个转换任务里，转出来的那个的项带警告，后结束的项按第 3 条没有警告（新建的 `succeeded`，合并的 `duplicate`）。合并进还没有正文的文档的项要等它的转换结束，存入才算完成。
 - 取得出几个字的 PDF 都转成正文，带一层识别错了的文字的扫描件也是；只在一个字都取不出来时才算扫描件。
