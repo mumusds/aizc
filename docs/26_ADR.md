@@ -3215,9 +3215,9 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
      - `read_later_desc`：`read_later_at` 新的在前，没有的排在最后；
      - `stars_desc`：GitHub 仓库那一行的星标数多的在前，没有的排在最后；
      - 值一样的按 `id` 排，翻页不重不漏。
-   - 翻页：`limit` 默认 30，至多 100。`next_cursor` 是不透明的字符串，带着排序方式、上一页最后一项的排序值与 id；没有下一页时是 null。游标读不出，或者和这次的排序不符：422 `validation_error`。
+   - 翻页：`limit` 默认 30，至多 100。`next_cursor` 是不透明的字符串，带着排序方式、上一页最后一项的排序值与 id；没有下一页时是 null。游标读不出，或者和这次的排序不符：422 `invalid_request`，`details.fields` 是 `["cursor"]`（与 `searchKnowledge` 的坏游标相同；错误码表里没有 `validation_error`）。
    - 每一项是 `Resource`，字段与 `getResource` 返回的相同。只读，`Cache-Control: private, no-store`。
-   - `tests/contract/test_auth_contract.py` 把 `listResources` 记为先于 R004 提供的接口。
+   - `tests/contract/test_auth_contract.py`：R039 的三个接口（`createIngestion`、`searchKnowledge`、`listResources`）都有了，R039 记为已提供。R004 的两个接口（`getResource`、`listResources`）也都有了，但它的 GitHub 元数据（星标数的采样等）归 T004，所以 R004 不记为已提供；`getResource` 从“先于需求提供”改记为“提供了一部分”（`SERVED_IN_PART`，归 R004），因为那张表要求“先于需求提供”的接口所属的需求还有没提供的接口，而 R004 已经没有了。
 5. **网址页（`/links`，原型 `w14-links`）。**
    - 地址 `/links`，可以带 `q`（要找的词）、`domain`（只看这个域名）、`all=1`（包含其他收藏的链接）。
    - 标题是“网址”（`links.title`）。标题下面的说明：没有 `q` 时是 `links.intro`；有 `q` 时是 `links.found`（词与条数）。
