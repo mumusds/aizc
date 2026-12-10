@@ -51,6 +51,7 @@ import uuid
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 from uuid import UUID
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # tests/, for conftest
@@ -70,7 +71,7 @@ from app.security.passwords import hash_password
 ACCOUNTS = (
     "signin", "shell", "account", "language", "throttled", "commands", "search", "search_prompt", "search_memo",
     "ingest", "ingest_en", "tags", "retry", "blocked", "reader", "tokens", "devices", "models", "model_saves",
-    "routing", "unsaved", "unsaved_other", "unsaved_again", "unsaved_moved", "annotations", "appearance",
+    "routing", "unsaved", "unsaved_other", "unsaved_again", "unsaved_moved", "annotations", "appearance", "links",
 )  # fmt: skip
 LOCALES = {"ingest_en": "en"}  # an account whose interface is in English from the start (the save tests)
 # What the search tests find (T037, tests/e2e/search.spec.ts): one resource by its title alone and one by the raw
@@ -118,6 +119,12 @@ MARKED_PAGE = (
     + "</article></body></html>"
 ).encode()
 ENGINES = ("chromium", "firefox", "webkit")
+# The tool sites of J18 (tests/e2e/links.spec.ts, ADR-081): each one's page as the metadata job reads it, with a title
+# and a description. Any other website's page is not read (described).
+TOOL_SITES = {
+    "regex-tester.example.org": ("正则表达式在线测试", "在线编写、测试与调试正则表达式，匹配结果实时高亮。"),
+    "www.json-viewer.example.net": ("JSON 查看器", "格式化、折叠与校验 JSON。"),
+}
 READY_S = 60  # the worker's first cycle, within Playwright's start timeout (120 s)
 API_STOP_S = 5  # requests still open when the API stops
 WORKER_STOP_S = 10  # the worker's cycle
@@ -243,11 +250,18 @@ def marked(config: AppConfig, url: str, **how: Any) -> fetch.Page:
     return dataclasses.replace(page_double(config, url, **how), body=MARKED_PAGE)
 
 
-def unread(config: AppConfig, url: str, **how: Any) -> fetch.Page:
-    """A website's page as the metadata job gets it (ADR-081): page_double's, but not HTML, so nothing is read and the
-    website's title stays its link, as the specs that show a save's rows as it left them expect, however soon the job
-    runs after the save."""
-    return dataclasses.replace(page_double(config, url, **how), media_type="text/plain")
+def described(config: AppConfig, url: str, **how: Any) -> fetch.Page:
+    """A website's page as the metadata job gets it (ADR-081): a tool site's of J18 (TOOL_SITES), with its title and
+    description; any other is page_double's, but not HTML, so nothing is read and the website's title stays its link,
+    as the specs that show a save's rows as it left them expect, however soon the job runs after the save."""
+    page = page_double(config, url, **how)
+    site = TOOL_SITES.get(urlsplit(url).hostname or "")
+    if site is None:
+        return dataclasses.replace(page, media_type="text/plain")
+    title, description = site
+    head = f'<title>{title}</title><meta name="description" content="{description}">'
+    body = f"<!doctype html><html><head>{head}</head><body><h1>{title}</h1><p>{description}</p></body></html>"
+    return dataclasses.replace(page, body=body.encode())
 
 
 class Structuring(Fake):
@@ -289,11 +303,11 @@ def handlers(
     engine: Engine,
     fake: Fake,
 ) -> Mapping[str, worker.Handler]:
-    """The pipeline's handlers, the fetch job's (with the page stand-in), the extract job's, the metadata job's (its
-    pages not read: unread), the probes', the intent job's and the structure job's (with the fake), as the worker
-    process has them, but a save's job (ingest) in a
-    failing account's workspace fails for good, and a fetch in a blocking account's is refused, until its test lets it
-    go (released); then each runs as the pipeline's own does. A fetch in an annotating account's has MARKED_PAGE."""
+    """The pipeline's handlers, the fetch job's (with the page stand-in), the extract job's, the metadata job's (only
+    J18's tool sites have pages it reads: described), the probes', the intent job's and the structure job's (with the
+    fake), as the worker process has them, but a save's job (ingest) in a failing account's workspace fails for good,
+    and a fetch in a blocking account's is refused, until its test lets it go (released); then each runs as the
+    pipeline's own does. A fetch in an annotating account's has MARKED_PAGE."""
     ingest = pipeline.HANDLERS[pipeline.INGEST]
     fetched = fetching.handler(config, engine, fake=page_double)
     refused = fetching.handler(config, engine, fake=unreachable)
@@ -318,7 +332,7 @@ def handlers(
         pipeline.INGEST: worker.Handler(run, ingest.step),
         pipeline.FETCH: worker.Handler(page, fetched.step),
         extracting.EXTRACT: extracting.handler(config, engine),
-        pipeline.METADATA: metadata.handler(config, engine, fake=unread),
+        pipeline.METADATA: metadata.handler(config, engine, fake=described),
         probe.AI_PROBE: probe.handler(config, engine, fake=fake),
         pipeline.INTENT: suggest.handler(config, engine, fake=fake),
         structuring.STRUCTURE: structuring.handler(config, engine, fake=fake),
