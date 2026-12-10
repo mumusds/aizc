@@ -253,8 +253,12 @@ test('together, the same contents count once, as the server counts them; differe
   const others = Array.from({ length: 4 }, (_, i) => fileOf(`${i}.pdf`, FILE_MAX_BYTES));
   assert.equal(await overFiles([...same(2, FILE_MAX_BYTES), ...others]), 'too_much', 'five contents of 25 MiB');
   assert.equal(await overFiles([...same(3, FILE_MAX_BYTES), fileOf('a', 1), fileOf('b', 1), ...others]), 'too_much');
-  const real = (byte: number) => new File([new Uint8Array(FILE_MAX_BYTES).fill(byte)], 'real.bin');
-  assert.equal(await overFiles([real(1), real(1), real(1), real(1), real(1)]), null, 'read and hashed whole');
+  const real = (last: number) => {
+    const bytes = new Uint8Array(FILE_MAX_BYTES);
+    bytes[FILE_MAX_BYTES - 1] = last; // told apart by their last byte only: read and hashed whole
+    return new File([bytes], 'real.bin');
+  };
+  assert.equal(await overFiles([real(1), real(1), real(1), real(1), real(1)]), null);
   assert.equal(await overFiles([real(1), real(2), real(3), real(4), real(5)]), 'too_much');
 });
 
