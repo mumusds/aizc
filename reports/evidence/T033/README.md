@@ -85,3 +85,11 @@ T033 按 ADR-083 分片做，每片一个分支，叠在前一片上：
 在 `31e4b11` 提交以前、改动与提交相同的工作区上：`tests/unit` 与 `tests/contract` 1515 个通过；`test_fetch_job.py`、`test_cancel_retry_api.py`、`test_save_files.py`、`test_ingestions_api.py` 274 个通过；`mypy`（183 个文件）、`ruff check`、`ruff format --check` 通过。在 `f5d7ff5`（工作区干净）：`tests/security/test_convert_job.py` 37 个通过。都带 `-W error`，真实 PostgreSQL 17。
 
 变异测试：脚本 `reports/runtime/t033-mutants/mutants-t033s4a-r1.py`（SHA-256 `dac4b943823a08fa944ab96f86aaba009b80aed450b8b8cd25dbb75dbd1e91d4`）有 7 个变异体（原件不在仍算读不出、转出来也不恢复失败的项、恢复以后存入的状态不动、`failed` 的存入不重开、已撤销的存入的项也恢复、不论项的状态都改成失败、项失败以后存入不重算），在 `f5d7ff5`（工作区干净）每个跑 `tests/security/test_convert_job.py`（`-x -W error`）。日志 `reports/runtime/t033-mutants/t033s4a-r1-mutants-f5d7ff5.log`（SHA-256 `fbec1fe1b3676d7173ff0c39ebfff4a1f8b4ce4f8f460ea19c91990b26f2ad2e`）：未变异 37 个通过；7 个全部被杀。
+
+## 合同审核第 1 轮以后的修改（第 4b 片）
+
+合同第 1 轮审核的 R1-06 落在第 4b 片（`agent/T033-convert-docs`，`f9e6a52`；先合并了第 4a 片的修改 `c56fc5b`）：PDF 只有在全部页面都没有非空白字符时（NUL 先去掉；没有页面的也算）才是 `PDF_NO_TEXT`；取得出字就转成正文，字再少也是，项照样带 `CONTENT_REVIEW_REQUIRED`。原来按每页平均 20 个字的门槛（`PDF_CHARS_PER_PAGE`）去掉了。用例：只有一个词的单页 PDF、文字页加空白页的 PDF 都转出来（空白页没有段落）；只有空白的、只有 NUL 与空白的是 `PDF_NO_TEXT`。
+
+在 `f9e6a52` 提交以前、改动与提交相同的工作区上：`tests/security/test_convert_job.py` 56 个通过；`tests/unit` 与 `tests/contract` 1537 个通过；`mypy`（183 个文件）、`ruff check`、`ruff format --check` 通过。都带 `-W error`，真实 PostgreSQL 17。
+
+变异测试：脚本 `reports/runtime/t033-mutants/mutants-t033s4b-r1.py`（SHA-256 `61ca4fa7338a2efb9a56053db322d1342b7517ba275ac5f1deda35626753b0b2`）有 5 个变异体（没有字也转、回到每页 20 个字、NUL 算字、空白算字、每页都要有字），在 `f9e6a52`（工作区干净）每个跑 `tests/security/test_convert_job.py` 里名字带 pdf 的用例（`-x -W error -k pdf`）。日志 `reports/runtime/t033-mutants/t033s4b-r1-mutants-f9e6a52.log`（SHA-256 `6c3622e519598424244dee23be7b7cce60ab942c4567f789d2a8cab2dab1a2d9`）：未变异 9 个通过；5 个全部被杀。
