@@ -32,7 +32,8 @@ export type Name =
   | 'unsaved'
   | 'unsaved_other'
   | 'unsaved_again'
-  | 'unsaved_moved';
+  | 'unsaved_moved'
+  | 'annotations';
 
 export function account(name: Name): Account {
   const file = process.env.TV_E2E_ACCOUNTS;

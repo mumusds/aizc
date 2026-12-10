@@ -25,6 +25,11 @@ The blocked test's accounts (BLOCKING) cannot have their articles' pages (T006, 
 fetch is refused as an address the fetcher does not reach (FETCH_BLOCKED), nothing sent, until the test lets them go
 the same way; then their pages come from the stand-in as anywhere.
 
+The annotation test's accounts (ANNOTATING, T027) have AI on and generation for public content routed to the remote
+fake entry; every article's page is MARKED_PAGE, and the fake (Structuring) answers the structure request about its
+version by merging its first two paragraphs: each article gets two versions, the rules' and the structured one, current
+(ADR-062), for highlights to be made on and to move, or to wait, when the rules' one is made current again (ADR-078).
+
 The API answers only once the worker has done a first cycle, and a worker that fails stops the API: a save would get its
 202 with no worker to do its job. Stopping fits in Playwright's grace (tests/e2e/playwright.config.ts): the API, then
 the worker (its cycle ends), then the database, dropped WITH (FORCE) so that a worker still in a transaction cannot
@@ -32,6 +37,7 @@ keep it, its connection and statements bounded (build_database's drop_within); a
 says what it left, and the exit is not 0.
 """
 
+import dataclasses
 import json
 import os
 import secrets
@@ -55,7 +61,7 @@ from sqlalchemy import Engine
 
 from app import extracting, fetch, fetching, jobs, markdowning, pipeline, structuring, worker
 from app.ai import probe, suggest
-from app.ai.fake import Fake
+from app.ai.fake import Fake, Request
 from app.config import AppConfig, HostModel
 from app.main import create_app
 from app.security.passwords import hash_password
@@ -64,7 +70,7 @@ from app.security.passwords import hash_password
 ACCOUNTS = (
     "signin", "shell", "account", "language", "throttled", "commands", "search", "search_prompt", "search_memo",
     "ingest", "ingest_en", "tags", "retry", "blocked", "reader", "tokens", "devices", "models", "model_saves",
-    "routing", "unsaved", "unsaved_other", "unsaved_again", "unsaved_moved",
+    "routing", "unsaved", "unsaved_other", "unsaved_again", "unsaved_moved", "annotations",
 )  # fmt: skip
 LOCALES = {"ingest_en": "en"}  # an account whose interface is in English from the start (the save tests)
 # What the search tests find (T037, tests/e2e/search.spec.ts): one resource by its title alone and one by the raw
@@ -101,6 +107,16 @@ FAKE_HOST = HostModel(base_url="http://127.0.0.1:8090/v1", provider_type="fake",
 FAILING = ("retry",)  # accounts whose saves' jobs fail until their test lets them go (T035, ADR-040)
 FAILED = "handler_error"  # the code their jobs fail with
 BLOCKING = ("blocked",)  # accounts whose articles' pages are refused until their test lets them go (T006, ADR-053)
+ANNOTATING = ("annotations",)  # accounts whose articles have two versions, for highlights to move (T027)
+# MARKED_PAGE's paragraphs (tests/e2e/annotations.spec.ts): the first two are merged by the structure, the second is
+# said again after the filler, which makes the page long enough to be an article (ADR-060: 500 characters at least).
+OPENING, REPEATED, ONCE = "开头的一句。", "重复的句子在这里。", "只出现一次的句子，写在最后。"
+FILLER = "这一段只把正文撑长，让抽取把这一页当成文章，而不是只留下它的链接。" * 24  # 792 characters
+MARKED_PAGE = (
+    "<!doctype html><html><head><title>批注与版本</title></head><body><article>"
+    + "".join(f"<p>{each}</p>" for each in (OPENING, REPEATED, FILLER, REPEATED, ONCE))
+    + "</article></body></html>"
+).encode()
 ENGINES = ("chromium", "firefox", "webkit")
 READY_S = 60  # the worker's first cycle, within Playwright's start timeout (120 s)
 API_STOP_S = 5  # requests still open when the API stops
@@ -222,9 +238,45 @@ def unreachable(config: AppConfig, url: str, **_how: Any) -> fetch.Page:
     raise fetch.Refused("address_not_allowed")
 
 
+def marked(config: AppConfig, url: str, **how: Any) -> fetch.Page:
+    """An annotation account's page: MARKED_PAGE, for any link the stand-in takes (refused as page_double refuses)."""
+    return dataclasses.replace(page_double(config, url, **how), body=MARKED_PAGE)
+
+
+class Structuring(Fake):
+    """The fake model (ADR-036 point 10), but a structure request about a version whose paragraphs hold OPENING and
+    then REPEATED is answered with their merge: a reply of the contract's (contracts/structure_ops.schema.json) about
+    that version. Any other request is answered as the fake answers it."""
+
+    def take(self, request: Request, end: float) -> Request:
+        taken = super().take(request, end)
+        if taken.purpose != structuring.PURPOSE:
+            return taken
+        given = json.loads(taken.body["messages"][1]["content"])
+        paragraphs = [block for block in given["blocks"] if block["type"] == "paragraph"]
+        texts = [block["text"] for block in paragraphs]
+        if texts[:2] != [OPENING, REPEATED]:
+            return taken
+        merge = {"op": "merge_adjacent", "block_ids": [block["id"] for block in paragraphs[:2]], "reason": "同一段话"}
+        reply = {"schema_version": "2.0", "source_version_id": given["source_version_id"], "operations": [merge]}
+        return dataclasses.replace(taken, registered=json.dumps(reply, ensure_ascii=False))
+
+
+def routed(db: LiveDatabase, workspaces: list[UUID]) -> None:
+    """In each of `workspaces`, whose remote fake entry with_models made: generation for public content routed to it."""
+    with db.admin() as su:
+        for workspace in workspaces:
+            su.execute(
+                "UPDATE ai_settings SET routing_generation_public ="
+                " (SELECT id FROM provider_configs WHERE workspace_id = %s AND name = %s) WHERE workspace_id = %s",
+                (workspace, FAKE_REMOTE[0], workspace),
+            )
+
+
 def handlers(
     failing: Mapping[UUID, str],
     blocking: Mapping[UUID, str],
+    annotating: Mapping[UUID, str],
     holds: Path | None,
     config: AppConfig,
     engine: Engine,
@@ -233,10 +285,11 @@ def handlers(
     """The pipeline's handlers, the fetch job's (with the page stand-in), the extract job's, the probes', the intent
     job's and the structure job's (with the fake), as the worker process has them, but a save's job (ingest) in a
     failing account's workspace fails for good, and a fetch in a blocking account's is refused, until its test lets it
-    go (released); then each runs as the pipeline's own does."""
+    go (released); then each runs as the pipeline's own does. A fetch in an annotating account's has MARKED_PAGE."""
     ingest = pipeline.HANDLERS[pipeline.INGEST]
     fetched = fetching.handler(config, engine, fake=page_double)
     refused = fetching.handler(config, engine, fake=unreachable)
+    marking = fetching.handler(config, engine, fake=marked)
 
     def run(job: jobs.Claimed, lost: threading.Event) -> worker.Outcome:
         username = failing.get(job.workspace_id)
@@ -248,6 +301,8 @@ def handlers(
         username = blocking.get(job.workspace_id)
         if username is not None and not released(holds, username):
             return refused.run(job, lost)
+        if job.workspace_id in annotating:
+            return marking.run(job, lost)
         return fetched.run(job, lost)
 
     return {
@@ -267,19 +322,21 @@ def work(
     fake: Fake,
     failing: Mapping[UUID, str],
     blocking: Mapping[UUID, str],
+    annotating: Mapping[UUID, str],
     stop: threading.Event,
     ready: threading.Event,
     failed: list[BaseException],
 ) -> None:
     """The worker for the save and model tests: the pipeline's jobs and the probes (with `fake`), a cycle at a time, as
     the worker process runs them, until the API stops (before its database is dropped); the failing accounts' saves
-    fail, and the blocking accounts' pages are refused, until let go (handlers). `ready`
+    fail, and the blocking accounts' pages are refused, until let go, and the annotating accounts' pages are
+    MARKED_PAGE (handlers). `ready`
     once a first cycle is done; a failure goes into `failed` and stops the process (SIGTERM: the API shuts down, the
     database is dropped, the exit is not 0)."""
     holds = Path(os.environ["TV_E2E_WORKER_PAUSE"]) if os.environ.get("TV_E2E_WORKER_PAUSE") else None
     try:
         engine = worker.worker_engine(config.database_url, jobs.LEASE)
-        run = handlers(failing, blocking, holds, config, engine, fake)
+        run = handlers(failing, blocking, annotating, holds, config, engine, fake)
         try:
             while not stop.is_set():
                 if ready.is_set() and holds and holding(holds):
@@ -316,11 +373,15 @@ def serve(db: LiveDatabase, port: int, origin: str, accounts_file: Path, failed:
     accounts = {f"{engine}:{name}": add_account(db, engine, name) for engine in ENGINES for name in ACCOUNTS}
     failing = workspaces_of(db, [accounts[f"{engine}:{name}"]["username"] for engine in ENGINES for name in FAILING])
     blocking = workspaces_of(db, [accounts[f"{engine}:{name}"]["username"] for engine in ENGINES for name in BLOCKING])
+    annotating = workspaces_of(
+        db, [accounts[f"{engine}:{name}"]["username"] for engine in ENGINES for name in ANNOTATING]
+    )
 
     def workspaces(names: tuple[str, ...]) -> list[UUID]:
         return list(workspaces_of(db, [accounts[f"{e}:{name}"]["username"] for e in ENGINES for name in names]))
 
-    with_models(db, workspaces(MODELED), workspaces(UNSAVED_OWN), workspaces(SECOND))
+    with_models(db, workspaces(MODELED + ANNOTATING), workspaces(UNSAVED_OWN), workspaces(SECOND))
+    routed(db, workspaces(ANNOTATING))
     # Readable by this user only, and never over another file: the passwords stay in the run's private directory.
     handle = os.open(accounts_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     objects = Path(tempfile.mkdtemp(prefix="tv-e2e-objects-"))  # 0700, this process's own: the fetched originals
@@ -330,11 +391,14 @@ def serve(db: LiveDatabase, port: int, origin: str, accounts_file: Path, failed:
         config = AppConfig(
             database_url=db.app_url, public_origin=origin, host_models=(FAKE_HOST,), object_store_path=objects
         )
-        fake = Fake()  # one, for the API (it takes fake entries) and the worker (it answers their probes)
+        fake = Structuring()  # one, for the API (it takes fake entries) and the worker (probes, intent, structure)
         app = create_app(config, fake=fake)
         stop, ready = threading.Event(), threading.Event()
         thread = threading.Thread(
-            target=work, args=(config, fake, failing, blocking, stop, ready, failed), daemon=True, name="worker"
+            target=work,
+            args=(config, fake, failing, blocking, annotating, stop, ready, failed),
+            daemon=True,
+            name="worker",
         )
         thread.start()
         try:
