@@ -109,6 +109,19 @@ def test_each_item_is_new_existing_or_repeated_in_the_save_s_order_and_the_save_
     assert saved[5]["resource_id"] != saved[6]["resource_id"]
 
 
+def test_an_existing_item_has_its_resource_s_type_not_the_one_a_save_would_give_it_now(
+    saver: Saver, run_saves: Callable[[], None]
+) -> None:
+    saver.save(FRESH, options={"fetch_content": False})  # kept as its link: a bookmark, not the article it reads as
+    run_saves()
+    made, kind, title = resource_of(saver, FRESH)
+    (item,) = items(saver, FRESH)
+    assert (item["status"], item["resource_id"], item["resource_type"], item["resource_subtype"], item["title"]) == (
+        "existing", made, "website", "bookmark", title
+    )  # fmt: skip
+    assert kind == "website"
+
+
 def test_text_without_a_link_and_a_link_only_save_are_previewed_as_the_worker_would_make_them(saver: Saver) -> None:
     (note,) = items(saver, "第一行的想法\n第二行")
     assert note == {
