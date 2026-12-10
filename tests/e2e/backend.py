@@ -70,7 +70,7 @@ from app.security.passwords import hash_password
 ACCOUNTS = (
     "signin", "shell", "account", "language", "throttled", "commands", "search", "search_prompt", "search_memo",
     "ingest", "ingest_en", "tags", "retry", "blocked", "reader", "tokens", "devices", "models", "model_saves",
-    "routing", "unsaved", "unsaved_other", "unsaved_again", "unsaved_moved", "annotations",
+    "routing", "unsaved", "unsaved_other", "unsaved_again", "unsaved_moved", "annotations", "appearance",
 )  # fmt: skip
 LOCALES = {"ingest_en": "en"}  # an account whose interface is in English from the start (the save tests)
 # What the search tests find (T037, tests/e2e/search.spec.ts): one resource by its title alone and one by the raw
