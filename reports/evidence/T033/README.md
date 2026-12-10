@@ -9,8 +9,9 @@ T033 按 ADR-083 分片做，每片一个分支，叠在前一片上：
 | `agent/T033-parse` | 第 2a 片：`app/uploads.py`（流式读多部分请求体、按内容认类型）、`storage.stage`（暂存，第 1 条） | 代理 |
 | `agent/T033-route` | 第 2b 片：`uploadAsset` 路由（先认证、读请求体期间不占数据库连接、两种 413、422 的字段、415、409、503） | 代理 |
 | `agent/T033-save-files` | 第 3 片：`createIngestion` 与 `previewIngestion` 的 `asset_ids`，文件项建文档、排转换任务（第 2 条） | 代理 |
+| `agent/T033-convert` | 第 4a 片：转换任务（第 3 条）的 Markdown、HTML、TXT 与旧版 DOC；文档的图片不去取 | 代理 |
 
-以后的片：转换任务（第 3 条）、网页（命令栏上传、预览、回执、阅读器的下载）、端到端。
+以后的片：DOCX 与 PDF 的转换（第 3 条，第 4b 片）、网页（命令栏上传、预览、回执、阅读器的下载）、端到端。
 
 ## 第 2 片（2a、2b）审核以前的检查
 
@@ -29,3 +30,12 @@ T033 按 ADR-083 分片做，每片一个分支，叠在前一片上：
 - 第一次变异测试（`0d042b3`，日志 `t033s3-mutants-0d042b3d.log`，SHA-256 `9cd980c8929aabec24a0e0b4a783fe8b494122f14bb85e1285e51c85b2543e7d`）：24 个里 1 个存活、1 个无效。存活的是“去掉请求检查里的写两次”：持有幂等键的请求查文件时，写两次的文件查到的比写的少，与找不到的同样 422，那一条是多余的；已删去（`9e91dd1`），ADR-083 第 2 条照此改写（`5a2c12b`），变异体改成去掉文件检查里的这一条。无效的是“不排转换任务”：替换以后语法错误，测试是因为导入失败才失败，不算杀死；改成把调用换成什么都不做的函数。
 - 修复以后（`9e91dd1`）：`tests/unit` 与 `tests/contract` 1449 个通过；`test_save_files.py`、`test_ingestions_api.py`、`test_ingestion_preview.py`、`test_uploads_api.py` 153 个通过；两次退出码都是 0。输出 `reports/runtime/t033-mutants/t033s3-fix-related.out`（SHA-256 `fca8de18ff18b3f98eef4981cc9dbc149e68a055812ed4bbe7af2525f5ba1ece`；跑在提交以前、改动与提交相同的工作区上）。`ruff check`、`ruff format --check`、`mypy`（178 个文件）通过；`verify.py --write-manifest`、`gen_docs.py --check`，docs、reference、design、manifest PASS。
 - 变异测试：脚本 `reports/runtime/t033-mutants/mutants-t033s3.py`（SHA-256 `94d061263cec7ef23893289c937fafba2c704eec0d61ba25a825b7ee3774ec0a`）有 24 个变异体，每个去掉一条规则（检查：写两次、找不到、隔离或删除、抓取的原件、合计超过 100 MiB 与恰好 100 MiB、`details.limit`、预览照做检查；存入以后文件 `available`；项的次序；回执在第一个任务以前的文件项；预览里文件旁的文字不单独成项；预览里存过的文件是 `existing`、令牌看不到标题；文件行锁；存过的文件合并；文件不在了只让它那一项失败；只有文件时文字是备注；排转换任务；`ai_policy`；文档指向文件；标题的三条规则），每个只跑对应的测试（`-x -W error`）。在 `9e91dd1`（工作区干净）：未变异 23 个通过；24 个全部被杀。日志 `reports/runtime/t033-mutants/t033s3-mutants-9e91dd1a.log`（SHA-256 `4c72e24223b2d627e941fe65236440300eab79b06fe7c88b08311a87161eb628`）。
+
+## 第 4a 片（转换任务：Markdown、HTML、TXT、旧版 DOC）审核以前的检查
+
+`agent/T033-convert`：ADR-083 第 3 条按实现写定（`060a7d3`），转换任务 `app/converting.py`、子进程里的 `app/content/convert.py` 与三个入口、文件项的结束与失败到底、文档的图片不去取（`d6a72c3`），清单（`fa6aa4c`），补的用例（`987178a`）。DOCX 与 PDF 在第 4b 片；在那以前这两种文件的转换任务按“没有转换器”失败，项 `FILE_UNREADABLE`（原件照样可以下载）。
+
+- 在 `fa6aa4c`（工作区干净）按门禁的范围分开跑：`tests/unit` 与 `tests/contract` 1449 个通过；`tests/integration` 393 个通过；`tests/security` 2394 个通过；三次退出码都是 0。输出 `reports/runtime/t033-mutants/t033s4a-related.out`（SHA-256 `6a88c14580fe672581f2da4dad4c16ddc567d42068475ed7c1d65b9f71d005a8`）。
+- `987178a` 只加用例（转换期间文档变了不写版本；写回先锁存入再锁文档；子进程的块数上限在编号以前、U+0000、不是 UTF-8）：在它上面（工作区干净）`tests/security/test_convert_job.py` 与 `tests/unit` 1339 个通过，退出码 0，输出 `reports/runtime/t033-mutants/t033s4a-tests.out`（SHA-256 `b22ba88ae9e3ee44cff4226d9cff110e2ed1ea8473bc69c5afb65bdb85ae74a1`）。`ruff check`、`ruff format --check`、`mypy`（182 个文件）通过；`verify.py --write-manifest`、`gen_docs.py --check`，docs、reference、design、manifest PASS。
+- 变异测试：脚本 `reports/runtime/t033-mutants/mutants-t033s4a.py`（SHA-256 `be3e1017f746250177863edd9f64640376216ebbe5e5e920d52c89e2d676f25e`）有 30 个变异体，每个去掉一条规则（转换任务：结构任务、来源 artifact、设为当前版本、语言、版本的标题是文件名、DOC 不进子进程、超时与存储不可用重试、回答的键与警告的类型、已有正文与不再是文档的不转换、写回时再看文档、先锁存入、租约丢失；文件项：失败到底的 `FILE_UNREADABLE`、之后转出来的换掉它、存入状态重算、警告写入；文本：空行、三种行尾、两头空白、BOM、U+0000、块数在编号以前的上限、一行的上限；没有自己的地址；HTML 的入口；文档的图片任务不排、`refreshResource` 不排），每个只跑对应的测试（`-x -W error`）。在 `987178a`（工作区干净）：未变异 19 个通过；30 个全部被杀（都是断言失败，没有导入或语法错误）。日志 `reports/runtime/t033-mutants/t033s4a-mutants-987178a2.log`（SHA-256 `dd309e48ed7561176dce6dc1a45a8e28282b77e834e8a1461ddb02f168ec9224`）。
+- 没有变异的一条：文件项结束只改 `processing` 的项（`END_FILE`）。撤销在同一个事务里把项与它的转换任务一起取消，取消了的任务不能重试（`admin_job_action` 只重试 `failed` 的），能写回的转换遇不到撤销结束了的项；去掉这个条件在能到达的状态里与原来相同（与抽取任务的 `END_FETCH` 一样留着它防万一）。
