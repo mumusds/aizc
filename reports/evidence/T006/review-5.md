@@ -74,3 +74,19 @@
 变异测试：脚本 `reports/runtime/t006-mutants/mutants-s5-r3.py`（SHA-256 `3bd4993b04926d18ab5c2c360679b01da82d1b74dfebcf1048551489b7d43967`）。第一次在 `a00ce42` 上跑了 4 个变异，2 个存活（核对每一步之后、核对之后的取消检查，即上面去掉的两处），日志 `s5-r3-mutants-a00ce42.log`（SHA-256 `80ee5a146cbbb67cc4c89d4992ea5642812a6841e5591b448523055521e097ac`）。去掉以后在 `53678c1`、工作区干净时：不变异 83 个通过，3 个变异（第一块在回复开始以后才读、核对放回接口的事务里、读第一块时断开仍发出）都被抓到，日志 `s5-r3-mutants-53678c1.log`（SHA-256 `51deffbc76c4dec64ba2f877792aefe6f0300f2b37791334dba14f3ad8c65cc4`）。
 
 第 3 轮：高、中级 2 条（第 1、2 轮 5、3 条），误报 0，在减少。修复在 `ce9d40f`、`78bd6ef`（ADR-051 第 2、4 条、验收、影响的文件）、`200064b`、`8d08abc`（代码与用例）、`a00ce42`、`53678c1`（清单）。
+
+## 第 4 轮
+
+审核 `agent/T006-fetch-job` 到 `f58fcce`。`reports/runtime/codex-review-20261210T085651Z-r4.yjcX0B/review.json`（SHA-256 `5a93a5c971d64584b8423db621a09b1acd86c9bf2a568d65fb52a81090240476`）：要修改，0 高 3 中（第 3 轮 0 高 2 中）。三条都核实成立。
+
+- **R4-01（中）首块读到不足一块时，完好的原件回 500。** `os.read` 可以少给字节而文件没有结束；`_first` 把首块的任何短读都当成损坏。修复：首块读到多少就发多少，余下的在后面几块里发出；只有一个字节都没读到（核对过的文件不该如此）才算损坏。用例 `test_a_first_piece_read_short_is_followed_by_the_rest`：两块的原件，核对以后的第一次读只给 64 字节：200，内容逐字节完整，对这个文件共读 6 次。
+- **R4-02（中）大小的核对还在请求的事务里。** `storage.opened` 在接口的事务里用 `fstat` 比大小，那时听客户端的回复对象还没有建起来；存储卡住时请求一直占着数据库连接。修复：`opened` 只找记录、打开普通文件；大小改为 `storage.checked` 的第一步（一个字节也不读），事务结束以后才做。用例 `test_an_original_of_another_size_is_found_so_before_any_of_it_is_read_and_with_no_database_connection_held`：文件比记录多一个字节：500 `internal_error`，对它一次也没读；对这个文件的第一次 `fstat`（打开时，还在事务里）连接池里占着 1 个连接，最后一次（比大小）占着 0 个。
+- **R4-03（中）客户端断开时读又失败，错误回复照发。** 取消打不断线程里的读；读失败时 `run_in_threadpool` 以读的错误结束，而不是以取消结束，`_send` 直接调 `failed`，服务器的 `send` 立刻返回时 503 与错误体都写出去了。修复：`failed` 发错误回复以前先看一次取消。用例 `test_a_client_gone_while_a_read_fails_is_sent_no_error`：经整个应用，核对读第二块时、读第一块时各一次：读的时候客户端断开，读随后 `EIO`：什么都不发，文件关闭。
+
+ADR-051 第 2 条、验收按上面改写。
+
+检查（`0fc2a5a`）：`tests/security/test_assets_api.py`、`tests/integration/test_storage.py` 与 `tests/contract` 共 219 个通过（`-W error`、真实 PostgreSQL 17），输出 `reports/runtime/t006-mutants/s5-r4-related.out`（SHA-256 `20c52da3f5c7d7496cab2378129ea4c83aa79a9cb2caef19dda6ec40c971dbeb`）；`ruff check`、`ruff format --check`、`mypy`（120 个文件）通过；`verify.py --write-manifest`，`gen_docs.py --check`，docs、reference、design、manifest PASS。
+
+变异测试：脚本 `reports/runtime/t006-mutants/mutants-s5-r4.py`（SHA-256 `859f0ad8d0d82cf41d8073ad7c7966cc858b56a28cb0cf9b87a77f9e003d4a45`；一个变异可以在同一个文件里替换几处）在 `0fc2a5a`、工作区干净时：不变异 87 个通过，4 个变异（首块短读当成损坏、大小放回接口的事务里比、不比大小就读、断开后仍发错误回复）都被抓到，日志 `s5-r4-mutants-0fc2a5a.log`（SHA-256 `076882dba9fa9b3fe4e1bbf30b7a44e8eea526c8e3867465be7ce25622ef058e`）。
+
+第 4 轮：高、中级 3 条（第 1 至 3 轮 5、3、2 条），误报 0；比上一轮多一条，是第一轮没有减少。按审核规则，第 5 轮再不少于 3 条就停审，做收口复核。修复在 `77bb8b8`（ADR-051）、`724cffb`（代码与用例）、`0fc2a5a`（清单）。
