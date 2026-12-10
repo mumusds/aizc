@@ -126,3 +126,15 @@ T033 按 ADR-083 分片做，每片一个分支，叠在前一片上：
 在 `d675db1`（工作区干净）：`tests/security/test_convert_job.py` 45 个通过；`test_save_files.py`、`test_ingestions_api.py`、`test_cancel_retry_api.py`、`test_fetch_job.py`、`test_extract_job.py` 323 个通过；`tests/unit` 与 `tests/contract` 1515 个通过；`mypy`（183 个文件）、`ruff check`、`ruff format --check` 通过。都带 `-W error`，真实 PostgreSQL 17。
 
 变异测试：脚本 `reports/runtime/t033-mutants/mutants-t033s4a-r2.py`（SHA-256 `0d671e0d725cf9ca9aa7ac3bc6794f775c894f80d9b856d47d9d1f34711f8c25`）有 10 个变异体（写回不再查文件、只查状态不查哈希、保留不读的写回不查文件、旧版 Word 文件的写回不给文件、合并的项成功时记 `succeeded`、`END_FILE` 总记 `succeeded`、恢复总记 `succeeded`、失败到底时不看 `merged`、不读任务的 `merged`、回执不读转换任务），在 `d675db1`（工作区干净）每个跑 `tests/security/test_convert_job.py`（`-x -W error`）。日志 `reports/runtime/t033-mutants/t033s4a-r2-mutants-d675db1.log`（SHA-256 `e28cf0df2a1b2a308aac9eb10ed7c7ebe901c8d06536e60f4d7f7631f4afe066`）：未变异 45 个通过；10 个全部被杀。
+
+## 合同审核第 2 轮以后的修改（第 4b 片）
+
+合同第 2 轮审核的 R2-09 与 R2-03、R2-04 的 PDF 一侧落在第 4b 片（`agent/T033-convert-docs`，`a5faf24`、`9393c50`；先合并了第 4a 片的修改 `0a06e55`）：
+
+- R2-09（J05）：DOCX 里样式是代码的段落（`CODE_STYLES`：`Code`、`Code Block`、`Source Code`、`HTML Preformatted`，按样式名或去掉空格的样式 ID 认），以及全部文字都是等宽字体的段落（`MONOSPACE`，不分大小写），连着的几段成为一个代码块：Mammoth 的样式映射给 `pre` 并以换行分隔，空段落不丢（`ignore_empty_paragraphs=False`），空格与制表符照原样；清洗后是代码块（`raw_code`）。表格的合并单元格成为 `colspan`、`rowspan`。用例：按样式 ID、按样式名（样式 ID 是别的）、按等宽字体的三段代码，带缩进、空行、开头的制表符；夹着一个等宽字体的词的段落仍是段落；一个有横向与纵向合并单元格的表格。
+- R2-03：加密或不支持的 PDF（保留不读）的写回也先查文件：子进程读完以后被隔离，这一项失败。
+- R2-04：合并进来的项由它的任务结束：加密的 PDF 带 `PDF_ENCRYPTED`，成功时是 `duplicate`。
+
+在 `a5faf24`（工作区干净）：`tests/security/test_convert_job.py` 67 个通过；`test_save_files.py` 与 `test_uploads_api.py` 59 个通过；`tests/unit` 与 `tests/contract` 1537 个通过；`mypy`（183 个文件）、`ruff check`、`ruff format --check` 通过。都带 `-W error`，真实 PostgreSQL 17。`9393c50` 只改了一个用例，改后 `test_convert_job.py` 67 个通过（变异测试的未变异一次）。
+
+变异测试：脚本 `reports/runtime/t033-mutants/mutants-t033s4b-r2.py`（SHA-256 `2fda71538cfdcc4b695c18799f7807cfb5f982bd9d40262c9c8ac5d4f2ddc75b`）有 9 个变异体（不给代码样式映射、等宽字体的段落不算代码、只按样式名认、只按样式 ID 认、丢掉代码里的空行、字体按写法比较、有一段等宽字体就算代码、不支持的 PDF 的写回不给文件、不支持的 PDF 的合并项记 `succeeded`），每个跑 `tests/security/test_convert_job.py`（`-x -W error`）。第一次在 `a5faf24` 跑（日志 `t033s4b-r2-mutants-a5faf24.log`，SHA-256 `2b4a7ad5a6759c65056af5f5a3b9666878f4a9794cb3e2b4abcd7817962f91f9`），“有一段等宽字体就算代码”活下来：用例里没有夹着代码的普通段落，`9393c50` 补上。在 `9393c50`（工作区干净）：未变异 67 个通过；9 个全部被杀，日志 `reports/runtime/t033-mutants/t033s4b-r2-mutants-9393c50.log`（SHA-256 `351af4e9ab8b70a5aaaf2d2acc2f42e4934f6e1c7e7161ce739dc70968abc47c`）。
