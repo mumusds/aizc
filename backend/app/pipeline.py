@@ -473,9 +473,14 @@ DOCUMENT_OF = text(
 )
 
 
+CONVERT_VERSION = 1  # the convert job's dedupe key's pipeline version (docs/09 section 3), and its converters'
+CONVERT_KEY_HEAD, CONVERT_KEY_TAIL = f"{CONVERT}:", f":{CONVERT_VERSION}"  # around its item and its file's hash
+
+
 def convert_key(item: UUID, sha256: str) -> str:
-    """A convert job's dedupe key: its item and its file's content (ADR-083 point 3)."""
-    return f"{CONVERT}:{item}:{sha256}"
+    """A convert job's dedupe key: its item, its file's content and the convert version (ADR-083 point 3, R6-03): a
+    newer version queues a new job, not held back by the old one's end."""
+    return f"{CONVERT_KEY_HEAD}{item}:{sha256}{CONVERT_KEY_TAIL}"
 
 
 def _make(w: jobs.Writes, ws: UUID, ingestion: UUID) -> None:

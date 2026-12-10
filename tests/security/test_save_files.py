@@ -128,7 +128,7 @@ def test_files_are_items_after_the_links_each_a_document_noted_and_tagged_as_a_l
         saver.account.workspace_id,
     ) == sorted(
         (
-            f"convert:{items[str(row[0])]}:{sha[str(row[2])]}",
+            f"convert:{items[str(row[0])]}:{sha[str(row[2])]}:1",  # the convert version (R6-03)
             {"resource_id": str(row[0]), "item_id": items[str(row[0])]},
             uuid.UUID(ingestion),
             uuid.UUID(items[str(row[0])]),
@@ -200,9 +200,9 @@ def test_a_file_merged_into_its_document_still_without_a_body_queues_its_own_con
     (mine,), (theirs,) = item_ids(saver, first), item_ids(saver, second)
     sha = hashlib.sha256(data).hexdigest()
     assert [row[:4] for row in converts(saver)] == [
-        (uuid.UUID(first), mine, {"resource_id": str(document), "item_id": str(mine)}, f"convert:{mine}:{sha}"),
+        (uuid.UUID(first), mine, {"resource_id": str(document), "item_id": str(mine)}, f"convert:{mine}:{sha}:1"),
         (uuid.UUID(second), theirs, {"resource_id": str(document), "item_id": str(theirs), "merged": "yes"},
-         f"convert:{theirs}:{sha}"),
+         f"convert:{theirs}:{sha}:1"),
     ]  # fmt: skip
     (item,) = saver.status(second)["items"]
     assert (item["status"], item["resource_id"]) == ("processing", str(document))
@@ -398,9 +398,29 @@ def test_files_together_at_most_100_mib(saver: Saver) -> None:
     assert refused.status_code == 422
     error = saver.contract.check("createIngestion", refused)["error"]
     assert error["details"] == {"fields": ["body.asset_ids"], "limit": "batch_files_max_bytes"}
-    again = preview(saver, {"source_kind": "manual", "asset_ids": [*big, big[0]]})
-    assert again.status_code == 200, again.text  # a file named again is counted once (R4-02)
     assert save(saver, big).status_code == 202
+
+
+def test_a_file_named_again_counts_again_in_the_total(saver: Saver, run: Callable[[], None]) -> None:
+    """ADR-083 point 2 (R6-02): batch_files_max_bytes bounds the bytes of one drop (docs/31); the same bytes dropped
+    five times were sent five times, one upload though they are. Four namings of a 25 MiB file make 100 MiB exactly;
+    a fifth is over, in the preview and the save alike, and nothing is written."""
+    one = uploaded(saver, b"a" * uploads.FILE_MAX_BYTES, "big.txt")
+    other = uploaded(saver, b"b", "small.txt")
+    for named in ([one] * 5, [one] * 4 + [other], [*[one] * 2, other, *[one] * 2]):
+        asked = {"source_kind": "manual", "asset_ids": named}
+        for answered in (preview(saver, asked), saver.post(asked)):
+            assert answered.status_code == 422, named
+            assert answered.json()["error"]["details"] == {
+                "fields": ["body.asset_ids"],
+                "limit": "batch_files_max_bytes",
+            }
+    run()
+    assert saver.counts() == (0, 0, 0)
+    assert file_state(saver, one) == "staged"
+    asked = {"source_kind": "manual", "asset_ids": [one] * 4}
+    assert preview(saver, asked).status_code == 200
+    assert saver.post(asked).status_code == 202
 
 
 def test_the_same_bytes_dropped_twice_are_two_items_and_one_document(saver: Saver, run: Callable[[], None]) -> None:
