@@ -300,12 +300,13 @@ test('the files are uploaded one at a time, the hint saying which; then saved wi
   assert.deepEqual(page.receipts(), ['周报 #工作']);
 });
 
-test('files alone: no text is sent, the receipt is titled by the first file; the same bytes twice are one id', async (t) => {
+test('files alone: no text is sent, the receipt is titled by the first file; the same bytes twice are named twice', async (t) => {
   const page = await home(t, { uploaded: () => stored(1) }); // both are the same bytes: the same asset
   await page.attach(fileOf('a.txt'), fileOf('b.txt'));
   await page.enter();
   assert.equal(page.uploads.length, 2);
-  assert.deepEqual(page.saves, [{ asset_ids: [asset(1)], source_kind: 'manual', client: 'web' }]);
+  // an item each, the second merged into the first's document by the server (R4-02)
+  assert.deepEqual(page.saves, [{ asset_ids: [asset(1), asset(1)], source_kind: 'manual', client: 'web' }]);
   assert.deepEqual(page.receipts(), ['a.txt']);
 });
 
@@ -564,6 +565,18 @@ test('a partly made save puts back its failed links and the files of its failed 
   assert.deepEqual(back(fileFailed), ['', [b]], 'a file failed alone: that file, no text, no link made again');
   const both = [item('succeeded', link(1)), item('failed', link(2)), item('failed', null), item('duplicate', null)];
   assert.deepEqual(back(both), [link(2), [a]], 'a link and a file failed: both, and nothing else');
+});
+
+test('two attachments of the same bytes are an item each: both come back when both failed (R4-02)', () => {
+  const a = fileOf('a.md');
+  const copy = fileOf('copy of a.md');
+  const item = (status: IngestionItem['status'], itemLink: string | null) =>
+    ({ status, link: itemLink, resource_id: status === 'failed' ? null : 'r' }) as IngestionItem;
+  const receipt = {
+    draft: { text: `${link(1)} 说明`, forced: null, files: [a, copy], itemFiles: [a, copy] },
+    status: { items: [item('succeeded', link(1)), item('failed', null), item('failed', null)] },
+  } as unknown as Receipt;
+  assert.deepEqual([backText(receipt), backFiles(receipt)], ['', [a, copy]]);
 });
 
 test("a draft's files come back with its text as typed; not with the failed links of a save that made items", () => {
