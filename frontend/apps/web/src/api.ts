@@ -2,18 +2,20 @@
 // token the session gave (X-CSRF-Token, docs/07 §9.1).
 
 /**
- * A request the API refused (its Error code, and the request fields its details name), or one that never reached it
- * (code "unreachable", status 0).
+ * A request the API refused (its Error code, the request fields its details name, and the limit they name, ADR-082),
+ * or one that never reached it (code "unreachable", status 0).
  */
 export class ApiFailure extends Error {
   readonly status: number;
   readonly code: string;
   readonly fields: readonly string[];
-  constructor(status: number, code: string, fields: readonly string[] = []) {
+  readonly limit: string | null;
+  constructor(status: number, code: string, fields: readonly string[] = [], limit: string | null = null) {
     super(code);
     this.status = status;
     this.code = code;
     this.fields = fields;
+    this.limit = limit;
   }
 }
 
@@ -64,12 +66,14 @@ export async function api<T>(
     }
   }
   const failure = (await response.json().catch(() => null)) as {
-    error?: { code?: string; details?: { fields?: unknown } };
+    error?: { code?: string; details?: { fields?: unknown; limit?: unknown } };
   } | null;
   const fields = failure?.error?.details?.fields;
+  const limit = failure?.error?.details?.limit;
   throw new ApiFailure(
     response.status,
     failure?.error?.code ?? 'unknown',
     Array.isArray(fields) ? fields.filter((each): each is string => typeof each === 'string') : [],
+    typeof limit === 'string' ? limit : null,
   );
 }

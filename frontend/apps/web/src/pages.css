@@ -494,3 +494,25 @@
   color: var(--text);
   font-size: var(--fs-lg);
 }
+
+/* The preview of a batch (ADR-082 point 2): its counts as the prototype's import preview shows them (w17-import). */
+.batch__counts {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--s-2);
+  margin: 0;
+}
+.batch__counts .stat {
+  padding: var(--s-4);
+}
+.stat__label {
+  font-size: var(--fs-sm);
+  color: var(--text-2);
+}
+.batch__counts dd {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xl);
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}

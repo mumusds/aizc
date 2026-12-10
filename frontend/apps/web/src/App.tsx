@@ -7,6 +7,18 @@ import {
   liveSearchAllowed,
 } from '../../../packages/command-core/src/detect.ts';
 import enums from '../../../../contracts/enums.json' with { type: 'json' };
+import {
+  BATCH_MAX,
+  BODY_MAX_BYTES,
+  bytes,
+  linkStarts,
+  overBody,
+  PREVIEW_OVER,
+  PREVIEW_WAIT_MS,
+  type PreviewItem,
+  preview,
+} from './batch.ts';
+import { BatchPreview } from './BatchPreview.tsx';
 import { useText } from './I18nProvider.tsx';
 import { type Draft, reopen, type Sent, setDropBar, useReceipts } from './ingest.ts';
 import { LanguageSwitcher } from './LanguageSwitcher.tsx';
@@ -96,6 +108,21 @@ export function App() {
   const [preferences, setPreferences] = useState<Preferences | null>(null); // nothing is sent before they are read
   const [menuAsked, setMenuAsked] = useState(0); // / asks the bar to open its command menu, again if need be
   const [waiting, setWaiting] = useState<{ value: string; mode: string } | null>(null); // Enter before preferences
+  // A save that may make more than PREVIEW_OVER items (ADR-082 point 2): its preview asked (the request, given up when
+  // another Enter asks again or the page goes), then shown when it has more; what the bar held and would send then.
+  const asking = useRef<AbortController | null>(null);
+  const [previewed, setPreviewed] = useState<{
+    value: string;
+    chosen: AutoMode | null;
+    sent: Sent;
+    items: PreviewItem[];
+  } | null>(null);
+  // What the hint says of the text's last Enter that sent nothing (too many items, too long, refused, no preview):
+  // until the text changes.
+  const [notice, setNotice] = useState<{ value: string; says: 'too_many' | 'too_long' | 'refused' | 'failed' } | null>(
+    null,
+  );
+  useEffect(() => () => asking.current?.abort(), []);
   const composingNow = useRef(false); // an input method composing anywhere on the page: its keys are its own
   const [composing, setComposing] = useState(false); // the same, for live search: text being composed is not sent
   const search = useKeywordSearch();
@@ -226,11 +253,44 @@ export function App() {
   };
   /**
    * Saves what the bar holds (T001), unless it has attachments (uploads are T048's) or holds a strong secret, which is
-   * never sent in plain text whatever command asks (docs/32 §4.3): both keep the bar as it is, its hint saying why.
+   * never sent in plain text whatever command asks (docs/32 §4.3): both keep the bar as it is, its hint saying why. So
+   * does a body over what the API takes. A save that may make more than PREVIEW_OVER items is previewed first (ADR-082).
    */
   const saveNow = (value: string, command: string | null, chosen: AutoMode | null) => {
     const sent = files.length > 0 ? null : saveOf(value, command);
     if (!sent || detectSecret(sent.input_text).strength === 'strong') return;
+    if (overBody(sent)) {
+      setNotice({ value, says: 'too_long' }); // the API would refuse it (docs/09 §5): not sent, the bar as it is
+      return;
+    }
+    // ADR-082 point 2: every link the save makes begins where one may, so a save of more items is always previewed
+    if (linkStarts(sent.input_text) > PREVIEW_OVER) {
+      ask(value, chosen, sent);
+      return;
+    }
+    send(value, chosen, sent);
+  };
+  /**
+   * Previews a save (previewIngestion), and, when the bar still holds what was previewed, nothing attached: shows the
+   * preview if it has more than PREVIEW_OVER items, else saves at once; or says why nothing was sent.
+   */
+  const ask = (value: string, chosen: AutoMode | null, sent: Sent) => {
+    asking.current?.abort();
+    const controller = new AbortController();
+    asking.current = controller;
+    setNotice(null);
+    const timer = setTimeout(() => controller.abort(), PREVIEW_WAIT_MS);
+    void preview(sent, controller.signal).then((answer) => {
+      clearTimeout(timer);
+      if (asking.current !== controller) return; // asked again since, or the page went
+      asking.current = null;
+      if (barNow.current.typed !== value || barNow.current.files > 0) return; // the answer is for another text
+      if (answer.kind !== 'items') setNotice({ value, says: answer.kind });
+      else if (answer.items.length > PREVIEW_OVER) setPreviewed({ value, chosen, sent, items: answer.items });
+      else send(value, chosen, sent);
+    });
+  };
+  const send = (value: string, chosen: AutoMode | null, sent: Sent) => {
     const draft: Draft = {
       text: value,
       forced: chosen === 'save' || chosen === 'search' || chosen === 'memo' ? chosen : null,
@@ -337,17 +397,29 @@ export function App() {
     setForced(next === found.mode ? null : next); // back to what was detected: no choice left standing
     return true;
   };
+  const noticed =
+    notice === null || notice.value !== typed
+      ? null
+      : notice.says === 'too_many'
+        ? text('batch.too_many', { max: BATCH_MAX })
+        : notice.says === 'too_long'
+          ? text('batch.too_long', { limit: bytes(BODY_MAX_BYTES) })
+          : notice.says === 'refused'
+            ? text('receipt.error')
+            : text('batch.preview.failed');
   const hint =
-    mode === 'save' && files.length > 0
-      ? text('command.hint.files')
-      : (mode === 'secret' && found.command === null) ||
-          (mode === 'save' && detectSecret(saveOf(typed, found.command)?.input_text ?? '').strength === 'strong')
-        ? text('command.hint.secret')
-        : found.prompt_encrypt && trim(typed) !== ''
-          ? text('command.hint.weak')
-          : mode === 'search' && tooLong(current.query)
-            ? text('search.too_long', { limit: SEARCH_QUERY_MAX })
-            : null;
+    noticed !== null
+      ? noticed
+      : mode === 'save' && files.length > 0
+        ? text('command.hint.files')
+        : (mode === 'secret' && found.command === null) ||
+            (mode === 'save' && detectSecret(saveOf(typed, found.command)?.input_text ?? '').strength === 'strong')
+          ? text('command.hint.secret')
+          : found.prompt_encrypt && trim(typed) !== ''
+            ? text('command.hint.weak')
+            : mode === 'search' && tooLong(current.query)
+              ? text('search.too_long', { limit: SEARCH_QUERY_MAX })
+              : null;
 
   return (
     <main className="shell">
@@ -380,6 +452,17 @@ export function App() {
             : undefined
         }
       />
+      {previewed && (
+        <BatchPreview
+          items={previewed.items}
+          onCancel={() => setPreviewed(null)}
+          onSave={() => {
+            setPreviewed(null);
+            const { value, chosen, sent } = previewed;
+            if (barNow.current.typed === value && barNow.current.files === 0) send(value, chosen, sent);
+          }}
+        />
+      )}
       {failed && (
         <p role="alert">
           {text('auth.unavailable')}{' '}
