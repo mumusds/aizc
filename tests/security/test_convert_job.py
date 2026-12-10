@@ -844,6 +844,94 @@ def test_a_docx_file_s_text_becomes_its_version_its_images_not_kept(
     assert item_of(saver, ingestion) == ("completed", "succeeded", ["PARTIAL_MEDIA"] if images else [])
 
 
+def mono(text: str, font: str = "Consolas") -> str:
+    """A paragraph whose one run is in `font`."""
+    fonts = f'<w:rFonts w:ascii="{font}" w:hAnsi="{font}"/>'
+    return f'<w:p><w:r><w:rPr>{fonts}</w:rPr><w:t xml:space="preserve">{text}</w:t></w:r></w:p>'
+
+
+def tabbed(text: str, style: str) -> str:
+    """A paragraph in `style` that begins with a tab (Word's w:tab, not a character)."""
+    styled = f'<w:pPr><w:pStyle w:val="{style}"/></w:pPr>'
+    return f'<w:p>{styled}<w:r><w:tab/><w:t xml:space="preserve">{text}</w:t></w:r></w:p>'
+
+
+def cell(text: str, spans: str = "") -> str:
+    return f"<w:tc><w:tcPr>{spans}</w:tcPr><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:tc>"
+
+
+STYLES = (
+    '<?xml version="1.0" encoding="UTF-8"?>'
+    '<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+    '<w:style w:type="paragraph" w:styleId="Mine"><w:name w:val="Source Code"/></w:style></w:styles>'
+)
+
+
+def test_a_docx_file_s_code_and_tables_are_kept(saver: Saver, run: Callable[..., None]) -> None:
+    """ADR-083 point 3 (J05, R2-09): paragraphs in a code style (by its id, or by its name in the document's styles)
+    and paragraphs all in a monospace font are code blocks, their lines, blank ones, spaces and tabs as written; a
+    table keeps its cells in order and its merged cells as colspan and rowspan."""
+    code = (
+        paragraph("def f(x):", "Code") + paragraph("    return x + 1", "Code") + paragraph("", "Code")
+        + tabbed("print(f(1))", "Code")
+    )  # fmt: skip
+    named = paragraph("  #!/bin/sh", "Mine") + paragraph("  echo ok", "Mine")  # Source Code, by name
+    fonted = mono("SELECT 1;") + mono("  FROM t;", "courier new")
+    table = (
+        "<w:tbl><w:tr>" + cell("宽", '<w:gridSpan w:val="2"/>') + cell("高", '<w:vMerge w:val="restart"/>') + "</w:tr>"
+        "<w:tr>" + cell("a") + cell("b") + cell("", "<w:vMerge/>") + "</w:tr></w:tbl>"
+    )
+    body = paragraph("前言") + code + paragraph("中间") + named + paragraph("再说") + fonted + table
+    ingestion, _ = saved(saver, run, docx(body, files={"word/styles.xml": STYLES.encode()}), "code.docx")
+    run()
+    ((*_, made, _, _, _, _, _, _),) = versions(saver)
+    blocks = list(canonical.walk(made["blocks"]))
+    assert [block["type"] for block in blocks] == [
+        "paragraph", "code", "paragraph", "code", "paragraph", "code", "table"
+    ]  # fmt: skip
+    assert [block["attrs"].get("raw_code") for block in blocks if block["type"] == "code"] == [
+        "def f(x):\n    return x + 1\n\n\tprint(f(1))",
+        "  #!/bin/sh\n  echo ok",
+        "SELECT 1;\n  FROM t;",
+    ]
+    assert blocks[-1]["attrs"]["cells"] == [
+        [{"text": "宽", "header": False, "colspan": 2}, {"text": "高", "header": False, "rowspan": 2}],
+        [{"text": "a", "header": False}, {"text": "b", "header": False}],
+    ]
+    assert item_of(saver, ingestion) == ("completed", "succeeded", [])
+
+
+def test_an_encrypted_pdf_quarantined_once_read_is_not_said_kept(
+    saver: Saver, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The write-back of a PDF the child does not take checks the file too (R2-03): quarantined meanwhile, the item
+    fails rather than say the original is kept."""
+    ingestion, file = saved(saver, run, encrypted(pdf(["Text that an encrypted file holds"])), "locked.pdf")
+    real = sandbox.run
+
+    def meanwhile(entry: str, data: bytes, wall_s: float) -> Any:
+        try:
+            return real(entry, data, wall_s)
+        finally:
+            admin(saver, "UPDATE artifacts SET state = 'quarantined' WHERE id = %s", uuid.UUID(file))
+
+    monkeypatch.setattr(sandbox, "run", meanwhile)
+    run()
+    assert item_of(saver, ingestion) == ("failed", "failed", [pipeline.ITEM_FAILED])
+
+
+def test_a_merged_item_takes_its_conversion_s_pdf_warning(saver: Saver, run: Callable[..., None]) -> None:
+    """ADR-083 points 2 and 3 (R2-04): the first save of an encrypted PDF cancelled, the save merged into its document
+    has the one conversion there is, and its receipt says why the PDF was not read."""
+    first, file = saved(saver, run, encrypted(pdf(["Text that an encrypted file holds"])), "locked.pdf")
+    second = save(saver, [file]).json()["ingestion_id"]
+    run(converts_run=0)
+    assert cancel(saver, first).status_code == 200
+    run()
+    assert item_of(saver, second) == ("completed", "duplicate", ["PDF_ENCRYPTED"])
+    assert (versions(saver), document_of(saver)[1]) == ([], "partial")
+
+
 def test_a_docx_file_s_external_entity_is_not_read(saver: Saver, run: Callable[..., None], tmp_path: Path) -> None:
     secret = tmp_path / "secret.txt"
     secret.write_text("SECRET-MARKER")

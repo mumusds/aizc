@@ -240,7 +240,7 @@ def run(engine: Engine, config: AppConfig, job: jobs.Claimed, lost: threading.Ev
         found = sandbox.run(entry, data, WALL_S)
     except sandbox.Failed as failed:
         if failed.code in UNSUPPORTED:
-            return worker.Done(write=_ended(ws, item, merged, [failed.code]))
+            return worker.Done(write=_ended(ws, item, merged, [failed.code], original))
         return worker.Retry(failed.code) if failed.code in RETRIED else worker.Fail(failed.code)
     if lost.is_set():
         return worker.Drop("lease lost while the file was converted")
