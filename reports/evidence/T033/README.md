@@ -197,3 +197,44 @@ T033 按 ADR-083 分片做，每片一个分支，叠在前一片上：
 在 `9986fb1`（工作区干净）：网页的测试（`npm test`，`frontend/apps/web`）898 个通过；`eslint`、`prettier --check`、`tsc --noEmit` 通过。
 
 变异测试：脚本 `reports/runtime/t033-mutants/mutants-t033s5a-r2.py`（SHA-256 `69818580258dce76b2b96b4f5acbd631027abccf7f20e0728b0336e74befc0ec`）有 10 个变异体（超大的文件算进合计、超大的文件也上传、超大的文件不进预览、不放回失败的文件、按全部附件的位置取文件、做出的链接也放回、草稿不记文件项的文件、上传时不记文件项的文件、不经预览存入时不带、经预览存入时不带），在 `9986fb1`（工作区干净）每个跑 `src/uploads.test.tsx`。日志 `reports/runtime/t033-mutants/t033s5a-r2-mutants-9986fb1.log`（SHA-256 `bcf3bb2d905116ce7774f08fc52668d176bece2c49ec7d225df02fc00d3f2c2d`）：未变异的通过；10 个全部被杀。
+
+## 合同审核第 3 轮以后的修改（第 2 片）
+
+合同第 3 轮审核（`reports/evidence/T033/review-contract.md`）的 R3-06 落在第 2 片：
+
+- 第 2a 片（`agent/T033-parse`，`f1df9dd`；先合并了合同片的第 3 轮修改 `4fa4c0f`）：`uploads.sniff` 认定是文本以后，开头 1024 字节（去掉 BOM 与空白，小写）是一张 SVG 图片的（`SVG_START`：可以先有 XML 声明、注释与 `<!doctype svg…>`，然后是 `<svg` 加空白、`/` 或 `>`），不取类型（415，图片归 T048），不论文件名。只是提到 `<svg` 的文本、`<svgs>`、内嵌 SVG 的 HTML 页面、不是 SVG 的 XML 照旧。
+- 第 2b 片（`agent/T033-route`，`0814c73`；先合并了第 2a 片 `cb71e24`）：同一张 SVG 以 `.svg`（`image/svg+xml`）、`.txt`、`.md` 上传都是 415（`unsupported_media_type`），库里没有行，对象存储里没有文件。
+
+在 `f1df9dd` 提交以前、改动与提交相同的工作区上：`tests/unit/test_uploads.py` 159 个通过；`ruff check`、`ruff format --check`、`mypy`（176 个文件）通过。在 `0814c73` 提交以前、改动相同的工作区上：`tests/security/test_uploads_api.py` 36 个通过；`ruff check`、`ruff format --check` 通过。都带 `-W error`，真实 PostgreSQL 17。
+
+变异测试：脚本 `reports/runtime/t033-mutants/mutants-t033-r3.py`（SHA-256 `37a15dcbfafd361890069a1589c368c37b891a5aa2de164eecbc835dba30d402`，按片分组）。`parse` 组 4 个变异体（SVG 当文本、只认没有序言的 `<svg`、`<svg` 后面不要求空白或 `/`、`>`、开头以外的 `<svg` 也算），在 `f1df9dd`（工作区干净）跑 `tests/unit/test_uploads.py -k svg`（`-x -W error`）；日志 `reports/runtime/t033-mutants/mutants-t033-r3-parse.log`（SHA-256 `21f0e5e1208de7ec2e19e0e22ae4f20f210f60ac6efaaeae8382d56b97038413`）：未变异 29 个通过，4 个全部被杀。`route` 组 1 个变异体（SVG 当文本），在 `0814c73`（工作区干净）跑 `tests/security/test_uploads_api.py -k svg`；日志 `mutants-t033-r3-route.log`（SHA-256 `cdb6b1e0955212c028116f4871d9c926b17d6db7b88b4e4d897e5423e1a2e273`）：未变异 3 个通过，被杀。
+
+## 合同审核第 3 轮以后的修改（第 3 片）
+
+合同第 3 轮审核的 R3-04 落在第 3 片（`agent/T033-save-files`，`4d466e4`；先合并了第 2 片的修改 `fb6f014`）：合同保留按 `command` 拒绝带文件的链接清单请求，改写了 `command` 的含义（不只用于审计与统计；两份 OpenAPI 与 docs/07 第 9.3 节在合同片改写）。代码不用改，检查本来就只看 `command` 与 `options.link_extract`；R2-02 的用例加了对照：命令栏构造的同一个请求去掉 `command`（`hints`、`options` 与文件都不变）照常预览（200）、存入（202），文件建成文档。
+
+在 `4d466e4` 提交以前、改动相同的工作区上：`tests/security/test_save_files.py`、`test_ingestion_preview.py`、`test_uploads_api.py` 78 个通过；`ruff check`、`ruff format --check` 通过。都带 `-W error`，真实 PostgreSQL 17。
+
+变异测试：脚本同上，`save-files` 组 2 个变异体（按 `hints` 而不是 `command` 认链接清单、不看 `command`），在 `4d466e4`（工作区干净）跑 `tests/security/test_save_files.py -k link_list`（`-x -W error`）；日志 `reports/runtime/t033-mutants/mutants-t033-r3-save-files.log`（SHA-256 `a7ef2055d267106b9df2f7bf3f0bd9bec8d0c69b07f98028ae3292bda7453f7e`）：未变异 4 个通过，2 个全部被杀。
+
+## 合同审核第 3 轮以后的修改（第 4a 片）
+
+合同第 3 轮审核的 R3-01、R3-05 落在第 4a 片（`agent/T033-convert`，`76062f7`；先合并了第 3 片的修改 `be642c7`）：
+
+- R3-01：写回的锁序（存入、`FOR SHARE` 的文件、文档）本来就与另一次存入的第一个任务（存入、`FOR UPDATE` 的文件、文档）一致，写反的是 ADR 正文（合同片已改）。加了真实 PostgreSQL 的并发用例：另一个连接锁住文档的行，转换的写回停在文档上（已持有文件的共享锁），同一个文件的第二次存入的第一个任务停在文件上；放开以后两个都提交，只有一个版本，第二次存入的项是 `duplicate`、不排自己的转换任务。把写回改成先锁文档时，第二次存入的任务死锁（`OperationalError`），用例失败。
+- R3-05：`pipeline.ORIGINAL_LOST` 加上 `storage_unavailable`：对象存储重试用完仍读不了，这一项 `failed`（`ITEM_FAILED`），文档 `partial`、没有版本，存入 `failed`；存储恢复以后管理员重试转出来，项回到 `succeeded`，存入 `completed`，文档 `ready`。原来的用例（重试用完以后项 `succeeded`、带 `FILE_UNREADABLE`）按新规则改写。
+
+在 `76062f7` 提交以前、改动相同的工作区上：`tests/security/test_convert_job.py`、`test_save_files.py` 72 个通过；`ruff check`、`ruff format --check`、`mypy`（183 个文件）通过。都带 `-W error`，真实 PostgreSQL 17。
+
+变异测试：脚本同上，`convert` 组 2 个变异体（存储读不了到底时项仍是 `FILE_UNREADABLE`、写回先锁文档再锁文件），在 `76062f7`（工作区干净）跑 `tests/security/test_convert_job.py -k "store or never_wait_on_each_other"`（`-x -W error`）；日志 `reports/runtime/t033-mutants/mutants-t033-r3-convert.log`（SHA-256 `3bfb4d9ac91f4bbe720f4c49e9ea05fb947e9a4929d8d67e7b1c792051c8dafa`）：未变异 2 个通过，2 个全部被杀。
+
+## 合同审核第 3 轮以后的修改（第 4b 片）
+
+合同第 3 轮审核的 R3-02、R3-03 落在第 4b 片（`agent/T033-convert-docs`，`a886c89`；先合并了第 4a 片的修改 `ff7a673`，解决了 `converting.py` 模块说明的冲突）：
+
+- R3-03：`extract.extract` 与 `_Cleaner` 加参数 `long_cells`（默认照旧），`convert.docx_file` 传 `False`：Word 的表格不因单元格超过 `LAYOUT_TEXT`（1000 个字符）当排版表格；只有一格的、单元格里有表格或标题的照旧拆成容器，网页照旧。DOCX 的正文整个在一个 `<article>` 里，第 3 步取它，不再经 `_part` 判断单元格。用例：带合并表头（`tblHeader`、`gridSpan`）与一个超过 1000 字符单元格的表格是一个表格块，表头与跨度照原文；只有一格的表格、单元格里有标题的表格拆开。
+- R3-02：合同改为照 T046 对网页代码块的规则（不间断空格当作空格，开头的空行与结尾的空白去掉，行首与行中的空白、中间的空行照旧）；代码本来就这样做（`code.text`）。用例：开头有空行、用四个不间断空格缩进、中间有空行、结尾有不间断空格与空行的 Word 代码，`raw_code` 是 `def f():\n    return 1\n\nf()`。
+
+在 `a886c89` 提交以前、改动相同的工作区上：`tests/security/test_convert_job.py`、`tests/unit/test_content_convert.py`、`test_content_tables_math.py`、`test_uploads.py` 302 个通过；`tests/unit` 1419 个通过；`ruff check`、`ruff format --check`、`mypy`（183 个文件）通过。都带 `-W error`，真实 PostgreSQL 17。
+
+变异测试：脚本同上，`convert-docs` 组 6 个变异体（Word 表格照网页的长单元格规则、哪里都不按长单元格认排版表格、Word 只有一格的表格当数据、Word 单元格里有标题的表格当数据、代码里的不间断空格不换、代码开头的空行与结尾的空白不去），在 `a886c89`（工作区干净）跑 `tests/security/test_convert_job.py` 与 `tests/unit/test_content_tables_math.py`（`-k "however_long or written_as_a_page or code_and_tables or tables_math" -x -W error`）；日志 `reports/runtime/t033-mutants/mutants-t033-r3-convert-docs.log`（SHA-256 `4ef603d660a3150ae7b954a4cb2d8f25f39dffd65b265b74ee9e3df348e00b5e`）：未变异 39 个通过，6 个全部被杀。
