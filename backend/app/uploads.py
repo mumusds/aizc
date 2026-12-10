@@ -312,7 +312,8 @@ def _docx(data: bytes) -> bool:
 def _word_document(data: bytes) -> bool:
     """An OLE2 compound file whose directory holds a stream named WordDocument: an old Word file (old Excel and
     PowerPoint files hold others). Its header, DIFAT, FAT and directory chain are read as the format has them; no
-    sector is read past the file, and a chain that loops or leaves the FAT ends the reading (False)."""
+    sector is read past the file, and a chain that loops or leaves the file, or a FAT sector listed twice or past it
+    (so more of them than the file has), ends the reading (False)."""
     if len(data) < 512:
         return False
     (shift,) = struct.unpack_from("<H", data, 30)
@@ -326,8 +327,6 @@ def _word_document(data: bytes) -> bool:
 
     fat_count, first_directory = struct.unpack_from("<II", data, 44)
     first_difat, difat_count = struct.unpack_from("<II", data, 68)
-    if fat_count > sectors:
-        return False
     fat_ids = list(struct.unpack_from("<109I", data, 76))
     seen: set[int] = set()
     at = first_difat
