@@ -869,8 +869,9 @@ STYLES = (
 
 def test_a_docx_file_s_code_and_tables_are_kept(saver: Saver, run: Callable[..., None]) -> None:
     """ADR-083 point 3 (J05, R2-09): paragraphs in a code style (by its id, or by its name in the document's styles)
-    and paragraphs all in a monospace font are code blocks, their lines, blank ones, spaces and tabs as written; a
-    table keeps its cells in order and its merged cells as colspan and rowspan."""
+    and paragraphs all in a monospace font are code blocks, their lines, blank ones, spaces and tabs as written (a
+    paragraph with a word of code in it is not one); a table keeps its cells in order and its merged cells as colspan
+    and rowspan."""
     code = (
         paragraph("def f(x):", "Code") + paragraph("    return x + 1", "Code") + paragraph("", "Code")
         + tabbed("print(f(1))", "Code")
@@ -881,7 +882,11 @@ def test_a_docx_file_s_code_and_tables_are_kept(saver: Saver, run: Callable[...,
         "<w:tbl><w:tr>" + cell("宽", '<w:gridSpan w:val="2"/>') + cell("高", '<w:vMerge w:val="restart"/>') + "</w:tr>"
         "<w:tr>" + cell("a") + cell("b") + cell("", "<w:vMerge/>") + "</w:tr></w:tbl>"
     )
-    body = paragraph("前言") + code + paragraph("中间") + named + paragraph("再说") + fonted + table
+    inline = (  # a paragraph with one run of code in it
+        '<w:p><w:r><w:t xml:space="preserve">再说 </w:t></w:r>'
+        '<w:r><w:rPr><w:rFonts w:ascii="Consolas" w:hAnsi="Consolas"/></w:rPr><w:t>ls</w:t></w:r></w:p>'
+    )
+    body = paragraph("前言") + code + paragraph("中间") + named + inline + fonted + table
     ingestion, _ = saved(saver, run, docx(body, files={"word/styles.xml": STYLES.encode()}), "code.docx")
     run()
     ((*_, made, _, _, _, _, _, _),) = versions(saver)
@@ -894,6 +899,7 @@ def test_a_docx_file_s_code_and_tables_are_kept(saver: Saver, run: Callable[...,
         "  #!/bin/sh\n  echo ok",
         "SELECT 1;\n  FROM t;",
     ]
+    assert blocks[4]["text"] == "再说 ls"
     assert blocks[-1]["attrs"]["cells"] == [
         [{"text": "宽", "header": False, "colspan": 2}, {"text": "高", "header": False, "rowspan": 2}],
         [{"text": "a", "header": False}, {"text": "b", "header": False}],
