@@ -1,6 +1,19 @@
 // T027's toolbar (ADR-079 points 4, 5): a selection within one anchored block of the clean text brings it, under that
 // block; a colour or a note makes a highlight of the selection; a note waiting to be placed again is placed there.
-import { failure, ID, json, marks, none, note, OLD, reader, unmount, VERSION, zh } from './annotated.testing.ts';
+import {
+  failure,
+  ID,
+  json,
+  marks,
+  none,
+  note,
+  OLD,
+  reader,
+  settle,
+  unmount,
+  VERSION,
+  zh,
+} from './annotated.testing.ts';
 import { dom } from './dom.testing.ts';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -171,6 +184,33 @@ test('a colour highlights the selection on the current version with the words ar
   await click(document.activeElement);
   assert.equal(sent.length, 2);
   none(toolbar(), 'put away with the focus in it');
+});
+
+test('a highlight made after another selection was made leaves that one and its toolbar; placed, the same', async () => {
+  const answers: ((response: Response) => void)[] = [];
+  const page = await reader(
+    [{ ...note('n7', '旧的原文', { version_id: OLD }), anchor_state: 'needs_action' }],
+    () => new Promise<Response>((resolve) => answers.push(resolve)), // answered when the test says
+  );
+  const heading = page.container.querySelector('h2[data-block="b_h"]');
+  const footnote = page.container.querySelector('p[data-block="b_f"]');
+  await select(paragraph(page.container), 3, paragraph(page.container), 7);
+  await page.click(named(withColour('green')));
+  await select(heading, 0, heading, 2); // while the first is under way
+  await act(async () => answers.shift()?.(json(201, note('n9', 'HNSW'))));
+  await settle();
+  assert.deepEqual(marks(page.container)[0], ['n9', 'hl hl--yellow', 'HNSW']);
+  under(page.container, 'h2[data-block="b_h"] + .under > [role="toolbar"]', 'the new selection keeps its toolbar');
+  assert.equal(document.getSelection()?.toString(), '第一');
+
+  await page.click(button(page.container.querySelector('.aside__waiting'), zh['reader.annotation.place']));
+  await page.click(button(toolbar(), zh['reader.annotation.place_here']));
+  await select(footnote, 0, footnote, 2); // while the placing is under way
+  await act(async () => answers.shift()?.(json(200, note('n7', '第一', { block_id: 'b_h' }, { revision: 2 }))));
+  await settle();
+  none(page.container.querySelector('.aside__waiting'), 'placed');
+  under(page.container, '.prose__footnote + .under > [role="toolbar"]', 'the footnote keeps its toolbar');
+  assert.equal(document.getSelection()?.toString(), '脚注');
 });
 
 test('a highlight refused says so and keeps the toolbar; one that no longer fits (409, 422) reads the item again', async () => {

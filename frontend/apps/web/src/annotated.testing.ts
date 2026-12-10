@@ -113,7 +113,12 @@ export async function settle() {
  * The answer to a write: a new note (POST /resources/<id>/annotations), a change (/annotations/<id>), or a version made
  * current (POST /resources/<id>/versions/<version>/activate).
  */
-export type Answer = (method: string, body: string | undefined, headers: Headers, at: string) => Response;
+export type Answer = (
+  method: string,
+  body: string | undefined,
+  headers: Headers,
+  at: string,
+) => Response | Promise<Response>;
 
 /**
  * The reader of the item with these notes; the writes answered by `write` (none: 500); a read answered by `read` when

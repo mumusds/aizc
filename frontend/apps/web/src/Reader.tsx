@@ -188,6 +188,10 @@ export function Reader({ id }: { id: string }) {
   // It goes with the selection, or on Esc (which also stops placing a note again); while it has the focus (a keyboard
   // user tabbed to it from the selection), it stays.
   const [chosen, setChosen] = useState<Selected | null>(null);
+  const latest = useRef<Selected | null>(null); // the selection now, for a request that ends after another was made
+  useEffect(() => {
+    latest.current = chosen;
+  }, [chosen]);
   const [placing, setPlacing] = useState<string | null>(null); // the note to place again (ADR-079 point 5)
   const selectable = loaded.state === 'ready' && view === 'clean' && viewing === null ? loaded.content : null;
   useEffect(() => {
@@ -321,8 +325,10 @@ export function Reader({ id }: { id: string }) {
       // the page shows what it had
     }
   };
-  // What a selection was used for is done: the toolbar goes with it.
-  const done = () => {
+  // What a selection was used for is done: the toolbar goes with it, and the selection, unless another one was made
+  // while the request was under way (that one stays, with its toolbar).
+  const done = (used: Selected) => {
+    if (latest.current !== null && latest.current !== used) return;
     setChosen(null);
     document.getSelection()?.removeAllRanges();
   };
@@ -339,7 +345,7 @@ export function Reader({ id }: { id: string }) {
         { signal: over.signal, status: 201 },
       );
       setNotes((list) => [...list, made]);
-      done();
+      done(selection);
       return true;
     } catch (failure) {
       if (failure instanceof SessionEnded || over.signal.aborted) return null;
@@ -368,7 +374,7 @@ export function Reader({ id }: { id: string }) {
       const saved = await call<Annotation>('PATCH', `/annotations/${note.id}`, anchor, options);
       setNotes((list) => list.map((each) => (each.id === saved.id ? saved : each)));
       setPlacing(null);
-      done();
+      done(selection);
     } catch (failure) {
       if (failure instanceof SessionEnded || over.signal.aborted) return;
       if (stale(failure)) changedMeanwhile();
