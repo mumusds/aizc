@@ -3378,7 +3378,7 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
 
 1. **上传 `uploadAsset`。**
    - 先认证（会话要同源与 CSRF 令牌，令牌要 `ingest:write`），在自己的短事务里做完，事务结束以后才读请求体：客户端慢慢传 25 MiB 时不占数据库连接。存以前在另一个事务里再确认凭据仍有效（读请求体期间被撤销、到期，或用户、工作区被停用的，401，什么都不存）。
-   - 只认 `purpose=upload`。`capture`（扩展捕获的页面）归 T005、T028，`generated` 没有用到它的地方：都回 422（`invalid_request`，字段 `body.purpose`）。OpenAPI 里 `purpose` 的说明写明这一点，请求的 `purpose` 与回答的 `Asset.purpose`（只有 `uploadAsset` 回它）都只列 `upload`（R5-05：按 OpenAPI 生成的客户端不会给出必定被拒的值；别的用途做出来时由它的任务改合同加回去）。
+   - 只认 `purpose=upload`。`capture`（扩展捕获的页面）归 T005、T028，`generated` 没有用到它的地方：都回 422（`invalid_request`，字段 `body.purpose`）。OpenAPI 里 `purpose` 的说明写明这一点，请求的 `purpose` 与回答的 `Asset.purpose`（只有 `uploadAsset` 回它）都只能是 `upload`（`const`，与 `IngestionReceipt.status` 只能是 `accepted` 的写法相同；R5-05：按 OpenAPI 生成的客户端不会给出必定被拒的值；别的用途做出来时由它的任务改合同加回去）。
    - 请求体必须是 `multipart/form-data`，恰好一个 `file` 部分（带文件名）、一个 `purpose` 部分（UTF-8，至多 64 字节）；不是 `multipart/form-data` 的、别的部分、重复的部分、没有名字的部分、没有边界、写坏的或没有写完（没有最后的边界）的多部分格式都是 422。422 的字段：缺 `file`、它没有文件名、文件是空的是 `body.file`；缺 `purpose`、它不是 UTF-8 或超过 64 字节是 `body.purpose`；其余是 `body`；客户端在请求体结束以前断开，当作没有写完（422 `body`，没人收得到）。声明的 `Content-Length` 超过 `file_max_bytes` 加 64 KiB（边界与各部分的头）的，立刻 413，一个字节也不读；请求体按收到的字节数计，超过这个数立刻 413，不再读（最后的边界以后的字节也算在内，但不解析）；文件部分超过 `file_max_bytes` 也是在超过的那一刻 413；两种 413 都带 `details.limit: "file_max_bytes"`。解析用 `python-multipart` 的流式解析器（FastAPI 与 Starlette 用的同一个；每部分的头至多 8 个、每个头连同语法至多 4224 字节，都是它的默认；边界至多 256 字节），整个文件留在内存里（至多 25 MiB），不写临时文件。
    - 类型只按内容认，文件名与请求里声明的类型都不作数：
      - PDF：以 `%PDF-` 开头；或者不是下面说的文本、开头 1024 字节内有 `%PDF-`（PDF 阅读器认的写法）：`application/pdf`。文本里提到 `%PDF-` 的仍是文本。
@@ -3466,6 +3466,6 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
 变更测试：去掉上面每一条规则，都有测试失败。
 
 **影响的文件。**
-- 合同：`contracts/openapi.yaml` 与 `contracts/openapi.json`（`Resource.original_asset_id`，`purpose` 只列 `upload`）、`contracts/examples.json`、`contracts/i18n/zh-CN.json`、`contracts/i18n/en.json`、`docs/07_API.md`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。不新增接口、表、列、命令、枚举值。
+- 合同：`contracts/openapi.yaml` 与 `contracts/openapi.json`（`Resource.original_asset_id`，`purpose` 只能是 `upload`）、`contracts/examples.json`、`contracts/i18n/zh-CN.json`、`contracts/i18n/en.json`、`docs/07_API.md`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。不新增接口、表、列、命令、枚举值。
 - 依赖：`pyproject.toml`、`uv.lock`。
 - 实现：`backend/app/uploads.py`（新：请求体与类型、文档的标题）、`backend/app/api/uploads.py`（新：`uploadAsset`）、`backend/app/api/resource.py`、`backend/app/api/ingestions.py`（`asset_ids` 的检查、项、回执与预览）、`backend/app/pipeline.py`（文件项建文档、排转换任务、文件项的结束）、`backend/app/storage.py`、`backend/app/converting.py`（新：转换任务）、`backend/app/jobs.py` 与 `backend/app/worker.py`（写回发现任务成不了：撤回写下的，任务失败到底）、`backend/app/content/convert.py`（新：子进程里的转换）、`backend/app/content/extract.py`（Word 的表格不按单元格的内容认排版）、`backend/app/content/child.py`（入口）、`backend/app/imaging.py` 与 `backend/app/api/resources.py`（文档的图片不去取）、`backend/app/cli.py`；`frontend/apps/web/src/` 的命令栏、预览、回执、阅读器；测试与 `tests/e2e/`。
