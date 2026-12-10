@@ -3397,17 +3397,19 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
    - 预览里文件项的类型是 `document`，标题按上面的规则（`existing` 的是那份文档的标题）。回执（`getIngestion`）在第一个任务处理以前同样显示文件项：类型 `document`，标题按上面的规则（只给浏览器会话，ADR-037）。
 
 3. **转换任务 `convert`。**
-   - 去重键 `convert:<项>:<文件的 SHA-256>`。在受限的子进程里转换（ADR-055：不带令牌与密钥、不访问网络、内存与时间有上限），读文件时核对哈希（ADR-048）。
+   - 去重键 `convert:<项>:<文件的 SHA-256>`。在受限的子进程里转换（ADR-055：不带令牌与密钥、不访问网络、内存与时间有上限；每种文件一个入口，`file_markdown`、`file_html`、`file_text`……，输入是文件的字节），读文件时核对哈希（ADR-048），只读 `available` 的文件。
+   - 先读文档：已删除、不再是 `document`、没有文件、已有内容版本的，不转换，这一项结束为 `succeeded`（没有警告）；在回收站里的照样转换（可能被恢复）。
    - 各类型：
      - `text/markdown`：ADR-064 的 Markdown 转块。
-     - `text/html`：ADR-056 的清洗，没有页面地址：相对的链接与图片地址不留；不排图片任务，图片块只留它写的地址，不去取（取别处的图会让对方知道这份私人文档被打开）。
-     - `text/plain`：每个不空的行是一段，按原来的次序。
+     - `text/html`：ADR-056 的清洗，没有页面地址：相对的链接与图片地址不留；不排图片任务，图片块只留它写的地址，不去取（取别处的图会让对方知道这份私人文档被打开）。Markdown 里的图片同样不去取：文档（`document`）的结构任务结束时不排图片任务（ADR-070 第 1 条对文档不适用），`refreshResource` 的 `content` 对文档的图片 409（`invalid_state`）。
+     - `text/plain`：每个不空的行是一段，按原来的次序：行在 CR LF、LF 或 CR 处断开，段落的文字是这一行去掉两头空白（中间的空白照旧），块的来源是行号（`line:<n>`，从 1 起）。
+     - 文本类的文件都按 UTF-8 读（可以有 BOM，上传只认这样的文本），U+0000 去掉。
      - DOCX：先查 ZIP：条目至多 10,000 个，解压后合计至多 50 MiB、每个条目的压缩比至多 100，条目名不能是绝对路径、不能含 `..`；不合的是“不支持”。再用 Mammoth（`external_file_access=False`，不用文档里嵌的样式表）转 HTML，按 `text/html` 一样清洗。文档里的图片这一版不留：图片块不建，项的警告加 `PARTIAL_MEDIA`（docs/09 第 6 节，“正文已保存，部分图片不可用”）。
      - PDF：用 `pypdf`（它自己的解压与对象数上限照默认）。加密的是“不支持”（`PDF_ENCRYPTED`）。每页 `extract_text()`；全部页面的非空白字符少于每页 20 个，是扫描件（`PDF_NO_TEXT`），“不支持”。否则每页按空行分段，段内的换行：两边都是中日韩文字时直接相连，否则换成一个空格；每段记下页码（块的 `origin`）。PDF 的版式靠推断，项的警告加 `CONTENT_REVIEW_REQUIRED`（“已保留原文件，排版需检查”）。
      - `application/msword`：“不支持”（`DOC_LEGACY`）。
    - 转出来的块按 ADR-054 的规范 AST 校验（深度、块数、每块的长度，docs/10 第 8 节）；不合的、子进程拒绝的、超时以外的失败，都是“不支持”（`FILE_UNREADABLE`）。超时重试（与抽取任务相同），用完次数也是 `FILE_UNREADABLE`。
-   - 转出来了：建一个内容版本（作者 `parser`，生产者写明转换器与版本），作为当前版本；资源 `ready`；项 `succeeded`（带上面的警告）。与抽取任务转出来以后一样，按 ADR-062 的条件排结构任务。
-   - “不支持”：资源只有原件，没有版本，`partial`；项 `succeeded`，警告是原因（`DOC_LEGACY`、`PDF_ENCRYPTED`、`PDF_NO_TEXT`、`FILE_UNREADABLE`）。没有要使用者做的事，所以不是 `needs_action`；原件照样可以下载。
+   - 转出来了：建一个内容版本（作者 `parser`，生产者写明转换器与版本，如 `convert/1 markdown-it-py/<版本> bs4/<版本>`；流水线 `rules/1`；文件是它的来源 artifact，文件的哈希是来源哈希；同样的文件、转换器与流水线再转一次用已有的版本），作为当前版本；资源 `ready`，修订号加一，语言照文件写的（HTML 的 `lang`；没写的不改）；项 `succeeded`（带上面的警告）。版本的标题是文档的标题（第 2 条：文件名），不用文件里写的标题；来源的类别照资源的，没有地址，作者与发布时间照 HTML 的 `meta`（别的类型没有），抓取时间是文件收到的时间（artifact 建立的时间）。子进程的回答不受信任：按入口的格式与整份文档的校验（`canonical.checked`）都查。写回在存入的行锁之后锁文档的行（与撤销的次序相同），文档仍要它的正文时才写版本。与抽取任务转出来以后一样，按 ADR-062 的条件排结构任务（调用算存入的人的）。
+   - “不支持”：资源只有原件，没有版本，`partial`；项 `succeeded`，警告是原因（`DOC_LEGACY`、`PDF_ENCRYPTED`、`PDF_NO_TEXT`、`FILE_UNREADABLE`）。没有要使用者做的事，所以不是 `needs_action`；原件照样可以下载。旧版 DOC 不交给子进程，任务成功、项带 `DOC_LEGACY`。对象存储读不了的重试（`storage_unavailable`，与抽取任务相同）；文件不再 `available`（隔离、删除）或字节与哈希不符的，任务按 `original_unavailable`、`original_corrupt` 失败；任务失败到底（含超时与存储重试用完、处理器出错）时，项 `succeeded`、警告 `FILE_UNREADABLE`，任务行留着具体的错误码。管理员重试失败了的转换任务（`admin_job_action`）转出来以后，项的 `FILE_UNREADABLE` 换成这次的警告。
    - 撤销存入（ADR-040）对文件项与链接项相同。
 
 4. **原件可以下载。** `Resource` 加 `original_asset_id`（`[string, null]`，`uuid`）：资源的原件（`source_artifact_id`，`available` 时），没有就是 null。上传的文档是那个文件，抓取的文章是它的 WARC。阅读器的“原文”视图对有 `original_asset_id` 的资源给出“下载原文件”（`getAsset`，ADR-051 的头部：非图片都是附件下载）。
@@ -3449,7 +3451,7 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
 **验收。**
 - `uploadAsset`（按 OpenAPI 校验）：五种类型各认对，扩展名与声明的类型骗不过（改名的可执行文件、PNG、ZIP 是 415；`.txt` 的 PDF 是 PDF）；25 MiB 可以、多一个字节 413，声明的长度太大时一个字节不读就 413，请求体太大时不读完就 413；空文件、缺部分、多部分、写坏的格式 422，客户端中途断开什么都不存；`purpose` 不是 `upload` 422；同样的字节两次是同一个 id；隔离的 409，没有对象存储 503；令牌没有 `ingest:write` 403，会话缺 CSRF 令牌 403，没有凭据 401；读请求体期间不占数据库连接，其间令牌被撤销的 401、什么都不存；没有写任何临时文件。
 - `createIngestion` 与 `previewIngestion` 的 `asset_ids`（`tests/security/test_save_files.py`）：别的工作区的、不存在的、隔离的、删除的、抓取的原件、写两次的 422，什么都不写、文件仍是暂存；4 个 25 MiB 的文件（恰好 100 MiB）可以，再多一个字节 422 并写明上限；项的次序（链接在前、文件按 `asset_ids`）、备注与标签、只有文件时文字不单独成项、已存过的文件合并（含回收站里的，预览是 `existing`）、新文档的标题（含没有文件名的）与策略、转换任务的去重键与载荷、存入以后文件是 `available`；第一个任务以前被隔离的文件只让它那一项失败；同一个文件的两次存入同时处理只建一份文档；回执与预览在第一个任务以前的文件项，令牌看不到标题。
-- 转换任务（真实子进程，`tests/security`）：MD、HTML、TXT、DOCX、PDF 各转出预期的块与页码；DOCX 的压缩炸弹（压缩比、合计、条目数）、外部关系（链接的图片与外部文件不读）、路径穿越的条目名；PDF 的加密、扫描件、带 JavaScript 的 PDF（脚本不执行，只取文字）；旧版 DOC；“不支持”的资源、项与警告；超时重试。
+- 转换任务（真实子进程，`tests/security/test_convert_job.py`）：MD、HTML、TXT、DOCX、PDF 各转出预期的块与页码（版本的标题是文件名，来源、生产者、来源 artifact 与哈希，文档 `ready`，项 `succeeded`，结构任务排上）；HTML 的相对地址不留、脚本不留；文档的图片不去取（结构任务结束不排图片任务，`refreshResource` 409）；子进程拒绝的（嵌套过深、块太多、块太长）与不合格式的回答第一次就失败到底，超时与存储读不了的重试三次，文件被隔离、字节不符的失败，都是项 `FILE_UNREADABLE`、文档 `partial`；不再要正文的文档不转换，回收站里的照样转换，再转一次用已有的版本；撤销存入取消转换任务，转换期间撤销的什么都不写，租约丢了什么都不写；管理员重试失败了的转换，文档 `ready`、警告去掉；DOCX 的压缩炸弹（压缩比、合计、条目数）、外部关系（链接的图片与外部文件不读）、路径穿越的条目名；PDF 的加密、扫描件、带 JavaScript 的 PDF（脚本不执行，只取文字）；旧版 DOC；“不支持”的资源、项与警告；超时重试。
 - `getResource` 的 `original_asset_id`，与经它下载到的字节相同。
 - 网页（jsdom）：带附件回车的本地检查、逐个上传与进度、被拒绝的文件进预览、确认只存能存的、没回答时都留着；回执的文件项与警告文案；阅读器的下载链接。
 - 端到端：拖入 MD、DOCX、PDF 与一个 PNG，PNG 在预览里不支持，其余三个存成笔记，打开能读、能下载原文件。
@@ -3459,4 +3461,4 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
 **影响的文件。**
 - 合同：`contracts/openapi.yaml` 与 `contracts/openapi.json`（`Resource.original_asset_id`）、`contracts/examples.json`、`contracts/i18n/zh-CN.json`、`contracts/i18n/en.json`、`docs/07_API.md`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。不新增接口、表、列、命令、枚举值。
 - 依赖：`pyproject.toml`、`uv.lock`。
-- 实现：`backend/app/uploads.py`（新：请求体与类型、文档的标题）、`backend/app/api/uploads.py`（新：`uploadAsset`）、`backend/app/api/resource.py`、`backend/app/api/ingestions.py`（`asset_ids` 的检查、项、回执与预览）、`backend/app/pipeline.py`（文件项建文档、排转换任务）、`backend/app/storage.py`、新的转换任务与子进程入口；`frontend/apps/web/src/` 的命令栏、预览、回执、阅读器；测试与 `tests/e2e/`。
+- 实现：`backend/app/uploads.py`（新：请求体与类型、文档的标题）、`backend/app/api/uploads.py`（新：`uploadAsset`）、`backend/app/api/resource.py`、`backend/app/api/ingestions.py`（`asset_ids` 的检查、项、回执与预览）、`backend/app/pipeline.py`（文件项建文档、排转换任务、文件项的结束）、`backend/app/storage.py`、`backend/app/converting.py`（新：转换任务）、`backend/app/content/convert.py`（新：子进程里的转换）、`backend/app/content/child.py`（入口）、`backend/app/imaging.py` 与 `backend/app/api/resources.py`（文档的图片不去取）、`backend/app/cli.py`；`frontend/apps/web/src/` 的命令栏、预览、回执、阅读器；测试与 `tests/e2e/`。
