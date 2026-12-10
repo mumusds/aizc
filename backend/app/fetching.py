@@ -179,9 +179,10 @@ def _leased(engine: Engine, job: jobs.Claimed, lost: threading.Event, url: str, 
     lease is gone, or the worker has found it lost (`lost`: on its own clock, which may be before the database's). The
     wait for the row counts against the fetch's deadline (`end`, time.monotonic's): one that outlasts it (a cancel
     holding the row while it waits for the save's resources) is the fetch timing out; so is one with no time left
-    before it would connect. Connecting itself (the pool's connection, or a new one when the database must be reached
-    again) waits up to the worker's CONNECT_TIMEOUT, outside the deadline; a database not reached is the worker's
-    failure, not the site's (handler_error, ADR-050 point 2)."""
+    before it would connect. Taking a connection is outside the deadline: a new one waits up to the worker's
+    CONNECT_TIMEOUT; the pool's is pinged first, which has no bound of its own when the database stops answering, so
+    the worker's watchdog ends the process then, as for any of the worker's database calls (app.worker). A database
+    not reached is the worker's failure, not the site's (handler_error, ADR-050 point 2)."""
     row = {"ws": job.workspace_id, "id": job.id}
     if end - time.monotonic() <= 0:
         raise fetch.Failed("timed_out")

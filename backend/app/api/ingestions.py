@@ -435,8 +435,10 @@ TRASH = text(
                                     AND d.ingestion_id = :id AND d.resource_id = r.id AND d.state = 'duplicate')
          AND NOT EXISTS (SELECT 1 FROM resource_sources s WHERE s.workspace_id = r.workspace_id
                          AND s.resource_id = r.id AND s.ingestion_id IS DISTINCT FROM :id)
-         AND NOT EXISTS (SELECT 1 FROM annotations a WHERE a.workspace_id = r.workspace_id AND a.resource_id = r.id)"""
-)
+         AND NOT EXISTS (SELECT 1 FROM annotations a WHERE a.workspace_id = r.workspace_id AND a.resource_id = r.id)
+         AND NOT EXISTS (SELECT 1 FROM relations l WHERE l.workspace_id = r.workspace_id AND l.target_resource_id = r.id
+                         AND NOT l.source_resource_id = ANY(:made))"""
+)  # another resource points at it (a generated article citing it, ADR-039): another save's hand in it (ADR-040)
 
 
 @router.post("/api/v1/ingestions/{id}/cancel", operation_id="cancelIngestion")

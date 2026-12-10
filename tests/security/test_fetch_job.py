@@ -33,6 +33,7 @@ from app.config import AppConfig, RecordingEndpoint
 from app.db import create_db_engine
 
 sites = test_fetch.sites  # fixture
+certificate = test_fetch.certificate  # fixture
 PAGE = "<html><head><title>页</title></head><body><p>正文</p></body></html>".encode()
 HTML = ("Content-Type", "text/html; charset=utf-8")
 ACCEPT = "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8"  # ADR-050 point 2, as written there
@@ -570,6 +571,10 @@ def test_the_third_transient_failure_blocks_the_job(
         ("/a", reply(200, b"ok", ("Content-Length", "2"), ("Transfer-Encoding", "chunked")), "bad_framing"),
         ("/a", reply(200, b"x", ("Content-Encoding", "br")), "unsupported_encoding"),
         ("/a", reply(302, b"", ("Location", "http://127.0.0.2/elsewhere")), "address_not_allowed"),
+        ("/a", reply(200, b"", ("Content-Length", str(fetch.MAX_BODY + 1)), length=False), "too_large"),
+        ("/a", reply(200, b"not gzip", ("Content-Encoding", "gzip")), "bad_encoding"),
+        ("/a", reply(302, b""), "bad_redirect"),  # no Location
+        ("/a", reply(302, b"", ("Location", "/a")), "too_many_redirects"),
     ],
 )
 def test_any_other_failure_blocks_the_job_at_once_and_the_link_stays(
@@ -593,6 +598,35 @@ def test_any_other_failure_blocks_the_job_at_once_and_the_link_stays(
     assert (processing, artifact, library) == ("needs_action", None, "saved")
     assert saver.rows("SELECT count(*) FROM artifacts WHERE workspace_id = %s", saver.account.workspace_id) == [(0,)]
     assert saver.rows("SELECT raw_input FROM resource_sources WHERE resource_id = %s", resource) == [(url,)]
+
+
+def test_a_certificate_the_system_does_not_trust_blocks_the_job_at_once(
+    saver: Saver,
+    sites: Callable[..., Site],
+    dns: dict[str, list[list[str]]],
+    engine: Engine,
+    config: AppConfig,
+    run: Callable[..., None],
+    certificate: tuple[Path, Path],
+) -> None:
+    """A site whose certificate no root the system trusts signed (the test's own, self-signed) is no transient
+    failure: the job is blocked at its first attempt, certificate_invalid, nothing asked of the site."""
+    secure = sites(tls=certificate)
+    dns["pages.test"] = [["127.0.0.1"]]
+    listed = (*config.fetch_test_allow, RecordingEndpoint(ip="127.0.0.1", port=secure.port))  # type: ignore[arg-type]
+    both = config.model_copy(update={"fetch_test_allow": listed})
+    secure.routes["/a"] = reply(200, PAGE, HTML)
+    receipt = saver.save(f"https://pages.test:{secure.port}/a")
+    run(fetches=0)
+    claimed = jobs.claim(engine, saver.account.workspace_id, [pipeline.FETCH])
+    assert claimed is not None
+    outcome = fetching.run(engine, both, claimed, threading.Event())  # trust: the system's roots
+    assert isinstance(outcome, worker.Block)
+    jobs.block(engine, claimed, outcome.code, outcome.write)
+    assert fetch_jobs(saver)[0][:3] == ("blocked", 1, "certificate_invalid")
+    item = saver.status(receipt["ingestion_id"])["items"][0]
+    assert (item["status"], item["warnings"]) == ("needs_action", ["FETCH_BLOCKED"])
+    assert secure.requests == []
 
 
 def test_an_address_the_fetcher_refuses_is_blocked_without_a_request(
@@ -1055,7 +1089,7 @@ def test_a_cancel_leaves_a_resource_another_source_points_at_though_no_user_chan
     assert resource_of(saver, url)[3:] == ("saved", None)
 
 
-@pytest.mark.parametrize("other_hand", ["another save", "a user's change", "an annotation"])
+@pytest.mark.parametrize("other_hand", ["another save", "a user's change", "an annotation", "an article citing it"])
 def test_a_cancel_leaves_a_resource_someone_else_has_a_hand_in(
     saver: Saver, site: Site, run: Callable[..., None], other_hand: str
 ) -> None:
@@ -1069,6 +1103,13 @@ def test_a_cancel_leaves_a_resource_someone_else_has_a_hand_in(
     elif other_hand == "a user's change":
         with saver.db.admin() as su:
             su.execute("UPDATE resources SET user_revision = user_revision + 1 WHERE id = %s", (resource,))
+    elif other_hand == "an article citing it":  # another save's generated article: its derived_from (ADR-039)
+        cited = {"title": "引用", "markdown": "正文", "producer": "model", "source_resource_ids": [str(resource)]}
+        body = {"source_kind": "ai_generated", "client": "mcp", "generated_content": cited}
+        assert saver.post(body).status_code == 202
+        run(fetches=0)
+        assert saver.rows("SELECT count(*) FROM relations WHERE target_resource_id = %s", resource) == [(1,)]
+        assert saver.rows("SELECT user_revision FROM resources WHERE id = %s", resource) == [(1,)]
     else:
         with saver.db.admin() as su:
             made = su.execute(
