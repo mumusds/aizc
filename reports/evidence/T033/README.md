@@ -96,3 +96,15 @@ T033 按 ADR-083 分片做，每片一个分支，叠在前一片上：
 在 `7671d50` 提交以前、改动与提交相同的工作区上：`test_ingestions_api.py`、`test_ingestion_preview.py`、`test_generated_content_api.py`、`test_cancel_retry_api.py` 226 个通过；`ruff check`、`ruff format --check`、`mypy`（179 个文件）通过。在 `3ef2834`（工作区干净）：`tests/security/test_save_files.py` 26 个通过，`tests/unit` 与 `tests/contract` 1510 个通过。都带 `-W error`，真实 PostgreSQL 17。
 
 变异测试：脚本 `reports/runtime/t033-mutants/mutants-t033s3-r2.py`（SHA-256 `7b884216482d3c3e6166caeeedb4a28ce8697a6e96cce51da5501fffee491d28`）有 3 个变异体（链接清单命令的文件存成笔记、合并的项一开始就是 `duplicate`、合并排的任务不带 `merged`），在 `3ef2834`（工作区干净）每个跑 `tests/security/test_save_files.py`（`-x -W error`）。日志 `reports/runtime/t033-mutants/t033s3-r2-mutants-3ef2834.log`（SHA-256 `57d905e9cbd8ba87c9ef1578ab745fcea18a25f532a44efeb13c2bf5d6d011f2`）：未变异 26 个通过；3 个全部被杀。
+
+## 合同审核第 2 轮以后的修改（第 4a 片）
+
+合同第 2 轮审核的 R2-03、R2-04、R2-07 落在第 4a 片（`agent/T033-convert`，`d675db1`；先合并了第 3 片的修改 `2b2689b`）：
+
+- R2-03：写回时先锁存入，再 `FOR SHARE` 读文件的行（`converting.HELD`；与第一次存入先锁文件、再锁文档的顺序一致），再锁文档。文件已不是 `available`，或 `sha256` 已不是读到的那份（`converting.held`），就不写版本、不排结构任务，这一项按原件不可用失败（`pipeline.fail_file`：`failed`、`ITEM_FAILED`）。旧版 Word 文件（`DOC_LEGACY`，保留不读）的写回也先查文件。用例：子进程读完以后文件被隔离、`sha256` 变了，各一个；旧版 Word 文件在写回以前被隔离。
+- R2-04：合并进来的项（任务带 `merged`）与新文档的项一样由它的任务结束：转出来、文档已有正文、`FILE_UNREADABLE`、`DOC_LEGACY` 都带各自的警告，成功时是 `duplicate`；原件不在就 `failed`，管理员重试转出来以后回到 `duplicate`（`RECOVERED`）。用例：先撤销建文档的那次存入，合并的项因原件被隔离失败、恢复以后重试成为 `duplicate`；旧版 Word 文件的警告；子进程拒绝的文件（`FILE_UNREADABLE`）；两次存入都排了任务，第一个转出来，第二个 `duplicate`、没有警告、只有一个版本。
+- R2-07：`getIngestion` 读文件项的转换任务（去重键 `convert:<项>:<sha256>`），按它的状态显示这一项，与抓取、抽取一样（`fetching_now`）：管理员取消排队中的任务，回执显示已取消、存入 `partial`；取消正在跑的任务，租约已失，晚到的写回什么也不写（没有版本，文档仍是 `partial`）。
+
+在 `d675db1`（工作区干净）：`tests/security/test_convert_job.py` 45 个通过；`test_save_files.py`、`test_ingestions_api.py`、`test_cancel_retry_api.py`、`test_fetch_job.py`、`test_extract_job.py` 323 个通过；`tests/unit` 与 `tests/contract` 1515 个通过；`mypy`（183 个文件）、`ruff check`、`ruff format --check` 通过。都带 `-W error`，真实 PostgreSQL 17。
+
+变异测试：脚本 `reports/runtime/t033-mutants/mutants-t033s4a-r2.py`（SHA-256 `0d671e0d725cf9ca9aa7ac3bc6794f775c894f80d9b856d47d9d1f34711f8c25`）有 10 个变异体（写回不再查文件、只查状态不查哈希、保留不读的写回不查文件、旧版 Word 文件的写回不给文件、合并的项成功时记 `succeeded`、`END_FILE` 总记 `succeeded`、恢复总记 `succeeded`、失败到底时不看 `merged`、不读任务的 `merged`、回执不读转换任务），在 `d675db1`（工作区干净）每个跑 `tests/security/test_convert_job.py`（`-x -W error`）。日志 `reports/runtime/t033-mutants/t033s4a-r2-mutants-d675db1.log`（SHA-256 `e28cf0df2a1b2a308aac9eb10ed7c7ebe901c8d06536e60f4d7f7631f4afe066`）：未变异 45 个通过；10 个全部被杀。
