@@ -169,18 +169,19 @@ def test_techvault_migrate_takes_a_database_m1_made_to_0002(
     """The migration as `techvault migrate` runs it (Alembic, one transaction, the migration role) on the session's
     database put back to 0001 with M1's authors, then put right again whatever happens."""
     ingestion, resource = m1_save(agent, run)
+    head = migrate.current(live_db.migrator_url)  # a later migration's, once there is one: put back as it was
     with psycopg.connect(live_db.admin_url) as su:
         su.execute(M1_AUTHORS)
-        su.execute("UPDATE alembic.alembic_version SET version_num = '0001' WHERE version_num = '0002'")
+        su.execute("UPDATE alembic.alembic_version SET version_num = '0001'")
     try:
-        migrate.upgrade(live_db.migrator_url)
+        migrate.upgrade(live_db.migrator_url, "0002")
         revision = migrate.current(live_db.migrator_url)
         with psycopg.connect(live_db.admin_url) as su:
             mended = su.execute(AUTHORS).fetchall()
     finally:
         with psycopg.connect(live_db.admin_url) as su:
             v0002.mend_authors(su)
-            su.execute("UPDATE alembic.alembic_version SET version_num = '0002' WHERE version_num = '0001'")
+            su.execute("UPDATE alembic.alembic_version SET version_num = %s", (head,))
     assert (revision, mended) == ("0002", [(ADR_065,)])
     assert [job[1] for job in markdown_jobs(saver)] == [markdowning.markdown_key(resource, MARKDOWN)]
     run()
