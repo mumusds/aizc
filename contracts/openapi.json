@@ -527,9 +527,9 @@
         ],
         "responses": {
           "200": {
-            "description": "成功",
+            "description": "成功；原件的字节，Content-Type 由服务端按记录的媒体类型决定（ADR-051 第 3 条），不合法时是 application/octet-stream",
             "content": {
-              "application/octet-stream": {
+              "*/*": {
                 "schema": {
                   "type": "string",
                   "format": "binary"

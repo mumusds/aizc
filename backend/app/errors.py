@@ -19,6 +19,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from sqlalchemy.exc import OperationalError
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.db import RuntimeRoleError
 from app.logsafe import exception_summary, install_log_redaction
@@ -151,13 +152,24 @@ _HTTP_CODES = {404: "not_found", 405: "method_not_allowed"}
 _KEPT_HEADERS = ("allow", "retry-after", "www-authenticate")  # still true of the new body; content headers are not
 
 
+class TraceId:
+    """An ASGI middleware: each HTTP request's trace id (trace_id), given before anything reads it. A plain one, not
+    Starlette's BaseHTTPMiddleware (@app.middleware("http")): that one hands the reply on through a stream of its own
+    and takes the server's receive from the application, so a streamed reply is read a piece ahead of a slow client
+    (two pieces of an original in memory, ADR-051 point 2). This one passes receive and send on as they are."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http":
+            scope.setdefault("state", {})["trace_id"] = uuid.uuid4().hex
+        await self.app(scope, receive, send)
+
+
 def install(app: FastAPI) -> None:
     install_log_redaction()
-
-    @app.middleware("http")
-    async def assign_trace_id(request: Request, call_next: Any) -> Any:
-        request.state.trace_id = uuid.uuid4().hex
-        return await call_next(request)
+    app.add_middleware(TraceId)
 
     @app.exception_handler(ApiError)
     async def api_error(request: Request, exc: ApiError) -> JSONResponse:
