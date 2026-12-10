@@ -601,6 +601,16 @@ def test_a_docx_file_s_external_entity_is_not_read(saver: Saver, run: Callable[.
     assert shape(made) == [("paragraph", "before after")]
 
 
+def test_a_docx_file_s_own_style_map_is_not_used(saver: Saver, run: Callable[..., None]) -> None:
+    """A style map the file carries (Mammoth would read mammoth/style-map) could make its paragraphs whatever it names;
+    only Mammoth's own is used."""
+    body = paragraph("first") + paragraph("second")
+    saved(saver, run, docx(body, files={"mammoth/style-map": b"p => h2:fresh"}), "styled.docx")
+    run()
+    ((*_, made, _, _, _, _, _, _),) = versions(saver)
+    assert shape(made) == [("paragraph", "first"), ("paragraph", "second")]
+
+
 def padded(n: int) -> bytes:
     """1 MiB that deflates about 93 to 1: 10 KiB of noise, then zeros (a ZIP entry under ZIP_RATIO_MAX)."""
     noise = random.Random(n).randbytes(10 * 1024)  # noqa: S311 -- reproducible filler, nothing secret
