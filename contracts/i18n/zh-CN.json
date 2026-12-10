@@ -51,7 +51,6 @@
   "command.upload.progress": "正在上传 第 {n} / {total} 个",
   "command.upload.failed": "没能上传，你的输入与附件还在，可以再按回车。",
   "command.upload.too_many": "一次最多存 {max} 个文件。",
-  "command.upload.too_big": "单个文件不能超过 {limit}。",
   "command.upload.too_much": "文件合计不能超过 {limit}。",
   "command.hint.switch": "按 Tab 改为{mode}",
   "command.label": "命令栏",
