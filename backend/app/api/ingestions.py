@@ -16,8 +16,10 @@ the items become is the worker's (app.pipeline).
   type an upload is (a fetched page's original is not), none twice, together at most batch_files_max_bytes; else 422
   naming body.asset_ids (and the limit, for the total). The save makes them available. A request of more items than
   a batch may hold (200, the text's links and the files together: docs/09 section 5, ADR-082, ADR-083 point 2) is
-  422, its details naming the limit, before any other check of the files. Files with a link list (link_extract other
-  than none: a text file's lines as links, T049's) are 422 naming body.asset_ids: not saved as notes meanwhile.
+  422, its details naming the limit, before any other check of the files. Files that are link lists (link_extract
+  other than none, or the command /开源 or /网页, whose files contracts/commands.json says are lists of links and
+  which the command bar sends as its command, not as link_extract: a text file's lines as links, T049's) are 422
+  naming body.asset_ids: not saved as notes meanwhile (R1-07, R2-02).
 
 Items: each link in the text is an item, in the order written, then each file, in the order of asset_ids; text with
 no link and no file is one item. The text around the links is kept as the note of each, a file's too (docs/02 section
@@ -74,6 +76,7 @@ CANCEL = policy("cancelIngestion", scopes=("ingest:write",))
 PREVIEW = policy("previewIngestion", scopes=("ingest:write",))
 DELETE_SCOPE = "resource:delete"  # a cancel by a caller that has it takes back what the save made (ADR-040)
 LINKS_MAX = 200  # top-level links in one request (docs/09 section 5)
+LINK_LISTS = frozenset({"open_source", "web"})  # the commands whose files are lists of links (contracts/commands.json)
 REQUEST_BYTES_MAX = detect.LIMITS["request_text_max_bytes"]  # contracts/enums.json
 PATH = "/api/v1/ingestions"
 PREVIEW_PATH = f"{PATH}/preview"
@@ -113,7 +116,8 @@ def _check(body: schemas.IngestionRequest) -> list[str]:
             f"一次至多存 {LINKS_MAX} 项（链接与文件一起算）。",
             details={"fields": written, "limit": "batch_max_items"},  # contracts/enums.json (ADR-082)
         )
-    if files and body.options.link_extract != "none":  # a text file's lines as links are T049's (ADR-082)
+    listed = body.options.link_extract != "none" or ("command" in given and body.command in LINK_LISTS)
+    if files and listed:  # a text file's lines as links are T049's (ADR-082)
         raise ApiError("invalid_request", "按行拆链接的命令还不能带文件。", details={"fields": ["body.asset_ids"]})
     return links
 

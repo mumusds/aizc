@@ -376,7 +376,13 @@ def _resource(raw: Mapping[str, Any], link: str | None, note: str) -> dict[str, 
 
 
 CONVERT = "convert"  # a file's job: its text made into the document's body (ADR-083 point 3)
-jobs.register(jobs.JobType(CONVERT, {"resource_id": "uuid", "item_id": "uuid"}, frozenset({"resource_id", "item_id"})))
+MERGED = "yes"  # a convert job's `merged`: its item's file merged into a document still without its body (_join)
+jobs.register(
+    jobs.JobType(
+        CONVERT, {"resource_id": "uuid", "item_id": "uuid", "merged": frozenset({MERGED})},
+        frozenset({"resource_id", "item_id"}),
+    )
+)  # fmt: skip
 FILE = text(
     """SELECT id, state, media_type, original_filename, sha256 FROM artifacts
        WHERE workspace_id = :ws AND id = :id FOR UPDATE"""
@@ -637,17 +643,19 @@ def _join(
 ) -> UUID:
     """An item whose link's resource, or file's document, is there already: that one given what this save brings
     (_merge), its source recorded, the item marked duplicate. A document still without its body (the save that made
-    it cancelled, its convert job with it, say) gets a convert job of this item's (ADR-083 point 2); the item stays
-    duplicate whatever the job finds."""
+    it cancelled, its convert job with it, say) gets a convert job of this item's (ADR-083 point 2, R1-01), marked
+    merged: the item is processing till that job ends it, as a new document's item is, so this save's receipt has
+    what the conversion found (R2-04)."""
     _merge(w, ws, resource, made, raw.get("options") or {})
-    _source(w, ws, ingestion, raw, capture, item, resource, "duplicate")
+    sha256 = None
     if item.asset_id is not None:
         sha256 = w.execute(BODILESS, {"ws": ws, "id": resource, "file": item.asset_id}).scalar_one_or_none()
-        if sha256 is not None:
-            jobs.enqueue(
-                w, ws, CONVERT, {"resource_id": str(resource), "item_id": str(item.id)},
-                dedupe_key=convert_key(item.id, sha256), ingestion_id=ingestion, item_id=item.id,
-            )  # fmt: skip
+    _source(w, ws, ingestion, raw, capture, item, resource, "duplicate" if sha256 is None else "processing")
+    if sha256 is not None:
+        jobs.enqueue(
+            w, ws, CONVERT, {"resource_id": str(resource), "item_id": str(item.id), "merged": MERGED},
+            dedupe_key=convert_key(item.id, sha256), ingestion_id=ingestion, item_id=item.id,
+        )  # fmt: skip
     return resource
 
 
