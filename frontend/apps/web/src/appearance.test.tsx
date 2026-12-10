@@ -177,11 +177,20 @@ test('kept that cannot be read is as if nothing were kept; of a kept object, eac
   begin({ theme: 'sepia', reader_font_size: 16, list_density: 'tight' });
   assert.deepEqual(html(), { theme: undefined, reading: '16', density: undefined });
   stop?.();
-  begin({ theme: 'dark', reader_font_size: 17.5, list_density: 'compact' });
+  // Each size refused below would be read at another option than the default's (16 or 20), were it taken.
+  begin({ theme: 'dark', reader_font_size: 15.5, list_density: 'compact' });
   assert.deepEqual(html(), { theme: 'dark', reading: '17', density: 'compact' }, 'a size not whole');
   stop?.();
-  begin({ reader_font_size: 25 });
-  assert.equal(html().reading, '17', 'a size out of 14 to 24');
+  for (const size of [13, 25]) {
+    begin({ reader_font_size: size });
+    assert.equal(html().reading, '17', `${size}: out of 14 to 24`);
+    stop?.();
+  }
+  begin({ reader_font_size: 14 });
+  assert.equal(html().reading, '16', '14 is in');
+  stop?.();
+  begin({ reader_font_size: 24 });
+  assert.equal(html().reading, '20', '24 is in');
   stop?.();
   begin({ reader_font_size: '20' });
   assert.equal(html().reading, '17', 'a size not a number');
