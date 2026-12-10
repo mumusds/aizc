@@ -9,6 +9,8 @@ fields are the resource's columns as the contract names them (`summary` is the m
   gave it, less the user's. Each by name, in the order of their normalized names (as getIngestion lists them).
 - categories: the names of its categories, whoever gave them, in the same order.
 - stars and metadata_fetched_at: from its GitHub repository's last sample, null when it has none.
+- original_asset_id: its original (source_artifact_id: an uploaded document's file, a fetched article's WARC record)
+  while that is available, for getAsset (ADR-083 point 4); null when it has none, or none available.
 
 Not cached on the way (a private body, as getContent).
 """
@@ -36,6 +38,8 @@ TAGS = """(SELECT a.tag_id FROM resource_tags a
 COLUMNS = f"""r.id, r.type, r.title, r.source_kind, r.original_url, r.library_state, r.processing_state, r.read_state,
               r.is_favorite, r.user_note, r.ai_summary AS summary, r.page_description AS description,
               r.current_version_id, r.revision, r.created_at,
+              (SELECT o.id FROM artifacts o WHERE o.workspace_id = r.workspace_id AND o.id = r.source_artifact_id
+                 AND o.state = 'available') AS original_asset_id,
               r.updated_at, r.ai_policy, r.subtype, r.content_language, r.read_later_at, r.read_later_done_at,
               r.type = 'secret' AS is_encrypted, g.stars, g.metadata_fetched_at,
               COALESCE((SELECT json_agg(t.name ORDER BY t.normalized_name COLLATE "C", t.id) FROM tags t
@@ -73,6 +77,7 @@ class Resource(schemas.Body):
     summary: str | None
     description: Annotated[str, Field(max_length=1000)] | None
     current_version_id: UUID | None
+    original_asset_id: UUID | None
     stars: Annotated[int, Field(ge=0)] | None
     metadata_fetched_at: AwareDatetime | None
     revision: Annotated[int, Field(ge=1)]
