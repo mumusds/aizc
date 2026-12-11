@@ -3569,3 +3569,26 @@ test('a receipt kept while in progress goes once it is read with only pages not 
   assert.equal(page.gets.length, RECEIPTS_KEPT + 2);
   assert.equal(receiptsKept(), RECEIPTS_KEPT, 'read with only pages not to be had: it goes');
 });
+
+test('fetched again and refused (403), the check of the session unanswered: the page still in it reads the save', async (t) => {
+  const page = await home(t, {
+    statuses: [status('partial', [stuck('b')])],
+    refreshed: () => new Response('<html>', { status: 403, headers: { 'Content-Type': 'text/html' } }),
+  });
+  await page.type(ARTICLE);
+  await page.enter();
+  await page.wait(0);
+  const original = globalThis.fetch;
+  let asked = 0;
+  globalThis.fetch = (async (url: string, init?: RequestInit) =>
+    url.endsWith('/auth/me') && (asked += 1) === 2
+      ? json(503, { error: { code: 'unavailable' } })
+      : original(url, init)) as typeof fetch;
+  await act(async () => page.button(AGAIN)?.click()); // asked before it is sent, then after its 403: no answer
+  await settle();
+  await page.wait(0);
+  assert.equal(page.refreshes.length, 1);
+  assert.equal(asked, 2);
+  assert.equal(page.gets.length, 2, 'still this session: the save read at once');
+  assert.deepEqual(metas(page), [NEEDS + KEEP + AGAIN], 'read since: its remedies back');
+});
