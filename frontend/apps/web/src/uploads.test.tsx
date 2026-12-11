@@ -75,7 +75,8 @@ interface Uploaded {
 /**
  * The home page signed in. Each upload is answered by `uploaded` (its n-th; 201 with asset(n) by default), each
  * preview by `previewed`, each save by `saved` (202 by default), each read of the save by `status` (503 by default).
- * A sign-in on the sign-in page is the next of `logins` (the same user by default).
+ * A sign-in on the sign-in page is the next of `logins` (the same user by default); `elsewhere` is who another tab
+ * signed in as, once it says so (GET /auth/me answers for them).
  */
 async function home(
   t: TestContext,
@@ -85,12 +86,14 @@ async function home(
     saved = () => json(202, RECEIPT),
     status = () => json(503, { error: { code: 'unavailable' } }),
     logins = [],
+    elsewhere = () => undefined,
   }: {
     uploaded?: (file: Uploaded, n: number) => Answer | Promise<Answer>;
     previewed?: (body: Record<string, unknown>) => Answer | Promise<Answer>;
     saved?: () => Response;
     status?: () => Response;
     logins?: string[];
+    elsewhere?: () => string | undefined;
   } = {},
 ) {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.UTC(2026, 11, 10) });
@@ -100,7 +103,8 @@ async function home(
   let open = 0; // uploads sent and not answered nor given up
   users += 1;
   let me = `u-${users}`; // who is signed in
-  const signedIn = () => ({ id: me, workspace_id: 'w-1', username: 'lin', csrf_token: 't', locale: 'zh-CN' });
+  let token = 't'; // the session's CSRF token: another tab's session has its own
+  const signedIn = () => ({ id: me, workspace_id: 'w-1', username: 'lin', csrf_token: token, locale: 'zh-CN' });
   globalThis.fetch = (async (url: string, init?: RequestInit) => {
     const path = url.replace('/api/v1', '');
     const method = init?.method ?? 'GET';
@@ -108,7 +112,11 @@ async function home(
       new Promise<never>((_, reject) =>
         init?.signal?.addEventListener('abort', () => reject(new DOMException('given up', 'AbortError'))),
       );
-    if (path === '/auth/me') return json(200, signedIn());
+    if (path === '/auth/me') {
+      const other = elsewhere();
+      if (other !== undefined) [me, token] = [other, `t-${other}-elsewhere`];
+      return json(200, signedIn());
+    }
     if (path === '/auth/login' && method === 'POST') {
       me = logins.shift() ?? me;
       return json(200, signedIn());
@@ -441,6 +449,51 @@ test('a session ended by another request while files go up, another user signs i
   assert.equal(page.bar()?.value, '');
   assert.deepEqual([page.held(), page.receipts()], [[], []]);
   assert.deepEqual([page.saves.length, page.uploads.length], [1, 2]);
+});
+
+/**
+ * The second file still going up, the earlier receipt's next read is refused for its CSRF token: the page asks who is
+ * signed in and takes that session, the sign-in page never shown (another tab signed in as `who`).
+ */
+async function takenOver(t: TestContext, who: (me: string) => string) {
+  const said = { taken: false };
+  let first = '';
+  const page = await home(t, {
+    uploaded: (_, n) => {
+      if (n === 1) return stored(1);
+      said.taken = true;
+      return 'hang';
+    },
+    status: () =>
+      said.taken ? json(403, { error: { code: 'csrf_failed' } }) : json(503, { error: { code: 'unavailable' } }),
+    elsewhere: () => (said.taken ? who(first) : undefined),
+  });
+  first = `u-${users}`;
+  await page.type(link(1));
+  await page.enter(); // saved: its receipt is followed
+  await page.type('两份资料 #工作');
+  await page.attach(fileOf('a.md'), fileOf('b.md'));
+  await page.enter();
+  assert.deepEqual([page.uploads.length, page.open()], [2, 1], 'the second file on its way');
+  await page.wait(POLL_LATER_MS); // the receipt's next read: 403 csrf_failed, then who is signed in
+  await settle();
+  assert.equal(page.open(), 0, 'the upload given up');
+  assert.ok(page.bar(), 'a home page, no sign-in page');
+  return page;
+}
+
+test('the session taken over by another account while files go up: nothing of the draft is theirs (closing C-01)', async (t) => {
+  const page = await takenOver(t, () => 'someone-else');
+  assert.equal(page.bar()?.value, '');
+  assert.deepEqual([page.held(), page.receipts()], [[], []]);
+  assert.deepEqual([page.saves.length, page.uploads.length], [1, 2], 'nothing sent by itself');
+});
+
+test('the session taken over by the same account while files go up: the draft comes back (closing C-01)', async (t) => {
+  const page = await takenOver(t, (me) => me);
+  assert.equal(page.bar()?.value, '两份资料 #工作', 'back in the empty bar');
+  assert.deepEqual(page.held(), ['a.md', 'b.md']);
+  assert.deepEqual([page.saves.length, page.uploads.length], [1, 2], 'nothing sent by itself');
 });
 
 test('the home page left while files go up, the session still on: no draft is kept for later (R8-01)', async (t) => {

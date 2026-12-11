@@ -341,6 +341,7 @@ class _Inline:
         self.marks: list[dict[str, Any]] = []
         self.length = 0
         self.spaced = True  # nothing yet, or a space last: a space is not doubled
+        self.written: list[tuple[int, int]] = []  # each <pre>'s text, kept as written (D11)
 
     def add(self, text: str, *, as_is: bool = False) -> None:
         if not as_is:
@@ -373,6 +374,7 @@ class _Inline:
         if node.name == "pre":
             self.add(_pre_text(node), as_is=True)
             self.marks.append({"type": "code", "start": start, "end": self.length})
+            self.written.append((start, self.length))
             return
         if node.name == "img":  # in a cell or a heading: its text equivalent (a ✓ in a comparison table)
             self.add(_collapsed(str(node.get("alt") or "")))
@@ -397,16 +399,18 @@ class _Inline:
 
     def done(self) -> tuple[str, list[dict[str, Any]]]:
         """The text, leading and trailing spaces and line breaks left out, and its marks, each without the spaces at
-        its ends, outer before inner."""
+        its ends, outer before inner. A <pre>'s text, and its code mark, are kept as written, its indents too (D11: a
+        cell's code that starts with an indent keeps it, closing check C-02); inline code is trimmed as any mark is."""
         whole = "".join(self.parts)
-        lead = len(whole) - len(whole.lstrip(" \n"))
-        text = whole.strip(" \n")
+        lead = min([len(whole) - len(whole.lstrip(" \n")), *(start for start, _ in self.written)])
+        text = whole[lead : max([len(whole.rstrip(" \n")), *(end for _, end in self.written)])]
         marks = []
         for mark in self.marks:
             start, end = max(mark["start"] - lead, 0), min(mark["end"] - lead, len(text))
-            while start < end and text[start] in " \n":
+            trimmed = mark["type"] != "code" or (mark["start"], mark["end"]) not in self.written
+            while trimmed and start < end and text[start] in " \n":
                 start += 1
-            while end > start and text[end - 1] in " \n":
+            while trimmed and end > start and text[end - 1] in " \n":
                 end -= 1
             if end > start:
                 marks.append({**mark, "start": start, "end": end})
