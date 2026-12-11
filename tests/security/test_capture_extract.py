@@ -744,20 +744,32 @@ def edited(saver: Saver, resource: Any) -> Any:
     return row[0]
 
 
+@pytest.mark.parametrize("before", [False, True])
 def test_a_new_article_s_capture_read_again_once_it_was_edited_writes_nothing(
-    saver: Saver, site: Site, run: Callable[..., None]
+    saver: Saver, site: Site, run: Callable[..., None], before: bool
 ) -> None:
     """ADR-084 point 4 (R1-03): a new article's capture writes only while the article has no version, as a fetched
     page's does (ADR-058): its job run again once a user's edit is the current version changes nothing (the same
-    content's version there is not made current over the edit), its revision as it was."""
+    content's version there is not made current over the edit), its revision as it was. So too with a capture accepted
+    before it (its save's first job put off) merged in, its job not run (C5-01): the article's original is no file
+    read for that save."""
     url = link(site, "/members/a")
+    if before:
+        one, _ = captured(saver, page_of("先受理的"), url)
+        held(saver, pipeline.first_job_id(uuid.UUID(one)))
     captured(saver, page_of(SIGNED_IN), url)
     run()
+    if before:
+        held(saver, pipeline.first_job_id(uuid.UUID(one)), False)
+        run(extracts=0)
+        _, (merged, marked) = jobs_held(saver)
+        assert marked
+        held(saver, merged)
     ((resource, *_),) = resources(saver)
     mine = edited(saver, resource)
     ((*_, revision, _, _, _, current),) = resources(saver)
     assert current == mine
-    ((job, _),) = jobs_held(saver)
+    (job, _), *_ = jobs_held(saver)
     saver.rows("UPDATE jobs SET state = 'queued', next_run_at = now() WHERE id = %s RETURNING id", job)
     run(fetch=False)
     assert saver.rows("SELECT state FROM jobs WHERE id = %s", job) == [("succeeded",)]
