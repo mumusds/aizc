@@ -164,33 +164,33 @@ def _capturing(body: schemas.IngestionRequest) -> bool:
 
 def _page(
     conn: Connection, ws: UUID, body: schemas.IngestionRequest, files: list[UUID], links: list[str]
-) -> str | None:
+) -> tuple[str | None, list[Any]]:
     """The request's files checked (_files), and the page a capture is of: source_url, one http(s) link (ADR-084
     point 2), else 422 naming body.source_url. It is read whole, not split as a text's links are (a last `!` or `.` is
     its own, as a Markdown link's target's is: R2-07): the schema has it an absolute URI (no space, no control
     character, its brackets closed), and it must have the identity a merge finds it by (pipeline.identity, R1-07),
     which only an http(s) address with a host has (links.canonical_url: no credentials, a port up to 65535; git's SCP
-    form, the one other it takes, is no absolute URI). None for a request that is no capture.
+    form, the one other it takes, is no absolute URI). None for a request that is no capture. With it, the files' rows
+    as checked, one for each naming in the order named (_files): what the preview titles a note by (R4-01).
 
     A request that may be a capture (_capturing) is checked in ADR-083 point 2's order once its file's type is read
     (save review R2-02): one whose file is no page saves a note, its items (the text's links and the file) counted
     before anything else is checked, then the command, then the file; a page's text makes no item. The file's row is
     read once (_named), and each check reads that: a file uploaded again meanwhile as another type (a deleted one's
-    row takes the new type) is checked as it was read (save review R3-01)."""
+    row takes the new type) is checked as it was read (save review R3-01), and a note's previewed so (R4-01)."""
     rows = _named(conn, ws, files)
     if not _capturing(body):
-        _files(rows, files)
-        return None
+        return None, _files(rows, files)
     if not any(row.media_type == uploads.HTML for row in rows):  # a note, as any (ADR-083)
         _counted(links, 1)
     _not_listed(body, 1)
-    (file,) = _files(rows, files)
-    if file.media_type != uploads.HTML:
-        return None
+    checked = _files(rows, files)
+    if checked[0].media_type != uploads.HTML:
+        return None, checked
     url = str(body.source_url)
     if identity(url) is None:
         raise ApiError("invalid_request", "捕获的页面地址须是一个链接。", details={"fields": ["body.source_url"]})
-    return url
+    return url, checked
 
 
 def _not_one_article(body: schemas.IngestionRequest) -> list[str]:
@@ -229,7 +229,10 @@ def _cited(conn: Connection, ws: UUID, sources: list[UUID]) -> None:
         )
 
 
-FILES = text("SELECT id, state, media_type, size_bytes FROM artifacts WHERE workspace_id = :ws AND id = ANY(:ids)")
+FILES = text(
+    "SELECT id, state, media_type, size_bytes, original_filename FROM artifacts"
+    " WHERE workspace_id = :ws AND id = ANY(:ids)"
+)
 SAVED_FILES = text(
     "UPDATE artifacts SET state = 'available' WHERE workspace_id = :ws AND id = ANY(:ids) AND state = 'staged'"
 )
@@ -271,7 +274,7 @@ def _create(conn: Connection, ctx: AuthContext, key: str, body: schemas.Ingestio
     files = body.asset_ids if "asset_ids" in body.model_fields_set else []
 
     def create(payload_hash: str) -> UUID:
-        page = _page(conn, ws, body, files, links)  # only now, with the key held, as for cited resources
+        page, _ = _page(conn, ws, body, files, links)  # only now, with the key held, as for cited resources
         ingestion: UUID = conn.execute(
             text(
                 """INSERT INTO ingestions(workspace_id, idempotency_key, payload_hash, raw_payload, created_by)
@@ -398,12 +401,13 @@ KNOWN = text(
 
 
 # Each file with the document that has it as its source, if any (the first made, as the save merges into: pipeline).
+# The document each file is the original of, if any: the earliest. A new one's title is the file's as _page read it
+# (save review R4-01: read again here, a file uploaded again meanwhile as a page gave a document the page's name).
 DOCUMENTS = text(
-    """SELECT DISTINCT ON (f.id) f.id AS file, f.original_filename, f.media_type, r.id, r.type, r.subtype, r.title
-       FROM artifacts f
-       LEFT JOIN resources r ON r.workspace_id = f.workspace_id AND r.source_artifact_id = f.id AND r.type = 'document'
-       WHERE f.workspace_id = :ws AND f.id = ANY(:ids)
-       ORDER BY f.id, r.created_at, r.id"""
+    """SELECT DISTINCT ON (r.source_artifact_id) r.source_artifact_id AS file, r.id, r.subtype, r.title
+       FROM resources r
+       WHERE r.workspace_id = :ws AND r.source_artifact_id = ANY(:ids) AND r.type = 'document'
+       ORDER BY r.source_artifact_id, r.created_at, r.id"""
 )
 
 
@@ -424,9 +428,9 @@ def preview_ingestion(
     if "generated_content" in body.model_fields_set:
         _cited(ctx.conn, ws, body.generated_content.source_resource_ids)
     files = body.asset_ids if "asset_ids" in body.model_fields_set else []
-    page = _page(ctx.conn, ws, body, files, links)
+    page, named = _page(ctx.conn, ws, body, files, links)
     if page is not None:  # a capture: one item, the page's, previewed as a link's (ADR-084 point 3)
-        links, files = [page], []
+        links, files, named = [page], [], []
     raw = body.model_dump(mode="json", exclude_unset=True)
     # text without a link or a file, and generated content, is one item
     asked: list[str | None] = [*links] or ([] if files else [None])
@@ -461,19 +465,19 @@ def preview_ingestion(
         )
     documents = {row.file: row for row in ctx.conn.execute(DOCUMENTS, {"ws": ws, "ids": files})}
     previewed: set[UUID] = set()
-    for file in files:
-        row = documents[file]
+    for file, read in zip(files, named, strict=True):
+        row = documents.get(file)
         # a file named again is merged into the document its earlier item makes or merges into (R4-02)
-        status = "repeated" if file in previewed else "new" if row.id is None else "existing"
+        status = "repeated" if file in previewed else "new" if row is None else "existing"
         previewed.add(file)
         items.append(
             schemas.IngestionPreviewItem.model_validate(
                 {
                     "status": status,
-                    "resource_id": row.id,
+                    "resource_id": None if row is None else row.id,
                     "resource_type": "document",
-                    "resource_subtype": row.subtype,
-                    "title": (uploads.title_of(row.original_filename, row.media_type) if row.id is None else row.title)
+                    "resource_subtype": None if row is None else row.subtype,
+                    "title": (uploads.title_of(read.original_filename, read.media_type) if row is None else row.title)
                     if titles
                     else None,
                 }

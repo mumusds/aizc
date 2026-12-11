@@ -722,7 +722,47 @@ def test_a_file_uploaded_again_as_another_type_while_its_save_is_checked_is_chec
     answered = preview(saver, body) if operation == "preview" else saver.post(body)
     assert again == [file]  # the same row, uploaded again meanwhile
     assert answered.status_code == 422, answered.text
+    error = answered.json()["error"]  # the page's file deleted, not a note's 201 items (save review R4-02)
+    assert (error["code"], error["details"]) == ("invalid_request", {"fields": ["body.asset_ids"]})
     assert saver.counts() == (0, 0, 0)
     assert saver.rows("SELECT media_type, state FROM artifacts WHERE id = %s", uuid.UUID(file)) == [
         ("text/plain", "staged")  # as uploaded again, made available by no save
+    ]
+
+
+def test_a_note_s_file_uploaded_again_as_a_page_while_it_is_previewed_is_previewed_as_it_was_read(
+    app: FastAPI, saver: Saver, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ADR-084 point 2, ADR-083 point 2 (save review R4-01): a request shaped like a capture whose file is text is
+    previewed as a note's save, titled by the file's name as it was read. The file deleted and the same bytes uploaded
+    again as a page (the same row, its type and name now the page's) while the preview is made change neither: one new
+    document, its title the text's name."""
+    data = b"plain notes, no markup"
+    file = uploaded(saver, data, "notes.txt")
+    _, token = issue(saver, ["ingest:write"])
+    client = browser(app)  # its own cookie jar and credential: the preview's session is not waited for
+    real = ingestions._files
+    again: list[str] = []
+
+    def files(*args: Any, **kwargs: Any) -> Any:
+        if not again:  # once, the file's row read: deleted, then the same bytes uploaded again as a page
+            saver.rows("UPDATE artifacts SET state = 'deleted', deleted_at = now() WHERE id = %s RETURNING id",
+                       uuid.UUID(file))  # fmt: skip
+            response = client.post(
+                "/api/v1/assets", files={"file": ("page.html", data, "application/octet-stream")},
+                data={"purpose": "upload"}, headers=token,
+            )  # fmt: skip
+            assert response.status_code == 201, response.text
+            again.append(str(response.json()["id"]))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(ingestions, "_files", files)
+    answered = preview(saver, {"source_kind": "manual", "client": "web", "asset_ids": [file], "source_url": URL})
+    assert again == [file]  # the same row, uploaded again meanwhile
+    assert answered.status_code == 200, answered.text
+    assert answered.json()["items"] == [
+        {"status": "new", "resource_id": None, "resource_type": "document", "resource_subtype": None, "title": "notes"}
+    ]
+    assert saver.rows("SELECT media_type, original_filename FROM artifacts WHERE id = %s", uuid.UUID(file)) == [
+        ("text/html", "page.html")
     ]
