@@ -75,7 +75,8 @@ interface Uploaded {
 /**
  * The home page signed in. Each upload is answered by `uploaded` (its n-th; 201 with asset(n) by default), each
  * preview by `previewed`, each save by `saved` (202 by default), each read of the save by `status` (503 by default).
- * A sign-in on the sign-in page is the next of `logins` (the same user by default).
+ * A sign-in on the sign-in page is the next of `logins` (the same user by default); `elsewhere` is who another tab
+ * signed in as, once it says so (GET /auth/me answers for them).
  */
 async function home(
   t: TestContext,
@@ -85,22 +86,26 @@ async function home(
     saved = () => json(202, RECEIPT),
     status = () => json(503, { error: { code: 'unavailable' } }),
     logins = [],
+    elsewhere = () => undefined,
   }: {
     uploaded?: (file: Uploaded, n: number) => Answer | Promise<Answer>;
     previewed?: (body: Record<string, unknown>) => Answer | Promise<Answer>;
     saved?: () => Response;
     status?: () => Response;
     logins?: string[];
+    elsewhere?: () => string | undefined;
   } = {},
 ) {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.UTC(2026, 11, 10) });
   const uploads: Uploaded[] = [];
   const previews: Record<string, unknown>[] = [];
   const saves: Record<string, unknown>[] = [];
+  const tokens: (string | null)[] = []; // the CSRF token each save carried: whose session sent it
   let open = 0; // uploads sent and not answered nor given up
   users += 1;
   let me = `u-${users}`; // who is signed in
-  const signedIn = () => ({ id: me, workspace_id: 'w-1', username: 'lin', csrf_token: 't', locale: 'zh-CN' });
+  let token = 't'; // the session's CSRF token: another tab's session has its own
+  const signedIn = () => ({ id: me, workspace_id: 'w-1', username: 'lin', csrf_token: token, locale: 'zh-CN' });
   globalThis.fetch = (async (url: string, init?: RequestInit) => {
     const path = url.replace('/api/v1', '');
     const method = init?.method ?? 'GET';
@@ -108,7 +113,11 @@ async function home(
       new Promise<never>((_, reject) =>
         init?.signal?.addEventListener('abort', () => reject(new DOMException('given up', 'AbortError'))),
       );
-    if (path === '/auth/me') return json(200, signedIn());
+    if (path === '/auth/me') {
+      const other = elsewhere();
+      if (other !== undefined) [me, token] = [other, `t-${other}-elsewhere`];
+      return json(200, signedIn());
+    }
     if (path === '/auth/login' && method === 'POST') {
       me = logins.shift() ?? me;
       return json(200, signedIn());
@@ -140,6 +149,7 @@ async function home(
     }
     if (path === '/ingestions' && method === 'POST') {
       saves.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+      tokens.push(new Headers(init?.headers).get('X-CSRF-Token'));
       return saved();
     }
     if (path === `/ingestions/${ID}` && method === 'GET') return status();
@@ -163,26 +173,39 @@ async function home(
   };
   const field = container.querySelector('textarea');
   assert.ok(field, 'the command bar is on the home page');
+  const now = () => container.querySelector('textarea') ?? field; // the bar on the page now (a new one after a sign-in)
   const type = (value: string) =>
     act(async () => {
-      Object.getOwnPropertyDescriptor(dom.window.HTMLTextAreaElement.prototype, 'value')?.set?.call(field, value);
-      field.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+      Object.getOwnPropertyDescriptor(dom.window.HTMLTextAreaElement.prototype, 'value')?.set?.call(now(), value);
+      now().dispatchEvent(new dom.window.Event('input', { bubbles: true }));
     });
   /** Files pasted into the bar. */
   const attach = async (...files: File[]) => {
     await act(async () => {
       const event = new dom.window.Event('paste', { bubbles: true, cancelable: true });
       Object.assign(event, { clipboardData: { files, items: [], types: ['Files'], getData: () => '' } });
-      field.dispatchEvent(event);
+      now().dispatchEvent(event);
     });
     await settle();
   };
   const enter = async () => {
     await act(async () => {
-      field.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      now().dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
     });
     await settle();
   };
+  /** Tab pressed in the bar: false if the page took it (it chose another mode). */
+  const tab = async () => {
+    let passed = true;
+    await act(async () => {
+      passed = now().dispatchEvent(
+        new dom.window.KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }),
+      );
+    });
+    await settle();
+    return passed;
+  };
+  const label = () => container.querySelector('.mode-label')?.textContent;
   /** The names of the files the bar holds. */
   const held = () => [...container.querySelectorAll('.cmd__files .tag__name')].map((name) => name.textContent);
   const removeFile = async (at: number) => {
@@ -238,6 +261,8 @@ async function home(
     type,
     attach,
     enter,
+    tab,
+    label,
     held,
     removeFile,
     dialog,
@@ -251,6 +276,7 @@ async function home(
     uploads,
     previews,
     saves,
+    tokens,
     open: () => open,
   };
 }
@@ -441,6 +467,201 @@ test('a session ended by another request while files go up, another user signs i
   assert.equal(page.bar()?.value, '');
   assert.deepEqual([page.held(), page.receipts()], [[], []]);
   assert.deepEqual([page.saves.length, page.uploads.length], [1, 2]);
+});
+
+/**
+ * Another tab signed in as another account while the second file goes up: the earlier receipt's next read finds no
+ * such save for the browser's session (404), the page asks who is signed in and takes that session, the sign-in page
+ * never shown (closing check C-01, its re-check RC-02: the path a real server takes, a read needing no CSRF token).
+ */
+test('the session taken over by another account while files go up: nothing of the draft is theirs (closing C-01)', async (t) => {
+  const said = { taken: false };
+  const page = await home(t, {
+    uploaded: (_, n) => {
+      if (n === 1) return stored(1);
+      said.taken = true;
+      return 'hang';
+    },
+    status: () =>
+      said.taken ? json(404, { error: { code: 'not_found' } }) : json(503, { error: { code: 'unavailable' } }),
+    elsewhere: () => (said.taken ? 'someone-else' : undefined),
+  });
+  await page.type(link(1));
+  await page.enter(); // saved: its receipt is followed
+  await page.type('两份资料 #工作');
+  await page.attach(fileOf('a.md'), fileOf('b.md'));
+  await page.enter();
+  assert.deepEqual([page.uploads.length, page.open()], [2, 1], 'the second file on its way');
+  await page.wait(POLL_LATER_MS); // the receipt's next read: 404, then who is signed in
+  await settle();
+  assert.equal(page.open(), 0, 'the upload given up');
+  assert.ok(page.bar(), 'a home page, no sign-in page');
+  assert.equal(
+    page.field.isConnected,
+    false,
+    "the earlier account's home page gone, not only emptied (re-check RC2-02)",
+  );
+  assert.equal(page.bar()?.value, '');
+  assert.deepEqual([page.held(), page.receipts()], [[], []]);
+  assert.deepEqual([page.saves.length, page.uploads.length], [1, 2], 'nothing sent by itself');
+  await page.type(link(2));
+  await page.enter();
+  assert.deepEqual(page.tokens, ['t', 't-someone-else-elsewhere'], "the next save is sent in someone-else's session");
+});
+
+/**
+ * Another tab signed out and in again as the same account while the files go up: the next upload, a write, is refused
+ * for its CSRF token (403 csrf_failed), the page asks who is signed in and takes that session, the sign-in page never
+ * shown (closing check C-01, its re-check RC-02).
+ */
+test('the session taken over by the same account, an upload refused for its token: the draft comes back (closing C-01)', async (t) => {
+  const said = { taken: false };
+  let first = '';
+  const page = await home(t, {
+    uploaded: (_, n) => {
+      if (n === 1) return stored(1);
+      said.taken = true;
+      return json(403, { error: { code: 'csrf_failed' } });
+    },
+    elsewhere: () => (said.taken ? first : undefined),
+  });
+  first = `u-${users}`;
+  await page.type('两份资料 #工作');
+  await page.attach(fileOf('a.md'), fileOf('b.md'));
+  await page.enter();
+  await settle();
+  assert.ok(page.bar(), 'a home page, no sign-in page');
+  assert.equal(page.bar()?.value, '两份资料 #工作', 'back in the empty bar');
+  assert.deepEqual(page.held(), ['a.md', 'b.md']);
+  assert.deepEqual(page.receipts(), ['两份资料 #工作'], 'its receipt says it was not saved');
+  assert.deepEqual([page.saves.length, page.uploads.length], [0, 2], 'nothing sent by itself');
+});
+
+/**
+ * A page whose upload is refused (403 `code`: for its token by default), a session check then unanswered (503), the bar
+ * as `then` makes it; then another request ends the session, and the same user signs in again. `meanwhile`, if given,
+ * is done while the upload waits for its answer.
+ */
+async function refusedUnchecked(
+  t: TestContext,
+  then: (page: Awaited<ReturnType<typeof home>>) => Promise<void>,
+  code = 'csrf_failed',
+  meanwhile?: (page: Awaited<ReturnType<typeof home>>) => Promise<void>,
+) {
+  const said = { ending: false };
+  let answer = () => {};
+  const page = await home(t, {
+    uploaded: () =>
+      meanwhile
+        ? new Promise<Answer>((done) => {
+            answer = () => done(json(403, { error: { code } }));
+          })
+        : json(403, { error: { code } }),
+    status: () =>
+      said.ending ? json(401, { error: { code: 'not_authenticated' } }) : json(503, { error: { code: 'unavailable' } }),
+  });
+  await page.type(link(1));
+  await page.enter(); // saved: its receipt is followed
+  const original = globalThis.fetch;
+  globalThis.fetch = (async (url: string, init?: RequestInit) =>
+    url.endsWith('/auth/me') ? json(503, { error: { code: 'unavailable' } }) : original(url, init)) as typeof fetch;
+  await page.type('两份资料 #工作');
+  await page.attach(fileOf('a.md'));
+  await page.enter();
+  if (meanwhile) {
+    assert.equal(page.open(), 1, 'the file on its way');
+    await meanwhile(page);
+    answer();
+  }
+  await settle();
+  globalThis.fetch = original;
+  assert.equal(page.hint(), zh['command.upload.failed'], 'whose session it is, not answered: still this one');
+  await then(page);
+  said.ending = true;
+  await page.wait(POLL_LATER_MS); // the receipt's next read: 401
+  assert.equal(page.bar(), null, 'the sign-in page');
+  said.ending = false;
+  await page.signIn(); // the same user
+  return page;
+}
+
+test('an upload refused for its token, unchecked, the session ending later: the draft the bar held comes back', async (t) => {
+  const page = await refusedUnchecked(t, async () => {});
+  assert.equal(page.bar()?.value, '两份资料 #工作', 'back in the empty bar');
+  assert.deepEqual(page.held(), ['a.md']);
+  assert.deepEqual([page.saves.length, page.uploads.length], [1, 1], 'nothing sent by itself');
+});
+
+test('an upload refused for its token, unchecked, then the bar changed: its draft is the bar no more, not kept', async (t) => {
+  const page = await refusedUnchecked(t, (bar) => bar.type('另写的'));
+  assert.equal(page.bar()?.value, '');
+  assert.deepEqual([page.held(), page.receipts()], [[], [link(1)]]);
+});
+
+test('an upload refused for its token, unchecked, then Tab chose search: its draft is the bar no more, not kept', async (t) => {
+  const page = await refusedUnchecked(t, async (bar) => {
+    assert.equal(bar.label(), zh['command.mode.save']);
+    assert.equal(await bar.tab(), false, 'the page took Tab');
+    assert.equal(bar.label(), zh['command.mode.search'], 'its text and file as they were, its mode another');
+  });
+  assert.equal(page.bar()?.value, '');
+  assert.deepEqual([page.held(), page.receipts()], [[], [link(1)]]);
+  assert.deepEqual([page.saves.length, page.uploads.length], [1, 1], 'nothing sent by itself');
+});
+
+test('an upload refused for its token after Tab chose search while it went up: its draft not kept either', async (t) => {
+  const page = await refusedUnchecked(
+    t,
+    async () => {},
+    'csrf_failed',
+    async (bar) => {
+      assert.equal(await bar.tab(), false, 'the page took Tab');
+      assert.equal(bar.label(), zh['command.mode.search']);
+    },
+  );
+  assert.equal(page.bar()?.value, '');
+  assert.deepEqual([page.held(), page.receipts()], [[], [link(1)]]);
+  assert.deepEqual([page.saves.length, page.uploads.length], [1, 1], 'nothing sent by itself');
+});
+
+test('an upload refused for its token after Tab chose search and save again while it went up: its draft not kept either', async (t) => {
+  const page = await refusedUnchecked(
+    t,
+    async () => {},
+    'csrf_failed',
+    async (bar) => {
+      assert.equal(await bar.tab(), false);
+      assert.equal(bar.label(), zh['command.mode.search']);
+      assert.equal(await bar.tab(), false);
+      assert.equal(bar.label(), zh['command.mode.save'], 'back to the mode it went up in');
+    },
+  );
+  assert.equal(page.bar()?.value, '');
+  assert.deepEqual([page.held(), page.receipts()], [[], [link(1)]]);
+  assert.deepEqual([page.saves.length, page.uploads.length], [1, 1], 'nothing sent by itself');
+});
+
+test('an upload refused for anything else (403), the session ending later: as one not answered, its draft not kept', async (t) => {
+  const page = await refusedUnchecked(t, async () => {}, 'forbidden');
+  assert.equal(page.bar()?.value, '');
+  assert.deepEqual([page.held(), page.receipts()], [[], [link(1)]]);
+});
+
+test('an upload refused (403) with the session still this one: the hint says so, everything stays, no receipt', async (t) => {
+  const page = await home(t, { uploaded: () => json(403, { error: { code: 'forbidden' } }) });
+  await page.type('说明');
+  await page.attach(fileOf('a.md'));
+  await page.enter();
+  await settle();
+  assert.equal(page.hint(), zh['command.upload.failed']);
+  assert.equal(page.bar()?.value, '说明');
+  assert.deepEqual([page.held(), page.receipts()], [['a.md'], []]);
+  await act(async () => navigate(LINKS));
+  await settle();
+  await act(async () => navigate('/'));
+  await settle();
+  assert.deepEqual(page.receipts(), [], 'the session did not change: no draft kept for later');
+  assert.deepEqual([page.saves.length, page.uploads.length], [0, 1]);
 });
 
 test('the home page left while files go up, the session still on: no draft is kept for later (R8-01)', async (t) => {
