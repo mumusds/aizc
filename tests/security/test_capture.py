@@ -561,10 +561,14 @@ def test_a_capture_finds_the_browser_s_address_first_whatever_a_save_commits_whi
     monkeypatch.setattr(pipeline, "as_captured", looking)
     assert worker.cycle(engine, pipeline.HANDLERS, timedelta(seconds=30))
     (made_by,) = other
-    made = {i["link"]: i["resource_id"] for i in saver.status(made_by)["items"]}
+    links = saved.split()
+    items = saver.status(made_by)["items"]
+    assert sorted((i["link"], i["resource_type"]) for i in items) == sorted((link, "article") for link in links)
+    made = {i["link"]: i["resource_id"] for i in items}
+    assert None not in made.values() and len(set(made.values())) == len(links)  # each its own article
     (captured,) = [i["resource_id"] for i in saver.status(second)["items"]]
     assert captured != made[IN_CHINESE]
-    if AS_SENT in made:
+    if len(links) == 2:  # what is expected follows what was saved, not what came of it (save review R8-01)
         assert captured == made[AS_SENT]
     else:
         assert [(row[0]["resource_id"], "merged" in row[0]) for row in jobs_of(saver, extracting.EXTRACT)] == [
