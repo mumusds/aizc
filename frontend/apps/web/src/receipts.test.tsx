@@ -163,6 +163,7 @@ async function home(
   const jobGets: string[] = [];
   let retries = 0;
   const refreshes: { resource: string; body: unknown }[] = [];
+  const searches: unknown[] = []; // POST /search, the live search's included
   globalThis.fetch = (async (url: string, init?: RequestInit) => {
     const path = url.replace('/api/v1', '');
     const method = init?.method ?? 'GET';
@@ -251,6 +252,10 @@ async function home(
         init?.signal?.addEventListener('abort', () => reject(new DOMException('given up', 'AbortError')));
         if (answer !== 'hang') Promise.resolve(answer).then(resolve, reject);
       });
+    }
+    if (path === '/search' && method === 'POST') {
+      searches.push(JSON.parse(String(init?.body)) as unknown);
+      return json(200, { results: [] });
     }
     throw new Error(`unexpected ${method} ${url}`);
   }) as typeof fetch;
@@ -344,6 +349,7 @@ async function home(
     jobGets,
     retries: () => retries,
     refreshes,
+    searches,
     checksOut: () => checksOut,
     checks: () => checks,
     requests: () => requests,
@@ -4176,13 +4182,15 @@ test('back from the back-forward cache, the receipts cleared, under another acco
   assert.equal(page.checks(), checks + 1, 'whose session it is, asked as the page came back');
   await page.type('回来以后写的');
   await page.enter();
+  await page.wait(SECOND); // past the live search's wait
   assert.equal(page.bar()?.value, '回来以后写的', 'Enter waits for the check: the text stays in the bar');
-  assert.equal(page.posts.length, posts, 'nothing sent before it');
+  assert.deepEqual([page.posts.length, page.searches.length], [posts, 0], 'nothing sent before it, searched neither');
   held.state.holding = false;
   await act(async () => held.releases[0]?.());
   await settle();
   await settle();
-  assert.equal(page.posts.length, posts, "another account's browser: nothing sent");
+  await page.wait(SECOND);
+  assert.deepEqual([page.posts.length, page.searches.length], [posts, 0], "another account's browser: nothing sent");
   assert.equal(page.field.isConnected, false, "the other account's home page");
   assert.deepEqual([page.rows().length, page.bar()?.value ?? ''], [0, '']);
 });
@@ -4227,4 +4235,99 @@ test('back from the back-forward cache, the home page left before its check was 
   for (const release of held.releases) await act(async () => release());
   await settle();
   assert.deepEqual([page.posts.length, page.bar()?.value, page.rows().length], [1, '', 1], 'checked: saved');
+});
+
+test('back from the back-forward cache, the same session: text typed before the check is searched once, after it (C-01)', async (t) => {
+  const held = heldChecks();
+  const page = await home(t, { meWait: held.meWait });
+  t.after(held.all);
+  await cached('pagehide');
+  held.state.holding = true;
+  await cached('pageshow');
+  await settle();
+  await page.type('向量数据库');
+  await page.wait(SECOND); // past the live search's wait
+  assert.equal(page.searches.length, 0, 'the session not checked: not searched');
+  await page.enter();
+  assert.equal(page.searches.length, 0, 'Enter waits for the check');
+  held.state.holding = false;
+  await act(async () => held.releases[0]?.());
+  await settle();
+  await page.wait(SECOND);
+  assert.equal(page.searches.length, 1, 'checked: searched once');
+});
+
+test('a check given up as the page goes into the cache again, its 401 come before its body: no sign-in page, asked again (C-02)', async (t) => {
+  const page = await home(t, { post: () => json(422, { error: { code: 'invalid_request' } }) });
+  await page.type(ARTICLE);
+  await page.enter(); // refused: its draft back in the bar
+  const harness = globalThis.fetch;
+  let cut = true; // GET /auth/me answers 401 at once, its body coming till the request is given up
+  globalThis.fetch = (async (url: string, init?: RequestInit) => {
+    if (!cut || !url.endsWith('/auth/me')) return harness(url, init);
+    const body = new ReadableStream({
+      start(controller) {
+        init?.signal?.addEventListener('abort', () => controller.error(new DOMException('given up', 'AbortError')));
+      },
+    });
+    return new Response(body, { status: 401, headers: { 'Content-Type': 'application/json' } });
+  }) as typeof fetch;
+  await cached('pagehide');
+  await cached('pageshow'); // asked: a 401's head, its body not come
+  await settle();
+  await cached('pagehide'); // into the cache again: that check given up
+  await settle();
+  assert.ok(page.bar(), 'no sign-in page: the 401 is of a check given up');
+  cut = false;
+  await cached('pageshow');
+  await settle();
+  assert.deepEqual([page.rows().length, page.bar()?.value], [1, ARTICLE], 'asked again, the same session: shown');
+});
+
+for (const [whose, other] of [
+  ['another account', { id: 'u-other', workspace_id: 'w-other', csrf_token: 'elsewhere' }],
+  ['the same user in another session', { csrf_token: 'signed-in-again' }],
+] as const) {
+  test(`back under ${whose}, the second ask of who is signed in not answered: asked again till it is, nothing sent (C-03)`, async (t) => {
+    const first = lin();
+    let changed = false;
+    let asked = 0; // GET /auth/me once the page is up: the second is not answered
+    const page = await home(t, {
+      users: [first],
+      me: () => (changed ? { ...first, ...other } : first),
+      meWait: () => ((asked += 1) === 2 ? Promise.reject(new TypeError('offline')) : Promise.resolve()),
+    });
+    await cached('pagehide');
+    changed = true;
+    await cached('pageshow'); // another session: who is signed in asked again, not answered
+    await settle();
+    assert.equal(asked, 2);
+    await page.type(ARTICLE);
+    await page.enter();
+    assert.deepEqual([page.posts.length, page.bar()?.value], [0, ARTICLE], 'Enter waits');
+    await page.wait(CHECK_AGAIN_MS); // checked again: asked again, answered
+    await settle();
+    assert.equal(page.field.isConnected, false, "that session's home page");
+    assert.deepEqual([page.posts.length, page.bar()?.value ?? ''], [0, ''], 'nothing sent');
+  });
+}
+
+test('Enter pressed while the check after the cache waits, the page back in the cache before it is answered: that Enter goes (C-04)', async (t) => {
+  const held = heldChecks();
+  const page = await home(t, { meWait: held.meWait });
+  t.after(held.all);
+  held.state.holding = true;
+  await cached('pagehide');
+  await cached('pageshow');
+  await settle();
+  await page.type(ARTICLE);
+  await page.enter(); // waits for the check
+  await cached('pagehide'); // the bar emptied, the check given up
+  await cached('pageshow');
+  await settle();
+  await page.type(ARTICLE); // the same text again, no Enter
+  held.state.holding = false;
+  await act(async () => held.releases.at(-1)?.());
+  await settle();
+  assert.deepEqual([page.posts.length, page.bar()?.value], [0, ARTICLE], 'checked: nothing sent, the text in the bar');
 });

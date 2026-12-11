@@ -145,6 +145,7 @@ export function App() {
         setTyped('');
         setForced(null);
         setFiles([]);
+        setWaiting(null); // an Enter waiting was for the bar emptied here (C-04)
       });
     };
     window.addEventListener('pagehide', hidden);
@@ -180,18 +181,21 @@ export function App() {
   }, [call]);
 
   const { later, clear } = search;
+  // back from the back-forward cache, whose session it is not answered yet: nothing is searched, and Enter waits
+  // (ADR-053 point 6, R8-03, closing check C-01)
+  const held = receipts.held;
   useEffect(() => {
     const query = trim(typed);
     // A command word being typed (the menu open, / alone included) is no search yet: Enter decides what it is.
     // Text an input method is still composing (pinyin before its characters are chosen) is not sent either: the
     // search waits for the composed text and rests from there.
     const sendable = query !== '' && commandWord(typed) === null && !tooLong(query) && liveSearchAllowed(typed);
-    if (preferences && mode === 'search' && found.command === null && sendable && !composing) {
+    if (preferences && !held && mode === 'search' && found.command === null && sendable && !composing) {
       later(query);
     } else {
       clear();
     }
-  }, [typed, preferences, mode, found.command, composing, later, clear]);
+  }, [typed, preferences, held, mode, found.command, composing, later, clear]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -294,7 +298,6 @@ export function App() {
   const { run: searchNow } = search;
   const saveLater = useRef(saveNow);
   saveLater.current = saveNow;
-  const held = receipts.held;
   useEffect(() => {
     if (!preferences || !waiting || composing || held) return; // text being composed: decided on what it becomes
     setWaiting(null);

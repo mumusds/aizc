@@ -592,7 +592,11 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
         signal.addEventListener('abort', giveUp);
         let me: { id?: unknown; workspace_id?: unknown; csrf_token?: unknown };
         try {
-          me = await call<typeof me>('GET', '/auth/me', undefined, { signal: given.signal });
+          // given up as the page went into the cache: a 401 whose body was still coming ends no session (C-02)
+          me = await call<typeof me>('GET', '/auth/me', undefined, {
+            signal: given.signal,
+            stale: () => !live || mine !== round,
+          });
         } catch (failure) {
           // not answered (offline, a server error, no answer in time): asked again, what was kept staying out of sight
           // till then; a 401 ends the session
@@ -604,14 +608,18 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
           signal.removeEventListener('abort', giveUp);
         }
         if (!live || current() !== from) return;
+        // the page catching up: if that ask is not answered either (the session not taken), checked again (C-03)
+        const caughtUp = () => {
+          if (live && mine === round && current() === from) again = setTimeout(check, CHECK_AGAIN_MS);
+        };
         if (`${String(me.id)}:${String(me.workspace_id)}` !== owner) {
           forget(); // someone else's browser now: this account's receipts go, unseen
-          void recheck(from);
+          void recheck(from).then(caughtUp);
         } else if (me.csrf_token !== token) {
           // the same user, another session: its receipts are retried no more (their drafts can come back) once the
           // page has caught up
           change(store.receipts.map((r) => (r.session === from ? { ...r, session: -1 } : r)));
-          void recheck(from);
+          void recheck(from).then(caughtUp);
         } else show();
       });
     };
