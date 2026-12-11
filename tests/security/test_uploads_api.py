@@ -5,6 +5,7 @@ bytes are the same file, its first upload's name and type kept; the body is pars
 credential revoked while the body came writes nothing."""
 
 import asyncio
+import hashlib
 import io
 import json
 import tempfile
@@ -206,6 +207,58 @@ def test_a_capture_of_bytes_first_uploaded_as_plain_text_is_unsupported_the_file
     assert response.status_code == 415
     assert contract.check("uploadAsset", response)["error"]["code"] == "unsupported_media_type"
     assert kept(live_db, user.account) == [(uuid_of(first), "staged", uploads.TEXT, "words.txt", len(words))]
+
+
+def test_bytes_kept_as_plain_text_and_gone_from_the_store_are_no_capture_and_not_written_back(
+    user: User, store: Path, live_db: LiveDatabase, contract: Contract
+) -> None:
+    """ADR-084 point 1 (R1-08): the type the same bytes have already is looked at under their row's lock, before the
+    store is written or mended, so a capture refused for it writes nothing: their file, gone from the store, stays
+    gone."""
+    words = b"just words, no markup, kept as text"
+    first = contract.check("uploadAsset", upload(user, words, "words.txt"))
+    path = store / storage.object_key(user.account.workspace_id, hashlib.sha256(words).hexdigest())
+    path.unlink()
+    response = upload(user, words, "page.html", "text/html", purpose="capture")
+    assert response.status_code == 415
+    assert contract.check("uploadAsset", response)["error"]["code"] == "unsupported_media_type"
+    assert not path.exists()
+    assert kept(live_db, user.account) == [(uuid_of(first), "staged", uploads.TEXT, "words.txt", len(words))]
+    assert upload(user, words, "again.txt").status_code == 201  # control: an upload of them mends the store
+    assert path.read_bytes() == words
+
+
+def test_bytes_kept_as_plain_text_then_deleted_are_staged_again_as_the_captured_page(
+    user: User, live_db: LiveDatabase, contract: Contract
+) -> None:
+    """ADR-084 point 1 (R1-08): the type looked at first is that of bytes staged or available; deleted ones are staged
+    again with this upload's type and name (ADR-083 point 1), a page now."""
+    words = b"just words, no markup, kept as text, then deleted"
+    first = contract.check("uploadAsset", upload(user, words, "words.txt"))
+    with live_db.admin() as su:
+        su.execute("UPDATE artifacts SET state = 'deleted', deleted_at = now() WHERE id = %s", (uuid_of(first),))
+    again = contract.check("uploadAsset", upload(user, words, "page.html", "text/html", purpose="capture"))
+    assert (again["id"], again["media_type"], again["purpose"]) == (first["id"], uploads.HTML, "capture")
+    assert kept(live_db, user.account) == [(uuid_of(first), "staged", uploads.HTML, "page.html", len(words))]
+
+
+def test_bytes_a_fetch_kept_and_gone_from_the_store_are_no_upload_and_not_written_back(
+    user: User, app: FastAPI, store: Path, live_db: LiveDatabase, contract: Contract
+) -> None:
+    """ADR-083 point 1 as ADR-084 point 1 has it (R1-08): bytes kept as a kind no save takes (a fetched page's WARC)
+    are refused before the store is written: their file, gone from it, stays gone."""
+    warc = b"WARC/1.1\r\nWARC-Type: response\r\nContent-Length: 3\r\n\r\nok!\r\n\r\n"
+    ws = user.account.workspace_id
+    with app.state.engine.begin() as conn:
+        conn.execute(text("SELECT set_config(:name, :ws, true)"), {"name": WORKSPACE_SETTING, "ws": str(ws)})
+        kept_page = storage.put(conn, app.state.config, ws, warc, "application/warc")
+    path = store / storage.object_key(ws, kept_page.sha256)
+    path.unlink()
+    response = upload(user, warc, "page.warc.txt", "text/plain")
+    assert response.status_code == 415
+    assert contract.check("uploadAsset", response)["error"]["code"] == "unsupported_media_type"
+    assert not path.exists()
+    assert kept(live_db, user.account) == [(kept_page.id, "available", "application/warc", None, len(warc))]
 
 
 def test_a_token_needs_ingest_write_a_session_its_csrf_token_and_no_credential_is_unauthenticated(

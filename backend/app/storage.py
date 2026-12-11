@@ -40,7 +40,7 @@ import hashlib
 import os
 import secrets
 import stat
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from dataclasses import dataclass
 from typing import Any, Protocol
 from uuid import UUID
@@ -67,6 +67,11 @@ class StorageUnavailable(Exception):
 
 class Quarantined(Exception):
     """The content is quarantined in this workspace: it is not stored or read again."""
+
+
+class OtherKind(Exception):
+    """The content is kept staged or available as a kind of file the caller does not take (its first upload's, a
+    fetch's): nothing of the call is written, the store neither written nor mended."""
 
 
 class NotAvailable(Exception):
@@ -229,12 +234,20 @@ def put(
 
 
 def stage(
-    conn: Executes, config: AppConfig, workspace_id: UUID, data: bytes, media_type: str, original_filename: str | None
+    conn: Executes,
+    config: AppConfig,
+    workspace_id: UUID,
+    data: bytes,
+    media_type: str,
+    original_filename: str | None,
+    kinds: Collection[str] | None = None,
 ) -> Stored:
     """Stores an upload's bytes for the workspace, as `put` does, and returns their artifact: staged when it is new,
     or was deleted (then with this media type and file name); as it is when it is staged or available, its first
-    upload's type and name kept (an id an upload was given keeps what it was given it for). Raises as `put` does."""
-    return _saved(conn, config, workspace_id, data, media_type, original_filename, "staged")
+    upload's type and name kept (an id an upload was given keeps what it was given it for). Raises as `put` does, and
+    OtherKind when it is staged or available as a type not among `kinds`, found under its row's lock before the store
+    is written or mended (ADR-084 point 1, R1-08)."""
+    return _saved(conn, config, workspace_id, data, media_type, original_filename, "staged", kinds)
 
 
 def _saved(
@@ -245,11 +258,12 @@ def _saved(
     media_type: str,
     original_filename: str | None,
     state: str,
+    kinds: Collection[str] | None = None,
 ) -> Stored:
     sha256 = hashlib.sha256(data).hexdigest()
     conn.execute(text("SAVEPOINT storage_put"))
     try:
-        stored = _put(conn, config, workspace_id, data, sha256, media_type, original_filename, state)
+        stored = _put(conn, config, workspace_id, data, sha256, media_type, original_filename, state, kinds)
     except BaseException:
         conn.execute(text("ROLLBACK TO SAVEPOINT storage_put"))  # which keeps the savepoint: a caller's of the same
         conn.execute(text("RELEASE SAVEPOINT storage_put"))  # name, made earlier, would be shadowed by it
@@ -267,6 +281,7 @@ def _put(
     media_type: str,
     original_filename: str | None,
     state: str,
+    kinds: Collection[str] | None,
 ) -> Stored:
     key = object_key(workspace_id, sha256)
     for _ in range(3):  # a conflicting row may move off the key (a repair, committed) before it is locked
@@ -298,6 +313,8 @@ def _put(
         if other.object_key != key or other.sha256 != sha256 or other.size_bytes != len(data):
             raise Corrupt(str(other.id))
     row = rows[0]  # the only one: the key's
+    if kinds is not None and row.state != "deleted" and row.media_type not in kinds:
+        raise OtherKind(row.media_type)  # before the store is written or mended (R1-08)
     try:
         with _directories(config, workspace_id, sha256, create=True) as (root, workspace, shard):
             if not _holds(shard, sha256, sha256, len(data)):

@@ -3483,7 +3483,7 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
 
 **决定。**
 
-1. **上传捕获的页面：`uploadAsset` 的 `purpose=capture`。** 只收 HTML：按 ADR-083 第 1 条从内容认出的类型是 `text/html` 的才收（UTF-8，开头是 `<!doctype html` 或 `<html`，或文件名以 `.html`、`.htm` 结尾），别的 415（`unsupported_media_type`），什么都不存。别的规则（认证、请求体、上限、暂存、同样的字节同一个文件、隔离的 409、存储 503）与 `upload` 相同；回答的 `purpose` 是 `capture`。用途不存：同样的字节无论以哪种用途上传都是同一个文件，第一次的文件名与类型照旧（ADR-083 第 1 条）；这个文件已有的类型不是 `text/html` 的（同样的字节先以 `.txt` 之类的名字上传过），也 415，文件照旧。ADR-083 第 1 条“`capture` 回 422”由本条取代；`generated` 仍是 422。OpenAPI 里请求的 `purpose` 与回答的 `Asset.purpose` 都是 `upload`、`capture` 两个值（ADR-083 第 1 条按 R5-05 写成只有 `upload` 的 `const`，本条加回 `capture`；`generated` 必定被拒，不列）。
+1. **上传捕获的页面：`uploadAsset` 的 `purpose=capture`。** 只收 HTML：按 ADR-083 第 1 条从内容认出的类型是 `text/html` 的才收（UTF-8，开头是 `<!doctype html` 或 `<html`，或文件名以 `.html`、`.htm` 结尾），别的 415（`unsupported_media_type`），什么都不存。别的规则（认证、请求体、上限、暂存、同样的字节同一个文件、隔离的 409、存储 503）与 `upload` 相同；回答的 `purpose` 是 `capture`。用途不存：同样的字节无论以哪种用途上传都是同一个文件，第一次的文件名与类型照旧（ADR-083 第 1 条）；这个文件已有的类型不是 `text/html` 的（同样的字节先以 `.txt` 之类的名字上传过），也 415，文件照旧：存储锁住这个文件的行以后、写入或修补对象以前就核对它已有的类型（`upload` 也这样核对它是不是上传收的类型，比如抓取留下的 WARC 记录不是），被拒的请求不写对象存储。ADR-083 第 1 条“`capture` 回 422”由本条取代；`generated` 仍是 422。OpenAPI 里请求的 `purpose` 与回答的 `Asset.purpose` 都是 `upload`、`capture` 两个值（ADR-083 第 1 条按 R5-05 写成只有 `upload` 的 `const`，本条加回 `capture`；`generated` 必定被拒，不列）。
 
 2. **捕获的存入。** `createIngestion` 与 `previewIngestion` 的请求同时满足以下两条时，是一次捕获（生成的内容本来就不带文件，ADR-039）：
    - 写了 `source_url`；
@@ -3492,7 +3492,7 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
    捕获只有一项：`source_url` 指的那个页面，这一项的链接就是 `source_url`，文件是捕获的内容。
 
    - **检查**（写任何行以前，与别的 422 同一处）：
-     - `source_url` 要是一个链接：按读文字里的链接的同一规则（`links.links_in`）读它，读出来的恰好是整个 `source_url`（http 或 https 开头，没有空白，结尾没有句末的标点）。不合的回 422（`invalid_request`，字段 `body.source_url`）。
+     - `source_url` 要是一个链接：按读文字里的链接的同一规则（`links.links_in`）读它，读出来的恰好是整个 `source_url`（http 或 https 开头，没有空白，结尾没有句末的标点），并且按合并用的同一规则（ADR-044 的规范化链接）得出身份：规范化时出错、得不出身份的（比如端口超出 65535、方括号里的地址没有闭合）也不合，否则每次存入都会新建一个资源。不合的回 422（`invalid_request`，字段 `body.source_url`）；预览与存入在同一处检查。
      - 文件的检查照 ADR-083 第 2 条（文件在不在、是不是这个工作区的、隔离的、`link_extract` 不是 `none` 的 422）；项数只算这一项，文字里的链接不算。
    - **文字**：与生成的内容相同（ADR-039），随附的文字只给 #标签，里面的链接不成项；备注只取 `hints.note`。
    - **不是捕获的请求**：照旧。`source_url` 仍只是来源记录的地址（F09）；有几个文件时，或者文件不是 HTML 时，文件各成一篇笔记（ADR-083）。
@@ -3503,16 +3503,16 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
      - 标题与地址照链接项；
      - `source_artifact_id` 是捕获的文件，文件变成 `available`；
      - `source_kind` 照请求；
-     - `ai_policy` 照存入的选项（`options.ai_policy`）；没写或写了 `inherit` 时是 `local_only`（见下文）。
+     - `ai_policy` 照存入的选项（`options.ai_policy`）；没写或写了 `inherit` 时，取 `local_only` 与文章此刻继承的有效策略（成员偏好里最严的，docs/12 第 4 节）中更严的一个，写在资源上：成员偏好是 `disabled` 的写 `disabled`（见下文）。
 
      不排抓取任务，直接排抽取任务。载荷是 `resource_id`、`item_id` 与 `artifact_id`（捕获的文件），任务行带 `ingestion_id` 与 `item_id`。项是 `processing`，由抽取任务结束（ADR-058 第 2 条）。
-   - **已有的资源**：这一项照链接的合并规则是 `duplicate`，合并进它（标签、备注、来源，放回资料库）。它是 `article` 时（不论有没有原件、有没有版本、是不是抓取受阻），还要做三件事：
+   - **已有的资源**：这一项照链接的合并规则合并进它（标签、备注、来源，放回资料库）。它是 `article`（不论有没有原件、有没有版本、是不是抓取受阻）、请求又不是只留链接时，还要做三件事：
      - 它的 `source_artifact_id` 改成捕获的文件，文件变成 `available`；
-     - `ai_policy` 是 `inherit` 或 `remote_allowed` 的改成 `local_only`；
-     - 排抽取任务（载荷同上，加 `merged: "yes"`，与 ADR-083 第 2 条合并进文档的转换任务带的相同）。
+     - `ai_policy` 不比 `local_only` 宽：合并（ADR-044）以后是 `remote_allowed` 的改成 `local_only`；是 `inherit` 的，写成 `local_only` 与它此刻继承的有效策略中更严的一个（成员偏好是 `disabled` 的仍是 `disabled`）；本来是 `local_only`、`disabled` 的不变；
+     - 排抽取任务（载荷同上，加 `merged: "yes"`，与 ADR-083 第 2 条合并进文档的转换任务带的相同）。这一项是 `processing`，由抽取任务结束为 `duplicate`（与 ADR-083 第 2 条合并进文档、等着转换的项一样），所以抽取结束以前这次存入仍在进行，可以撤销（第 5 条）。
 
-     它不是文章时（网址、开源、视频、笔记、图片……），类型不改（docs/02 第 1 节），捕获的内容不用，文件仍是暂存。
-   - **捕获默认不外发**：登录后才看得到的页面不是公开内容。按 docs/12 第 4 节“自动规则只能更严”，捕获建的文章默认 `local_only`；合并进已有文章时，那篇文章也只会变得更严。
+     别的情况这一项是 `duplicate`，捕获的内容不用，文件仍是暂存（已经 `available` 的照旧）：它不是文章时（网址、开源、视频、笔记、图片……），类型不改（docs/02 第 1 节）；请求只留链接（`options.fetch_content` 为 false 或 `archive_policy` 为 `link_only`）时，与链接项的合并一样，原件、版本与批注都不动。
+   - **捕获默认不外发**：登录后才看得到的页面不是公开内容。按 docs/12 第 4 节“自动规则只能更严”，捕获建的文章默认 `local_only`；合并进已有文章时，那篇文章也只会变得更严。有效策略本来就比 `local_only` 严的（成员偏好 `disabled`），照它写在资源上，不因为捕获变宽，以后成员放宽偏好也不跟着变宽。
    - **原来那次存入的项保持原样**：比如抓取受阻、`needs_action` 的那一项，仍保留它自己的回执与状态（T028 的“保留自己的身份”）。资源的抓取任务以后再跑时，资源已经有原件，按 ADR-050 第 1 条不再抓取，结束它自己的项；抓取任务写回原件只在资源还没有原件时写（ADR-050），不会盖掉捕获的文件。捕获以前已经抓到原件、还没抽取的，那次抽取任务核对到原件已换（ADR-058 第 1 步），什么都不写。
 
    预览里，捕获项是 `new` 或 `existing`，类型与标题照链接项。
@@ -3523,52 +3523,56 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
      - 地址是这一项写下的 `source_url`；
      - 捕获时间是文件收到的时间（artifact 建立的时间）；
      - 来源的类别是捕获那次存入的 `source_kind`（扩展是 `extension`）。
+     - 版本属于内容：同一个资源、同样的字节、同样的解析器与管线只有一个版本（ADR-058 的复用，唯一键里没有来源），它的来源是第一次写下它的那次捕获的；捕获时间是这个工作区第一次收到这些字节的时间（同样的字节是同一个文件，ADR-083 第 1 条），可能早于这一次捕获（比如这些字节先上传过）。后来同样字节的捕获不改这个版本，它自己的类别与地址留在它自己的存入（`source_kind`、`source_url`）与来源记录（`resource_sources`）里。
    - **生产者**：写 `capture/<版本>` 与清洗器的版本。
    - **捕获的抽取在两点上与网页不同**：
-     - **已有内容版本的照样抽取**：新的版本成为当前版本。批注随之迁移（ADR-078），结构任务照 ADR-062 排上，资源 `ready`，修订号加一。抽取以前在锁下再核对：资源的 `source_artifact_id` 仍是载荷里的文件（之后又有一次捕获时，旧的那次不写），资源仍是文章、没有删除。
+     - **合并进来的（`merged`）已有内容版本也照样抽取**：新的版本成为当前版本。批注随之迁移（ADR-078），结构任务照 ADR-062 排上，资源 `ready`，修订号加一。抽取以前在锁下再核对：资源的 `source_artifact_id` 仍是载荷里的文件（之后又有一次捕获、文件不同时，旧的那次不写），资源仍是文章、没有删除。同样的字节是同一个文件，这条核对分不出同样字节的两次捕获，所以新建的那次（没有 `merged`）与抓到的网页一样，只在资源还没有版本时写：之后同样字节的捕获合并进来、先写了版本的，它不写（不按网址保存、不改类型），项照常结束。
      - **合并进已有文章的（`merged`）不按网址保存**：正文再短也写版本、仍是文章（类型由当初的存入定下）。新建的照 ADR-060。标题照 ADR-059：仍是链接时换成网页标题。
    - **项**：
      - 新建的项由抽取任务结束为 `succeeded`；
-     - 合并的项已是 `duplicate`，抽取任务不改它。
+     - 合并的项由抽取任务结束为 `duplicate`，写了版本、没写、失败到底都是；撤销在先的，照撤销留下的。
    - **抽取失败到底**（ADR-058 第 5 条）：
      - 新建的资源 `failed`；
      - 合并的资源保持原来的版本与状态，只是原件已换成捕获的文件。
 
-5. **撤销。** 撤销捕获的存入（ADR-040）取消它的抽取任务；新建的资源照 ADR-040 处理。合并进已有文章时，已经写下的版本留着，与重新抓取得到的版本一样（见代价）。
+5. **撤销。** 撤销捕获的存入（ADR-040）取消它的抽取任务，项是 `cancelled`；新建的资源照 ADR-040 处理。合并进已有文章的，抽取结束以前存入仍在进行，可以撤销：任务取消（运行中的写回整个回滚），文章保持原来的版本与状态，原件已换成捕获的文件、策略已收紧，与抽取失败到底一样；合并带来的来源与用户修订号让它不进回收站（ADR-040，与 ADR-083 第 2 条合并进文档的一样）。抽取已经写下的版本留着，与重新抓取得到的版本一样（见代价）。
 
-6. **服务器不信任客户端的 HTML。** 在受限的子进程里清洗（ADR-055）。脚本、样式、表单与它的控件（包括隐藏字段与写在 `value` 里的值）、事件属性、`iframe` 都不成块（ADR-056 的清洗本来就不留它们）。图片照文章的规则：只留地址，结构任务以后由图片任务取（ADR-070）。
+6. **服务器不信任客户端的 HTML。** 在受限的子进程里清洗（ADR-055）。脚本、样式、表单的控件（包括隐藏字段与写在 `value` 里的值）、事件属性、`iframe` 都不成块（ADR-056 的清洗不留它们；表单里的正文照 ADR-056 留着）。ADR-056 的清洗原来有两处漏洞，本条一并补上，抓到的网页（`extract` 入口）也一样：代码块在清洗以前先定下来（ADR-068），读代码的文字时跳过表单的控件（`textarea`、`select` 与它的选项、`datalist`、`button`、`input`），控件里的值不进代码；公式保留网页自己的 MathML（ADR-057）时，去掉事件属性（`on` 开头的）、`style` 与带地址的属性（`href`、`xlink:href`、`src`、`altimg`、`definitionURL`）。图片照文章的规则：只留地址，结构任务以后由图片任务取（ADR-070）。
 
 7. 不新增接口、表、列、命令、枚举值、文案键。
 
 **代价。**
 - 捕获的识别靠请求的形状（`source_url` 加恰好一个 HTML 文件）：调用方带着来源地址存一个 HTML 文件，会被当成那一页的捕获，存成文章，而不是一篇笔记。
 - 已经按网址保存的页面（比如登录墙回了一个很短的登录页，ADR-060 把它存成了网址）再捕获，不变成文章：docs/02 不许改类型。改这一条要先改 docs/02，记进 `tasks/IDEAS.md`。
-- 合并进已有文章的捕获，撤销时不撤回已写下的版本。
+- 合并进已有文章的捕获，撤销时不撤回已写下的版本；抽取以前撤销的，原件已换成捕获的文件、策略已收紧。
+- 同样的字节再捕获，版本不变：它的来源（地址、类别、捕获时间）是第一次写下它的那次的，这一次的只在它的存入与来源记录里（第 4 条）。
 - 捕获默认不外发：这类文章的摘要与标签只用内网或本机的模型。使用者可以逐条放宽。
 - 用途不存：同样的字节以 `upload` 上传过以后再以 `capture` 上传，是同一个文件，第一次的文件名与类型照旧（ADR-083 第 1 条）。
 
 **验收。**
-- `uploadAsset`：`purpose=capture` 的 HTML 是 201，回答的 `purpose` 是 `capture`、类型是 `text/html`；PDF、纯文本、PNG 是 415，不写行；同样的字节先以纯文本上传过的也 415；`generated` 与别的值仍是 422，OpenAPI 的请求只收 `upload` 与 `capture`；同样的字节以 `upload` 与 `capture` 上传是同一个 id。
+- `uploadAsset`：`purpose=capture` 的 HTML 是 201，回答的 `purpose` 是 `capture`、类型是 `text/html`；PDF、纯文本、PNG 是 415，不写行；同样的字节先以纯文本上传过的也 415，对象存储里这个文件不见了的也不写回（`upload` 遇到抓取留下的 WARC 记录同样）；以纯文本上传过、已经删除的，照这次重新暂存为页面；`generated` 与别的值仍是 422，OpenAPI 的请求只收 `upload` 与 `capture`；同样的字节以 `upload` 与 `capture` 上传是同一个 id。
 - `tests/security/test_capture.py` 用真实 PostgreSQL、本机受控站点与真实子进程，覆盖下面几组。
 - **新页面**：
   - 捕获一个服务器抓不到的页面（受控站点不带登录的请求回 403），用令牌（`ingest:write`）调接口：得到一篇文章，正文里有只在“登录后”可见的标记；
   - 来源的类别是 `extension`，捕获时间是文件收到的时间，生产者写明 `capture/`；
-  - 资源 `local_only`，没有抓取任务，项与存入都结束；
+  - 资源 `local_only`，没有抓取任务，项与存入都结束；成员把文章的默认策略设为 `disabled` 的，资源是 `disabled`（写在资源上，以后放宽偏好也不变宽）；
   - 下载原件（`original_asset_id`）得到提交的字节。
 - **合并进已有文章**：
   - 先用会话存这个链接，抓取受阻（`needs_action`、`FETCH_BLOCKED`）；再用新的幂等键捕获，工作区里这个规范化链接只有一个资源，它的当前版本有登录后的标记，`ai_policy` 是 `local_only`；
-  - 第一次存入的项仍是 `needs_action`，有自己的回执；新的存入的项是 `duplicate`；
+  - 第一次存入的项仍是 `needs_action`，有自己的回执；新的存入的项抽取以前是 `processing`，抽取以后是 `duplicate`；
+  - 成员把文章的默认策略设为 `disabled` 的，合并以后资源是 `disabled`，不是 `local_only`；
+  - 只留链接（两个选项各一次）的捕获合并进已有原件的文章：原件与策略不变，没有它的抽取任务（所以版本与批注也不变），文件仍是暂存，项是 `duplicate`；
   - 已有版本的文章（服务器抓到的是登录页）再捕获：新版本成为当前版本，批注随之迁移；
   - 合并进的不按网址保存：正文短也写版本。
 - **形状与检查**：
-  - `source_url` 不是一个 http(s) 链接的 422，什么都不写；文字里有 200 多个链接的捕获照收，它们不成项；
+  - `source_url` 不是一个 http(s) 链接的 422，什么都不写；端口超出范围、方括号没有闭合的也 422，预览同样；规范化以后相同的两个地址（跟踪参数不同）是同一个资源；文字里有 200 多个链接的捕获照收，它们不成项；
   - 两个文件、或者文件不是 HTML 的，照 ADR-083 存成笔记；
   - 预览里捕获项是 `new` 或 `existing`；
   - 文字里的链接不成项、#标签成为用户标签。
-- **不可信的 HTML**：脚本、样式、表单控件的值与隐藏字段、事件属性里的标记都不在版本里。
+- **不可信的 HTML**：脚本、样式、表单控件的值与隐藏字段、事件属性里的标记都不在版本里，包括代码块里 `textarea`、`option` 的文字与公式 MathML 上的事件属性；抓到的网页与捕获用的是同一份清洗。
 - **合并到别的类型**：网址、开源资源不改类型，不写版本。
-- **两次捕获**：前一次的抽取任务晚到，不写。
-- **撤销**：撤销捕获的存入，取消它的抽取任务。
+- **两次捕获**：前一次的抽取任务晚到，不写；同样的字节先新建了文章、再合并进来，合并的抽取先写了短正文，新建那次的抽取晚到也不写：仍是文章，当前版本与修订号不变，两张回执各自结束（`succeeded`、`duplicate`）；同样的字节从两个入口（`api`、`extension`）、两个地址捕获，只有一个版本，来源是第一次的，第二次的类别与地址在它自己的存入与来源记录里。
+- **撤销**：撤销捕获的存入，取消它的抽取任务；合并进已有文章的捕获，抽取排队时与运行时撤销都是 200，项 `cancelled`，迟到的写回不写，文章的版本与状态、原来那次的回执都不变。
 - **变更测试**：去掉上面每一条规则，都有测试失败。
 
-**影响的文件。** `docs/26_ADR.md`、`contracts/openapi.yaml` 与生成的 `contracts/openapi.json`（`uploadAsset` 的 `purpose` 与 `Asset.purpose` 是 `upload`、`capture`，`IngestionRequest.source_url` 的说明）、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`；`backend/app/api/uploads.py`、`backend/app/api/schemas.py`（`Asset.purpose`）、`backend/app/uploads.py`、`backend/app/api/ingestions.py`、`backend/app/pipeline.py`、`backend/app/extracting.py`、`backend/app/content/child.py`；`tests/security/test_capture.py`（新）、`tests/security/test_uploads_api.py` 与 `tests/security/test_save_files.py` 的有关用例；`tasks/IDEAS.md`。
+**影响的文件。** `docs/26_ADR.md`、`contracts/openapi.yaml` 与生成的 `contracts/openapi.json`（`uploadAsset` 的 `purpose` 与 `Asset.purpose` 是 `upload`、`capture`，`IngestionRequest.source_url` 的说明）、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`；`backend/app/api/uploads.py`、`backend/app/storage.py`、`backend/app/api/schemas.py`（`Asset.purpose`）、`backend/app/uploads.py`、`backend/app/api/ingestions.py`、`backend/app/pipeline.py`、`backend/app/extracting.py`、`backend/app/content/child.py`、`backend/app/content/code.py`、`backend/app/content/extract.py`；`tests/security/test_capture.py`（新）、`tests/security/test_uploads_api.py` 与 `tests/security/test_save_files.py` 的有关用例；`tasks/IDEAS.md`。
