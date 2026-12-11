@@ -29,7 +29,7 @@ from test_save_files import app, documents, engine, save, saver, uploaded
 
 from app import converting, fetching, jobs, pipeline, structuring, uploads, worker
 from app.config import AppConfig
-from app.content import canonical, extract, sandbox
+from app.content import canonical, extract, sandbox, structure
 
 __all__ = ["app", "engine", "saver"]  # fixtures
 MARKDOWN = "# 标题\n\n正文第一段。\n\n- 一\n- 二\n\n[相对](notes/a.md) 与 [绝对](https://example.org/x)\n"
@@ -439,7 +439,8 @@ def test_an_item_failed_for_its_original_ends_succeeded_when_another_job_writes_
 ) -> None:
     """ADR-083 point 3 (round 8's follow-up): as above, but the other save's job writes the body while the retried job
     converts the file. The retried job's write-back finds the body there: no version of its own, and its item ends as
-    converted (succeeded, no warning, its save completed)."""
+    converted (succeeded, no warning, its save completed). Each conversion here warns, as a text PDF's does: the
+    warning is the item's whose job wrote the body only (closing check C-05)."""
     file = uploaded(saver, b"words", "a.txt")
     first = str(save(saver, [file]).json()["ingestion_id"])
     run(converts_run=0)
@@ -455,9 +456,13 @@ def test_an_item_failed_for_its_original_ends_succeeded_when_another_job_writes_
     real = sandbox.run
     seen: list[Any] = []
 
+    def warned(entry: str, data: bytes, wall_s: float) -> Any:
+        return {**real(entry, data, wall_s), "warnings": [structure.REVIEW]}
+
     def meanwhile(entry: str, data: bytes, wall_s: float) -> Any:
-        found = real(entry, data, wall_s)
+        found = warned(entry, data, wall_s)
         if not seen:  # the retried job's conversion (queued first, taken first): the other job runs to its end now
+            monkeypatch.setattr(sandbox, "run", warned)
             seen.append(saver.rows("SELECT id, state FROM jobs WHERE id IN (%s, %s) ORDER BY state", job, other))
             seen.append(worker.cycle(engine, converts, timedelta(seconds=30)))
             seen.append(len(versions(saver)))
@@ -467,7 +472,7 @@ def test_an_item_failed_for_its_original_ends_succeeded_when_another_job_writes_
     run()
     assert seen == [[(other, "queued"), (job, "running")], True, 1]  # the body written while the retried job ran
     assert saver.rows("SELECT state FROM jobs WHERE id IN (%s, %s)", job, other) == [("succeeded",)] * 2
-    assert item_of(saver, second) == ("completed", "duplicate", [])
+    assert item_of(saver, second) == ("completed", "duplicate", [structure.REVIEW])  # its job wrote the body
     assert item_of(saver, first) == ("completed", "succeeded", [])
     assert len(versions(saver)) == 1
 
@@ -1301,6 +1306,28 @@ def test_a_docx_table_with_a_table_in_a_cell_keeps_its_rows_columns_and_merged_c
          {"text": "30", "header": False}],
         [{"text": "合计", "header": False, "colspan": 2}, {"text": "30", "header": False}],
     ]  # fmt: skip
+    assert item_of(saver, ingestion) == ("completed", "succeeded", ["CONTENT_REVIEW_REQUIRED"])
+
+
+def test_a_docx_table_s_code_cell_keeps_its_indents(saver: Saver, run: Callable[..., None]) -> None:
+    """D11 (closing check C-02): a Word table's cell whose paragraphs are code keeps the code as written, its first
+    line's indent too, the code mark over all of it; in a table with a table in a cell (one table block, R8-02) and in
+    a plain one alike."""
+    code = paragraph("    indented()", "Code") + paragraph("done()", "Code")
+    coded = f"<w:tc><w:tcPr/>{code}</w:tc>"
+    inner = "<w:tbl><w:tr>" + cell("主机") + cell("10") + "</w:tr></w:tbl>"
+    holder = f"<w:tbl><w:tr>{cell('服务器')}<w:tc><w:tcPr/>{inner}<w:p/></w:tc>{coded}</w:tr></w:tbl>"
+    plain = f"<w:tbl><w:tr>{cell('脚本')}{coded}</w:tr></w:tbl>"
+    ingestion, _ = saved(saver, run, docx(holder + paragraph("之间") + plain), "code-table.docx")
+    run()
+    ((*_, made, _, _, _, _, _, _),) = versions(saver)
+    blocks = list(canonical.walk(made["blocks"]))
+    assert [block["type"] for block in blocks] == ["table", "paragraph", "table"]
+    written = {"text": "    indented()\ndone()", "header": False, "marks": [{"type": "code", "start": 0, "end": 21}]}
+    assert blocks[0]["attrs"]["cells"] == [
+        [{"text": "服务器", "header": False}, {"text": "主机\n10", "header": False}, written]
+    ]  # fmt: skip
+    assert blocks[2]["attrs"]["cells"] == [[{"text": "脚本", "header": False}, written]]
     assert item_of(saver, ingestion) == ("completed", "succeeded", ["CONTENT_REVIEW_REQUIRED"])
 
 
