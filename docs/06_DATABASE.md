@@ -92,7 +92,7 @@ URL物理唯一约束采用`(workspace_id,url_hash)`避免长URL超过B-tree索�
 
 `search_chunks.chunk_key`必须包含source版本或元数据/user_revision：例如`body:<version_id>:<chunker_version>:0001`、`metadata:<revision>:0001`。否则新旧正文并存重建时会撞`(workspace_id,resource_id,chunk_key)`。激活版本时同事务切换可搜索的版本/元数据revision，不能同时返回过时chunk；旧块按版本保留或回收策略处理。
 
-`version_artifacts`登记AST图片与附件引用，`resources.source_artifact_id`、`content_versions.raw_artifact_id`、ingestion_items.asset_id、exports.artifact_id、import_files.artifact_id均计入GC活引用。永久删除先取消相关任务/处理nullable引用并清空current_version，事务中删除资源关联，再延迟GC；禁止仅扫描正文JSON推断图片无人使用。
+`version_artifacts`登记AST图片与附件引用，`resources.source_artifact_id`、`content_versions.raw_artifact_id`、ingestion_items.asset_id（捕获项的只在项进行中时算，ADR-084）、exports.artifact_id、import_files.artifact_id均计入GC活引用。永久删除先取消相关任务/处理nullable引用并清空current_version，事务中删除资源关联，再延迟GC；禁止仅扫描正文JSON推断图片无人使用。
 
 jobs的item必须属于同一ingestion：使用`(workspace_id,ingestion_id,item_id)`复合外键和item非空时ingestion必须非空的CHECK。无ingestion的刷新任务可两者皆空，不允许混入其他批次的item。
 

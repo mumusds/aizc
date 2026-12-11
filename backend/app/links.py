@@ -500,6 +500,52 @@ def openable(link: str) -> str:
     return uri if absolute_uri(uri) else link
 
 
+# RFC 3987 section 2.2: the characters an IRI holds beyond a URI's (ucschar: not a surrogate, a private use one, a
+# noncharacter, nor plane 14's first 4096), and the bidirectional formatting marks it should not hold as characters
+# (section 4.1, with Unicode 6.3's isolates).
+UCSCHAR = (
+    (0xA0, 0xD7FF), (0xF900, 0xFDCF), (0xFDF0, 0xFFEF),
+    *((plane << 16, (plane << 16) + 0xFFFD) for plane in range(1, 14)), (0xE1000, 0xEFFFD),
+)  # fmt: skip
+BIDI = frozenset({0x200E, 0x200F, *range(0x202A, 0x202F), *range(0x2066, 0x206A)})
+ESCAPES = re.compile(r"(?:%[0-9A-Fa-f]{2})+")
+SCHEME_AUTHORITY = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*:(?://[^/?#]*)?")
+
+
+def iri(uri: str) -> str:
+    """The IRI a URI is written as (RFC 3987 section 3.2): in its path, query and fragment, each run of escapes that
+    makes a UTF-8 character an IRI holds beyond ASCII (UCSCHAR) is that character again; an escape of an ASCII
+    character (a reserved one keeps its role), of no whole character, or of one an IRI does not hold or should not (a
+    private use one, a query's too; a bidirectional mark: BIDI) is kept as written, and the scheme and authority are.
+    A browser gives a link written in another script so encoded (ADR-084 point 3, R3-01)."""
+    head = SCHEME_AUTHORITY.match(uri)
+    at = 0 if head is None else head.end()
+    return uri[:at] + ESCAPES.sub(_characters, uri[at:])
+
+
+def _characters(escapes: re.Match[str]) -> str:
+    """A run of escapes (ESCAPES), each whole UTF-8 character an IRI holds written as it, the rest as it was."""
+    written = escapes.group()
+    octets = bytes.fromhex(written.replace("%", ""))
+    out: list[str] = []
+    at = 0
+    while at < len(octets):
+        lead = octets[at]
+        size = 4 if lead >= 0xF0 else 3 if lead >= 0xE0 else 2 if lead >= 0xC0 else 1  # by its first octet
+        try:
+            character = octets[at : at + size].decode()  # strict: no overlong form, surrogate or missing octet
+        except UnicodeDecodeError:
+            character = ""
+        code = ord(character) if character else -1
+        if code not in BIDI and any(low <= code <= high for low, high in UCSCHAR):
+            out.append(character)
+            at += size
+        else:
+            out.append(written[3 * at : 3 * at + 3])
+            at += 1
+    return "".join(out)
+
+
 # RFC 3986, section 3 and appendix A: an absolute URI, read part by part.
 _SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*")
 _PCT = r"%[0-9A-Fa-f]{2}"

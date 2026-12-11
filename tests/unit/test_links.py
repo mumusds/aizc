@@ -250,6 +250,28 @@ def test_a_link_in_another_script_opens_as_a_uri(link: str, opened: str) -> None
     assert links.openable(link) == opened
 
 
+@pytest.mark.parametrize(
+    ("uri", "written"),
+    [
+        ("https://example.org/%E4%B8%AD%E6%96%87%E6%89%8B%E5%86%8C", "https://example.org/中文手册"),
+        ("https://example.org/a?q=%e4%b8%ad#%E6%96%87", "https://example.org/a?q=中#文"),  # query, fragment, lower case
+        ("https://example.org/%E4%B8%AD%2F%20%25", "https://example.org/中%2F%20%25"),  # ASCII's escapes kept
+        ("https://example.org/%E4%B8", "https://example.org/%E4%B8"),  # no whole character: kept
+        ("https://example.org/%FF%E4%B8%AD", "https://example.org/%FF中"),  # no UTF-8 byte, then a character
+        ("https://example.org/%E2%80%8F%EE%80%80", "https://example.org/%E2%80%8F%EE%80%80"),  # bidi, private: kept
+        ("https://example.org/%EF%B7%90%F3%A0%80%81", "https://example.org/%EF%B7%90%F3%A0%80%81"),  # U+FDD0, U+E0001
+        ("https://example.org/%C2%A0%F0%9F%98%80", "https://example.org/\u00a0😀"),
+        ("https://%E4%B8%AD.example/%E4%B8%AD", "https://%E4%B8%AD.example/中"),  # the authority as it is
+        ("https://example.org/plain", "https://example.org/plain"),
+    ],
+)
+def test_a_uri_is_written_as_its_iri(uri: str, written: str) -> None:
+    """RFC 3987 section 3.2 (ADR-084 point 3, R3-01): what a browser percent-encodes, written as characters again in the
+    path, query and fragment; an escape of an ASCII character, of no whole UTF-8 character, or of a character an IRI
+    does not hold (a bidirectional mark, a private use one) kept as written."""
+    assert links.iri(uri) == written
+
+
 def test_a_note_with_a_long_run_of_spaces_before_a_closing_link_is_trimmed_in_linear_time() -> None:
     text = "开头" + " " * 200_000 + "正文 https://e.org"
     started = time.perf_counter()
