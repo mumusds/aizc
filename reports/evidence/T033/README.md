@@ -352,3 +352,11 @@ T033 按 ADR-083 分片做，每片一个分支，叠在前一片上：
 端到端片合并以后（`1d35f26`，工作区干净）的回归里，`tests/security` 有 3 个失败（日志 `reports/runtime/t033-review/regress-r7-1d35f26/security.out`，SHA-256 `9866e79b57b893aa89e6dc33eca26331f8f653bca7e7a2e674a0e922bb6e2d1e`）：`test_generated_content_api.py` 的两个与 `test_intent_tags_api.py` 的一个自己读状态行，按 `**KEY_ENDS` 给 `READ_STATUS` 的参数，第 7 轮给 `READ_STATUS` 加的 `convert_versions` 只有 `getIngestion` 给了，这三个用例因此报“缺参数”。第 4a 片的检查只跑了转换与存入的几组用例，没有跑到它们。修改（`127a879`）：`KEY_ENDS` 改为 `key_ends()`，调用时读，连同 `convert_versions()`（版本加一时也读得到），`getIngestion` 与两个用例文件都用它。
 
 在 `127a879`（工作区干净）：`tests/security/test_generated_content_api.py`、`tests/security/test_intent_tags_api.py`、`tests/security/test_convert_job.py`、`tests/security/test_save_files.py`、`tests/security/test_ingestions_api.py`、`tests/security/test_cancel_retry_api.py` 297 个通过；`ruff check`、`ruff format --check`、`mypy`（183 个文件）通过。都带 `-W error`，真实 PostgreSQL 17。脚本 `reports/runtime/t033-review/checks-r7/checks-b.sh`（SHA-256 `ebb3a063b9a950d86d7d85d43f1d40987d92d5d52691479110f9e48bb70b78d3`），`summary-b.txt` 的 SHA-256 是 `1a181590b96018ee430acd42890cf37f617ebb39575217b674770e693cf7173f`。回归改在合并了这一修改的端到端片上重跑。
+
+## 合同审核第 8 轮以后的修改（第 5a 片）
+
+合同第 8 轮审核（`reports/evidence/T033/review-contract.md`）的 R8-01 落在第 5a 片（`agent/T033-upload`，`307087b`；之后合并了第 4b 片）：每次上传记下开始时的会话（`useSession().current`）与留下草稿的办法（`keep`，就是上传自己回 401 时那一步：`receipts.keep(draftOf(...))`）；首页卸下时还在传、会话已经变了的（别的请求先回 401，比如回执的轮询；在本页或别的标签页退出），放弃剩下的上传，草稿同样留在本页的回执里：同一用户重新登录以后放回空着的命令栏，换了用户的丢弃。会话没有变、只是离开首页的，照旧什么都不留。用例（真的登录页）：先存一个链接，第二个附件上传时挂起，回执的轮询回 401：页面是登录页；同一用户登录以后命令栏里是原来的文字与两个附件，回执说没存成，只有先前那一次存入、两次上传；换了用户登录的，命令栏是空的，没有回执；会话没变、离开首页再回来的，没有回执。
+
+在 `7e779a6`（工作区干净）：`npm test --workspace frontend/apps/web` 905 个通过；`npm run lint`、`npm run format:check`、`npm run typecheck` 通过。检查的脚本与输出同第 4a 片一节（`checks-r8/`）。第 5b 片与端到端片只合并了下面各片，没有代码的修改。
+
+变异测试：同一个脚本。`upload` 组 3 个变异体（会话因别的请求结束时不留草稿、离开首页都留草稿、上传自己回 401 时不留草稿），在 `7e779a6`（工作区干净）跑 `node --import tsx --test src/uploads.test.tsx`（在 `frontend/apps/web`）；日志 `reports/runtime/t033-mutants/mutants-t033-r8-upload.log`（SHA-256 `42e4d3109ccc1cdb13fa641dea4b37e31ac23de3461cacbe71adca9ec9f086c4`）：未变异的运行通过（退出码 0），3 个全部被杀。
