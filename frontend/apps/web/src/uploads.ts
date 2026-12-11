@@ -30,13 +30,15 @@ export function tooBig(file: File): boolean {
 /**
  * What one upload came to: the file stored (its asset's id); not taken, for its size (413) or for anything else the
  * server says of the file itself (415 its kind, 409 a file quarantined, 422 an empty one: the same again whenever it
- * is sent); the session ended (401: the page goes to the sign-in page, R7-01); or no answer that says (offline, a
- * server error, a refused request, no answer in time).
+ * is sent); the session ended (401: the page goes to the sign-in page, R7-01); refused for its CSRF token (403
+ * csrf_failed: the browser's session is another now, useApi has it checked; re-check RC-02); or no answer that says
+ * (offline, a server error, any other refusal, no answer in time).
  */
 export type Uploaded =
   | { kind: 'stored'; id: string }
   | { kind: 'unsupported'; why: 'type' | 'size' }
   | { kind: 'signed_out' }
+  | { kind: 'refused' }
   | { kind: 'failed' };
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -58,6 +60,7 @@ export async function upload(call: Call, file: File, signal: AbortSignal): Promi
     const status = failure instanceof ApiFailure ? failure.status : 0;
     if (status === 413) return { kind: 'unsupported', why: 'size' };
     if (status === 401) return { kind: 'signed_out' };
+    if (status === 403 && failure instanceof ApiFailure && failure.code === 'csrf_failed') return { kind: 'refused' };
     return NOT_TAKEN.has(status) ? { kind: 'unsupported', why: 'type' } : { kind: 'failed' };
   } finally {
     clearTimeout(timer);
