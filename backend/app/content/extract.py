@@ -397,16 +397,18 @@ class _Inline:
 
     def done(self) -> tuple[str, list[dict[str, Any]]]:
         """The text, leading and trailing spaces and line breaks left out, and its marks, each without the spaces at
-        its ends, outer before inner."""
+        its ends, outer before inner. A code mark's text is kept as written, its indents too (D11: a cell's code that
+        starts with an indent keeps it, closing check C-02)."""
         whole = "".join(self.parts)
-        lead = len(whole) - len(whole.lstrip(" \n"))
-        text = whole.strip(" \n")
+        code = [mark for mark in self.marks if mark["type"] == "code"]
+        lead = min([len(whole) - len(whole.lstrip(" \n")), *(mark["start"] for mark in code)])
+        text = whole[lead : max([len(whole.rstrip(" \n")), *(mark["end"] for mark in code)])]
         marks = []
         for mark in self.marks:
             start, end = max(mark["start"] - lead, 0), min(mark["end"] - lead, len(text))
-            while start < end and text[start] in " \n":
+            while mark["type"] != "code" and start < end and text[start] in " \n":
                 start += 1
-            while end > start and text[end - 1] in " \n":
+            while mark["type"] != "code" and end > start and text[end - 1] in " \n":
                 end -= 1
             if end > start:
                 marks.append({**mark, "start": start, "end": end})

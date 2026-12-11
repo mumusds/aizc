@@ -1304,6 +1304,28 @@ def test_a_docx_table_with_a_table_in_a_cell_keeps_its_rows_columns_and_merged_c
     assert item_of(saver, ingestion) == ("completed", "succeeded", ["CONTENT_REVIEW_REQUIRED"])
 
 
+def test_a_docx_table_s_code_cell_keeps_its_indents(saver: Saver, run: Callable[..., None]) -> None:
+    """D11 (closing check C-02): a Word table's cell whose paragraphs are code keeps the code as written, its first
+    line's indent too, the code mark over all of it; in a table with a table in a cell (one table block, R8-02) and in
+    a plain one alike."""
+    code = paragraph("    indented()", "Code") + paragraph("done()", "Code")
+    coded = f"<w:tc><w:tcPr/>{code}</w:tc>"
+    inner = "<w:tbl><w:tr>" + cell("主机") + cell("10") + "</w:tr></w:tbl>"
+    holder = f"<w:tbl><w:tr>{cell('服务器')}<w:tc><w:tcPr/>{inner}<w:p/></w:tc>{coded}</w:tr></w:tbl>"
+    plain = f"<w:tbl><w:tr>{cell('脚本')}{coded}</w:tr></w:tbl>"
+    ingestion, _ = saved(saver, run, docx(holder + paragraph("之间") + plain), "code-table.docx")
+    run()
+    ((*_, made, _, _, _, _, _, _),) = versions(saver)
+    blocks = list(canonical.walk(made["blocks"]))
+    assert [block["type"] for block in blocks] == ["table", "paragraph", "table"]
+    written = {"text": "    indented()\ndone()", "header": False, "marks": [{"type": "code", "start": 0, "end": 21}]}
+    assert blocks[0]["attrs"]["cells"] == [
+        [{"text": "服务器", "header": False}, {"text": "主机\n10", "header": False}, written]
+    ]  # fmt: skip
+    assert blocks[2]["attrs"]["cells"] == [[{"text": "脚本", "header": False}, written]]
+    assert item_of(saver, ingestion) == ("completed", "succeeded", ["CONTENT_REVIEW_REQUIRED"])
+
+
 def test_a_docx_file_s_code_is_written_as_a_page_s(saver: Saver, run: Callable[..., None]) -> None:
     """ADR-083 point 3 (R3-02): Word's code is made raw_code by T046's rule for a page's: a no-break space is a space,
     blank lines before it and white space after it are dropped, the indents and blank lines within it kept."""
