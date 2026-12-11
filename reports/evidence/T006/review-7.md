@@ -218,3 +218,20 @@ ADR-053 第 6 条与验收写明（`dfaa0e0`）：换会话以后再问的谁在
 跟进（审核的 follow_ups，不在本片）：`search.ts` 的搜索丢弃过期的结果，但发出的搜索没有给 `useApi` 传 `stale`，进缓存以前发出、迟到的 401 仍可能结束会话；`retryJob` 的那条同第 5 轮。两条照旧记在这里，留给做会话与搜索的那一片（`retryJob` 的归 ADR-040 的那一片）。
 
 收口再复核第 1 次：高、中级 3 条（收口复核 4 条），在减少。照规则修好以后做第 2 次（只看这次的修复差异）。
+
+## 收口再复核第 2 次
+
+只审第 1 次的修复 `1e40864..679c7b3`（`dfaa0e0` ADR-053、`1ce63cb` 界面与用例、第 1 次的记录）。`reports/runtime/codex-review-20261211T082808Z-rclosing.tJwNX2/review.json`（SHA-256 `d361a3b8fc7e1b49db17ad4ba1e0c2bdbb76654c15417ee75927c27c1071be40`）：要修改，0 高 1 中 0 低，2 条跟进（同第 1 次）。审核认为 RC1-02、RC1-03 的断言已补足，RC1-01 修好了再进缓存的情况；1 条核实成立：
+
+- **RC2-01（中）进入设置页会取消已经发现的会话切换，设置页仍是旧账号。** 核实：恢复以后的核对发现浏览器已换成别的账号（或同一个用户的另一个会话），第二次 `/auth/me` 还没有回答时点“设置”，首页卸载时 `asking.abort()`，传给 `recheck` 的 `given.signal` 跟着取消；`caughtUp` 因为首页已卸下不再核对。设置页从会话读用户名，仍是旧账号的，它的写请求带旧的 CSRF 令牌。修改（`903e49f`）：页面追上会话的那一问用自己的取消器 `catching`，只在进缓存（`pagehide`）时放弃，首页卸下时不放弃：会话是整个应用的。用例（别的账号、同一个用户的另一个会话各一个）：核对发现换了会话，第二次 `/auth/me` 挂着时进入设置页，放行以后设置页显示那个会话的用户名，在设置页切换语言，`PUT /settings/preferences` 带那个会话的令牌；回到首页存一次，也带它的令牌。测试工具记下偏好写请求带的令牌。两个用例在修改以前的代码上都失败：别的账号的失败在用户名，同一个用户的另一个会话失败在设置页写请求的令牌（`reports/runtime/t006-mutants/s7-recheck2-before-fix.out`，SHA-256 `be1954c699b3f7faf985618faebe23ea87017361e2840f53b870d7888423e04a`）。
+
+ADR-053 第 6 条与验收写明（`0e02606`）：那一问只在进缓存时放弃，离开首页、到应用的别的页面时不放弃；验收补上进入设置页的情况。
+
+检查（`903e49f`，工作区干净）：
+- `receipts.test.tsx` 179 个通过；`npm test --workspace frontend/apps/web` 815 个通过（`s7-recheck2-web.out`，`d7504be5bacceae987b8f55c91566035cc3255d9aece5a9c58e5a15a1fa2405f`）；lint、prettier、typecheck 通过。
+- 端到端 `tests/e2e/blocked.spec.ts` 与 `tests/e2e/ingest.spec.ts` 在三个浏览器里 36 个通过（`s7-recheck2-e2e-903e49f4.out`，`76640405f8df5e2606b328bde9a28b9e2cd85b4c020eb6a9c90558566bc70263`）。
+- `verify.py --write-manifest`，`gen_docs.py --check`，docs、reference、design、manifest PASS。
+
+变异测试：脚本 `reports/runtime/t006-mutants/mutants-s7-recheck2.py`（SHA-256 `424d6bdb24d2dd5f1ee12479118fe10ddae83bc696855de3d86a4257273d857b`），12 个变异体：第 1 次的 8 个（RC1-01 的两个改成去掉 `caught`），加上 RC2-01 的三个（首页卸下时也放弃那一问；两条路上那一问仍随核对的 `given.signal` 放弃）和 RC1-01 的一个（进缓存时不放弃那一问）。在 `903e49f` 上 12 个都被杀死（`s7-recheck2-mutants-903e49f4.log`，SHA-256 `e6712cba282f1b71ee88325c3eee5d0a66b42fe1445caae849a66fa6cbefc5a7`）。
+
+收口再复核第 2 次：高、中级 1 条（第 1 次 3 条），在减少。照规则修好以后做第 3 次（只看这次的修复差异）。
