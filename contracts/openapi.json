@@ -13192,7 +13192,7 @@
       },
       "IngestionPreviewItem": {
         "type": "object",
-        "description": "createIngestion 这时会建的一项，次序相同（每个链接一项，然后每个文件一项；没有链接也没有文件的文字一项；生成的内容一项）。",
+        "description": "createIngestion 这时会建的一项，次序相同（每个链接一项，然后每个文件一项；没有链接也没有文件的文字一项；生成的内容一项；捕获的页面一项，链接是 source_url，ADR-084）。",
         "properties": {
           "status": {
             "type": "string",
