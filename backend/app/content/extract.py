@@ -399,18 +399,24 @@ class _Inline:
 
     def done(self) -> tuple[str, list[dict[str, Any]]]:
         """The text, leading and trailing spaces and line breaks left out, and its marks, each without the spaces at
-        its ends, outer before inner. A <pre>'s text, and its code mark, are kept as written, its indents too (D11: a
-        cell's code that starts with an indent keeps it, closing check C-02); inline code is trimmed as any mark is."""
+        its ends, outer before inner. A <pre>'s text is kept as written, its indents too (D11: a cell's code that starts
+        with an indent keeps it, closing check C-02): no mark is trimmed of the spaces in it, so its code mark keeps
+        them, and a mark around it still holds it (re-check RC-01: marks nest, none cross); inline code is trimmed as
+        any mark is."""
         whole = "".join(self.parts)
         lead = min([len(whole) - len(whole.lstrip(" \n")), *(start for start, _ in self.written)])
         text = whole[lead : max([len(whole.rstrip(" \n")), *(end for _, end in self.written)])]
+        written = [(start - lead, end - lead) for start, end in self.written]
+
+        def bare(at: int) -> bool:  # a space or a line break outside every <pre>'s text
+            return text[at] in " \n" and not any(start <= at < end for start, end in written)
+
         marks = []
         for mark in self.marks:
             start, end = max(mark["start"] - lead, 0), min(mark["end"] - lead, len(text))
-            trimmed = mark["type"] != "code" or (mark["start"], mark["end"]) not in self.written
-            while trimmed and start < end and text[start] in " \n":
+            while start < end and bare(start):
                 start += 1
-            while trimmed and end > start and text[end - 1] in " \n":
+            while end > start and bare(end - 1):
                 end -= 1
             if end > start:
                 marks.append({**mark, "start": start, "end": end})

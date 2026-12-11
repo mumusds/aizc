@@ -99,6 +99,28 @@ def test_a_cell_s_text_keeps_its_lines_code_and_images_as_text(cell: str, text: 
     assert (entry["text"], entry.get("marks", [])) == (text, marks)
 
 
+BODY = "<p>" + "正文的一段话，" * 40 + "</p>"  # the page's body around the table
+
+
+@pytest.mark.parametrize(
+    ("cell", "text", "marks"),
+    [
+        ("<a href='/a'><pre>    x</pre>note</a>", "    xnote",
+         [{"type": "link", "start": 0, "end": 9, "href": "https://e.org/a"}, {"type": "code", "start": 0, "end": 5}]),
+        ("<del><pre>  y</pre>z</del>", "  yz",
+         [{"type": "del", "start": 0, "end": 4}, {"type": "code", "start": 0, "end": 3}]),
+    ],
+)  # fmt: skip
+def test_a_mark_around_a_cell_s_code_holds_it_with_its_spaces(cell: str, text: str, marks: list[Any]) -> None:
+    """ADR-083 point 3 (closing check C-02, its re-check RC-01): a cell's <pre> keeps its indents, and a mark around it
+    (a link, a deletion) is trimmed only of the spaces outside it: it still holds the code, the marks nest (a reader
+    shows marks that nest or are apart, not ones that cross)."""
+    row = f"<tr><td>{cell}</td><td>b</td></tr>"
+    html = f"<article>{BODY}<table><tr><th>h</th><th>i</th></tr>{row}</table>{BODY}</article>"
+    entry = table(html)["attrs"]["cells"][1][0]
+    assert (entry["text"], entry.get("marks", [])) == (text, marks)
+
+
 @pytest.mark.parametrize(
     ("html", "expected"),
     [
