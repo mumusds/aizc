@@ -131,6 +131,10 @@ export function App() {
     session: number;
     keep: () => void;
   } | null>(null);
+  // the files whose upload was refused for its CSRF token while the bar still holds them: the browser's session is
+  // another now (useApi has it checked); if the page's is too once the home page goes, their draft is kept as when the
+  // session ended while they went up (closing check C-01, re-check RC-02)
+  const refused = useRef<typeof uploading.current>(null);
   const [progress, setProgress] = useState<{ n: number; total: number } | null>(null);
   const [previewed, setPreviewed] = useState<{
     value: string;
@@ -154,10 +158,12 @@ export function App() {
       const going = uploading.current;
       uploading.current = null;
       going?.controller.abort();
-      // The session ended while files went up (a 401 to any request, a sign-out, here or in another tab): the home
-      // page goes, and the draft waits in the page's receipts as when the upload itself got the 401 (ADR-083 point 5,
-      // R8-01).
-      if (going && sessionNow() !== going.session) going.keep();
+      // The session ended while files went up (a 401 to any request, a sign-out, here or in another tab), or is
+      // another after their upload was refused (RC-02): the home page goes, and the draft waits in the page's receipts
+      // as when the upload itself got the 401 (ADR-083 point 5, R8-01).
+      const ended = going ?? refused.current;
+      refused.current = null;
+      if (ended && sessionNow() !== ended.session) ended.keep();
     },
     [sessionNow],
   );
@@ -171,6 +177,8 @@ export function App() {
   barNow.current = { typed, files };
   // Uploads for what the bar no longer holds are given up (another Enter on what it holds now starts them again).
   useEffect(() => {
+    const was = refused.current; // a refused upload's draft is the bar's no more
+    if (was && (was.value !== typed || was.files !== files)) refused.current = null;
     const going = uploading.current;
     if (going === null || (going.value === typed && going.files === files)) return;
     going.controller.abort();
@@ -347,6 +355,7 @@ export function App() {
     const keep = () => receipts.keep(draftOf(value, chosen, held), sent);
     const going = { value, files: held, controller: new AbortController(), session: sessionNow(), keep };
     uploading.current = going;
+    refused.current = null;
     setNotice(null);
     void (async () => {
       const stored: string[] = [];
@@ -368,8 +377,9 @@ export function App() {
           keep();
           return;
         }
-        if (answer.kind === 'failed') {
+        if (answer.kind === 'failed' || answer.kind === 'refused') {
           uploading.current = null;
+          if (answer.kind === 'refused') refused.current = going;
           setProgress(null);
           setNotice({ value, files: held, says: 'upload_failed' });
           return;
