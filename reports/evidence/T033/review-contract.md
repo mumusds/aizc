@@ -224,3 +224,21 @@
 变异测试（脚本 `reports/runtime/t033-mutants/mutants-t033-recheck2.py`，SHA-256 `9c20828d2d39eb951ff0894ee87c72dc636d15e06a109b63ed92a4a789fee96d`，不写字节码；每个变异体都是去掉修复），第 5a 片在 `b1c44f5` 上与合并以后的 `baadfd8` 上都是 8/8（`mutants-t033-recheck2-upload-first.log` `86d4c4dc74897286d390068656ef12a6c24a3932a03ae28f1dce24d22655c52e`、`mutants-t033-recheck2-upload-baadfd83.log` `b53d9ef0cf52009664ff1590ff90d2ce6d1a102224381a49abe8d347c09f35a5`）：第 1 次的四个（令牌被拒照旧当作没能上传；任何 403 都当作令牌被拒；首页卸下时不看被拒的草稿；命令栏改了仍留着）与这次的四个：不比较 Tab 的选择；只有 Tab 的选择变了时不检查；上传还没回答时按的 Tab 不算；404 找到别的账号以后不 `recheck(from)`（只清空命令栏）。
 
 收口再复核第 2 次：高、中级 2 条（第 1 次 3 条），误报 0，比上一次少。修好以后对这些修复做第 3 次收口再复核。
+
+## 收口再复核（第 3 次）
+
+只审第 2 次再复核以后的修复：合同片 `0db96db..3f9b2f5`（ADR-083 的改写 `c20da8a` 与第 2 次的记录），实现片的 `b1c44f5`（第 5a 片，RC2-01、RC2-02）。`reports/runtime/codex-review-20261211T065036Z-rclosing.6vwCIY/review.json`（SHA-256 `c3f43d82994768176f99090b93bf8e964e4c930c71eceb6fca6eff115805cb21`）：要修改，0 高 1 中 0 低，1 条跟进。审核认为 RC2-02 的新断言能分辨旧首页只是被清空的情况；那 1 条核实成立。
+
+- **RC3-01（中）上传还没回答时按两次 Tab，切到搜索又切回存入，被拒的草稿仍会放回。** 核实：`b1c44f5` 只在收到拒绝时比较当时的 `forced` 与上传开始时的；切过去又切回来，两头都是 `null`，403 `csrf_failed` 照旧记下草稿，以后会话结束、同一用户登录回来，旧输入与附件回到命令栏，与第 2 次修改的说法“上传还没回答时按的也算”不符。修改（第 5a 片 `a3ec65d`）：每次上传记下 Tab 是否换过模式（`switched`），只要命令栏的 Tab 选择与上传开始时不同就记上，切回原来的模式也不取消；拒绝时只有没换过的才记下草稿。原来在渲染时记的 `forcedNow` 不再需要，去掉了。用例：上传还没回答时按两次 Tab（标签回到存入），随后被拒、401、同一用户登录回来，命令栏空、没有附件，只有原来的回执；它在修改以前的代码上失败（`reports/runtime/t033-mutants/rc3-01-before-fix.out`，SHA-256 `580b89d86f88c0791e4dae7c2b1e7e5da3afcf3f60a4d3c371f46f1ca015bef5`）。ADR-083 第 5 条与验收写明（`d5d2d86`）。
+
+跟进：阅读器的表格单元格里代码的缩进在浏览器里核对（与前两次相同，留给 T008）。
+
+修复以后的检查（`reports/runtime/t033-review/checks-recheck3/`，`checks-f.sh` SHA-256 `90456856e202929a438795459b2e90ac03c683ce8d6ba4f3c547dfac2d817e17`，`summary-f.txt` `c96b568b410ee4f64171e53449bd90db73ba43de7e67902b7ae10ebf15fc868e`），ADR-083 的改写逐片合并上来以后，各片在自己的提交上、工作区干净，一次只跑一样：
+
+- 合同片 `3254573`：docs、reference、design、manifest 四档通过，`gen_docs.py --check` 一致。
+- 第 5a 片 `d3d0bcf`：`npm test --workspace frontend/apps/web` 915 个通过，lint、prettier、typecheck 通过。
+- 端到端片 `ae316bb`：ruff、format、mypy、lint、prettier、typecheck 通过；回归（`regress-recheck3-ae316bbf/`，`summary.txt` `96bcd1849a4ded3f65af1bcef2512a4d19bb630a0c2004619a3e950b583bae3f`）：网页 918 个通过；`tests/e2e/uploads.spec.ts` 三个浏览器通过；`tests/unit` 与 `tests/contract` 1629 个、`tests/security` 2481 个、`tests/integration` 394 个通过（分开的 pytest 进程，都带 `-W error`，真实 PostgreSQL 17）。
+
+变异测试（脚本 `reports/runtime/t033-mutants/mutants-t033-recheck3.py`，SHA-256 `817c455e5d2db6d7a91cda68afdb4a3c0afef199f6ecd1cad31c55af34dcd718`，不写字节码；每个变异体都是去掉修复），第 5a 片在 `a3ec65d` 上与合并以后的 `d3d0bcf` 上都是 10/10（`mutants-t033-recheck3-upload-a3ec65da.log` `f0f24006bd5dde185d2df6e478073a88d7626e9a5e31144ddcf7deb83de2cb5e`、`mutants-t033-recheck3-upload-d3d0bcfa.log` `e7882f1bf3875a00653fc762a802e17e4b7c4e18e033b2835bc26e21eff36e32`）：第 1、2 次的八个（其中“上传还没回答时按的 Tab 不算”改成去掉 `switched` 的判断）与这次的两个：Tab 在上传期间不记；切回原来的模式就取消记号。
+
+收口再复核第 3 次：高、中级 1 条（第 2 次 2 条），误报 0，比上一次少。修好以后对这个修复做第 4 次收口再复核。
