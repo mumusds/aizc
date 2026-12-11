@@ -4,7 +4,8 @@ The save's first job queues one convert job for each document a file's item make
 processing until it ends. An attempt:
 
 1. reads the document: one gone, no longer a document, or with a content version already, is not converted (one in
-   the trash is: it may be restored), and only the item ends;
+   the trash is: it may be restored), and only the item ends; nor is one whose item's save was cancelled, an
+   administrator's retry after the cancel included (as the fetch job does: R7-03), and nothing is written;
 2. reads its file (storage.read: its size and hash checked; only an available one). An old Word file (DOC) is not
    read further: the item ends with DOC_LEGACY. Any other kind goes to the parsing child's entry for it (ENTRIES;
    app.content.convert, ADR-055: no token, no key, no network, its memory and time bounded), outside any transaction;
@@ -13,13 +14,13 @@ processing until it ends. An attempt:
    (canonical.checked): the child's answer is not trusted;
 4. ends. Under the save's lock, then the file's (FOR SHARE: the order the first job takes a file's row and then its
    document's), then the document's (the order a cancel takes): a file no longer available or no longer these bytes
-   (quarantined, deleted or changed since it was read) rolls the write-back back and fails the job as below, as when
-   the file was read so (jobs.Refused: R2-03, R5-02), for an administrator to retry once the file is back. While the
-   document still wants its body: the version written (validated, by the parser, the file its source artifact, its
-   hash the source hash, the converter and its version the parser's) and made current, the document ready, its
-   revision one more, its language the file's, and its structure job queued (app.structuring, ADR-062). The item
-   ends succeeded with the answer's warnings; an item whose file was merged into its document (the job marked merged:
-   pipeline._join) ends duplicate with them (R2-04), here and below.
+   (quarantined, deleted or changed since it was read) rolls the write-back back and fails the job as below, as when the
+   file was read so (jobs.Refused: R2-03, R5-02), for an administrator to retry once the file is back. A save cancelled
+   since the job began gets nothing written (R7-03). While the document still wants its body: the version written
+   (validated, by the parser, the file its source artifact, its hash the source hash, the converter and its version the
+   parser's) and made current, the document ready, its revision one more, its language the file's, and its structure job
+   queued (app.structuring, ADR-062). The item ends succeeded with the answer's warnings; an item whose file was merged
+   into its document (the job marked merged: pipeline._join) ends duplicate with them (R2-04), here and below.
 
 A file it does not take (DOC_LEGACY; a PDF the child finds encrypted, PDF_ENCRYPTED, or with no text, PDF_NO_TEXT)
 leaves the document partial, its original alone, and the item succeeded with that warning: nothing is left for the
@@ -104,21 +105,31 @@ MAKE_CURRENT = text(
        WHERE workspace_id = :ws AND id = :id"""
 )
 SAVER = text(
-    """SELECT g.created_by FROM ingestion_items i JOIN ingestions g ON g.workspace_id = i.workspace_id
+    """SELECT g.created_by, g.state FROM ingestion_items i JOIN ingestions g ON g.workspace_id = i.workspace_id
               AND g.id = i.ingestion_id
        WHERE i.workspace_id = :ws AND i.id = :id"""
-)
+)  # who saved the item (the structure job's caller) and whether the save was cancelled
 
 
-def wanted(row: Any, artifact: UUID | None = None) -> bool:
-    """Whether the resource is there, still a document from a file (this one, when given), with no version yet."""
+def _of_file(row: Any, artifact: UUID | None) -> bool:
+    """Whether the resource is there, still a document from a file (this one, when given)."""
     return (
         row is not None
         and row.type == "document"
         and row.source_artifact_id is not None
         and (artifact is None or row.source_artifact_id == artifact)
-        and row.current_version_id is None
     )
+
+
+def wanted(row: Any, artifact: UUID | None = None) -> bool:
+    """Whether the resource is there, still a document from a file (this one, when given), with no version yet."""
+    return _of_file(row, artifact) and row.current_version_id is None
+
+
+def bodied(row: Any, artifact: UUID | None = None) -> bool:
+    """Whether the resource is there, still a document from a file (this one, when given), with its body already
+    (another job of its file's made it)."""
+    return _of_file(row, artifact) and row.current_version_id is not None
 
 
 @dataclass(frozen=True)
@@ -170,16 +181,22 @@ def held(w: jobs.Writes, ws: UUID, original: storage.Stored) -> None:
 
 
 def _ended(
-    ws: UUID, item: UUID, merged: bool, warnings: Sequence[str] = (), original: storage.Stored | None = None
+    ws: UUID,
+    item: UUID,
+    merged: bool,
+    warnings: Sequence[str] = (),
+    original: storage.Stored | None = None,
+    converted: bool = False,
 ) -> jobs.WriteBack:
     """The item ended with no version written, with these warnings; when the file was read (`original`), only while it
-    is still there (held), else the job fails for it."""
+    is still there (held), else the job fails for it. `converted`: its document has its body (another job made it), so
+    an item that failed for its original, or ended unreadable, ends as converted (pipeline.end_file)."""
 
     def write(w: jobs.Writes) -> None:
         pipeline.lock_save(w, ws, item)
         if original is not None:
             held(w, ws, original)
-        pipeline.end_file(w, ws, item, warnings, merged=merged)
+        pipeline.end_file(w, ws, item, warnings, converted=converted, merged=merged)
 
     return write
 
@@ -192,11 +209,16 @@ def _kept(
 
     def write(w: jobs.Writes) -> None:
         pipeline.lock_save(w, ws, item)
+        save = w.execute(SAVER, {"ws": ws, "id": item}).one_or_none()
+        if save is not None and save.state == "cancelled":  # cancelled since the job began: nothing written (R7-03)
+            return
         held(w, ws, original)  # quarantined, deleted or changed since it was read: no body from it (R2-03, R5-02)
-        made = wanted(w.execute(LOCK_RESOURCE, {"ws": ws, "id": resource}).one_or_none(), original.id)
+        document = w.execute(LOCK_RESOURCE, {"ws": ws, "id": resource}).one_or_none()
+        made = wanted(document, original.id)
         if made:
             _version(w, ws, resource, original, converted)
-        pipeline.end_file(w, ws, item, converted.warnings, converted=made, merged=merged)
+        done = made or bodied(document, original.id)  # its body made here, or by another job meanwhile
+        pipeline.end_file(w, ws, item, converted.warnings, converted=done, merged=merged)
 
     return write
 
@@ -225,9 +247,13 @@ def run(engine: Engine, config: AppConfig, job: jobs.Claimed, lost: threading.Ev
     with engine.begin() as conn:
         _scope(conn, ws)
         row = conn.execute(READ, {"ws": ws, "id": resource}).one_or_none()
-        if row is None or not wanted(row):
-            return worker.Done(write=_ended(ws, item, merged))
-        saver = conn.execute(SAVER, {"ws": ws, "id": item}).scalar_one_or_none()
+        save = conn.execute(SAVER, {"ws": ws, "id": item}).one_or_none()
+        cancelled = save is not None and save.state == "cancelled"  # the item's save: nothing converted (R7-03)
+        if row is None or not wanted(row) or cancelled:
+            # its body there already (another job of its file's made it): the item ends as converted, so a job an
+            # administrator retried never succeeds with its item failed (R5-02)
+            return worker.Done(write=_ended(ws, item, merged, converted=not cancelled and bodied(row)))
+        saver = None if save is None else save.created_by
         try:
             original, data = storage.read(conn, config, ws, row.source_artifact_id)
         except storage.StorageUnavailable:

@@ -477,6 +477,12 @@ CONVERT_VERSION = 1  # the convert job's dedupe key's pipeline version (docs/09 
 CONVERT_KEY_HEAD, CONVERT_KEY_TAIL = f"{CONVERT}:", f":{CONVERT_VERSION}"  # around its item and its file's hash
 
 
+def convert_versions() -> list[int]:
+    """Every convert version there has been, the current one last: a receipt finds a file's convert job queued under
+    any of them (ADR-083 point 3, R7-04)."""
+    return list(range(1, CONVERT_VERSION + 1))
+
+
 def convert_key(item: UUID, sha256: str) -> str:
     """A convert job's dedupe key: its item, its file's content and the convert version (ADR-083 point 3, R6-03): a
     newer version queues a new job, not held back by the old one's end."""
@@ -787,7 +793,7 @@ def _join(
     merged: the item is processing till that job ends it, as a new document's item is, so this save's receipt has
     what the conversion found (R2-04). A captured page merged into an article makes the page its original (ADR-084
     point 3: recaptured)."""
-    _merge(w, ws, resource, made, raw.get("options") or {})
+    _merge(w, ws, ingestion, resource, made, raw.get("options") or {})
     if item.asset_id is not None and item.input_url is not None:
         _source(w, ws, ingestion, raw, capture, item, resource, "duplicate")
         _recaptured(w, ws, ingestion, item, resource)
@@ -952,13 +958,17 @@ def _repository(host: str | None, port: int | None, segments: list[str]) -> str 
     return f"{owner}/{name}"
 
 
-def _merge(w: jobs.Writes, ws: UUID, resource: UUID, made: Mapping[str, Any], options: Mapping[str, Any]) -> None:
+def _merge(
+    w: jobs.Writes, ws: UUID, ingestion: UUID, resource: UUID, made: Mapping[str, Any], options: Mapping[str, Any]
+) -> None:
     """The resource a link already has, given what this save brings (docs/02 section 2.3, docs/06 section 3): its note
     after what is there unless it is there already as a whole (nothing is overwritten); read later when asked, again if
     it was read; back in the library (saved) whatever state it was in, deleted, archived or only discovered, as the
     prototype does (design/web/app.js); an AI policy no looser for this save's content or the resource's
-    (merged_policy); its revisions up, as for any change; its times those of this statement, after the row's lock
-    (now() is the transaction's start, which may come before the resource was made)."""
+    (merged_policy); its revision up, as for any change, and its user revision too unless this save made it and is its
+    one source (a link or file named again in the save that made it: no user's change, so a cancel of the save still
+    trashes it, ADR-083 point 2, R7-02); its times those of this statement, after the row's lock (now() is the
+    transaction's start, which may come before the resource was made)."""
     held = w.execute(  # the row first, locked: merges of one resource take turns
         text("SELECT id FROM resources WHERE workspace_id = :ws AND id = :id FOR UPDATE"), {"ws": ws, "id": resource}
     ).one()
@@ -981,7 +991,14 @@ def _merge(w: jobs.Writes, ws: UUID, resource: UUID, made: Mapping[str, Any], op
     w.execute(
         text(
             """UPDATE resources SET updated_at = statement_timestamp(), deleted_at = NULL,
-                      revision = revision + 1, user_revision = user_revision + 1,
+                      revision = revision + 1,
+                      user_revision = user_revision + CASE WHEN EXISTS (
+                              SELECT 1 FROM resource_sources s WHERE s.workspace_id = :ws AND s.resource_id = :id
+                                                                 AND s.ingestion_id = :ingestion)
+                          AND NOT EXISTS (
+                              SELECT 1 FROM resource_sources s WHERE s.workspace_id = :ws AND s.resource_id = :id
+                                                                 AND s.ingestion_id IS DISTINCT FROM :ingestion)
+                          THEN 0 ELSE 1 END,
                       library_state = 'saved',
                       ai_policy = :merged,
                       read_later_at = CASE WHEN :later AND (read_later_at IS NULL OR read_later_done_at IS NOT NULL)
@@ -997,6 +1014,7 @@ def _merge(w: jobs.Writes, ws: UUID, resource: UUID, made: Mapping[str, Any], op
         {
             "ws": ws,
             "id": resource,
+            "ingestion": ingestion,
             "merged": merged,
             "later": bool(options.get("read_later", False)),
             "note": made["note"],
