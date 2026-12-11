@@ -235,3 +235,20 @@ ADR-053 第 6 条与验收写明（`0e02606`）：那一问只在进缓存时放
 变异测试：脚本 `reports/runtime/t006-mutants/mutants-s7-recheck2.py`（SHA-256 `424d6bdb24d2dd5f1ee12479118fe10ddae83bc696855de3d86a4257273d857b`），12 个变异体：第 1 次的 8 个（RC1-01 的两个改成去掉 `caught`），加上 RC2-01 的三个（首页卸下时也放弃那一问；两条路上那一问仍随核对的 `given.signal` 放弃）和 RC1-01 的一个（进缓存时不放弃那一问）。在 `903e49f` 上 12 个都被杀死（`s7-recheck2-mutants-903e49f4.log`，SHA-256 `e6712cba282f1b71ee88325c3eee5d0a66b42fe1445caae849a66fa6cbefc5a7`）。
 
 收口再复核第 2 次：高、中级 1 条（第 1 次 3 条），在减少。照规则修好以后做第 3 次（只看这次的修复差异）。
+
+## 收口再复核第 3 次
+
+只审第 2 次的修复 `679c7b3..0ef501b`（`0e02606` ADR-053、`903e49f` 界面与用例、第 2 次的记录）。`reports/runtime/codex-review-20261211T084002Z-rclosing.lbK5jL/review.json`（SHA-256 `dc175af53f9ec82228a48f113b938357d98d5a38de0170ecc239af8c5b4238b3`）：要修改，0 高 1 中 0 低，1 条跟进（`search.ts` 与 `retryJob` 的两条，同前）。审核认为进入设置页以后第二次 `/auth/me` 能更新用户名与写请求的令牌；1 条核实成立：
+
+- **RC3-01（中）首页卸下以后，设置页进缓存时取消不了还在路上的那一问。** 核实：第 2 次的修改让那一问用自己的取消器，但取消它的仍只有首页的 `pagehide` 监听器；进入设置页时首页卸下、监听器摘掉。那一问已收到 401 的响应头、正文还在路上时设置页进缓存，它不会被放弃，读完或到了时限以后 `recheck` 照这个 401 结束会话。修改（`da4a57b`）：那一问自己挂 `pagehide` 监听器（`intoCache`，`persisted` 时取消），跨应用的页面保留，问完时（`caughtUp`）摘掉；首页的 `pagehide` 不再管它。用例（别的账号、同一个用户的另一个会话各一个）：第二次 `/auth/me` 回 401 的响应头、正文未到时进入设置页，设置页接着进缓存、过了核对的时限，仍是设置页（没有回登录页）；再恢复、回到首页，由新的核对换到那个会话的首页，命令栏是空的，存入带那个会话的令牌。两个用例在修改以前的代码上都失败，失败在“没有回登录页”那一句（`reports/runtime/t006-mutants/s7-recheck3-before-fix.out`，SHA-256 `8c384e89217533ef1ebdea5ba3f994960edf73a16820a10890ad51930136e8bd`）。
+
+ADR-053 第 6 条与验收写明（`1f117cb`）：那一问在文档进缓存时放弃，不论那时显示的是应用的哪一页；验收补上设置页进缓存的情况。
+
+检查（`da4a57b`，工作区干净）：
+- `receipts.test.tsx` 181 个通过；`npm test --workspace frontend/apps/web` 817 个通过（`s7-recheck3-web.out`，`c4b103d9a8680927a44a9aad6136dfa865abbe97d0cac8e7650a19c3c47a346c`）；lint、prettier、typecheck 通过。
+- 端到端 `tests/e2e/blocked.spec.ts` 与 `tests/e2e/ingest.spec.ts` 在三个浏览器里 36 个通过（`s7-recheck3-e2e-da4a57b0.out`，`b2e56d47acb4b441b717f2ec346652a7e9bb3152a6ea0cc209a57525a0ea1080`）。
+- `verify.py --write-manifest`，`gen_docs.py --check`，docs、reference、design、manifest PASS。
+
+变异测试：脚本 `reports/runtime/t006-mutants/mutants-s7-recheck3.py`（SHA-256 `597382f36284840f7cb2fdf5a553bc7e1905fe47cf7c02444b7214f75593c051`），14 个变异体：第 2 次的 12 个照新的写法改过（首页卸下时也放弃那一问，改成那一问的信号同时跟着核对的 `given.signal`；进缓存时不放弃，改成监听器什么都不做），加上 RC3-01 的两个：那一问不挂自己的监听器；监听器只在首页还在时放弃（`&& live`）。在 `da4a57b` 上 14 个都被杀死（`s7-recheck3-mutants-da4a57b0.log`，SHA-256 `94f131ccf75eb07ec26e7ca58e98de1eaca640ad1f541ec724bb6700dabd7848`）。
+
+收口再复核第 3 次：高、中级 1 条（第 2 次也是 1 条），第一次没有减少。照规则修好以后做第 4 次；第 4 次若仍不少于 1 条，就是连续两次没有减少，把争议写进 ADR-053 的已知边界，再对它复核。
