@@ -2,9 +2,9 @@
 the test's own directory and a local site the test controls: the extract job reads a captured page's HTML file through
 the child's `capture` entry, its address the item's source_url; the version's source is that address, the time the
 file was received and the capturing save's source kind, its parser capture/; an article with a version already takes
-the captured one as its current version; an article a page was merged into is never kept as a link, nor failed; an
-earlier capture's job coming late writes nothing; the original is looked at again as the version is written; the same
-content read again keeps the version the structure job made of it."""
+the captured one as its current version, and the page as its original then; an article a page was merged into is never
+kept as a link, nor failed; an earlier capture's job coming late writes nothing; the original is looked at again as the
+version is written; the same content read again keeps the versions made of it step by step."""
 
 import json
 import uuid
@@ -26,7 +26,7 @@ from test_fetch_job import HTML, admin_job, alone, dns, link, site
 from test_ingestions_api import Saver
 from test_save_files import app, engine, saver
 
-from app import extracting, fetching, pipeline, structuring, worker
+from app import extracting, fetching, imaging, pipeline, structuring, worker
 from app.config import AppConfig, RecordingEndpoint
 from app.content import canonical, sandbox
 
@@ -149,8 +149,9 @@ def test_a_capture_merged_into_an_article_whose_fetch_was_blocked_gives_it_the_s
 ) -> None:
     """T028's server side (ADR-084 points 3 and 4): the link saved with the session (written with a tracking parameter),
     its fetch blocked; the page captured with a key of its own: one resource for the link, its version the captured
-    one, from the capture's address by the extension, the title still the first save's link replaced by the page's;
-    the first save's item keeps its own receipt, the capture's is duplicate."""
+    one, from the capture's address by the extension, captured when its file was received, the page its original once
+    that version is written (R3-02), the title still the first save's link replaced by the page's; the first save's
+    item keeps its own receipt, the capture's is duplicate."""
     site.routes["/members/a"] = reply(403)
     url = link(site, "/members/a")
     first = saver.save(f"{url}?utm_source=feed")["ingestion_id"]
@@ -168,6 +169,7 @@ def test_a_capture_merged_into_an_article_whose_fetch_was_blocked_gives_it_the_s
     ((version, document, *_),) = versions(saver)
     assert version == current and SIGNED_IN in text_of(document)
     assert (document["source"]["kind"], document["source"]["url"]) == ("extension", url)
+    assert document["source"]["captured_at"] == received(saver, file)
     (again,) = saver.status(first)["items"]
     assert (again["status"], again["warnings"], again["resource_id"]) == (
         "needs_action", ["FETCH_BLOCKED"], str(resource),
@@ -246,29 +248,49 @@ def test_the_page_s_scripts_styles_controls_and_handlers_are_not_in_its_version(
     assert [mark["mathml"] for mark in marks] == ["<math><mi>x</mi></math>"]
 
 
+def held(saver: Saver, job: Any, hold: bool = True) -> None:
+    """The job left for an hour (hold), or to be taken now."""
+    later = "1 hour" if hold else "0 seconds"
+    saver.rows("UPDATE jobs SET next_run_at = now() + CAST(%s AS interval) WHERE id = %s RETURNING id", later, job)
+
+
+@pytest.mark.parametrize("late", [True, False])
 def test_an_earlier_capture_s_extract_job_coming_late_writes_nothing(
-    saver: Saver, site: Site, run: Callable[..., None]
+    saver: Saver, site: Site, run: Callable[..., None], late: bool
 ) -> None:
-    """ADR-084 point 3: the page captured twice; the first capture's extract job, run after the second made the page
-    another file, finds its original replaced and writes nothing: one version, the second's."""
+    """ADR-084 points 3 and 4 (R3-02): the page captured twice, the second merged into the article the first made; the
+    first capture's extract job, run after the second's wrote the page's version (another file, the article's original
+    now), writes nothing: one version, the second's. Run in the order queued, each writes its own, the second's the
+    current one. The original the second's file either way."""
     url = link(site, "/members/a")
     first, _ = captured(saver, page_of("第一次的"), url)
     run(extracts=0)
     second, file = captured(saver, page_of("第二次的"), url)
-    run()
-    ((_, document, _, raw),) = versions(saver)
-    assert (str(raw), "第二次的" in text_of(document), "第一次的" in text_of(document)) == (file, True, False)
+    run(extracts=0)
+    (early, _), _ = jobs_held(saver)
+    if late:
+        held(saver, early)
+        run(fetch=False)
+        held(saver, early, False)
+    run(fetch=False)
+    found = versions(saver)
+    *_, (version, document, _, raw) = found
+    assert (len(found), str(raw), "第二次的" in text_of(document)) == (1 if late else 2, file, True)
+    ((*_, original, current),) = resources(saver)
+    assert (str(original), current) == (file, version)
     assert [item["status"] for item in saver.status(first)["items"] + saver.status(second)["items"]] == [
         "succeeded", "duplicate",
     ]  # fmt: skip
 
 
+@pytest.mark.parametrize("late", [True, False])
 def test_a_merged_capture_s_extract_job_coming_late_writes_nothing_and_ends_its_item_duplicate(
-    saver: Saver, site: Site, run: Callable[..., None]
+    saver: Saver, site: Site, run: Callable[..., None], late: bool
 ) -> None:
-    """ADR-084 points 3 and 4 (R1-05): the link saved first (its fetch blocked), then captured twice, each merged into
-    its article; the first capture's job, run after the second made the page another file, writes nothing and ends its
-    item duplicate all the same: one version, the second's; the first save's item its own receipt."""
+    """ADR-084 points 3 and 4 (R1-05, R3-02): the link saved first (its fetch blocked), then captured twice, each merged
+    into its article; the first capture's job, run after the second's wrote the page's version, writes nothing and ends
+    its item duplicate all the same: one version, the second's. Run in the order queued, each writes its own, the
+    second's the current one. The original the second's file either way; the first save's item its own receipt."""
     site.routes["/members/a"] = reply(403)
     url = link(site, "/members/a")
     first = saver.save(url)["ingestion_id"]
@@ -276,9 +298,18 @@ def test_a_merged_capture_s_extract_job_coming_late_writes_nothing_and_ends_its_
     one, _ = captured(saver, page_of("第一次的"), url)
     run(extracts=0)
     two, file = captured(saver, page_of("第二次的"), url)
-    run()
-    ((_, document, _, raw),) = versions(saver)
-    assert (str(raw), "第二次的" in text_of(document), "第一次的" in text_of(document)) == (file, True, False)
+    run(extracts=0)
+    (early, _), _ = jobs_held(saver)
+    if late:
+        held(saver, early)
+        run(fetch=False)
+        held(saver, early, False)
+    run(fetch=False)
+    found = versions(saver)
+    *_, (version, document, _, raw) = found
+    assert (len(found), str(raw), "第二次的" in text_of(document)) == (1 if late else 2, file, True)
+    ((*_, original, current),) = resources(saver)
+    assert (str(original), current) == (file, version)
     assert [item["status"] for item in saver.status(one)["items"] + saver.status(two)["items"]] == [
         "duplicate", "duplicate",
     ]  # fmt: skip
@@ -293,6 +324,102 @@ def jobs_held(saver: Saver) -> list[tuple[Any, ...]]:
            ORDER BY created_at, id""",
         saver.account.workspace_id,
     )
+
+
+UNREADABLE = b"<!doctype html>" + b"<div>" * 1100  # past the child's bounds: its extraction fails for good
+
+
+def test_a_capture_merged_into_another_article_and_read_first_supersedes_nothing(
+    saver: Saver, site: Site, run: Callable[..., None]
+) -> None:
+    """ADR-084 point 4 (R3-02): only a capture merged into the same article later supersedes a merged capture's job:
+    two articles (their fetches blocked), a page captured into each, the second's job run first: each article its own
+    version, its file its original."""
+    urls = [link(site, "/members/a"), link(site, "/members/b")]
+    for path in ("/members/a", "/members/b"):
+        site.routes[path] = reply(403)
+    for url in urls:
+        saver.save(url)
+    run()
+    files = [captured(saver, page_of(text), url)[1] for text, url in zip(("第一篇", "第二篇"), urls, strict=True)]
+    run(extracts=0)
+    (early, _), _ = jobs_held(saver)
+    held(saver, early)
+    run(fetch=False)
+    held(saver, early, False)
+    run(fetch=False)
+    assert [(str(row[7]), row[8] is not None) for row in resources(saver)] == [(file, True) for file in files]
+    assert sorted(str(raw) for *_, raw in versions(saver)) == sorted(files)
+
+
+def test_a_page_fetched_after_a_capture_merged_in_is_read_and_the_capture_written_over_it(
+    saver: Saver, site: Site, run: Callable[..., None]
+) -> None:
+    """ADR-084 points 3 and 4 (R3-02): the link saved, its fetch to be tried again (503); the page captured and merged
+    in, its job held; the fetch then gets the page, which becomes the original (the article had none) and is read
+    (ADR-058); the capture's job, though queued before that extraction, is superseded only by a capture merged in
+    later: it writes its version over the fetched one, its file the original."""
+    site.routes["/a"] = reply(503)
+    url = link(site, "/a")
+    saver.save(url)
+    run(extracts=0)
+    _, file = captured(saver, page_of(SIGNED_IN), url)
+    run(extracts=0)
+    ((merged, _),) = jobs_held(saver)
+    held(saver, merged)
+    site.routes["/a"] = reply(200, page_of("服务器取到的"), HTML)
+    assert saver.rows(
+        "UPDATE jobs SET next_run_at = now() WHERE workspace_id = %s AND type = 'fetch' RETURNING state",
+        saver.account.workspace_id,
+    ) == [("retry_wait",)]
+    run()
+    (fetched,) = versions(saver)
+    held(saver, merged, False)
+    run(fetch=False)
+    (first, (version, document, _, raw)) = versions(saver)
+    assert (first[0], str(raw), SIGNED_IN in text_of(document)) == (fetched[0], file, True)
+    ((*_, original, current),) = resources(saver)
+    assert (str(original), current) == (file, version)
+
+
+@pytest.mark.parametrize("ended", ["cancelled", "failed"])
+@pytest.mark.parametrize("merged", [False, True])
+def test_a_capture_merged_in_after_another_writing_nothing_leaves_the_other_s_page_written(
+    saver: Saver, site: Site, run: Callable[..., None], merged: bool, ended: str
+) -> None:
+    """ADR-084 points 3 to 5 (R3-02): a merged capture's page becomes the article's original only when its extraction
+    writes its version, so one cancelled before it ran, or failed for good (run first), leaves the original and
+    versions as they were, and supersedes nothing: the capture before it (the one that made the article, or one merged
+    in too) writes its own page all the same, its file the original."""
+    site.routes["/members/a"] = reply(403)
+    url = link(site, "/members/a")
+    if merged:  # the link saved first, its fetch blocked
+        saver.save(url)
+        run()
+    first, file = captured(saver, page_of("第一次的"), url)
+    run(extracts=0)
+    second, _ = captured(saver, UNREADABLE if ended == "failed" else page_of("第二次的"), url)
+    run(extracts=0)
+    (early, _), (later, _) = jobs_held(saver)
+    if ended == "cancelled":
+        assert cancel(saver, second).status_code == 200
+    else:
+        held(saver, early)
+        run(fetch=False)
+        assert saver.rows("SELECT state, error_code FROM jobs WHERE id = %s", later) == [
+            ("failed", "AST_LIMIT_EXCEEDED")
+        ]
+        ((*_, original, current),) = resources(saver)
+        assert (original, current) == (None if merged else uuid.UUID(file), None)
+        held(saver, early, False)
+    run(fetch=False)
+    ((version, document, _, raw),) = versions(saver)
+    ((_, kind, _, state, *_, original, current),) = resources(saver)
+    assert (kind, state, str(original), str(raw), current) == ("article", "ready", file, file, version)
+    assert "第一次的" in text_of(document)
+    assert [item["status"] for item in saver.status(first)["items"] + saver.status(second)["items"]] == [
+        "duplicate" if merged else "succeeded", "cancelled" if ended == "cancelled" else "duplicate",
+    ]  # fmt: skip
 
 
 def test_the_same_bytes_captured_again_and_read_first_are_not_made_a_link_by_the_first_capture_coming_late(
@@ -480,27 +607,35 @@ def test_a_capture_merged_in_and_cancelled_leaves_the_new_article_s_short_page_a
     ]  # fmt: skip
 
 
-def structured(saver: Saver, version: Any, prompt: str = structuring.PROMPT_VERSION) -> Any:
-    """What the structure job makes of `version` with this prompt (ADR-062: its source the version's content, the same
-    parser, its pipeline the version's and the prompt's), made the resource's current one, that job succeeded: its
-    id."""
+def derived(saver: Saver, version: Any, step: str) -> Any:
+    """A version made of `version` one step on (the structure job's, ADR-062; the images job's, ADR-070): its source
+    the version's content, the same parser, its pipeline the version's and the step's, a content of its own; made the
+    resource's current one, the revision one more: its id."""
     with saver.db.admin() as su:
         row = su.execute(
             """INSERT INTO content_versions(workspace_id, resource_id, raw_artifact_id, canonical_ast, content_hash,
                                            source_hash, parser_version, pipeline_version, status, author_kind)
-               SELECT workspace_id, resource_id, raw_artifact_id, canonical_ast, content_hash, content_hash,
+               SELECT workspace_id, resource_id, raw_artifact_id, canonical_ast,
+                      encode(sha256(convert_to(content_hash || ' ' || %s, 'UTF8')), 'hex'), content_hash,
                       parser_version, pipeline_version || ' ' || %s, 'validated', 'parser'
                FROM content_versions WHERE id = %s RETURNING id, resource_id""",
-            (prompt, version),
+            (step, step, version),
         ).fetchone()
         assert row is not None
         su.execute("UPDATE resources SET current_version_id = %s, revision = revision + 1 WHERE id = %s", row)
+    return row[0]
+
+
+def structured(saver: Saver, version: Any, prompt: str = structuring.PROMPT_VERSION) -> Any:
+    """What the structure job makes of `version` with this prompt (derived), that job succeeded: its id."""
+    made = derived(saver, version, prompt)
+    with saver.db.admin() as su:
         done = su.execute(
             "UPDATE jobs SET state = 'succeeded' WHERE type = %s AND payload ->> 'version_id' = %s RETURNING id",
             (structuring.STRUCTURE, str(version)),
         ).fetchall()
         assert len(done) == 1
-    return row[0]
+    return made
 
 
 @pytest.mark.parametrize("whose", ["the same member", "another member"])
@@ -567,6 +702,44 @@ def test_the_same_bytes_captured_again_after_other_content_take_back_their_struc
     assert [item["status"] for item in saver.status(third)["items"]] == ["duplicate"]
 
 
+@pytest.mark.parametrize("other", [False, True])
+def test_the_same_bytes_captured_again_after_the_images_job_keep_or_take_back_its_version(
+    saver: Saver, site: Site, run: Callable[..., None], other: bool
+) -> None:
+    """ADR-084 point 4 (R3-03): the versions made of the page step after step (the structure job's of the parser's,
+    the images job's of that: ADR-070, each one's source the content of the one before, the same parser, its pipeline
+    that one's and a step more) are the same content's, not one made of it by another pipeline or parser: captured
+    again while the last is current, nothing changes; once other content is current, the newest of them, the images
+    job's, is made current again, the revision one more. No version written."""
+    url = link(site, "/members/a")
+    data = page_of(SIGNED_IN)
+    captured(saver, data, url)
+    run()
+    ((resource, *_, parsed),) = resources(saver)
+    last = derived(saver, structured(saver, parsed), imaging.STEP)
+    with saver.db.admin() as su:  # made of the parsed content later, but by another pipeline, or another parser
+        su.execute(
+            """INSERT INTO content_versions(workspace_id, resource_id, raw_artifact_id, canonical_ast, content_hash,
+                                           source_hash, parser_version, pipeline_version, status, author_kind)
+               SELECT workspace_id, resource_id, raw_artifact_id, canonical_ast, made.hash, content_hash,
+                      CASE WHEN made.other THEN 'extract/9' ELSE parser_version END,
+                      CASE WHEN made.other THEN pipeline_version || ' aside/1' ELSE 'rules/2' END, 'validated', 'parser'
+               FROM content_versions, (VALUES (repeat('e', 64), FALSE), (repeat('f', 64), TRUE)) AS made(hash, other)
+               WHERE id = %s""",
+            (parsed,),
+        )
+    if other:
+        captured(saver, page_of("另一次的"), url)
+        run()
+    again, _ = captured(saver, data, url)
+    run(extracts=0)
+    ((*_, revision, _, _, _, _),) = resources(saver)  # the capture merged in (its sources, its policy)
+    run()
+    assert [(row[0], row[4], row[8]) for row in resources(saver)] == [(resource, revision + other, last)]
+    assert len(versions(saver)) == 5 + other
+    assert [item["status"] for item in saver.status(again)["items"]] == ["duplicate"]
+
+
 @pytest.mark.parametrize("merged", [False, True])
 def test_an_original_quarantined_after_the_page_was_read_is_written_nowhere(
     saver: Saver, site: Site, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch, merged: bool
@@ -599,8 +772,8 @@ def test_an_original_quarantined_after_the_page_was_read_is_written_nowhere(
         saver.account.workspace_id, uuid.UUID(ingestion),
     ) == [("failed", extracting.ORIGINAL_UNAVAILABLE)]  # fmt: skip
     ((_, kind, _, state, *_, current),) = resources(saver)
-    if merged:
-        assert [(*row[:5], row[8]) for row in resources(saver)] == [(*before[0][:5], before[0][8])]
+    if merged:  # the article as it was, its original the fetched page's (R3-02)
+        assert resources(saver) == before
         assert len(versions(saver)) == 1  # the fetched page's
     else:
         assert (kind, state, current, versions(saver)) == ("article", "failed", None, [])
@@ -635,29 +808,35 @@ def test_an_earlier_merged_capture_s_job_cancelled_by_an_administrator_shows_can
     assert [item["status"] for item in saver.status(two)["items"]] == ["duplicate"]
 
 
-def test_the_same_bytes_captured_from_two_entries_and_addresses_are_one_version_its_source_the_first_s(
-    saver: Saver, site: Site, run: Callable[..., None]
+@pytest.mark.parametrize("tracked", [False, True])
+def test_the_same_bytes_captured_from_two_entries_are_one_version_from_one_address_two_from_two(
+    saver: Saver, site: Site, run: Callable[..., None], tracked: bool
 ) -> None:
-    """ADR-084 point 4 (R1-06): a version is the content's: one for the same bytes (ADR-058's reuse), its source the
-    capture that wrote it, captured when the bytes were first received; the second capture's kind and address are in
-    its own save and source record."""
+    """ADR-084 point 4 (R1-06, R3-04): a version is its parse's input's, the page's address and bytes (its source hash):
+    one for the same address and bytes (ADR-058's reuse), its source the capture that wrote it, captured when the bytes
+    were first received, the second capture's kind in its own save and source record; the same bytes from another
+    address the article is known by too (a tracking parameter's, ADR-044) another version, the current one, its source
+    that capture's."""
     url = link(site, "/members/a")
     data = page_of(SIGNED_IN)
     first, file = captured(saver, data, url)
     run()
-    tracked = f"{url}?utm_source=feed"
-    response = saver.post(capture_of([page_file(saver, data)], tracked, source_kind="api", client="api"))
+    address = f"{url}?utm_source=feed" if tracked else url
+    response = saver.post(capture_of([page_file(saver, data)], address, source_kind="api", client="api"))
     assert response.status_code == 202, response.text
     second = response.json()["ingestion_id"]
     run()
-    ((_, document, _, raw),) = versions(saver)
-    assert (str(raw), document["source"]) == (file, {
-        "kind": "extension", "url": url, "author": None, "published_at": None, "captured_at": received(saver, file),
-    })  # fmt: skip
-    ((resource, *_),) = resources(saver)
+    found = versions(saver)
+    when, nobody = received(saver, file), {"author": None, "published_at": None}
+    assert [(str(raw), document["source"]) for _, document, _, raw in found] == [
+        (file, {"kind": "extension", "url": url, **nobody, "captured_at": when}),
+        *([(file, {"kind": "api", "url": address, **nobody, "captured_at": when})] if tracked else []),
+    ]
+    ((resource, *_, current),) = resources(saver)
+    assert current == found[-1][0]
     assert saver.rows(
         "SELECT capture_method, source_url FROM resource_sources WHERE resource_id = %s ORDER BY captured_at", resource
-    ) == [("extension", url), ("api", tracked)]
+    ) == [("extension", url), ("api", address)]
     assert saver.rows("SELECT raw_payload ->> 'source_kind' FROM ingestions WHERE id = %s", uuid.UUID(second)) == [
         ("api",)
     ]
@@ -698,8 +877,8 @@ def test_a_capture_merged_into_an_article_cancelled_before_its_extraction_ends_w
         "SELECT state FROM jobs WHERE workspace_id = %s AND type = 'extract'", saver.account.workspace_id
     ) == [("cancelled",)]
     assert versions(saver) == []
-    ((_, kind, _, state, *_),) = resources(saver)
-    assert (kind, state) == ("article", "needs_action")
+    ((_, kind, _, state, *_, original, _),) = resources(saver)
+    assert (kind, state, original) == ("article", "needs_action", None)  # no original yet (R3-02)
     (again,) = saver.status(first)["items"]
     assert (again["status"], again["warnings"]) == ("needs_action", ["FETCH_BLOCKED"])
 
@@ -709,16 +888,16 @@ def test_an_extraction_failed_for_good_fails_a_new_article_only(
     saver: Saver, site: Site, run: Callable[..., None], before: str
 ) -> None:
     """ADR-084 point 4 (ADR-058 point 5): a page the child cannot take (past its bounds) fails the job at once; a new
-    article is failed, one the page was merged into (its fetch still to run, or its version made) keeps its state and
-    versions, its original the page; the item ends."""
+    article is failed, its original the page; one the page was merged into (its fetch still to run, or its version
+    made) keeps its state, versions and original (none, the fetched page's: R3-02); the item ends."""
     site.routes["/a"] = reply(200, page_of("服务器取到的"), HTML)
     url = link(site, "/a")
     if before != "none":
         saver.save(url)
         run(fetch=before == "with a version")
-    kept = [(row[3], row[8]) for row in resources(saver)]  # state, current version
-    assert [state for state, _ in kept] == {"none": [], "partial": ["partial"], "with a version": ["ready"]}[before]
-    ingestion, file = captured(saver, b"<!doctype html>" + b"<div>" * 1100, url)
+    kept = [(row[3], row[8], row[7]) for row in resources(saver)]  # state, current version, original
+    assert [state for state, *_ in kept] == {"none": [], "partial": ["partial"], "with a version": ["ready"]}[before]
+    ingestion, file = captured(saver, UNREADABLE, url)
     run(fetch=False)
     ((state, attempt, error),) = saver.rows(
         """SELECT state, attempt, error_code FROM jobs
@@ -728,7 +907,7 @@ def test_an_extraction_failed_for_good_fails_a_new_article_only(
     )
     assert (state, attempt, error) == ("failed", 1, "AST_LIMIT_EXCEEDED")
     ((*_, now, _, _, _, original, current),) = resources(saver)
-    assert ((now, current), str(original)) == (kept[0] if kept else ("failed", None), file)
+    assert (now, current, original) == (kept[0] if kept else ("failed", None, uuid.UUID(file)))
     assert [item["status"] for item in saver.status(ingestion)["items"]] == [
         "succeeded" if before == "none" else "duplicate"
     ]
