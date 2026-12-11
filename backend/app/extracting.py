@@ -162,13 +162,11 @@ MAKE_CURRENT = text(
         WHERE workspace_id = :ws AND id = :id"""  # noqa: S608  # only the constant above is put in
 )
 # A captured page's item failed for good (its page merged in, not kept: _failed), its page written since by its job
-# run again (an administrator's retry), while its save is not cancelled: duplicate, as it ends when written (R5-02).
+# run again (an administrator's retry): duplicate, as it ends when written (R5-02). Its save is one item, so it ended
+# failed with it and was cancelled by no one since (cancelIngestion refuses a save ended).
 RECOVERED = text(
-    """UPDATE ingestion_items i SET state = 'duplicate', error_code = NULL
-       WHERE i.workspace_id = :ws AND i.id = :item AND i.state = 'failed' AND i.error_code = :failed
-         AND EXISTS (SELECT 1 FROM ingestions g WHERE g.workspace_id = i.workspace_id AND g.id = i.ingestion_id
-                     AND g.state <> 'cancelled')
-       RETURNING i.ingestion_id"""
+    """UPDATE ingestion_items SET state = 'duplicate', error_code = NULL
+       WHERE workspace_id = :ws AND id = :item AND state = 'failed' AND error_code = :failed RETURNING ingestion_id"""
 )
 # A page with too little body: a link, no version (docs/09 2.0, ADR-060).
 AS_LINK = text(

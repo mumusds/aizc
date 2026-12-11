@@ -906,8 +906,9 @@ def test_a_version_made_current_again_has_its_structure_job_queued_again_when_it
     """ADR-084 point 4 (R5-07): a page captured (A), its version current, its structure job queued; another page (B)
     made current before that job ran: run, it finds its version not current and ends, having asked no model (ADR-062
     point 2), its images job queued (ADR-070). A captured again makes its version current: a structure job is queued
-    after the one it had, whose end queues an images job after it. One that asked a model (its call in ai_runs) is not
-    queued again, nor one still waiting: it reads the version current when it runs."""
+    after the one it had, whose end queues an images job after it; made current again once more, one after that one.
+    One that asked a model (its call in ai_runs) is not queued again, nor one still waiting: it reads the version
+    current when it runs."""
     structure = {structuring.STRUCTURE: structuring.handler(config, engine)}
     url = link(site, "/members/a")
     data = page_of("第一次的")
@@ -946,6 +947,12 @@ def test_a_version_made_current_again_has_its_structure_job_queued_again_when_it
         pass
     assert [row[1] for row in stage_jobs(saver, structuring.STRUCTURE, parsed)] == ["succeeded", "succeeded"]
     assert [row[2] for row in stage_jobs(saver, imaging.IMAGES, parsed)] == [images, f"{images}:after:{again}"]
+    captured(saver, page_of("第二次的"), url)  # B made current again, then A: queued after the last of A's
+    run()
+    captured(saver, data, url)
+    run()
+    *_, (_, state, key, _) = stage_jobs(saver, structuring.STRUCTURE, parsed)
+    assert (state, key) == ("queued", f"{first}:after:{again}")
 
 
 @pytest.mark.parametrize("merged", [False, True])
