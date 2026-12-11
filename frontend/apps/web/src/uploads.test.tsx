@@ -103,7 +103,8 @@ async function home(
   let open = 0; // uploads sent and not answered nor given up
   users += 1;
   let me = `u-${users}`; // who is signed in
-  const signedIn = () => ({ id: me, workspace_id: 'w-1', username: 'lin', csrf_token: 't', locale: 'zh-CN' });
+  let token = 't'; // the session's CSRF token: another tab's session has its own
+  const signedIn = () => ({ id: me, workspace_id: 'w-1', username: 'lin', csrf_token: token, locale: 'zh-CN' });
   globalThis.fetch = (async (url: string, init?: RequestInit) => {
     const path = url.replace('/api/v1', '');
     const method = init?.method ?? 'GET';
@@ -112,7 +113,8 @@ async function home(
         init?.signal?.addEventListener('abort', () => reject(new DOMException('given up', 'AbortError'))),
       );
     if (path === '/auth/me') {
-      me = elsewhere() ?? me;
+      const other = elsewhere();
+      if (other !== undefined) [me, token] = [other, `t-${other}-elsewhere`];
       return json(200, signedIn());
     }
     if (path === '/auth/login' && method === 'POST') {
