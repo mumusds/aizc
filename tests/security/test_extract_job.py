@@ -410,12 +410,15 @@ def test_an_administrator_s_retry_of_a_failed_extraction_makes_the_resource_read
     saver: Saver, site: Site, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     url = fetched(saver, site, run)
+    wall = extracting.WALL_S
     monkeypatch.setattr(extracting, "WALL_S", 0.001)
     for _ in range(3):
         run(extracts_run=1)
         due_now(saver)
     failed_for_good(saver, url, "PARSER_TIMEOUT")
-    monkeypatch.undo()
+    # its time back, the rest as it was: undo() would take the dns fixture's stub away too, and the next fetch would
+    # ask the system's resolver for pages.test (a lookup beyond the test, ADR-050 point 7; it hangs with no network)
+    monkeypatch.setattr(extracting, "WALL_S", wall)
     ((job, *_),) = jobs_of(saver)
     admin_job(saver, job, "retry")
     run()
