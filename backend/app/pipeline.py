@@ -294,6 +294,9 @@ def queue_metadata(w: jobs.Writes | Connection, ws: UUID, resource: UUID, link: 
 
 TITLE_MAX = 500  # resources.title's CHECK
 CAPTURE = {"web": "command_bar", "extension": "extension", "cli": "cli", "api": "api", "mcp": "mcp"}
+# A request naming no client (it may not: IngestionRequest) is captured the way its source kind says, an extension's
+# page the extension's (ADR-084 point 3, save review R1-05); any other source kind, the command bar.
+BY_SOURCE = {"extension": "extension", "api": "api"}
 DEFAULT_SUBTYPE = {"website": "bookmark", "note": "snippet"}  # a type with subtypes, when none is named or found (D07)
 KINDS = {  # classify_url's kind: (type, subtype)
     "project": ("project", None),
@@ -468,6 +471,9 @@ FILE = text(
     """SELECT id, state, media_type, original_filename, sha256 FROM artifacts
        WHERE workspace_id = :ws AND id = :id FOR UPDATE"""
 )  # an item's file, held: one save at a time looks for, or makes, its document
+# A save's files, all of them, in their ids' order, before any of its aliases is claimed (_make): each item's file is
+# taken again (FILE) when its item is made.
+FILES = text("SELECT id FROM artifacts WHERE workspace_id = :ws AND id = ANY(:ids) ORDER BY id FOR UPDATE")
 DOCUMENT_OF = text(
     """SELECT id FROM resources WHERE workspace_id = :ws AND type = 'document' AND source_artifact_id = :file
        ORDER BY created_at, id LIMIT 1"""
@@ -517,7 +523,7 @@ def _make(w: jobs.Writes, ws: UUID, ingestion: UUID) -> None:
     if head is None or head.state not in ("accepted", "processing"):
         return  # gone, cancelled, or done already: a repeat changes nothing
     raw: Mapping[str, Any] = head.raw_payload
-    capture = CAPTURE.get(str(raw.get("client")), "api" if raw.get("source_kind") == "api" else "command_bar")
+    capture = CAPTURE.get(str(raw.get("client")), BY_SOURCE.get(str(raw.get("source_kind")), "command_bar"))
     items = w.execute(
         text(
             """SELECT id, ordinal, input_url, asset_id FROM ingestion_items
@@ -525,6 +531,9 @@ def _make(w: jobs.Writes, ws: UUID, ingestion: UUID) -> None:
         ),
         {"ws": ws, "id": ingestion},
     ).all()
+    files = sorted({item.asset_id for item in items if item.asset_id is not None})
+    if files:  # the batch's files, all of them before any alias (below)
+        w.execute(FILES, {"ws": ws, "ids": files})
     generated = raw.get("generated_content") is not None  # one article, its note hints.note alone (ADR-039)
     # a capture (ADR-084 point 2): its one item is the page's, with both its link and its file
     paged = any(item.input_url is not None and item.asset_id is not None for item in items)
@@ -537,10 +546,11 @@ def _make(w: jobs.Writes, ws: UUID, ingestion: UUID) -> None:
     made: list[UUID] = []
     merges: list[tuple[UUID, Any, dict[str, Any]]] = []
 
-    # Two saves of the same links and files, in whatever orders, never wait on each other in turn (T011): their aliases
-    # are claimed, and their files' rows taken, in the order of their hashes and the files' ids; the resources already
-    # there are then taken in their ids' order, the order every other reader of several resources takes them in
-    # (app.ai.egress); tags come after every item. The receipt keeps the order written (ordinal).
+    # Two saves of the same links and files, in whatever orders, never wait on each other in turn (T011): their files'
+    # rows are taken first (FILES, above: a capture's item takes its file's row before its link's alias, save review
+    # R1-04), then their aliases claimed in the order of their hashes; the resources already there are then taken in
+    # their ids' order, the order every other reader of several resources takes them in (app.ai.egress); tags come
+    # after every item. The receipt keeps the order written (ordinal).
     for item in sorted(items, key=lambda item: (digests[item.id] or str(item.asset_id or ""), item.ordinal)):
         note = unlinked if item.input_url is None and item.asset_id is None else linked
         if generated:  # its one item: an article, no alias (ADR-039)
@@ -679,24 +689,26 @@ def _private(w: jobs.Writes, ws: UUID, resource: UUID) -> None:
     w.execute(NO_LOOSER, {"ws": ws, "id": resource, "kept": kept})
 
 
-# Whether a resource of the workspace is known by an identity (its alias: the unique key a save claims, _claim).
-ALIASED = text("SELECT 1 FROM resource_aliases WHERE workspace_id = :ws AND url_hash = :hash")
+# Which of these identities a resource of the workspace is known by (its alias: the unique key a save claims, _claim),
+# by its whole link, as _claim checks it: a hash another link's alias holds is not this one's.
+ALIASES = text("SELECT normalized_url FROM resource_aliases WHERE workspace_id = :ws AND url_hash = ANY(:hashes)")
 
 
 def as_captured(db: jobs.Writes | Connection, ws: UUID, url: str) -> str | None:
     """The identity a capture's page (source_url) is found by (ADR-084 point 3, R3-01): its own when a resource of the
     workspace has it; else its IRI's (links.iri: what a browser percent-encodes written as characters again) when one
     has that, a link written in a text having its identity as written (ADR-044); else its own, the alias a new article
-    claims. None for a link without one. The save (_captured) and the preview read it alike."""
+    claims. None for a link without one. Both are looked for in one statement (ALIASES), which sees the aliases as they
+    were at one moment: a save of both committed between two reads would leave the page found by its IRI's (save
+    review R1-03). The save (_captured) and the preview read it alike."""
     own = identity(url)
-    if own is None or _aliased(db, ws, own):
-        return own
+    if own is None:
+        return None
     written = identity(links.iri(url))
-    return written if written is not None and _aliased(db, ws, written) else own
-
-
-def _aliased(db: jobs.Writes | Connection, ws: UUID, known: str) -> bool:
-    return db.execute(ALIASED, {"ws": ws, "hash": hashlib.sha256(known.encode()).hexdigest()}).first() is not None
+    known = [own] if written is None or written == own else [own, written]
+    hashes = [hashlib.sha256(each.encode()).hexdigest() for each in known]
+    found = set(db.execute(ALIASES, {"ws": ws, "hashes": hashes}).scalars())
+    return next((each for each in known if each in found), own)
 
 
 def _captured(

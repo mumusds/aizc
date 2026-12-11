@@ -5,7 +5,10 @@ its extract job queued and no fetch; one merged into an article makes the page t
 loosening its policy; another type, or a save keeping the link only, takes nothing from the page. Its extraction is
 the extract job's (tests of the capture entry)."""
 
+import hashlib
 import json
+import threading
+import time
 import uuid
 from collections.abc import Callable
 from datetime import timedelta
@@ -16,14 +19,15 @@ import pytest
 from conftest import browser, writes
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from sqlalchemy import Engine
+from sqlalchemy import Engine, text
 from test_ai_policy import prefer
-from test_cancel_retry_api import cancel, issue
+from test_cancel_retry_api import Background, blockers, cancel, issue, waiting
+from test_fetch_job import admin_job
 from test_ingestion_preview import preview
 from test_ingestions_api import Saver
 from test_save_files import app, documents, engine, file_state, run, saver, uploaded
 
-from app import converting, extracting, pipeline, uploads, worker
+from app import converting, extracting, links, pipeline, uploads, worker
 from app.api.ingestions import LINKS_MAX
 from app.config import AppConfig
 
@@ -76,6 +80,31 @@ def jobs_of(saver: Saver, kind: str) -> list[tuple[Any, ...]]:
         saver.account.workspace_id,
         kind,
     )
+
+
+class Held:
+    """A call held at its start, in whichever thread makes it, until let go (`go`); `reached` once it is held. A call
+    whose first argument is a connection (or a write-back's) gives its backend's id (`pid`), read before it is held."""
+
+    def __init__(self, call: Callable[..., Any]) -> None:
+        self.call, self.reached, self.go = call, threading.Event(), threading.Event()
+        self.pid: int | None = None
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        if args and hasattr(args[0], "execute"):
+            self.pid = int(args[0].execute(text("SELECT pg_backend_pid()")).scalar_one())
+        self.reached.set()
+        assert self.go.wait(30), "never let go"
+        return self.call(*args, **kwargs)
+
+
+def settled(saver: Saver, call: Background, held: Held) -> None:
+    """Once the call in the background waits on a lock the held call's connection has, or has ended."""
+    assert held.pid is not None
+    deadline = time.monotonic() + 10
+    while call.is_alive() and not any(held.pid in blockers(saver, pid) for pid in waiting(saver)):
+        assert time.monotonic() < deadline, "the call neither waited nor ended"
+        time.sleep(0.05)
 
 
 def sha_of(saver: Saver, file: str) -> str:
@@ -449,3 +478,129 @@ def test_a_cancel_of_the_capture_cancels_its_extract_job(saver: Saver, run: Call
     run()
     assert cancel(saver, ingestion).status_code == 200
     assert [row[4] for row in jobs_of(saver, extracting.EXTRACT)] == ["cancelled"]
+
+
+@pytest.mark.parametrize(
+    ("base", "captured"),
+    [(URL, f"{URL}%C2%A0"), (f"{OTHER}?q=x", f"{OTHER}?q=x%E3%80%80")],
+)
+def test_a_capture_s_address_ending_in_an_escaped_space_is_not_the_page_without_it(
+    saver: Saver, run: Callable[[], None], base: str, captured: str
+) -> None:
+    """ADR-084 point 3 (save review R1-01): the page's address as the browser gives it, ending in an escaped space
+    (a no-break one, an ideographic one): its IRI keeps it escaped, so the capture is not found by the page without
+    it, saved first: new in the preview, and an article of its own."""
+    first = saver.save(base)["ingestion_id"]
+    run()
+    (item,) = saver.status(first)["items"]
+    file = page_file(saver)
+    (new,) = saver.contract.check("previewIngestion", preview(saver, capture_of([file], captured)))["items"]
+    assert (new["status"], new["resource_id"]) == ("new", None)
+    second = saver.post(capture_of([file], captured)).json()["ingestion_id"]
+    run()
+    (made,) = saver.status(second)["items"]
+    assert made["resource_id"] not in (None, item["resource_id"])
+    assert len(articles(saver)) == 2
+
+
+def test_a_merged_capture_s_extract_job_cancelled_by_an_administrator_shows_cancelled_on_its_receipt(
+    saver: Saver, run: Callable[[], None]
+) -> None:
+    """ADR-084 point 4 (save review R1-02): a captured page's item's extract job is found by its own file, not by the
+    article's original (none here: the link's fetch not run): an administrator cancels the queued job, and the
+    receipt shows the item cancelled, the save partial (ADR-058: its one item); the user's cancel finds it so (409)."""
+    saver.save(URL)
+    run()
+    second = saver.post(capture_of([page_file(saver)])).json()["ingestion_id"]
+    run()
+    ((job,),) = saver.rows(
+        "SELECT id FROM jobs WHERE workspace_id = %s AND type = %s", saver.account.workspace_id, extracting.EXTRACT
+    )
+    admin_job(saver, job, "cancel")
+    shown = saver.status(second)
+    assert (shown["status"], [item["status"] for item in shown["items"]]) == ("partial", ["cancelled"])
+    assert cancel(saver, second).status_code == 409
+
+
+def test_a_capture_finds_the_browser_s_address_first_whatever_a_save_commits_while_it_looks(
+    saver: Saver, engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ADR-084 point 3 (save review R1-03): the capture's first job looks for the page by both its identities (the
+    browser's address, and its IRI's) in one statement, the browser's first. A save of the page both ways (two
+    resources), committed while the job works out the IRI, leaves the capture merged into the browser's address's."""
+    file = page_file(saver)
+    second = saver.post(capture_of([file], AS_SENT)).json()["ingestion_id"]
+    real = links.iri
+    entered: list[bool] = []  # marked before the other save, which works out IRIs too
+    other: list[str] = []
+
+    def iri(uri: str) -> str:
+        if not entered:  # once, in the capture's first job: the other save made and committed meanwhile
+            entered.append(True)
+            other.append(saver.save(f"{IN_CHINESE} {AS_SENT}")["ingestion_id"])
+            assert worker.cycle(engine, pipeline.HANDLERS, timedelta(seconds=30))
+        return real(uri)
+
+    monkeypatch.setattr(links, "iri", iri)
+    assert worker.cycle(engine, pipeline.HANDLERS, timedelta(seconds=30))
+    (made_by,) = other
+    made = {i["link"]: i["resource_id"] for i in saver.status(made_by)["items"]}
+    assert [i["resource_id"] for i in saver.status(second)["items"]] == [made[AS_SENT]]
+    assert made[AS_SENT] != made[IN_CHINESE]
+
+
+def test_a_capture_and_a_save_of_its_link_and_its_file_do_not_wait_on_each_other_in_turn(
+    saver: Saver, engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ADR-084 point 3 (save review R1-04): a save of a link and a file (uploaded, then captured: the same file) and a
+    capture of that page by that link take the file's row and the link's alias in one order: the files first. The
+    link's hash comes before the file's id, so the save claims its alias before it makes its file's document, where
+    its first job is held; the capture's waits for it, and both end at their first attempt."""
+    file = uploaded(saver, PAGE, "page.html")
+    assert page_file(saver) == file  # the same bytes: the same file
+
+    def digest(link: str) -> str:
+        known = pipeline.identity(link)
+        assert known is not None
+        return hashlib.sha256(known.encode()).hexdigest()
+
+    link = next(f"{OTHER}/{n}" for n in range(1000) if digest(f"{OTHER}/{n}") < file)
+    plain = saver.post({"input_text": link, "source_kind": "manual", "client": "web", "asset_ids": [file]})
+    assert plain.status_code == 202, plain.text
+    capture = saver.post(capture_of([file], link))
+    assert capture.status_code == 202, capture.text
+    held = Held(pipeline._document)
+    monkeypatch.setattr(pipeline, "_document", held)
+    saving = Background(lambda: worker.cycle(engine, pipeline.HANDLERS, timedelta(seconds=30)))
+    try:
+        assert held.reached.wait(10)
+        capturing = Background(lambda: worker.cycle(engine, pipeline.HANDLERS, timedelta(seconds=30)))
+        settled(saver, capturing, held)
+    finally:
+        held.go.set()
+    saving.finish()
+    capturing.finish()
+    assert saver.rows(
+        "SELECT state, attempt FROM jobs WHERE workspace_id = %s AND type = %s ORDER BY created_at",
+        saver.account.workspace_id, pipeline.INGEST,
+    ) == [("succeeded", 1), ("succeeded", 1)]  # fmt: skip
+
+
+@pytest.mark.parametrize("merged", [False, True])
+def test_a_capture_naming_the_extension_without_a_client_is_the_extension_s(
+    saver: Saver, run: Callable[[], None], merged: bool
+) -> None:
+    """ADR-084 point 2 (save review R1-05): client is optional; a save naming source_kind extension and no client is
+    recorded as the extension's capture (resource_sources.capture_method), a new article's and one merged into an
+    article alike."""
+    if merged:
+        saver.save(URL)
+        run()
+    body = {"source_kind": "extension", "asset_ids": [page_file(saver)], "source_url": URL}
+    response = saver.post(body)
+    assert response.status_code == 202, response.text
+    run()
+    assert saver.rows(
+        "SELECT capture_method FROM resource_sources WHERE workspace_id = %s AND ingestion_id = %s",
+        saver.account.workspace_id, uuid.UUID(response.json()["ingestion_id"]),
+    ) == [("extension",)]  # fmt: skip

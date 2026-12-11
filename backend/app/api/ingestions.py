@@ -483,7 +483,8 @@ CONVERT_JOB = """FROM artifacts a
 # payload is read only while an item is not made: once every item is, each shows its resource's own. Its tags are its
 # resource's user tags, none (null) before it has one (ADR-044): no part of the payload is read for them. An item's
 # fetch job (ADR-050) is read by its key too, and so is its extract job once its page is kept (ADR-058: the key has the
-# hash of the original its resource points at): what an administrator did to them shows before the worker catches up
+# hash of the original its resource points at; a captured page's item's, the hash of its own file, whatever page the
+# article has since: ADR-084 point 4, R2-06): what an administrator did to them shows before the worker catches up
 # (fetching_now). So is a file's convert job (CONVERT_JOB).
 READ_STATUS = (
     """
@@ -515,7 +516,7 @@ READ_STATUS = (
                                                         AND j.dedupe_key = :extract_head || i.id::text || ':'
                                                                            || a.sha256 || :extract_tail
                                                        WHERE a.workspace_id = r.workspace_id
-                                                         AND a.id = r.source_artifact_id),
+                                                         AND a.id = COALESCE(i.asset_id, r.source_artifact_id)),
                                                       (SELECT json_build_array(j.state, j.error_code) """  # noqa: S608
     + CONVERT_JOB  # only the constant CONVERT_JOB is put in
     + """),

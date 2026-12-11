@@ -260,7 +260,7 @@ def test_a_link_in_another_script_opens_as_a_uri(link: str, opened: str) -> None
         ("https://example.org/%FF%E4%B8%AD", "https://example.org/%FF中"),  # no UTF-8 byte, then a character
         ("https://example.org/%E2%80%8F%EE%80%80", "https://example.org/%E2%80%8F%EE%80%80"),  # bidi, private: kept
         ("https://example.org/%EF%B7%90%F3%A0%80%81", "https://example.org/%EF%B7%90%F3%A0%80%81"),  # U+FDD0, U+E0001
-        ("https://example.org/%C2%A0%F0%9F%98%80", "https://example.org/\u00a0😀"),
+        ("https://example.org/%C2%A0%F0%9F%98%80", "https://example.org/%C2%A0😀"),  # a space kept: save review R1-01
         ("https://%E4%B8%AD.example/%E4%B8%AD", "https://%E4%B8%AD.example/中"),  # the authority as it is
         ("https://example.org/plain", "https://example.org/plain"),
     ],
@@ -268,7 +268,22 @@ def test_a_link_in_another_script_opens_as_a_uri(link: str, opened: str) -> None
 def test_a_uri_is_written_as_its_iri(uri: str, written: str) -> None:
     """RFC 3987 section 3.2 (ADR-084 point 3, R3-01): what a browser percent-encodes, written as characters again in the
     path, query and fragment; an escape of an ASCII character, of no whole UTF-8 character, or of a character an IRI
-    does not hold (a bidirectional mark, a private use one) kept as written."""
+    does not hold (a bidirectional mark, a private use one), or of a space (save review R1-01) kept as written."""
+    assert links.iri(uri) == written
+
+
+@pytest.mark.parametrize(
+    ("uri", "written"),
+    [
+        ("https://e.org/story%C2%A0", "https://e.org/story%C2%A0"),  # a no-break space
+        ("https://e.org/a?q=x%E3%80%80", "https://e.org/a?q=x%E3%80%80"),  # an ideographic space
+        ("https://e.org/%E4%B8%AD%E3%80%80%E6%96%87", "https://e.org/中%E3%80%80文"),
+        ("https://e.org/a%E2%80%A8b", "https://e.org/a%E2%80%A8b"),  # a line separator
+    ],
+)
+def test_an_escaped_space_stays_escaped_in_the_iri(uri: str, written: str) -> None:
+    """ADR-084 point 3 (save review R1-01): a space-like character an IRI may hold stays escaped: normalising a link
+    drops one at its end as written, and its IRI would be another page's link."""
     assert links.iri(uri) == written
 
 
