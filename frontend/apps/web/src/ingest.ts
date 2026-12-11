@@ -714,9 +714,16 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
   /**
    * A draft not sent because the session ended while its files were uploaded (a 401, ADR-083 point 5, R7-01): kept
    * as a save refused for its session is, not saved, its draft put back into the bar once the same user signs in to
-   * the same workspace again (the bar empty; else by its receipt); another user or workspace drops it.
+   * the same workspace again (the bar empty; else by its receipt); another user or workspace drops it. The page's
+   * receipts already another user's or workspace's (the session taken over without the sign-in page: another tab's,
+   * found by a recheck, the new home page up first): dropped here, unsent (closing check C-01).
    */
-  const keep = useCallback((draft: Draft, sent: Sent) => void add(draft, sent, 'refused'), [add]);
+  const keep = useCallback(
+    (draft: Draft, sent: Sent) => {
+      if (store.owner === owner) void add(draft, sent, 'refused');
+    },
+    [add, owner],
+  );
 
   const retryable = useCallback(
     (receipt: Receipt) =>
