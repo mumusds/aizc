@@ -1306,6 +1306,49 @@ def test_an_images_job_a_refresh_queued_before_the_structure_job_ended_is_the_on
     assert archived(saver, current, parsed)
 
 
+def test_a_structure_job_s_end_waits_for_a_worker_taking_the_images_job_a_refresh_queued(
+    saver: Saver,
+    site: Site,
+    run: Callable[..., None],
+    engine: Engine,
+    config: AppConfig,
+) -> None:
+    """ADR-084 point 4 (closing re-check 2, C5-03-01: the resource's latest images job found and locked by one
+    statement, as refreshResource does): a page captured with an image, its structure job not run yet, the user's
+    refresh queues an images job; a worker takes it, its claim not committed, as the structure job ends. The end waits
+    for the claim and finds the images job running (one that may read the version before this end is committed, and
+    leave it): it queues one after it, which archives the image once the first left the version."""
+    url = link(site, "/members/a")
+    captured(saver, with_image(site, "第一次的"), url)
+    run()
+    ((resource, *_, parsed),) = resources(saver)
+    response = refresh(saver, resource)
+    assert response.status_code == 202, response.text
+    taken = uuid.UUID(response.json()["job_id"])
+    structure = {structuring.STRUCTURE: structuring.handler(config, engine)}
+    with saver.db.admin() as holder:
+        holder.autocommit = False
+        holder.execute("SELECT 1 FROM jobs WHERE id = %s FOR UPDATE", (taken,))
+        ending = behind(saver, holder, lambda: worker.cycle(engine, structure, timedelta(seconds=30)))
+        holder.execute("""UPDATE jobs SET state = 'running', lease_token = gen_random_uuid(),
+                                          lease_expires_at = now() + interval '1 hour' WHERE id = %s""",
+                       (taken,))  # fmt: skip
+        holder.commit()
+    ending.finish()
+    found = stage_jobs(saver, imaging.IMAGES, parsed)
+    assert [(row[1], row[2]) for row in found] == [
+        ("running", imaging.key(parsed, None)), ("queued", imaging.key(parsed, taken)),
+    ]  # fmt: skip
+    assert found[0][0] == taken
+    saver.rows("UPDATE jobs SET state = 'succeeded', lease_token = NULL, lease_expires_at = NULL WHERE id = %s "
+               "RETURNING id", taken)  # fmt: skip
+    images = {imaging.IMAGES: imaging.handler(config, engine)}
+    while worker.cycle(engine, images, timedelta(seconds=30)):
+        pass
+    ((*_, current),) = resources(saver)
+    assert archived(saver, current, parsed)
+
+
 def test_an_earlier_structure_job_retried_in_place_is_left_the_version_and_none_is_queued_after_the_last(
     saver: Saver,
     site: Site,
