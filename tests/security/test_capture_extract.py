@@ -1955,6 +1955,55 @@ def test_a_merged_capture_failed_for_its_original_and_retried_after_a_later_one_
     )  # fmt: skip
 
 
+def test_a_merged_capture_failed_for_good_and_retried_while_a_later_one_writes_stays_failed(
+    saver: Saver, site: Site, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ADR-084 point 4 (R5-02): as above, the capture's job failed for good, the original available again, and an
+    administrator retries it; while its retry reads the page, a capture accepted after it is merged in and writes
+    another page. The retry's write-back finds a capture accepted later read (superseded): it writes nothing, and its
+    item and save stay failed; the article's version and original the later capture's."""
+    site.routes["/a"] = reply(200, page_of("请先登录", FILLER), HTML)
+    url = link(site, "/a")
+    saver.save(url)
+    run()
+    ingestion, file = captured(saver, page_of(SIGNED_IN), url)
+    run(extracts=0)
+    real = sandbox.run
+
+    def quarantined(entry: str, data: bytes, wall_s: float) -> Any:
+        found = real(entry, data, wall_s)
+        with saver.db.admin() as su:
+            su.execute("UPDATE artifacts SET state = 'quarantined' WHERE id = %s", (uuid.UUID(file),))
+        return found
+
+    monkeypatch.setattr(sandbox, "run", quarantined)
+    run(fetch=False)
+    assert saver.status(ingestion)["status"] == "failed"
+    with saver.db.admin() as su:
+        su.execute("UPDATE artifacts SET state = 'available' WHERE id = %s", (uuid.UUID(file),))
+    _, (job, _) = jobs_held(saver)
+    later: list[str] = []
+
+    def meanwhile(entry: str, data: bytes, wall_s: float) -> Any:
+        found = real(entry, data, wall_s)
+        if not later:  # the retry's read: the later capture accepted and written before its write-back
+            later.append(captured(saver, page_of("后来的"), url)[1])
+            run(fetch=False)
+        return found
+
+    monkeypatch.setattr(sandbox, "run", meanwhile)
+    admin_job(saver, job, "retry")
+    run(fetch=False)
+    *_, (version, *_) = versions(saver)
+    assert saver.rows("SELECT state FROM jobs WHERE id = %s", job) == [("succeeded",)]
+    ((*_, original, current),) = resources(saver)
+    assert ([str(original)], current) == (later, version)
+    shown = saver.status(ingestion)
+    assert (shown["status"], [(item["status"], item["warnings"]) for item in shown["items"]]) == (
+        "failed", [("failed", [pipeline.ITEM_FAILED])],
+    )  # fmt: skip
+
+
 @pytest.mark.parametrize("before", ["none", "partial", "with a version", "blocked"])
 def test_an_extraction_failed_for_good_fails_a_new_article_only(
     saver: Saver, site: Site, run: Callable[..., None], before: str
