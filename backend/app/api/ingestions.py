@@ -484,8 +484,10 @@ CONVERT_JOB = """FROM artifacts a
 # resource's user tags, none (null) before it has one (ADR-044): no part of the payload is read for them. An item's
 # fetch job (ADR-050) is read by its key too, and so is its extract job once its page is kept (ADR-058: the key has the
 # hash of the original its resource points at; a captured page's item's, the hash of its own file, whatever page the
-# article has since: ADR-084 point 4, R2-06): what an administrator did to them shows before the worker catches up
-# (fetching_now). So is a file's convert job (CONVERT_JOB).
+# article has since: ADR-084 point 4, R2-06; a fetched page's item still processing whose job that key no longer finds,
+# a capture merged in since having made its file the original, its own latest, by its save and item, as cancelIngestion
+# finds it: not by an index, and only then, R5-06): what an administrator did to them shows before the worker catches
+# up (fetching_now). So is a file's convert job (CONVERT_JOB).
 READ_STATUS = (
     """
     SELECT g.state,
@@ -510,13 +512,21 @@ READ_STATUS = (
                                                          AND j.dedupe_key = :fetch_head || i.id::text || ':'
                                                              || encode(sha256(convert_to(i.input_url, 'UTF8')), 'hex')
                                                              || :fetch_tail),
-                                                      (SELECT json_build_array(j.state, j.error_code)
-                                                       FROM artifacts a
-                                                       JOIN jobs j ON j.workspace_id = a.workspace_id
-                                                        AND j.dedupe_key = :extract_head || i.id::text || ':'
-                                                                           || a.sha256 || :extract_tail
-                                                       WHERE a.workspace_id = r.workspace_id
-                                                         AND a.id = COALESCE(i.asset_id, r.source_artifact_id)),
+                                                      COALESCE(
+                                                       (SELECT json_build_array(j.state, j.error_code)
+                                                        FROM artifacts a
+                                                        JOIN jobs j ON j.workspace_id = a.workspace_id
+                                                         AND j.dedupe_key = :extract_head || i.id::text || ':'
+                                                                            || a.sha256 || :extract_tail
+                                                        WHERE a.workspace_id = r.workspace_id
+                                                          AND a.id = COALESCE(i.asset_id, r.source_artifact_id)),
+                                                       CASE WHEN i.state = 'processing' AND i.asset_id IS NULL
+                                                                 AND r.source_artifact_id IS NOT NULL THEN
+                                                           (SELECT json_build_array(j.state, j.error_code) FROM jobs j
+                                                            WHERE j.workspace_id = i.workspace_id
+                                                              AND j.ingestion_id = i.ingestion_id
+                                                              AND j.item_id = i.id AND j.type = :extract_type
+                                                            ORDER BY j.created_at DESC, j.id DESC LIMIT 1) END),
                                                       (SELECT json_build_array(j.state, j.error_code) """  # noqa: S608
     + CONVERT_JOB  # only the constant CONVERT_JOB is put in
     + """),
@@ -548,9 +558,10 @@ def convert_keys() -> dict[str, object]:
 
 
 def key_ends() -> dict[str, object]:
-    """READ_STATUS's job keys around an item's (and its original's hash), CONVERT_JOB's with them."""
+    """READ_STATUS's job keys around an item's (and its original's hash), the extract jobs' type (an item's own,
+    R5-06), CONVERT_JOB's with them."""
     return {"fetch_head": FETCH_KEY_HEAD, "fetch_tail": FETCH_KEY_TAIL, "extract_head": EXTRACT_KEY_HEAD,
-            "extract_tail": EXTRACT_KEY_TAIL, **convert_keys()}  # fmt: skip
+            "extract_tail": EXTRACT_KEY_TAIL, "extract_type": EXTRACT, **convert_keys()}  # fmt: skip
 
 
 @router.get("/api/v1/ingestions/{id}", operation_id="getIngestion")

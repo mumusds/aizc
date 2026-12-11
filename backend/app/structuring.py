@@ -100,9 +100,11 @@ def _ends(w: jobs.Writes, ws: UUID, job: UUID, _payload: Mapping[str, Any]) -> j
 
 
 def _ended(w: jobs.Writes, ws: UUID, job: UUID, payload: Mapping[str, Any], end: str) -> jobs.AfterCommit | None:
-    """A structure job ended for good queues the resource's images job (ADR-070 point 1); one failed for good with
+    """A structure job ended for good queues the resource's images job (ADR-070 point 1), after it when it was queued
+    again after another (again: that one's images job may have read another version, R5-07); one failed for good with
     invalid_output says so in a warning with its id alone, once committed."""
-    imaging.queue(w, ws, UUID(str(payload["resource_id"])), UUID(str(payload["version_id"])))
+    after = job if "after" in payload else None  # queued again (again): its images job after it too
+    imaging.queue(w, ws, UUID(str(payload["resource_id"])), UUID(str(payload["version_id"])), after)
     if end != "failed":
         return None
     code = w.execute(text("SELECT error_code FROM jobs WHERE workspace_id = :ws AND id = :job"), {"ws": ws, "job": job})
@@ -113,17 +115,49 @@ def _ended(w: jobs.Writes, ws: UUID, job: UUID, payload: Mapping[str, Any], end:
 
 jobs.register(
     jobs.JobType(
-        STRUCTURE, {"resource_id": "uuid", "version_id": "uuid", "requested_by": "uuid"},
+        STRUCTURE, {"resource_id": "uuid", "version_id": "uuid", "requested_by": "uuid", "after": "uuid"},
         frozenset({"resource_id", "version_id", "requested_by"}), ends=_ends, ended=_ended,
     )
 )  # fmt: skip
 
 
-def queue(w: jobs.Writes, ws: UUID, resource: UUID, version: UUID, requested_by: UUID) -> None:
-    """The structure job of a version an extraction made current, in that write-back (docs/16 section 3); its dedupe
-    key the stage, the version (its input) and the prompt's version (docs/09 section 3)."""
+def key(version: UUID, after: UUID | None = None) -> str:
+    """A structure job's dedupe key: the stage, the version (its input) and the prompt's version (docs/09 section 3);
+    one queued again after another (again), that one's id too."""
+    first = f"{STRUCTURE}:{version}:{PROMPT_VERSION}"
+    return first if after is None else f"{first}:after:{after}"
+
+
+def queue(
+    w: jobs.Writes, ws: UUID, resource: UUID, version: UUID, requested_by: UUID, after: UUID | None = None
+) -> None:
+    """The structure job of a version an extraction made current, in that write-back (docs/16 section 3), its dedupe
+    key `key`'s; one queued again after another (`after`: again) has that one's id in its payload too."""
     payload = {"resource_id": str(resource), "version_id": str(version), "requested_by": str(requested_by)}
-    jobs.enqueue(w, ws, STRUCTURE, payload, dedupe_key=f"{STRUCTURE}:{version}:{PROMPT_VERSION}")
+    extra = {} if after is None else {"after": str(after)}
+    jobs.enqueue(w, ws, STRUCTURE, payload | extra, dedupe_key=key(version, after))
+
+
+# A structure job by its key, and whether it asked a model (a call of it in ai_runs, read by its job's index).
+BY_KEY = text(
+    """SELECT j.id, j.state,
+              EXISTS (SELECT 1 FROM ai_runs a WHERE a.workspace_id = j.workspace_id AND a.job_id = j.id) AS asked
+       FROM jobs j WHERE j.workspace_id = :ws AND j.dedupe_key = :key"""
+)
+WAITING = frozenset({"queued", "retry_wait", "blocked"})  # a job yet to read its version: it reads it when it runs
+
+
+def again(w: jobs.Writes, ws: UUID, resource: UUID, version: UUID, requested_by: UUID) -> None:
+    """A version made current again, nothing made of it yet (a page read again, its content the same: ADR-084 point 4,
+    R5-07): the last of its structure jobs (followed key by key, each through the jobs' unique key) running or ended
+    having asked no model (it found the version not current, ADR-062 point 2, or no model to ask), another is queued
+    after it; one yet to read the version reads it current, and one that asked keeps what came of it. None left (its
+    row cleared after its retention): one queued as the first."""
+    last, at = None, key(version)
+    while (found := w.execute(BY_KEY, {"ws": ws, "key": at}).one_or_none()) is not None:
+        last, at = found, key(version, found.id)
+    if last is None or (last.state not in WAITING and not last.asked):
+        queue(w, ws, resource, version, requested_by, None if last is None else last.id)
 
 
 def shown(document: Mapping[str, Any]) -> list[dict[str, Any]]:

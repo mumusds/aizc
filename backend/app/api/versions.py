@@ -7,8 +7,10 @@ resource's content versions, and one of them made its current one again.
   listed. A secret has none. Another workspace's resource, or none: 404 not_found.
 - activate: If-Match the resource's revision (412 otherwise; 404 first for another workspace's resource or none). An
   id of no version of this resource's: 404 not_found; a version not validated: 409 invalid_state. The version is
-  made current in one transaction with the resource's revision one more (docs/06 section 4), and the resource's
-  annotations moved to it where each can be placed for sure (annotating.relocate, ADR-078 point 3). The resource is
+  made current in one transaction with the resource's revision one more (docs/06 section 4), its file
+  (raw_artifact_id) made the resource's original when it has one, so the original downloads as what the body was read
+  from (ADR-084 point 4, R5-04), and the resource's annotations moved to it where each can be placed for sure
+  (annotating.relocate, ADR-078 point 3). The resource is
   answered as getResource answers it. The version that is current already: nothing is written, the resource as it is.
 
 The resource's row is taken first (FOR UPDATE), as every writer of its current version takes it (the stages that make
@@ -88,8 +90,11 @@ def activate_version(
     if version != held.current_version_id:
         ctx.conn.execute(
             text(
-                """UPDATE resources SET current_version_id = :v, revision = revision + 1, updated_at = now()
-                   WHERE workspace_id = :ws AND id = :id"""
+                """UPDATE resources r SET current_version_id = v.id,
+                          source_artifact_id = COALESCE(v.raw_artifact_id, r.source_artifact_id),
+                          revision = r.revision + 1, updated_at = now()
+                   FROM content_versions v
+                   WHERE r.workspace_id = :ws AND r.id = :id AND v.workspace_id = r.workspace_id AND v.id = :v"""
             ),
             {"ws": ws, "id": resource, "v": version},
         )

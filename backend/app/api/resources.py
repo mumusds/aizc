@@ -8,7 +8,8 @@ processing at once, and the worker takes the item, its resource and its save bac
 (pipeline.reopen_fetch). An article whose page was kept but could not be read into a version (its extract job failed
 for good: ADR-058, the resource failed) has its latest extract job queued again, within the same bound (ADR-063): the
 latest of its original's, not one of a page captured and merged in, which is the original only once its version is
-written (ADR-084, R4-04); the resource stays failed until the job ends, ready with its version, or failed again. A
+written (ADR-084, R4-04), whatever file it has (the same bytes captured again are the same file, R5-05); the resource
+stays failed until the job ends, ready with its version, or failed again. A
 resource whose current version has images still missing, with their addresses (ADR-071), has an images job queued
 (app.imaging), when none of its own is under way: one after the latest it had, so that two retries at once queue one.
 Every other target, and a resource with nothing to fetch, read or archive again, is 409 invalid_state until the task
@@ -39,12 +40,13 @@ RESOURCE = text(
     """SELECT type, source_artifact_id, current_version_id, deleted_at, library_state FROM resources
        WHERE workspace_id = :ws AND id = :id"""
 )
-# The resource's latest job of a type (of this original, when one is named: an extract job's), its row locked: none
+# The resource's latest job of a type (of this original, when one is named, and not a captured page's merged in: an
+# extract job's, R5-05), its row locked: none
 # when it never had one, or when the row was cleared after its retention (docs/16). A wait for the lock ends with the
 # row as it is then (its state and attempt read afresh).
 LATEST = text(
     """SELECT id, state, attempt FROM jobs WHERE workspace_id = :ws AND type = :type AND payload->>'resource_id' = :id
-         AND (CAST(:artifact AS text) IS NULL OR payload->>'artifact_id' = :artifact)
+         AND (CAST(:artifact AS text) IS NULL OR (payload->>'artifact_id' = :artifact AND payload->>'merged' IS NULL))
        ORDER BY created_at DESC, id DESC LIMIT 1 FOR UPDATE"""
 )
 DOCUMENT = text("SELECT canonical_ast FROM content_versions WHERE workspace_id = :ws AND id = :id")
