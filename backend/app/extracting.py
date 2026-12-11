@@ -83,37 +83,52 @@ DESCRIPTION_MAX = 1000
 # docs/09 2.0: a page with less body than this, in characters, is kept as a link (Readability's charThreshold; ADR-060)
 SHORT_CHARS = 500
 
-# The resource (_about's parameters); when the job's file was received (a captured page's, not yet the original of an
-# article it was merged into: ADR-084 point 3, R3-02); the link the earliest item that made it was written with (a
-# captured page's: ADR-084 point 4, the title to replace when it is still that link, ADR-059); whether a capture of
-# the article accepted after this job's (merged in, or the one that made it: C5-01; its item has its file, a fetched
-# page's none) has been read since (superseded: its extract job succeeded; the saves' created_at and id, fixed when
-# createIngestion answered 202, not the jobs' own order, which a first job tried again turns round, R5-03); and, for a
-# capture's job, whether the original is a file read for the article for a save accepted before this one's (earlier:
-# its first job late, merged into the article this one made and read first, C5-01).
-RESOURCE = """SELECT r.type, r.source_artifact_id, r.current_version_id, r.source_kind, a.created_at AS received,
-                     (SELECT i.input_url FROM ingestion_items i
-                      WHERE i.workspace_id = r.workspace_id AND i.resource_id = r.id AND i.input_url IS NOT NULL
-                      ORDER BY i.created_at, i.ordinal, i.id LIMIT 1) AS made_by,
-                     EXISTS (SELECT 1 FROM jobs l
-                             JOIN ingestion_items li ON li.workspace_id = l.workspace_id AND li.id = l.item_id
-                             JOIN ingestions lg ON lg.workspace_id = l.workspace_id AND lg.id = l.ingestion_id
-                             JOIN jobs j ON j.workspace_id = l.workspace_id AND j.id = :job
-                             JOIN ingestions jg ON jg.workspace_id = j.workspace_id AND jg.id = j.ingestion_id
-                             WHERE l.workspace_id = r.workspace_id AND l.type = :type AND l.state = 'succeeded'
-                               AND l.payload ->> 'resource_id' = r.id::text AND li.asset_id IS NOT NULL
-                               AND (lg.created_at, lg.id) > (jg.created_at, jg.id)) AS superseded,
-                     EXISTS (SELECT 1 FROM jobs l
-                             JOIN ingestions lg ON lg.workspace_id = l.workspace_id AND lg.id = l.ingestion_id
-                             JOIN jobs j ON j.workspace_id = l.workspace_id AND j.id = :job
-                             JOIN ingestion_items ji ON ji.workspace_id = j.workspace_id AND ji.id = j.item_id
-                             JOIN ingestions jg ON jg.workspace_id = j.workspace_id AND jg.id = j.ingestion_id
-                             WHERE l.workspace_id = r.workspace_id AND l.type = :type AND ji.asset_id IS NOT NULL
-                               AND l.payload ->> 'resource_id' = r.id::text
-                               AND l.payload ->> 'artifact_id' = r.source_artifact_id::text
-                               AND (lg.created_at, lg.id) < (jg.created_at, jg.id)) AS earlier
-              FROM resources r LEFT JOIN artifacts a ON a.workspace_id = r.workspace_id AND a.id = :artifact
-              WHERE r.workspace_id = :ws AND r.id = :id"""
+# The resource (_about's parameters); its title; when the job's file was received (a captured page's, not yet the
+# original of an article it was merged into: ADR-084 point 3, R3-02); the links its items were written with (a
+# captured page's: ADR-084 point 4, the title to replace while it is still one of them, ADR-059: the article was made
+# by one, not always the item accepted first, extract review R1-07); whether a capture of the article accepted after
+# this job's (merged in, or the one that made it: C5-01; its item has its file, a fetched page's none) has read it
+# since (superseded; the saves' created_at and id, fixed when createIngestion answered 202, not the jobs' own
+# order, which a first job tried again turns round, R5-03); and, for a capture's job, whether the original is a file
+# read for the article for a save accepted before this one's (earlier: its first job late, merged into the article
+# this one made and read first, C5-01). Either other capture's job (`l`, its item `li`) counts once it read its page
+# for the resource: it succeeded, and the resource has a version from its file at its address (the one it wrote, or the
+# same content it found there: ADR-084 point 4); one that ended writing nothing (the article edited meanwhile, say)
+# does not (extract review R1-02).
+RESOURCE = """SELECT r.type, r.title, r.source_artifact_id, r.current_version_id, r.source_kind,
+                      a.created_at AS received,
+                      (SELECT array_agg(i.input_url ORDER BY i.created_at, i.ordinal, i.id) FROM ingestion_items i
+                       WHERE i.workspace_id = r.workspace_id AND i.resource_id = r.id AND i.input_url IS NOT NULL
+                      ) AS links,
+                      EXISTS (SELECT 1 FROM jobs l
+                              JOIN ingestion_items li ON li.workspace_id = l.workspace_id AND li.id = l.item_id
+                              JOIN ingestions lg ON lg.workspace_id = l.workspace_id AND lg.id = l.ingestion_id
+                              JOIN jobs j ON j.workspace_id = l.workspace_id AND j.id = :job
+                              JOIN ingestions jg ON jg.workspace_id = j.workspace_id AND jg.id = j.ingestion_id
+                              WHERE l.workspace_id = r.workspace_id AND l.type = :type AND l.state = 'succeeded'
+                                AND EXISTS (SELECT 1 FROM content_versions v
+                                            WHERE v.workspace_id = r.workspace_id AND v.resource_id = r.id
+                                              AND v.raw_artifact_id::text = l.payload ->> 'artifact_id'
+                                              AND v.canonical_ast #>> '{source,url}' = li.input_url)
+                                AND l.payload ->> 'resource_id' = r.id::text AND li.asset_id IS NOT NULL
+                                AND (lg.created_at, lg.id) > (jg.created_at, jg.id)) AS superseded,
+                      EXISTS (SELECT 1 FROM jobs l
+                              JOIN ingestion_items li ON li.workspace_id = l.workspace_id AND li.id = l.item_id
+                              JOIN ingestions lg ON lg.workspace_id = l.workspace_id AND lg.id = l.ingestion_id
+                              JOIN jobs j ON j.workspace_id = l.workspace_id AND j.id = :job
+                              JOIN ingestion_items ji ON ji.workspace_id = j.workspace_id AND ji.id = j.item_id
+                              JOIN ingestions jg ON jg.workspace_id = j.workspace_id AND jg.id = j.ingestion_id
+                              WHERE l.workspace_id = r.workspace_id AND l.type = :type AND ji.asset_id IS NOT NULL
+                                AND l.payload ->> 'resource_id' = r.id::text
+                                AND l.payload ->> 'artifact_id' = r.source_artifact_id::text
+                                AND l.state = 'succeeded'
+                                AND EXISTS (SELECT 1 FROM content_versions v
+                                            WHERE v.workspace_id = r.workspace_id AND v.resource_id = r.id
+                                              AND v.raw_artifact_id::text = l.payload ->> 'artifact_id'
+                                              AND v.canonical_ast #>> '{source,url}' = li.input_url)
+                                AND (lg.created_at, lg.id) < (jg.created_at, jg.id)) AS earlier
+               FROM resources r LEFT JOIN artifacts a ON a.workspace_id = r.workspace_id AND a.id = :artifact
+               WHERE r.workspace_id = :ws AND r.id = :id"""
 READ = text(RESOURCE)
 # The resource's row locked, and nothing read: what it reads is read by a statement of its own after this one (READ),
 # which sees what was committed before the lock came (a later capture's job ended with the write-back it waited for); a
@@ -176,6 +191,15 @@ READ_PAGE = """processing_state = 'ready', revision = revision + 1,
 MAKE_CURRENT = text(
     f"""UPDATE resources SET current_version_id = :version, source_artifact_id = :artifact, {READ_PAGE}
         WHERE workspace_id = :ws AND id = :id"""  # noqa: S608  # only the constant above is put in
+)
+# The resource's current version is a captured page's content: made from its file at its address (that version, or
+# one made of it step by step), whoever wrote it (ADR-084 point 4: the same content current; extract review R1-04).
+SAME_CURRENT = text(
+    """SELECT EXISTS (SELECT 1 FROM resources r
+                      JOIN content_versions v ON v.workspace_id = r.workspace_id AND v.id = r.current_version_id
+                      JOIN ingestion_items i ON i.workspace_id = r.workspace_id AND i.id = :item
+                      WHERE r.workspace_id = :ws AND r.id = :id AND v.raw_artifact_id = :artifact
+                        AND v.canonical_ast #>> '{source,url}' = i.input_url)"""
 )
 # A captured page's item failed for good (its page merged in, not kept: _failed), its page written since by its job
 # run again (an administrator's retry): duplicate, as it ends when written (R5-02). Its save is one item, so it ended
@@ -269,9 +293,26 @@ def wanted(row: Any, artifact: UUID, merged: bool) -> bool:
     return own or (row.earlier and not row.superseded)
 
 
-def _ended(ws: UUID, item: UUID, resource: UUID, merged: bool) -> jobs.WriteBack:
-    """The item ended with no version written: succeeded (duplicate, merged), its link and original there."""
-    return lambda w: pipeline.end_fetch(w, ws, item, resource, blocked=False, merged=merged)
+def _ended(ws: UUID, item: UUID, resource: UUID, merged: bool, artifact: UUID) -> jobs.WriteBack:
+    """The item ended with no version written: succeeded (duplicate, merged), its link and original there. A captured
+    page merged in whose item failed for good before, its job run again, recovers when its content is current (_same):
+    a capture accepted later wrote the same page (ADR-084 point 4, extract review R1-04). The save's row first, then
+    the resource's, as _kept takes them."""
+
+    def write(w: jobs.Writes) -> None:
+        pipeline.lock_save(w, ws, item)
+        same = merged and _same(w, ws, resource, item, artifact)
+        pipeline.end_fetch(w, ws, item, resource, blocked=False, merged=merged)
+        if same:
+            _recovered(w, ws, item)
+
+    return write
+
+
+def _same(w: jobs.Writes, ws: UUID, resource: UUID, item: UUID, artifact: UUID) -> bool:
+    """Whether the resource's current version is this captured page's content (SAME_CURRENT), under its lock."""
+    w.execute(LOCK_RESOURCE, {"ws": ws, "id": resource})
+    return bool(w.execute(SAME_CURRENT, {"ws": ws, "id": resource, "item": item, "artifact": artifact}).scalar_one())
 
 
 def _scope(conn: Connection, ws: UUID) -> None:
@@ -312,13 +353,13 @@ def body_length(made: Mapping[str, Any]) -> int:
 
 @dataclass(frozen=True)
 class Cleaned:
-    """What an attempt made of the original: the checked document and the cleaning report; the title the save gave the
-    resource (its link's, ADR-059); whether the page is kept as a link (ADR-060), and then its own description
+    """What an attempt made of the original: the checked document and the cleaning report; the titles the saves gave
+    the resource (their links', ADR-059); whether the page is kept as a link (ADR-060), and then its own description
     (ADR-081)."""
 
     made: dict[str, Any]
     report: dict[str, Any]
-    saved: str | None
+    saved: tuple[str, ...]  # the titles its saves gave the resource: each of its items' links (R1-07)
     as_link: bool
     source: str  # the version's source hash: what the child read, a captured page's address first (R3-04)
     description: str | None = None
@@ -339,7 +380,8 @@ def _kept(
     """The version written and made the resource's current one, or the resource kept as a link (not once a capture
     was merged into it: MERGED_IN, R2-01), when its original is still the one read (converting.held: else the job fails
     for it, R2-02) and it still wants its body (wanted); the item ends either way (duplicate, merged: one failed for
-    good before, its job run again, ends so too once its page is written, R5-02)."""
+    good before, its job run again, ends so too once its page is written, R5-02, or its content is current: _same,
+    extract review R1-04). The page's title replaces the resource's while that is one its saves gave it (R1-07)."""
 
     def write(w: jobs.Writes) -> None:
         pipeline.lock_save(w, ws, item)
@@ -347,16 +389,20 @@ def _kept(
         w.execute(LOCK_RESOURCE, {"ws": ws, "id": resource})
         row = w.execute(READ, _about(ws, resource, original.id, job)).one_or_none()
         written = row is not None and wanted(row, original.id, merged)
-        if written:
-            page = {"ws": ws, "id": resource, "language": cleaned.made["language"], "saved": cleaned.saved,
+        if written and row is not None:
+            saved = row.title if row.title in cleaned.saved else None
+            page = {"ws": ws, "id": resource, "language": cleaned.made["language"], "saved": saved,
                     "title": page_title(cleaned.made)}  # fmt: skip
             joined = {"ws": ws, "type": EXTRACT, "resource": str(resource), "merged": pipeline.MERGED}
             if cleaned.as_link and not w.execute(MERGED_IN, joined).scalar_one():
                 w.execute(AS_LINK, page | {"description": cleaned.description})
             else:
                 _version(w, ws, resource, original, cleaned, page, row)
+        # the same content current (SAME_CURRENT), under the resource's lock already
+        current = {"ws": ws, "id": resource, "item": item, "artifact": original.id}
+        same = merged and not written and bool(w.execute(SAME_CURRENT, current).scalar_one())
         pipeline.end_fetch(w, ws, item, resource, blocked=False, merged=merged)
-        if merged and written:
+        if merged and (written or same):
             _recovered(w, ws, item)
 
     return write
@@ -420,7 +466,7 @@ def run(engine: Engine, config: AppConfig, job: jobs.Claimed, lost: threading.Ev
         _scope(conn, ws)
         row = conn.execute(READ, _about(ws, resource, artifact, job.id)).one_or_none()
         if row is None or not wanted(row, artifact, merged):
-            return worker.Done(write=_ended(ws, item, resource, merged))
+            return worker.Done(write=_ended(ws, item, resource, merged, artifact))
         asked = conn.execute(ITEM, {"ws": ws, "id": item}).one_or_none()
         try:
             original, data = storage.read(conn, config, ws, artifact)
@@ -446,16 +492,18 @@ def run(engine: Engine, config: AppConfig, job: jobs.Claimed, lost: threading.Ev
         return worker.Drop("lease lost while the page was cleaned")
     try:
         if captured:  # from the item's source_url, when its file was received, by the capturing save (ADR-084)
-            page = {"url": written, "captured_at": f"{row.received.astimezone(UTC):%Y-%m-%dT%H:%M:%SZ}"}
+            # to the microsecond, as a document's (app.converting): two files differ in it, so two pages whose
+            # cleaning gives the same text are two contents, sharing nothing made of either (extract review R1-03)
+            page = {"url": written, "captured_at": row.received.astimezone(UTC).isoformat()}
             made, report = document(found, kind or row.source_kind, page)
         else:
             made, report = document(found, row.source_kind)
     except Invalid as wrong:
         return worker.Fail(wrong.code)
-    # the title the save that made the resource gave it (pipeline._resource): this item's link, or for a captured
-    # page, the link of the item that made the article it may have been merged into
-    made_by = row.made_by if captured else written
-    saved = None if made_by is None else pipeline.title_of({}, "", made_by)
+    # the titles the saves gave the resource (pipeline._resource): this item's link, or for a captured page, any of
+    # the links of the items of the article it may have been merged into (whichever made it: R1-07)
+    links = (row.links or []) if captured else ([] if written is None else [written])
+    saved = tuple(pipeline.title_of({}, "", link) for link in links)
     # /网页 is kept as an article (ADR-060 point 3); so is an article a captured page was merged into, this one or
     # another whose job is not cancelled (_kept: MERGED_IN, ADR-084 point 4, R2-01)
     as_link = body_length(made) < SHORT_CHARS and named != "article"

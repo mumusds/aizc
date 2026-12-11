@@ -108,6 +108,25 @@ def test_what_a_form_s_control_holds_is_no_code(control: str) -> None:
     assert codes(f"<pre>x = 1\n{control}y = 2</pre>") == [{"language": None, "code": "x = 1\ny = 2"}]
 
 
+@pytest.mark.parametrize(
+    "page",
+    [
+        "<pre><textarea class='line'>WRITTEN</textarea><span class='line'>x = 1</span>"
+        "<span class='line'>y = 2</span></pre>",
+        "<pre><select><option class='line'>CHOSEN</option></select><span class='line'>x = 1</span>"
+        "<span class='line'>y = 2</span></pre>",
+        "<pre><ol><li>x = 1</li><li>y = 2</li></ol><select><li>CHOSEN</li></select></pre>",
+        "<pre><span class='line'>x = 1</span><template><span class='line'>HIDDEN</span></template>"
+        "<span class='line'>y = 2</span></pre>",
+    ],
+)
+def test_a_line_of_code_in_a_form_s_control_is_none(page: str) -> None:
+    """ADR-084 point 6 (extract review R1-01): code read line by line takes its lines from the whole block (a LINES
+    class, an <li>): one that is a form's control, or in one, or in what no page shows, is no line, as its text is none
+    when the block is read from the top."""
+    assert codes(page) == [{"language": None, "code": "x = 1\ny = 2"}]
+
+
 DECORATION = [
     "gutter",
     "lineno",

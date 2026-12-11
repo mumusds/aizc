@@ -12,29 +12,33 @@ import time
 import types
 import uuid
 from collections.abc import Callable
-from datetime import timedelta
+from datetime import UTC, timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
 from annotated import anchored_on, waiting_elsewhere
-from conftest import browser
+from conftest import LiveDatabase, browser
 from fastapi import FastAPI
 from sqlalchemy import Engine, text
 from test_ai_policy import add_member
 from test_cancel_retry_api import Background, behind, blockers, cancel, issue, waiting
 from test_capture import capture_of, page_file
+from test_egress import routing, settings
+from test_egress_settlement import NOWHERE, add_entry
 from test_fetch import Site, reply, sites
 from test_fetch_job import HTML, admin_job, alone, dns, link, site
 from test_images_job import PNG
 from test_ingestions_api import Saver
+from test_intent_job import Recording
 from test_refresh_api import refresh
 from test_save_files import app, engine, saver
+from test_structure_job import answer
 from test_versions_api import activate, revision_of
 
-from app import auth, extracting, fetching, imaging, jobs, pipeline, structuring, worker
+from app import annotating, auth, extracting, fetching, imaging, jobs, pipeline, structuring, worker
 from app.api import resources as resource_api
-from app.config import AppConfig, RecordingEndpoint
+from app.config import AppConfig, HostModel, RecordingEndpoint
 from app.content import canonical, sandbox
 
 __all__ = ["alone", "app", "dns", "engine", "saver", "site", "sites"]  # fixtures
@@ -107,12 +111,9 @@ def text_of(document: dict[str, Any]) -> str:
 
 
 def received(saver: Saver, file: str) -> str:
-    """When the file was received, as a document's captured_at has it."""
-    ((when,),) = saver.rows(
-        """SELECT to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') FROM artifacts WHERE id = %s""",
-        uuid.UUID(file),
-    )
-    return str(when)
+    """When the file was received, as a document's captured_at has it: to the microsecond (extract review R1-03)."""
+    ((when,),) = saver.rows("SELECT created_at FROM artifacts WHERE id = %s", uuid.UUID(file))
+    return str(when.astimezone(UTC).isoformat())
 
 
 def test_a_page_the_server_cannot_fetch_is_captured_into_an_article_with_its_signed_in_text(
@@ -815,14 +816,26 @@ def test_a_new_article_s_capture_read_again_once_it_was_edited_writes_nothing(
     assert [(row[4], row[8]) for row in resources(saver)] == [(revision, mine)]
 
 
+@pytest.mark.parametrize("before", [False, True])
 def test_a_new_article_s_capture_edited_while_its_page_was_read_writes_nothing(
-    saver: Saver, site: Site, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+    saver: Saver, site: Site, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch, before: bool
 ) -> None:
     """ADR-084 point 4 (R1-03): the article is looked at again under its lock as the version is written: one with a
-    version by then (an edit made current while the page was read) gets none from this capture; the item ends."""
+    version by then (an edit made current while the page was read) gets none from this capture; the item ends. So too
+    with the same bytes captured before it (its save's first job put off), merged in, and that save cancelled: the
+    original is the same file, but no page was read for that save (extract review R1-02)."""
     url = link(site, "/members/a")
+    if before:
+        one, _ = captured(saver, page_of(SIGNED_IN), url)
+        held(saver, pipeline.first_job_id(uuid.UUID(one)))
     ingestion, _ = captured(saver, page_of(SIGNED_IN), url)
     run(extracts=0)
+    if before:
+        held(saver, pipeline.first_job_id(uuid.UUID(one)), False)
+        run(extracts=0)
+        assert cancel(saver, one).status_code == 200
+        _, (merged, marked) = jobs_held(saver)
+        assert marked and saver.rows("SELECT state FROM jobs WHERE id = %s", merged) == [("cancelled",)]
     ((resource, *_),) = resources(saver)
     real, made = sandbox.run, []
 
@@ -835,6 +848,47 @@ def test_a_new_article_s_capture_edited_while_its_page_was_read_writes_nothing(
     run(fetch=False)
     assert ([row[8] for row in resources(saver)], versions(saver)) == (made, [])
     assert [item["status"] for item in saver.status(ingestion)["items"]] == ["succeeded"]
+
+
+def test_a_capture_accepted_later_that_wrote_nothing_leaves_an_earlier_merged_one_its_page(
+    saver: Saver, site: Site, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ADR-084 point 4 (extract review R1-02): a capture accepted later stops an earlier one only once it wrote its
+    version (or the same content is current). A page captured (A, 202) from an address no resource has, its save's
+    first job put off; another (B) makes the article, and an edit is made current while B's page is read: B writes
+    nothing, its job succeeded. A, merged in, then writes its page over the edit, as a capture merged into an article
+    does: its version current, its file the original, its item duplicate."""
+    url = link(site, "/members/new")
+    one, file = captured(saver, page_of("先受理的"), url)
+    held(saver, pipeline.first_job_id(uuid.UUID(one)))
+    two, _ = captured(saver, page_of(SIGNED_IN), url)
+    run(extracts=0)
+    held(saver, pipeline.first_job_id(uuid.UUID(one)), False)
+    run(extracts=0)
+    (made, _), (merged, marked) = jobs_held(saver)
+    assert marked
+    held(saver, merged)
+    ((resource, *_),) = resources(saver)
+    real, mine = sandbox.run, []
+
+    def meanwhile(entry: str, data: bytes, wall_s: float) -> Any:
+        found = real(entry, data, wall_s)
+        mine.append(edited(saver, resource))
+        return found
+
+    monkeypatch.setattr(sandbox, "run", meanwhile)
+    run(fetch=False)
+    monkeypatch.setattr(sandbox, "run", real)
+    assert saver.rows("SELECT state FROM jobs WHERE id = %s", made) == [("succeeded",)]
+    assert ([row[8] for row in resources(saver)], versions(saver)) == (mine, [])
+    held(saver, merged, False)
+    run(fetch=False)
+    ((version, document, _, raw),) = versions(saver)
+    ((*_, original, current),) = resources(saver)
+    assert (str(raw), str(original), current, "先受理的" in text_of(document)) == (file, file, version, True)
+    assert [item["status"] for save in (one, two) for item in saver.status(save)["items"]] == [
+        "duplicate", "succeeded",
+    ]  # fmt: skip
 
 
 def test_the_same_bytes_captured_again_and_the_new_article_read_first_keep_an_article_with_its_version(
@@ -1020,6 +1074,44 @@ def test_the_same_bytes_captured_again_after_the_images_job_keep_or_take_back_it
     assert [item["status"] for item in saver.status(again)["items"]] == ["duplicate"]
 
 
+def test_two_pages_cleaned_alike_and_received_within_a_second_do_not_share_what_was_made_of_either(
+    saver: Saver, site: Site, run: Callable[..., None], engine: Engine, config: AppConfig
+) -> None:
+    """ADR-084 point 4 (extract review R1-03): two captures of one address whose bytes differ only in what cleaning
+    drops (a script), their files received within one second: their versions are two contents (captured_at to the
+    microsecond), so what the images job made of the second is not the first's. The structure jobs end (no model),
+    the images job the last end queued makes the second's images version current; the first captured again then: the
+    first's version current again, its file the original downloaded."""
+    url = link(site, "/members/a")
+    data = with_image(site, "同样的正文")
+    other = data.replace(b"</body>", b"<script>var token = 1;</script></body>")
+    first_file, second_file = page_file(saver, data), page_file(saver, other)
+    for file, at in ((first_file, "00:00:00.100000"), (second_file, "00:00:00.200000")):
+        saver.rows("UPDATE artifacts SET created_at = CAST(%s AS timestamptz) WHERE id = %s RETURNING id",
+                   f"2026-12-01 {at}+00", uuid.UUID(file))  # fmt: skip
+    for file in (first_file, second_file):
+        assert saver.post(capture_of([file], url)).status_code == 202
+        run()
+    first, second = (row[0] for row in versions(saver))
+    ((resource, *_, current),) = resources(saver)
+    assert current == second
+    for handlers in (
+        {structuring.STRUCTURE: structuring.handler(config, engine)},
+        {imaging.IMAGES: imaging.handler(config, engine)},
+    ):
+        while worker.cycle(engine, handlers, timedelta(seconds=30)):
+            pass
+    ((*_, current),) = resources(saver)
+    assert archived(saver, current, second)
+    captured(saver, data, url)
+    run()
+    ((*_, original, current),) = resources(saver)
+    assert (str(original), current) == (first_file, first)
+    shown = saver.contract.check("getResource", saver.page.get(f"/api/v1/resources/{resource}"))
+    downloaded = saver.page.get(f"/api/v1/assets/{shown['original_asset_id']}")
+    assert (downloaded.status_code, downloaded.content) == (200, data)
+
+
 def stage_jobs(saver: Saver, kind: str, version: Any) -> list[tuple[Any, ...]]:
     """A stage's jobs of a version in the order queued: id, state, dedupe key, payload."""
     return saver.rows(
@@ -1087,17 +1179,57 @@ def test_a_version_made_current_again_has_its_structure_job_queued_again_when_it
     assert (state, key) == ("queued", f"{first}:after:{again}")
 
 
-def asking(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
-    """The versions the structure stage goes on to ask a model about (it read each current), in turn."""
-    real = structuring._ask
-    asked: list[Any] = []
+# The fake as a model the instance runs (outbound.host_listed), at an address nothing connects to.
+HOSTED = HostModel(base_url=NOWHERE, provider_type="fake", role="generation", model_name="fake-m")
 
-    def ask(engine: Engine, config: AppConfig, job: Any, version: Any, fake: Any) -> Any:
-        asked.append(version.id)
-        return real(engine, config, job, version, fake)
 
-    monkeypatch.setattr(structuring, "_ask", ask)
-    return asked
+class Hosting(Recording):
+    """The fake, the private slot pointed at it (`serve`) only once it is to answer (replying): until then the
+    workspace has no model, and a structure job ends having asked none."""
+
+    def __init__(self, serve: Callable[[], None]) -> None:
+        super().__init__()
+        self.serve = serve
+
+
+@pytest.fixture
+def model(saver: Saver, live_db: LiveDatabase) -> Hosting:
+    """The fake as the saver's workspace's host model, the private slot's (a captured page is local_only: no remote
+    model takes it), from replying on: it answers the structure stage with what it registers, and keeps each request
+    it receives (extract review R1-08: the calls counted where the model receives them). The structure handler that
+    asks it is given hosted(config)."""
+    settings(live_db, saver.account)
+    return Hosting(lambda: routing(
+        live_db, saver.account, generation_private=add_entry(live_db, saver.account, "host", NOWHERE)
+    ))  # fmt: skip
+
+
+def hosted(config: AppConfig) -> AppConfig:
+    """The instance's config with the fake listed among the models it runs (HOSTED), as the host entry is."""
+    return config.model_copy(update={"host_models": (HOSTED,)})
+
+
+def replying(model: Hosting, version: Any) -> None:
+    """The private slot pointed at the model, and its answer about the version: valid, proposing nothing (the job
+    ends, nothing written)."""
+    model.serve()
+    model.reply_for(structuring.PURPOSE, answer(version=version))
+
+
+def asked(saver: Saver, model: Hosting) -> list[Any]:
+    """The versions the model was asked about by the structure stage, in turn, as it received them; each with a call
+    of the stage's answered in ai_runs."""
+    found = [
+        json.loads(body["messages"][1]["content"])["source_version_id"]
+        for body in model.bodies
+        if body["messages"][0]["content"] == structuring.PROMPT
+    ]
+    answered = saver.rows(
+        "SELECT count(*) FROM ai_runs WHERE workspace_id = %s AND purpose = %s AND state = 'succeeded'",
+        saver.account.workspace_id, structuring.PURPOSE,
+    )  # fmt: skip
+    assert answered == [(len(found),)]
+    return [uuid.UUID(each) for each in found]
 
 
 @pytest.mark.parametrize("when", ["before it read", "after it read", "after it read, having asked before"])
@@ -1109,13 +1241,15 @@ def test_a_version_made_current_again_while_its_structure_job_runs_is_asked_abou
     config: AppConfig,
     monkeypatch: pytest.MonkeyPatch,
     when: str,
+    model: Hosting,
 ) -> None:
     """ADR-084 point 4 (closing check C5-02): as above, A captured again while its first structure job runs. Before
     the job read the version, none is queued after it (it reads the version current and asks, once); after it read it
     not current, the job queues one after itself as it ends (under the resource's lock), which reads it current: the
     stage asks about A once either way, the images job the first's end queued still waiting. Unless an earlier attempt
-    of it asked (a call of it `unknown`: closing re-check 1, its first follow-up): then none is queued, none asked."""
-    structure = {structuring.STRUCTURE: structuring.handler(config, engine)}
+    of it asked (a call of it `unknown`: closing re-check 1, its first follow-up): then none is queued, none asked.
+    The model is asked as it receives the request (R1-08)."""
+    structure = {structuring.STRUCTURE: structuring.handler(hosted(config), engine, fake=model)}
     url = link(site, "/members/a")
     data = page_of("第一次的")
     captured(saver, data, url)
@@ -1137,13 +1271,14 @@ def test_a_version_made_current_again_while_its_structure_job_runs_is_asked_abou
         return found
 
     monkeypatch.setattr(structuring, "_read", read)
-    asked = asking(monkeypatch)
+    replying(model, parsed)
     if when == "after it read, having asked before":
         ran(saver, one, "unknown")
     while worker.cycle(engine, structure, timedelta(seconds=30)):
         pass
     ((*_, current),) = resources(saver)
-    assert (current, asked) == (parsed, [] if when == "after it read, having asked before" else [parsed])
+    expected = [] if when == "after it read, having asked before" else [parsed]
+    assert (current, asked(saver, model)) == (parsed, expected)
     found = stage_jobs(saver, structuring.STRUCTURE, parsed)
     first = f"{structuring.STRUCTURE}:{parsed}:{structuring.PROMPT_VERSION}"
     images = imaging.key(parsed, None)  # the first images job of the resource's: after none
@@ -1190,7 +1325,7 @@ def test_an_images_job_queued_before_a_version_was_made_current_again_leaves_it_
     run: Callable[..., None],
     engine: Engine,
     config: AppConfig,
-    monkeypatch: pytest.MonkeyPatch,
+    model: Hosting,
 ) -> None:
     """ADR-084 point 4 (closing check C5-03): A captured with an image; B made current before A's structure job ran,
     which ends having done nothing, its images job queued (B's end queues none: that one is yet to run). A captured
@@ -1219,10 +1354,11 @@ def test_an_images_job_queued_before_a_version_was_made_current_again_leaves_it_
         pass
     ((*_, current),) = resources(saver)
     assert current == parsed
-    asked = asking(monkeypatch)
-    while worker.cycle(engine, structure, timedelta(seconds=30)):
+    replying(model, parsed)
+    answering = {structuring.STRUCTURE: structuring.handler(hosted(config), engine, fake=model)}
+    while worker.cycle(engine, answering, timedelta(seconds=30)):
         pass
-    assert asked == [parsed]
+    assert asked(saver, model) == [parsed]
     while worker.cycle(engine, images, timedelta(seconds=30)):
         pass
     ((*_, current),) = resources(saver)
@@ -1652,7 +1788,7 @@ def test_an_earlier_structure_job_retried_in_place_is_left_the_version_and_none_
     run: Callable[..., None],
     engine: Engine,
     config: AppConfig,
-    monkeypatch: pytest.MonkeyPatch,
+    model: Hosting,
 ) -> None:
     """ADR-084 point 4 (closing re-check 1, C5-03-02): A captured with an image; B made current before A's structure
     job (S0) ran; S0 ended failed, its calls all failed; A captured again: S1 queued after it, which ends (no model).
@@ -1689,11 +1825,11 @@ def test_an_earlier_structure_job_retried_in_place_is_left_the_version_and_none_
         pass
     ((*_, current),) = resources(saver)
     assert current == parsed
-    asked = asking(monkeypatch)
-    while worker.cycle(engine, structure, timedelta(seconds=30)):
+    replying(model, parsed)
+    answering = {structuring.STRUCTURE: structuring.handler(hosted(config), engine, fake=model)}
+    while worker.cycle(engine, answering, timedelta(seconds=30)):
         pass
-    assert asked == [parsed]
-    ran(saver, s0, "succeeded")  # as if its call had been answered: changing nothing, nothing written
+    assert asked(saver, model) == [parsed]  # its call answered: changing nothing, nothing written
     for page in (other, data):
         captured(saver, page, url)
         run()
@@ -1913,13 +2049,16 @@ def test_a_capture_merged_into_an_article_cancelled_before_its_extraction_ends_w
     assert (again["status"], again["warnings"]) == ("needs_action", ["FETCH_BLOCKED"])
 
 
-def test_a_merged_capture_failed_for_its_original_and_retried_after_a_later_one_wrote_stays_failed(
-    saver: Saver, site: Site, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("later", ["another page", "the same page"])
+def test_a_merged_capture_failed_for_its_original_and_retried_after_a_later_one_wrote(
+    saver: Saver, site: Site, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch, later: str
 ) -> None:
     """ADR-084 point 4 (R5-02): as above, the capture's job failed for good (its original quarantined after the child
     read it), the original available again; a capture accepted after it is merged in and writes its page first. An
-    administrator then retries the first job: it writes nothing (a capture accepted after it wrote), and its item and
-    save stay failed; the article's version and original the later capture's."""
+    administrator then retries the first job: it writes nothing (a capture accepted after it wrote); the article's
+    version and original, and its revision, the later capture's. Its item and save stay failed when that is another
+    page; when it is the same page (the same bytes from the same address: the same content current), the item ends
+    duplicate and the save completed (extract review R1-04)."""
     site.routes["/a"] = reply(200, page_of("请先登录", FILLER), HTML)
     url = link(site, "/a")
     saver.save(url)
@@ -1940,19 +2079,22 @@ def test_a_merged_capture_failed_for_its_original_and_retried_after_a_later_one_
     monkeypatch.setattr(sandbox, "run", real)
     with saver.db.admin() as su:
         su.execute("UPDATE artifacts SET state = 'available' WHERE id = %s", (uuid.UUID(file),))
-    _, later = captured(saver, page_of("后来的"), url)
+    same = later == "the same page"
+    _, written = captured(saver, page_of(SIGNED_IN) if same else page_of("后来的"), url)
+    assert (written == file) is same
     run(fetch=False)
     *_, (version, *_) = versions(saver)
+    ((resource, *_),) = resources(saver)
+    revision = revision_of(saver, resource)
     _, (job, _), _ = jobs_held(saver)
     admin_job(saver, job, "retry")
     run(fetch=False)
     assert saver.rows("SELECT state FROM jobs WHERE id = %s", job) == [("succeeded",)]
     ((*_, original, current),) = resources(saver)
-    assert (str(original), current) == (later, version)
+    assert (str(original), current, revision_of(saver, resource)) == (written, version, revision)
     shown = saver.status(ingestion)
-    assert (shown["status"], [(item["status"], item["warnings"]) for item in shown["items"]]) == (
-        "failed", [("failed", [pipeline.ITEM_FAILED])],
-    )  # fmt: skip
+    ended = ("completed", [("duplicate", [])]) if same else ("failed", [("failed", [pipeline.ITEM_FAILED])])
+    assert (shown["status"], [(item["status"], item["warnings"]) for item in shown["items"]]) == ended
 
 
 def test_a_merged_capture_failed_for_good_and_retried_while_a_later_one_writes_stays_failed(
@@ -2059,3 +2201,132 @@ def test_a_captured_page_s_links_are_made_whole_by_its_address(
     assert [mark["href"] for mark in marks if mark["type"] == "link"] == [
         f"http://pages.test:{site.port}/%E6%96%87%E7%AB%A0/b"
     ]
+
+
+def test_two_refreshes_either_side_of_a_version_made_current_queue_one_images_job(
+    saver: Saver, site: Site, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ADR-084 point 4 (extract review R1-05): two versions with an image missing, B current. A refresh reads B before
+    it takes the resource's lock (held there); A is made current; another refresh reads A, takes the lock (shared) and
+    finds no images job (held just before it queues one). The first, let go, takes the lock too and reads the version
+    under it, A: one images job, A's, queued by whichever came first; both answered 202."""
+    resource, first, _ = two_captured(saver, site, run)
+    real, held = resource_api._images, Held(resource_api._images)
+
+    def images(*args: Any) -> Any:
+        return held(*args) if not held.reached.is_set() else real(*args)
+
+    monkeypatch.setattr(resource_api, "_images", images)
+    queueing = holding_enqueue(monkeypatch, resource_api)
+    one = Background(lambda: refresh(saver, resource))
+    try:
+        assert held.reached.wait(10)
+        assert activate(saver, resource, first, revision_of(saver, resource)).status_code == 200
+        two = Background(lambda: refresh(saver, resource))
+        assert queueing.reached.wait(10)
+        held.go.set()
+        settled(saver, one, queueing)
+    finally:
+        held.go.set()
+        queueing.go.set()
+    assert [one.finish().status_code, two.finish().status_code] == [202, 202]
+    assert [row[1:] for row in images_of(saver, resource)] == [("queued", imaging.key(first, None))]
+
+
+def test_a_refresh_waiting_for_the_resource_queues_the_images_job_for_the_version_current_once_it_has_it(
+    saver: Saver, site: Site, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ADR-084 point 4 (extract review R1-05): two versions with an image missing, B current. A is being made current
+    (activateContentVersion holds the resource, held before it commits); a refresh reads B, then waits for the
+    resource's lock; once A is current and the lock is the refresh's, it reads the resource again: the images job is
+    A's (its key and payload), not B's it read first."""
+    resource, first, _ = two_captured(saver, site, run)
+    held = Held(annotating.relocate)
+    monkeypatch.setattr(annotating, "relocate", held)
+    revision = revision_of(saver, resource)
+    making = Background(lambda: activate(saver, resource, first, revision))
+    try:
+        assert held.reached.wait(10)
+        asked = Background(lambda: refresh(saver, resource))
+        settled(saver, asked, held)
+    finally:
+        held.go.set()
+    assert making.finish().status_code == 200
+    response = asked.finish()
+    assert response.status_code == 202, response.text
+    ((job, state, key),) = images_of(saver, resource)
+    assert (state, key) == ("queued", imaging.key(first, None))
+    assert saver.rows("SELECT payload ->> 'version_id' FROM jobs WHERE id = %s", job) == [(str(first),)]
+
+
+def test_a_structure_job_reading_its_version_not_current_queues_none_once_it_is_made_current_with_one_made_of_it(
+    saver: Saver,
+    site: Site,
+    run: Callable[..., None],
+    engine: Engine,
+    config: AppConfig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADR-084 point 4 (extract review R1-06): a page captured with an image (A); its structure job ended (no model),
+    the images job its end queued made A's images version current. The structure job ended failed (its calls failed),
+    an administrator retries it: it reads A not current, and A is made current by the user before it ends. Under the
+    resource's lock it finds A current again, but with a version made of it: none queued after it."""
+    structure = {structuring.STRUCTURE: structuring.handler(config, engine)}
+    images = {imaging.IMAGES: imaging.handler(config, engine)}
+    url = link(site, "/members/a")
+    captured(saver, with_image(site, "第一次的"), url)
+    run()
+    ((resource, *_, parsed),) = resources(saver)
+    while worker.cycle(engine, structure, timedelta(seconds=30)):
+        pass
+    while worker.cycle(engine, images, timedelta(seconds=30)):
+        pass
+    ((*_, current),) = resources(saver)
+    assert archived(saver, current, parsed)
+    ((job, *_),) = stage_jobs(saver, structuring.STRUCTURE, parsed)
+    saver.rows("UPDATE jobs SET state = 'failed', error_code = %s WHERE id = %s RETURNING id",
+               structuring.INVALID_OUTPUT, job)  # fmt: skip
+    ran(saver, job, "failed")
+    admin_job(saver, job, "retry")
+    real = structuring._read
+
+    def read(engine: Engine, claimed: Any) -> Any:
+        found = real(engine, claimed)
+        if claimed.id == job:  # the retried job, having read A not current
+            assert activate(saver, resource, parsed, revision_of(saver, resource)).status_code == 200
+        return found
+
+    monkeypatch.setattr(structuring, "_read", read)
+    while worker.cycle(engine, structure, timedelta(seconds=30)):
+        pass
+    ((*_, current),) = resources(saver)
+    assert current == parsed
+    assert [row[:2] for row in stage_jobs(saver, structuring.STRUCTURE, parsed)] == [(job, "succeeded")]
+
+
+@pytest.mark.parametrize("renamed", [False, True])
+def test_a_page_title_replaces_the_link_the_article_was_made_with_whichever_save_was_accepted_first(
+    saver: Saver, site: Site, run: Callable[..., None], renamed: bool
+) -> None:
+    """ADR-084 point 4 (extract review R1-07), ADR-059: a page captured (A, 202) with a tracking parameter in its
+    address, its save's first job put off; another captured from the address without it (B) makes the article, titled
+    by B's link; A merged in after (the same identity). B's page read: its title replaces the link the article was
+    made with, though A's item was accepted first; a title the user gave it is kept."""
+    url = link(site, "/members/a")
+    one, _ = captured(saver, page_of("先受理的"), f"{url}?utm_source=feed")
+    held(saver, pipeline.first_job_id(uuid.UUID(one)))
+    captured(saver, page_of(SIGNED_IN), url)
+    run(extracts=0)
+    held(saver, pipeline.first_job_id(uuid.UUID(one)), False)
+    run(extracts=0)
+    (made, _), (merged, marked) = jobs_held(saver)
+    assert marked
+    held(saver, merged)
+    ((resource, *_, title, _, _),) = resources(saver)
+    assert title == url
+    if renamed:
+        saver.rows("UPDATE resources SET title = '我起的标题' WHERE id = %s RETURNING id", resource)
+    run(fetch=False)
+    assert saver.rows("SELECT state FROM jobs WHERE id = %s", made) == [("succeeded",)]
+    ((*_, title, _, _),) = resources(saver)
+    assert title == ("我起的标题" if renamed else TITLE)

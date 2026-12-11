@@ -181,12 +181,25 @@ def again(
         queue(w, ws, resource, version, requested_by, found[-1].id if found else None)
 
 
+# Whether a version has one made of it (the structure job's, the images job's: its source the version's content, the
+# same parser, its pipeline the version's and a step more): no longer one nothing was made of (ADR-084 point 4).
+DERIVED = text(
+    """SELECT EXISTS (SELECT 1 FROM content_versions v
+                      JOIN content_versions o ON o.workspace_id = v.workspace_id AND o.resource_id = v.resource_id
+                      WHERE o.workspace_id = :ws AND o.id = :version AND v.source_hash = o.content_hash
+                        AND v.parser_version = o.parser_version
+                        AND starts_with(v.pipeline_version, o.pipeline_version || ' '))"""
+)
+
+
 def _skipped(w: jobs.Writes, ws: UUID, job: UUID, payload: Mapping[str, Any]) -> None:
     """A job that read its version not current ends: the version made current again since (again found the job
     running), nothing made of it, has another queued after the last as again() would (none when this one asked in an
     attempt before), under the resource's lock, as again() takes it (ADR-084 point 4, C5-02)."""
     resource, version = UUID(str(payload["resource_id"])), UUID(str(payload["version_id"]))
-    if w.execute(LOCK_RESOURCE, {"ws": ws, "id": resource}).scalar_one_or_none() == version:
+    if w.execute(LOCK_RESOURCE, {"ws": ws, "id": resource}).scalar_one_or_none() != version:
+        return
+    if not w.execute(DERIVED, {"ws": ws, "version": version}).scalar_one():  # made current by hand: R1-06
         again(w, ws, resource, version, UUID(str(payload["requested_by"])), job)
 
 

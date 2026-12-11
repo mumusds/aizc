@@ -137,14 +137,21 @@ def _between(tag: Tag, container: Tag) -> Iterator[Tag]:
         yield above
 
 
+def _shown(tag: Tag, container: Tag) -> bool:
+    """Whether a line picked from all of `container` is text the page shows: neither it nor an element between it and
+    the container is what no page shows (SILENT) or a form's control (CONTROLS), as _strings reads from the top
+    (ADR-084 point 6, extract review R1-01)."""
+    return all(each.name not in SILENT and each.name not in CONTROLS for each in (tag, *_between(tag, container)))
+
+
 def text(container: Tag) -> str:
     """The code, decoration already taken out (section 3.3, then 3.4): a line for each <code> right in the container
-    when there are several (WeChat), else for each outermost element a LINES class names, else for each <li>, else
-    its text as written; then no-break spaces as spaces, any line ending as a line feed, no blank lines before the code
-    and no space after it. Indentation and blank lines within are kept."""
+    when there are several (WeChat), else for each outermost element a LINES class names, else for each <li> (neither
+    one a page does not show: _shown), else its text as written; then no-break spaces as spaces, any line ending as a
+    line feed, no blank lines before the code and no space after it. Indentation and blank lines within are kept."""
     codes = container.find_all("code", recursive=False)
-    lined = _top_lines(container)
-    items = container.find_all("li")
+    lined = [tag for tag in _top_lines(container) if _shown(tag, container)]
+    items = [tag for tag in container.find_all("li") if _shown(tag, container)]
     if len(codes) > 1:
         lines = [_line(tag) for tag in codes]
     elif lined:

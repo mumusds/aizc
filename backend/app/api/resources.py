@@ -79,10 +79,19 @@ def images_left(conn: Connection, ws: Any, row: Any) -> bool:
     return next(imaging.missing(document["blocks"]), None) is not None
 
 
-def _images(conn: Connection, p: Any, resource_id: Any, version: Any) -> schemas.JobReceipt:
+def _images(conn: Connection, p: Any, resource_id: Any) -> schemas.JobReceipt:
     """An images job queued after the resource's latest, none of its own under way (ADR-071 point 2), the resource
-    locked shared first (SHARED), later than that one in the jobs' order (ADR-084 point 4)."""
+    locked shared first (SHARED), later than that one in the jobs' order (ADR-084 point 4). The resource is read again
+    under the lock, by a statement of its own: the job is for the version current then (one made current since the
+    first read, which took no lock, is: two refreshes either side of it queue one job, extract review R1-05); none
+    with an image missing then, 409."""
     conn.execute(SHARED, {"ws": p.workspace_id, "id": resource_id})
+    resource = conn.execute(RESOURCE, {"ws": p.workspace_id, "id": resource_id}).one_or_none()
+    if resource is None:
+        raise ApiError("not_found")
+    if not images_left(conn, p.workspace_id, resource):
+        raise ApiError("invalid_state")
+    version = resource.current_version_id
     job = conn.execute(
         LATEST, {"ws": p.workspace_id, "type": imaging.IMAGES, "id": str(resource_id), "artifact": None}
     ).one_or_none()
@@ -118,7 +127,7 @@ def refresh_resource(
     elif readable(resource):
         stage, ended = EXTRACT, ENDED_UNREAD
     elif images_left(conn, p.workspace_id, resource):
-        return _images(conn, p, resource_id, resource.current_version_id)
+        return _images(conn, p, resource_id)
     else:
         raise ApiError("invalid_state")
     original = str(resource.source_artifact_id) if stage == EXTRACT else None  # its own original's (R4-04)
