@@ -697,6 +697,17 @@ def _private(w: jobs.Writes, ws: UUID, resource: UUID) -> None:
 ALIASES = text("SELECT normalized_url FROM resource_aliases WHERE workspace_id = :ws AND url_hash = ANY(:hashes)")
 
 
+def captured_identities(url: str) -> list[str]:
+    """The identities a capture's page (source_url) may be found by, the one preferred first: its own, then its IRI's
+    (links.iri: what a browser percent-encodes written as characters again) when that is another. None for a link
+    without one."""
+    own = identity(url)
+    if own is None:
+        return []
+    written = identity(links.iri(url))
+    return [own] if written is None or written == own else [own, written]
+
+
 def as_captured(db: jobs.Writes | Connection, ws: UUID, url: str) -> str | None:
     """The identity a capture's page (source_url) is found by (ADR-084 point 3, R3-01): its own when a resource of the
     workspace has it; else its IRI's (links.iri: what a browser percent-encodes written as characters again) when one
@@ -704,14 +715,20 @@ def as_captured(db: jobs.Writes | Connection, ws: UUID, url: str) -> str | None:
     claims. None for a link without one. Both are looked for in one statement (ALIASES), which sees the aliases as they
     were at one moment: a save of both committed between two reads would leave the page found by its IRI's (save
     review R1-03). The save (_captured) and the preview read it alike."""
-    own = identity(url)
-    if own is None:
+    known = captured_identities(url)
+    if not known:
         return None
-    written = identity(links.iri(url))
-    known = [own] if written is None or written == own else [own, written]
     hashes = [hashlib.sha256(each.encode()).hexdigest() for each in known]
     found = set(db.execute(ALIASES, {"ws": ws, "hashes": hashes}).scalars())
-    return next((each for each in known if each in found), own)
+    return next((each for each in known if each in found), known[0])
+
+
+# The resource an alias has, locked as a merge locks it (_merge): what a capture found by its IRI's holds (R5-01).
+HOLD_ALIASED = text(
+    """SELECT r.id FROM resource_aliases a
+       JOIN resources r ON r.workspace_id = a.workspace_id AND r.id = a.resource_id
+       WHERE a.workspace_id = :ws AND a.url_hash = :hash FOR UPDATE OF r"""
+)
 
 
 def _captured(
@@ -726,11 +743,19 @@ def _captured(
     """A capture's item (ADR-084 point 3), its file's row held first (the order a file's item takes, then its
     resource's): a link's item (_claim), its file the page as captured, its link known by the identity the page is
     found by (as_captured). A file no longer there to be saved (gone, quarantined, deleted, or no longer a page) fails
-    the item, as a file's does."""
+    the item, as a file's does.
+
+    Found by its IRI's identity, the resource that has it is held (HOLD_ALIASED: no extraction makes it a website now),
+    then both identities are looked for again, in a statement of their own: one saved with the page's own identity
+    meanwhile is the one preferred, and is used instead (save review R5-01: the resource found first, made a website
+    before the merge locked it, left the page unused though an article had the page's own identity by then)."""
     file = w.execute(FILE, {"ws": ws, "id": item.asset_id}).one_or_none()
     if file is None or file.state not in ("staged", "available") or file.media_type != uploads.HTML:
         raise ValueError("the item's file is no longer there to be saved")
     known = as_captured(w, ws, item.input_url)
+    if known is not None and known != identity(item.input_url):
+        w.execute(HOLD_ALIASED, {"ws": ws, "hash": hashlib.sha256(known.encode()).hexdigest()})
+        known = as_captured(w, ws, item.input_url)
     digest = None if known is None else hashlib.sha256(known.encode()).hexdigest()
     return _claim(w, ws, ingestion, raw, capture, item, note, known, digest, file)
 
