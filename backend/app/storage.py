@@ -234,10 +234,12 @@ def put(
 
 
 # The rows an upload of some bytes takes: the row at their key, and any other of the same content (a key written
-# another way).
+# another way). FOR NO KEY UPDATE: two uploads of them still take turns, and what an upload writes (state, type,
+# name) is no key; a row naming the file (a resource made its original, as activateContentVersion makes it, after
+# the session's row the upload waits for) takes it KEY SHARE for its foreign key, and goes on (extract review R4-03).
 SAME = text(
     """SELECT id, object_key, sha256, size_bytes, state, media_type FROM artifacts
-       WHERE workspace_id = :ws AND (object_key = :key OR sha256 = :sha256) ORDER BY id FOR UPDATE"""
+       WHERE workspace_id = :ws AND (object_key = :key OR sha256 = :sha256) ORDER BY id FOR NO KEY UPDATE"""
 )
 
 

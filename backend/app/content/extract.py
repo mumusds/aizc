@@ -83,6 +83,15 @@ MATH_KEPT = frozenset({"accent", "accentunder", "actiontype", "align", "alignmen
                        "superscriptshift", "symmetric", "thickmathspace", "thinmathspace", "valign",
                        "verythickmathspace", "verythinmathspace", "veryverythickmathspace", "veryverythinmathspace",
                        "voffset", "width", "xmlns"})  # fmt: skip
+# MathML's elements (MathML 3's presentation and annotation ones, MathML Core's): MATH_KEPT is theirs. Any other in a
+# formula, HTML in annotation-xml or mtext, keeps no attribute: a name MathML has may be an address in HTML, a table's
+# background (extract review R4-01).
+MATH_ELEMENTS = frozenset({"annotation", "annotation-xml", "maction", "maligngroup", "malignmark", "math", "menclose",
+                           "merror", "mfenced", "mfrac", "mglyph", "mi", "mlabeledtr", "mlongdiv", "mmultiscripts",
+                           "mn", "mo", "mover", "mpadded", "mphantom", "mprescripts", "mroot", "mrow", "ms",
+                           "mscarries", "mscarry", "msgroup", "msline", "mspace", "msqrt", "msrow", "mstack", "mstyle",
+                           "msub", "msubsup", "msup", "mtable", "mtd", "mtext", "mtr", "munder", "munderover", "none",
+                           "semantics"})  # fmt: skip
 HEADINGS = {f"h{n}": n for n in range(1, 7)}
 CONTAINERS = frozenset(
     {
@@ -309,6 +318,16 @@ def _why_dropped(tag: Tag) -> str | None:
     return None
 
 
+def _dropped_within(tag: Tag, top: Tag) -> bool:
+    """Whether cleaning drops the tag, or an ancestor of it below `top` (extract review R4-02)."""
+    node: Tag | None = tag
+    while node is not None and node is not top:
+        if _why_dropped(node) is not None:
+            return True
+        node = node.parent
+    return False
+
+
 def _score(tag: Tag) -> int:
     """Characters of text, less those of link text."""
     links = sum(len(_collapsed(a.get_text())) for a in tag.find_all("a"))
@@ -466,13 +485,15 @@ class _Cleaner:
         return _Inline(self)
 
     def mathml(self, math: Tag) -> str | None:
-        """The page's own MathML for `math`, each element with the attributes MathML shows it with only (MATH_KEPT):
-        nothing it could run or reach; past a block's text bound the page is refused."""
+        """The page's own MathML for `math`, each of MathML's elements with the attributes MathML shows it with only
+        (MATH_KEPT), any other element in it (HTML) with none: nothing it could run or reach (R4-01); past a block's
+        text bound the page is refused."""
         if id(math) in self.made:
             return None
         kept = copy.copy(math)  # a copy: the page's own is read on
         for tag in [kept, *kept.find_all(True)]:
-            for name in [name for name in tag.attrs if name.lower() not in MATH_KEPT]:
+            allowed = MATH_KEPT if tag.name in MATH_ELEMENTS else frozenset()
+            for name in [name for name in tag.attrs if name.lower() not in allowed]:
                 del tag[name]
         markup = str(kept)
         if len(markup) > TEXT_MAX:
@@ -494,7 +515,8 @@ class _Cleaner:
         for wrapper in self.soup.find_all(class_="katex-display"):
             if wrapper.decomposed or _why_dropped(wrapper) is not None:  # a control so named is dropped (R3 follow-up)
                 continue
-            shown = wrapper.find("math")
+            # the first formula in it that cleaning keeps: none in a control (a button) in it (R4-02)
+            shown = next((math for math in wrapper.find_all("math") if not _dropped_within(math, wrapper)), None)
             if isinstance(shown, Tag):
                 shown["display"] = "block"
                 self.replace(wrapper, shown.extract())

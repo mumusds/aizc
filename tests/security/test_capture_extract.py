@@ -35,7 +35,19 @@ from test_save_files import app, engine, saver
 from test_structure_job import answer
 from test_versions_api import activate, revision_of
 
-from app import annotating, auth, converting, extracting, fetching, imaging, jobs, pipeline, structuring, worker
+from app import (
+    annotating,
+    auth,
+    converting,
+    extracting,
+    fetching,
+    imaging,
+    jobs,
+    pipeline,
+    storage,
+    structuring,
+    worker,
+)
 from app.api import resources as resource_api
 from app.api import versions as versions_api
 from app.config import AppConfig, HostModel, RecordingEndpoint
@@ -2595,14 +2607,22 @@ def test_the_same_bytes_captured_again_take_back_the_images_version_written_in_a
     assert current == last
 
 
+TRASHED = {  # either mark of a deleted resource alone (extract review R4-04)
+    "deleted_at": "UPDATE resources SET deleted_at = now() WHERE id = %s",
+    "library_state": "UPDATE resources SET library_state = 'deleted' WHERE id = %s",
+}
+
+
+@pytest.mark.parametrize("mark", sorted(TRASHED))
 @pytest.mark.parametrize("meanwhile", [False, True])
 def test_a_capture_merged_into_an_article_moved_to_the_trash_writes_nothing_over_it(
-    saver: Saver, site: Site, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch, meanwhile: bool
+    saver: Saver, site: Site, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch, meanwhile: bool, mark: str
 ) -> None:
-    """ADR-084 point 4 (extract review R3-03): a capture merged into an article is read and written only while the
-    article is not deleted, looked at before the page is read and again under the article's lock: the article moved
-    to the trash after the merge, before the job runs or while the page is read, keeps its original, versions,
-    revision and jobs as they were; the item ends duplicate, as a merged one that writes nothing does."""
+    """ADR-084 point 4 (extract review R3-03, R4-04): a capture merged into an article is read and written only while
+    the article is not deleted (deleted_at set, or library_state deleted: either alone), looked at before the page is
+    read and again under the article's lock: the article moved to the trash after the merge, before the job runs (its
+    page not even read) or while the page is read, keeps its original, versions, revision and jobs as they were; the
+    item ends duplicate, as a merged one that writes nothing does."""
     url = link(site, "/members/a")
     captured(saver, page_of("第一次的"), url)
     run()
@@ -2612,7 +2632,15 @@ def test_a_capture_merged_into_an_article_moved_to_the_trash_writes_nothing_over
 
     def trashed() -> None:
         with saver.db.admin() as su:
-            su.execute("UPDATE resources SET library_state = 'deleted', deleted_at = now() WHERE id = %s", (resource,))
+            su.execute(TRASHED[mark], (resource,))
+
+    reads, read = [], storage.read
+
+    def reading(*args: Any) -> Any:
+        reads.append(args[-1])
+        return read(*args)
+
+    monkeypatch.setattr(storage, "read", reading)
 
     if meanwhile:
         real = sandbox.run
@@ -2630,3 +2658,44 @@ def test_a_capture_merged_into_an_article_moved_to_the_trash_writes_nothing_over
     run(fetch=False)
     assert (resources(saver), versions(saver), saver.rows(counted, saver.account.workspace_id)) == before
     assert [item["status"] for item in saver.status(again)["items"]] == ["duplicate"]
+    assert len(reads) == (1 if meanwhile else 0)  # deleted before the job ran: its page not read at all
+
+
+def test_a_version_made_current_again_and_its_page_uploaded_again_in_one_session_both_end(
+    saver: Saver, site: Site, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ADR-084 points 1 and 4 (extract review R4-03): an article captured twice, the second page current. In one
+    session the user makes the first page's version current again, held once it holds the session's row, before it
+    makes that page the original (a foreign key: the file's row taken KEY SHARE); and uploads the first page again,
+    which holds the file's row, then waits for the session's. The upload holds the file FOR NO KEY UPDATE, which a
+    foreign key's check does not wait for: both end, the version current, its page the original, the upload the same
+    file."""
+    url = link(site, "/members/a")
+    data = page_of("第一次的")
+    _, file = captured(saver, data, url)
+    run()
+    ((resource, *_, first),) = resources(saver)
+    captured(saver, page_of("第二次的"), url)
+    run()
+    ((*_, original, second),) = resources(saver)
+    assert second != first and str(original) != file
+    revision = revision_of(saver, resource)
+    holding, real = Held(lambda *_: None), auth.still_signed_in
+
+    def signed_in(conn: Any, principal: Any) -> None:
+        real(conn, principal)
+        holding(conn)
+
+    monkeypatch.setattr(versions_api, "still_signed_in", signed_in)
+    making = Background(lambda: activate(saver, resource, first, revision))
+    try:
+        assert holding.reached.wait(10)
+        uploading = Background(lambda: page_file(saver, data))
+        settled(saver, uploading, holding)
+    finally:
+        holding.go.set()
+    response = making.finish()
+    assert response.status_code == 200, response.text
+    assert uploading.finish() == file
+    ((*_, original, current),) = resources(saver)
+    assert (str(original), current) == (file, first)

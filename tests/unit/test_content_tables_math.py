@@ -268,3 +268,35 @@ def test_a_control_named_as_katex_s_display_math_is_dropped_with_its_formula() -
     found = cleaned('<p>前</p><button class="katex-display"><math><mi>HIDDEN</mi></math></button><p>后</p>')
     assert [b["type"] for b in found] == ["paragraph", "paragraph"]
     assert "HIDDEN" not in str(found)
+
+
+@pytest.mark.parametrize("where", ["a block", "a paragraph"])
+def test_html_in_a_page_s_mathml_keeps_no_attribute_though_mathml_has_one_so_named(where: str) -> None:
+    """ADR-084 point 6 (extract review R4-01): MATH_KEPT is MathML's own: a MathML element keeps them (mstyle's
+    deprecated background, a color), HTML in the formula (annotation-xml's table) keeps none, its background (an
+    image's address) among them."""
+    math = (
+        '<math display="block"><semantics><mstyle background="#eeeeee"><mi>x</mi></mstyle>'
+        '<annotation-xml encoding="text/html"><table background="https://e.org/t.png"><tr>'
+        '<td background="https://e.org/c.png">y</td></tr></table></annotation-xml></semantics></math>'
+    )
+    page = math if where == "a block" else f"<p>设 {math.replace(' display="block"', '')} 为正</p>"
+    blocks = list(canonical.walk(cleaned(page)))
+    written = [b["attrs"]["mathml"] for b in blocks if b["type"] == "math"]
+    written += [m["mathml"] for b in blocks for m in b["attrs"].get("marks", []) if "mathml" in m]
+    assert written
+    for mathml in written:
+        assert "e.org" not in mathml
+        assert '<mstyle background="#eeeeee">' in mathml
+        assert "<table><tr><td>y</td></tr></table>" in mathml
+
+
+def test_katex_s_display_math_is_the_formula_it_shows_not_one_in_a_control_in_it() -> None:
+    """ADR-084 point 6 (extract review R4-02): KaTeX's display math is the first formula in it that is shown: one in
+    a control inside it (a button) is dropped with the control, and the one after it is the block."""
+    found = cleaned(
+        '<p>前</p><div class="katex-display"><button><math><mi>HIDDEN</mi></math></button>'
+        f"{KATEX.format(tex='SHOWN')}</div><p>后</p>"
+    )
+    assert [(b["type"], b["text"]) for b in found] == [("paragraph", "前"), ("math", "SHOWN"), ("paragraph", "后")]
+    assert "HIDDEN" not in str(found)
