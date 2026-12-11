@@ -97,6 +97,17 @@ def test_code_lines_and_its_edges(page: str, code: str) -> None:
     assert codes(page) == [{"language": None, "code": code}]
 
 
+@pytest.mark.parametrize(
+    "control",
+    ["<textarea>WRITTEN</textarea>", "<select><option>CHOSEN</option></select>",
+     "<datalist><option>LISTED</option></datalist>", "<input value='TYPED'>", "<button>PRESSED</button>"],
+)  # fmt: skip
+def test_what_a_form_s_control_holds_is_no_code(control: str) -> None:
+    """ADR-084 point 6 (R1-02): code is made whole before the page is cleaned, so a control in it would give it what
+    was typed in or chosen: none of that is read."""
+    assert codes(f"<pre>x = 1\n{control}y = 2</pre>") == [{"language": None, "code": "x = 1\ny = 2"}]
+
+
 DECORATION = [
     "gutter",
     "lineno",

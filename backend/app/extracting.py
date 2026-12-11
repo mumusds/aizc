@@ -25,10 +25,10 @@ A captured page's original is its HTML file (uploads.HTML; a fetched page's is a
 captured it (app.pipeline.captured). It differs in that: the child's `capture` entry reads it, given the page's
 address first (the item's source_url); the version's source is that address, the time the file
 was received and the capturing save's source kind, its parser CAPTURE_PARSER; the title replaced (ADR-059) when it is
-still the link of the item that made the article; an article with a version already is read all the same (wanted),
-the new version its current one; and one merged into an article that was there (the job
-marked merged) is never kept as a link, nor failed by an extraction failed for good, and its item, processing till
-then, ends duplicate (pipeline.end_fetch; ADR-084 point 3, R1-05).
+still the link of the item that made the article; and one merged into an article that was there (the job marked
+merged) is read whatever versions the article has, the new version its current one (a new article's only while it has
+none: wanted, R1-03), is never kept as a link, nor failed by an extraction failed for good, and its item, processing
+till then, ends duplicate (pipeline.end_fetch; ADR-084 point 3, R1-05).
 """
 
 import json
@@ -70,10 +70,9 @@ DESCRIPTION_MAX = 1000
 # docs/09 2.0: a page with less body than this, in characters, is kept as a link (Readability's charThreshold; ADR-060)
 SHORT_CHARS = 500
 
-# The resource; its original's media type and when that file was received, and the link the earliest item that made
-# it was written with (a captured page's: ADR-084 point 4, the title to replace when it is still that link, ADR-059).
-RESOURCE = """SELECT r.type, r.source_artifact_id, r.current_version_id, r.source_kind, a.media_type AS original_type,
-                     a.created_at AS received,
+# The resource; when its original's file was received, and the link the earliest item that made it was written
+# with (a captured page's: ADR-084 point 4, the title to replace when it is still that link, ADR-059).
+RESOURCE = """SELECT r.type, r.source_artifact_id, r.current_version_id, r.source_kind, a.created_at AS received,
                      (SELECT i.input_url FROM ingestion_items i
                       WHERE i.workspace_id = r.workspace_id AND i.resource_id = r.id AND i.input_url IS NOT NULL
                       ORDER BY i.created_at, i.ordinal, i.id LIMIT 1) AS made_by
@@ -180,14 +179,16 @@ def queue(
     )  # fmt: skip
 
 
-def wanted(row: Any, artifact: UUID) -> bool:
+def wanted(row: Any, artifact: UUID, merged: bool) -> bool:
     """Whether the resource is there, still an article, pointing at this original, and wants it read: with no version
-    yet, or the original a captured page, read whatever versions there are (ADR-084 point 4)."""
+    yet; or, a captured page merged into an article (the job marked merged), whatever versions there are (ADR-084
+    point 4). The same bytes are one file (ADR-058), so a new article's capture whose job comes after a merged one's
+    finds this original too: it writes nothing then (R1-03)."""
     return (
         row is not None
         and row.type == "article"
         and row.source_artifact_id == artifact
-        and (row.current_version_id is None or row.original_type == uploads.HTML)
+        and (row.current_version_id is None or merged)
     )
 
 
@@ -262,7 +263,7 @@ def _kept(
 
     def write(w: jobs.Writes) -> None:
         pipeline.lock_save(w, ws, item)
-        if wanted(w.execute(LOCK_RESOURCE, {"ws": ws, "id": resource}).one_or_none(), original.id):
+        if wanted(w.execute(LOCK_RESOURCE, {"ws": ws, "id": resource}).one_or_none(), original.id, merged):
             page = {"ws": ws, "id": resource, "language": cleaned.made["language"], "saved": cleaned.saved,
                     "title": page_title(cleaned.made)}  # fmt: skip
             if cleaned.as_link:
@@ -302,7 +303,7 @@ def run(engine: Engine, config: AppConfig, job: jobs.Claimed, lost: threading.Ev
     with engine.begin() as conn:
         _scope(conn, ws)
         row = conn.execute(READ, {"ws": ws, "id": resource}).one_or_none()
-        if row is None or not wanted(row, artifact):
+        if row is None or not wanted(row, artifact, merged):
             return worker.Done(write=_ended(ws, item, resource, merged))
         asked = conn.execute(ITEM, {"ws": ws, "id": item}).one_or_none()
         try:

@@ -178,6 +178,23 @@ def test_math_with_no_tex_is_its_text_as_shown() -> None:
     assert cleaned('<math display="block"><annotation encoding="text/x-maple">m</annotation></math>') == []
 
 
+UNSAFE_MATH = (
+    '<math display="block" onclick="send(1)" style="color:red" href="javascript:send(2)">'
+    '<mi xlink:href="https://e.org/x" ONMOUSEOVER="send(3)" mathvariant="bold">x</mi>'
+    '<mo src="https://e.org/i.png">+</mo><mn altimg="i.png" definitionURL="https://e.org/d" Style="x">1</mn></math>'
+)
+
+
+def test_the_page_s_mathml_keeps_nothing_it_could_run_or_reach() -> None:
+    """ADR-084 point 6 (R1-02): its handlers, styles and addresses are not kept, in a block or a mark; the rest as
+    written."""
+    math = cleaned(UNSAFE_MATH)[0]
+    assert math["attrs"]["mathml"] == '<math display="block"><mi mathvariant="bold">x</mi><mo>+</mo><mn>1</mn></math>'
+    inline = UNSAFE_MATH.replace(' display="block"', "")
+    [mark] = cleaned(f"<p>设 {inline} 为正</p>")[0]["attrs"]["marks"]
+    assert mark["mathml"] == '<math><mi mathvariant="bold">x</mi><mo>+</mo><mn>1</mn></math>'
+
+
 def test_inline_math_is_marked_in_its_paragraph() -> None:
     paragraph = cleaned(f"<p>设 {KATEX.format(tex='a^2  +b')} 为正</p>")[0]
     assert paragraph["text"] == "设 a^2 +b 为正"

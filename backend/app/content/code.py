@@ -11,6 +11,9 @@ from collections.abc import Iterator
 from bs4.element import NavigableString, PageElement, PreformattedString, Tag
 
 SILENT = frozenset({"script", "style", "template", "title", "link", "meta"})  # none of a page's content
+# A form's controls: what they hold was typed in or chosen, a value, not the page's text; code is made whole before
+# cleaning drops them, so it reads none of it (ADR-084 point 6, R1-02)
+CONTROLS = frozenset({"button", "datalist", "input", "optgroup", "option", "select", "textarea"})
 # Decoration a class names (docs/36 section 3.2): line numbers, rows of them, a WeChat snippet's index.
 DECOR = ("gutter", "lineno", "linenos", "line-numbers-rows", "line-number", "code-snippet__line-index",
          "hljs-ln-numbers")  # fmt: skip
@@ -33,15 +36,15 @@ def _decor(tag: Tag) -> bool:
 
 
 def _strings(tag: Tag) -> Iterator[str]:
-    """`tag`'s text as written, in order: its strings, a <br> a line break; not what no page shows (SILENT), comments,
-    CDATA or declarations."""
+    """`tag`'s text as written, in order: its strings, a <br> a line break; not what no page shows (SILENT) nor what a
+    form's control holds (CONTROLS), comments, CDATA or declarations."""
     stack: list[PageElement] = list(reversed(tag.contents))
     while stack:
         node = stack.pop()
         if isinstance(node, Tag):
             if node.name == "br":
                 yield "\n"
-            elif node.name not in SILENT:
+            elif node.name not in SILENT and node.name not in CONTROLS:
                 stack.extend(reversed(node.contents))
         elif isinstance(node, NavigableString) and not isinstance(node, PreformattedString):
             yield str(node)

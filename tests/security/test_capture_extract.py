@@ -17,7 +17,7 @@ from annotated import anchored_on, waiting_elsewhere
 from conftest import browser
 from fastapi import FastAPI
 from sqlalchemy import Engine
-from test_cancel_retry_api import issue
+from test_cancel_retry_api import cancel, issue
 from test_capture import capture_of, page_file
 from test_fetch import Site, reply, sites
 from test_fetch_job import HTML, alone, dns, link, site
@@ -26,7 +26,7 @@ from test_save_files import app, engine, saver
 
 from app import extracting, fetching, pipeline, worker
 from app.config import AppConfig, RecordingEndpoint
-from app.content import canonical
+from app.content import canonical, sandbox
 
 __all__ = ["alone", "app", "dns", "engine", "saver", "site", "sites"]  # fixtures
 SIGNED_IN = "只有登录以后才看得到的段落"
@@ -226,14 +226,21 @@ def test_the_page_s_scripts_styles_controls_and_handlers_are_not_in_its_version(
         "<form><input type='hidden' name='csrf' value='HIDDEN'><input name='q' value='TYPED'>"
         "<textarea>WRITTEN</textarea><select><option>CHOSEN</option></select><button>PRESSED</button></form>"
         "<p onclick=\"send('HANDLED')\">可见的段落</p><iframe srcdoc='FRAMED'></iframe>"
+        "<pre><code>print(1)\n<textarea>CODED</textarea><select><option>OPTED</option></select></code></pre>"
+        "<p>公式 <math onclick=\"send('MATHED')\" href='javascript:MATHLINK'><mi style='MATHSTYLE'>x</mi></math></p>"
     )
     captured(saver, page_of(SIGNED_IN, hidden + FILLER), link(site, "/members/a"))
     run()
     ((_, document, *_),) = versions(saver)
     written = json.dumps(document, ensure_ascii=False)
     assert "可见的段落" in text_of(document)
-    assert [mark for mark in ("SCRIPTED", "STYLED", "HIDDEN", "TYPED", "WRITTEN", "CHOSEN", "PRESSED", "HANDLED",
-                              "FRAMED") if mark in written] == []  # fmt: skip
+    planted = ("SCRIPTED", "STYLED", "HIDDEN", "TYPED", "WRITTEN", "CHOSEN", "PRESSED", "HANDLED", "FRAMED", "CODED",
+               "OPTED", "MATHED", "MATHLINK", "MATHSTYLE")  # fmt: skip
+    assert [mark for mark in planted if mark in written] == []
+    found = list(canonical.walk(document["blocks"]))  # the code and the formula kept, without what was in the way
+    assert [block["text"] for block in found if block["type"] == "code"] == ["print(1)"]
+    marks = [mark for block in found for mark in block["attrs"].get("marks", []) if mark["type"] == "math"]
+    assert [mark["mathml"] for mark in marks] == ["<math><mi>x</mi></math>"]
 
 
 def test_an_earlier_capture_s_extract_job_coming_late_writes_nothing(
@@ -251,6 +258,114 @@ def test_an_earlier_capture_s_extract_job_coming_late_writes_nothing(
     assert [item["status"] for item in saver.status(first)["items"] + saver.status(second)["items"]] == [
         "succeeded", "duplicate",
     ]  # fmt: skip
+
+
+def jobs_held(saver: Saver) -> list[tuple[Any, ...]]:
+    """The workspace's extract jobs in the order queued: id, whether marked merged."""
+    return saver.rows(
+        """SELECT id, payload ? 'merged' FROM jobs WHERE workspace_id = %s AND type = 'extract'
+           ORDER BY created_at, id""",
+        saver.account.workspace_id,
+    )
+
+
+def test_the_same_bytes_captured_again_and_read_first_are_not_made_a_link_by_the_first_capture_coming_late(
+    saver: Saver, site: Site, run: Callable[..., None]
+) -> None:
+    """ADR-084 point 4 (R1-03): the same bytes are one file, so the file check cannot tell two captures of them apart;
+    a new article's capture writes only while it has no version. The page, short, captured twice: the second, merged
+    into the article the first made, read first, keeps its short body as a version; the first's job, coming late, writes
+    nothing: an article still, its version and revision as they were, each receipt ended."""
+    url = link(site, "/members/a")
+    data = page_of(SIGNED_IN, more="")  # too little body for a new article (ADR-060)
+    first, file = captured(saver, data, url)
+    run(extracts=0)
+    second, again = captured(saver, data, url)
+    assert again == file  # one file
+    run(extracts=0)
+    (late, late_marked), (merged, merged_marked) = jobs_held(saver)
+    assert (late_marked, merged_marked) == (False, True)
+    saver.rows("UPDATE jobs SET next_run_at = now() + interval '1 hour' WHERE id = %s RETURNING id", late)
+    run(fetch=False)
+    ((resource, kind, subtype, state, revision, *_, current),) = resources(saver)
+    assert (kind, subtype, state, current is not None) == ("article", None, "ready", True)
+    saver.rows("UPDATE jobs SET next_run_at = now() WHERE id = %s RETURNING id", late)
+    run(fetch=False)
+    assert saver.rows("SELECT state FROM jobs WHERE id IN (%s, %s)", late, merged) == [("succeeded",)] * 2
+    assert [(*row[:5], row[8]) for row in resources(saver)] == [(resource, "article", None, "ready", revision, current)]
+    assert len(versions(saver)) == 1
+    assert [item["status"] for item in saver.status(first)["items"] + saver.status(second)["items"]] == [
+        "succeeded", "duplicate",
+    ]  # fmt: skip
+
+
+def test_the_same_bytes_captured_from_two_entries_and_addresses_are_one_version_its_source_the_first_s(
+    saver: Saver, site: Site, run: Callable[..., None]
+) -> None:
+    """ADR-084 point 4 (R1-06): a version is the content's: one for the same bytes (ADR-058's reuse), its source the
+    capture that wrote it, captured when the bytes were first received; the second capture's kind and address are in
+    its own save and source record."""
+    url = link(site, "/members/a")
+    data = page_of(SIGNED_IN)
+    first, file = captured(saver, data, url)
+    run()
+    tracked = f"{url}?utm_source=feed"
+    response = saver.post(capture_of([page_file(saver, data)], tracked, source_kind="api", client="api"))
+    assert response.status_code == 202, response.text
+    second = response.json()["ingestion_id"]
+    run()
+    ((_, document, _, raw),) = versions(saver)
+    assert (str(raw), document["source"]) == (file, {
+        "kind": "extension", "url": url, "author": None, "published_at": None, "captured_at": received(saver, file),
+    })  # fmt: skip
+    ((resource, *_),) = resources(saver)
+    assert saver.rows(
+        "SELECT capture_method, source_url FROM resource_sources WHERE resource_id = %s ORDER BY captured_at", resource
+    ) == [("extension", url), ("api", tracked)]
+    assert saver.rows("SELECT raw_payload ->> 'source_kind' FROM ingestions WHERE id = %s", uuid.UUID(second)) == [
+        ("api",)
+    ]
+    assert [item["status"] for item in saver.status(first)["items"] + saver.status(second)["items"]] == [
+        "succeeded", "duplicate",
+    ]  # fmt: skip
+
+
+@pytest.mark.parametrize("when", ["queued", "running"])
+def test_a_capture_merged_into_an_article_cancelled_before_its_extraction_ends_writes_nothing(
+    saver: Saver, site: Site, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch, when: str
+) -> None:
+    """ADR-084 point 5 (R1-05): the save is in progress till its extract job ends: cancelled while the job waits, or
+    while it runs (its write-back then rolled back whole), 200; the item cancelled; the article keeps its state and
+    (no) versions, the first save's item its own receipt."""
+    site.routes["/members/a"] = reply(403)
+    url = link(site, "/members/a")
+    first = saver.save(url)["ingestion_id"]
+    run()
+    second, _ = captured(saver, page_of(SIGNED_IN), url)
+    answered: list[int] = []
+    if when == "queued":
+        run(extracts=0)
+        answered.append(cancel(saver, second).status_code)
+    else:
+        real = sandbox.run
+
+        def meanwhile(entry: str, data: bytes, wall_s: float) -> Any:
+            found = real(entry, data, wall_s)
+            answered.append(cancel(saver, second).status_code)
+            return found
+
+        monkeypatch.setattr(sandbox, "run", meanwhile)
+    run()
+    assert answered == [200]
+    assert [item["status"] for item in saver.status(second)["items"]] == ["cancelled"]
+    assert saver.rows(
+        "SELECT state FROM jobs WHERE workspace_id = %s AND type = 'extract'", saver.account.workspace_id
+    ) == [("cancelled",)]
+    assert versions(saver) == []
+    ((_, kind, _, state, *_),) = resources(saver)
+    assert (kind, state) == ("article", "needs_action")
+    (again,) = saver.status(first)["items"]
+    assert (again["status"], again["warnings"]) == ("needs_action", ["FETCH_BLOCKED"])
 
 
 @pytest.mark.parametrize("before", ["none", "partial", "with a version"])

@@ -30,6 +30,7 @@ Deterministic, no model; run in the parsing child (child.py). In order:
    blocks in all) the page is refused, AST_LIMIT_EXCEEDED, never cut short.
 """
 
+import copy
 import re
 import sys
 from collections import Counter
@@ -58,6 +59,9 @@ DROPPED = frozenset({"script", "style", "noscript", "template", "title", "link",
                      "object", "embed", "applet", "video", "audio", "canvas", "svg", "input", "button", "select",
                      "textarea", "nav", "dialog"})  # fmt: skip
 SILENT = code_blocks.SILENT  # none of the page's content
+# What a page's MathML could run or reach, not kept with it (ADR-084 point 6, R1-02): besides its handlers (on...), its
+# styles and the attributes that hold an address. Names as the parser gives them, in lower case.
+MATH_UNSAFE = frozenset({"style", "href", "xlink:href", "src", "altimg", "definitionurl"})
 HEADINGS = {f"h{n}": n for n in range(1, 7)}
 CONTAINERS = frozenset(
     {
@@ -441,10 +445,15 @@ class _Cleaner:
         return _Inline(self)
 
     def mathml(self, math: Tag) -> str | None:
-        """The page's own MathML for `math`; past a block's text bound the page is refused."""
+        """The page's own MathML for `math`, with nothing it could run or reach (its handlers, MATH_UNSAFE); past a
+        block's text bound the page is refused."""
         if id(math) in self.made:
             return None
-        markup = str(math)
+        kept = copy.copy(math)  # a copy: the page's own is read on
+        for tag in [kept, *kept.find_all(True)]:
+            for name in [name for name in tag.attrs if name.lower().startswith("on") or name.lower() in MATH_UNSAFE]:
+                del tag[name]
+        markup = str(kept)
         if len(markup) > TEXT_MAX:
             raise Invalid(LIMIT)
         return markup
