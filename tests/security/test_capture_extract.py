@@ -7,8 +7,6 @@ kept as a link, nor failed; an earlier capture's job coming late writes nothing;
 version is written; the same content read again keeps the versions made of it step by step."""
 
 import json
-import threading
-import time
 import types
 import uuid
 from collections.abc import Callable
@@ -20,10 +18,10 @@ import pytest
 from annotated import anchored_on, waiting_elsewhere
 from conftest import LiveDatabase, browser
 from fastapi import FastAPI
-from sqlalchemy import Engine, text
+from sqlalchemy import Engine
 from test_ai_policy import add_member
-from test_cancel_retry_api import Background, behind, blockers, cancel, issue, waiting
-from test_capture import capture_of, page_file
+from test_cancel_retry_api import Background, behind, cancel, issue
+from test_capture import Held, capture_of, page_file, settled
 from test_egress import routing, settings
 from test_egress_settlement import NOWHERE, add_entry
 from test_fetch import Site, reply, sites
@@ -1531,37 +1529,12 @@ def test_a_structure_job_s_end_waits_for_a_worker_taking_the_images_job_a_refres
     assert archived(saver, current, parsed)
 
 
-class Held:
-    """A call held at its start, in whichever thread makes it, until let go (`go`); `reached` once it is held. A call
-    whose first argument is a connection (or a write-back's) gives its backend's id (`pid`), read before it is held."""
-
-    def __init__(self, call: Callable[..., Any]) -> None:
-        self.call, self.reached, self.go = call, threading.Event(), threading.Event()
-        self.pid: int | None = None
-
-    def __call__(self, *args: Any, **kwargs: Any) -> Any:
-        if args and hasattr(args[0], "execute"):
-            self.pid = int(args[0].execute(text("SELECT pg_backend_pid()")).scalar_one())
-        self.reached.set()
-        assert self.go.wait(30), "never let go"
-        return self.call(*args, **kwargs)
-
-
 def holding_enqueue(monkeypatch: pytest.MonkeyPatch, module: Any) -> Held:
     """The module's jobs.enqueue held at its start (its other names of app.jobs as they are): the caller has read and
     locked all it does before it queues."""
     held = Held(jobs.enqueue)
     monkeypatch.setattr(module, "jobs", types.SimpleNamespace(**{**vars(jobs), "enqueue": held}))
     return held
-
-
-def settled(saver: Saver, call: Background, held: Held) -> None:
-    """Once the call in the background waits on a lock the held call's connection has, or has ended."""
-    assert held.pid is not None
-    deadline = time.monotonic() + 10
-    while call.is_alive() and not any(held.pid in blockers(saver, pid) for pid in waiting(saver)):
-        assert time.monotonic() < deadline, "the call neither waited nor ended"
-        time.sleep(0.05)
 
 
 def later(saver: Saver, job: Any, than: Any) -> bool:

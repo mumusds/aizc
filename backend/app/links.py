@@ -517,14 +517,17 @@ def iri(uri: str) -> str:
     makes a UTF-8 character an IRI holds beyond ASCII (UCSCHAR) is that character again; an escape of an ASCII
     character (a reserved one keeps its role), of no whole character, or of one an IRI does not hold or should not (a
     private use one, a query's too; a bidirectional mark: BIDI) is kept as written, and the scheme and authority are.
-    A browser gives a link written in another script so encoded (ADR-084 point 3, R3-01)."""
+    So is a space's (str.isspace: a no-break one, an ideographic one): normalising a link strips one at its end as
+    written, and the page would be known by another page's link (save review R1-01). A browser gives a link written in
+    another script so encoded (ADR-084 point 3, R3-01)."""
     head = SCHEME_AUTHORITY.match(uri)
     at = 0 if head is None else head.end()
     return uri[:at] + ESCAPES.sub(_characters, uri[at:])
 
 
 def _characters(escapes: re.Match[str]) -> str:
-    """A run of escapes (ESCAPES), each whole UTF-8 character an IRI holds written as it, the rest as it was."""
+    """A run of escapes (ESCAPES), each whole UTF-8 character an IRI holds, but a space, written as it, the rest as
+    it was."""
     written = escapes.group()
     octets = bytes.fromhex(written.replace("%", ""))
     out: list[str] = []
@@ -537,7 +540,7 @@ def _characters(escapes: re.Match[str]) -> str:
         except UnicodeDecodeError:
             character = ""
         code = ord(character) if character else -1
-        if code not in BIDI and any(low <= code <= high for low, high in UCSCHAR):
+        if code not in BIDI and not character.isspace() and any(low <= code <= high for low, high in UCSCHAR):
             out.append(character)
             at += size
         else:
