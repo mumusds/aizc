@@ -269,3 +269,13 @@ ADR-053 第 6 条与验收写明（`1f117cb`）：那一问在文档进缓存时
 变异测试：脚本 `reports/runtime/t006-mutants/mutants-s7-recheck4.py`（SHA-256 `cee3a67e9aaf3c3a2e7fa2d4d28ba385a8d0c903d1bee93857be83e2c9451ed4`），16 个变异体：第 3 次的 14 个照新的写法改过（两条路共用一行 `recheck`，按 `someoneElse` 只改其中一条；C-03 的两个改成 `caughtUp` 在那一条路上不再核对，监听照样摘掉），加上 RC4-01 的两个：把第 3 次的写法整段换回来（先挂监听、同一个会话直接 `show()`）；`caughtUp` 不摘监听。在 `0ee1eef` 上 16 个都被杀死（`s7-recheck4-mutants-0ee1eefb.log`，SHA-256 `e53f56e1a59330aa602dac3c3dc9e26453062ab42b4f086a747011d5960f67d6`）。
 
 收口再复核第 4 次：高、中级 1 条（第 3 次也是 1 条），连续两次没有减少；争议已写进 ADR-053 的已知边界。对它做第 5 次（最后一次）再复核，只看这次的修复差异。
+
+## 收口再复核第 5 次：通过
+
+只审第 4 次的修复 `220e464..16698a0`（`5a435b3` ADR-053、`0ee1eef` 界面与用例、第 4 次的记录）。`reports/runtime/codex-review-20261211T090802Z-rclosing.VL8LL3/review.json`（SHA-256 `2a5c3cdea15b303b6c6a8bde6e9a518696a0e0261ba38f94f62c3431c9668799`）：通过，0 高 0 中 0 低，2 条跟进。审核认为 RC4-01 已修好：三样都相同时直接显示，只有要再问时才挂监听、问完摘掉，没有引入新的高、中级问题。
+
+跟进（不在本片）：两条都是 ADR-053“代价”里写明的已知边界，与第 5 轮起每次的跟进相同：命令栏的实时搜索进缓存以前发出、以后才回来的 401（归 T012）；`retryJob` 收到 `csrf_failed` 的 403、页面那一次核对没有回答时多问一次 `/auth/me`（归 ADR-040 的那一片）。
+
+收口再复核通过，受审的提交是 `16698a0`。最终验证就是第 4 次记下的检查（代码在 `0ee1eef` 以后没有再改，之后只有审核记录）：`npm test --workspace frontend/apps/web` 819 个通过（`reports/runtime/t006-mutants/s7-recheck4-web.out`，SHA-256 `34387a5809eaa1e851785c2ff8fa371a9cb9d133d75181c5062e56b02676d91b`）；端到端 36 个通过（`reports/runtime/t006-mutants/s7-recheck4-e2e-0ee1eefb.out`，SHA-256 `57163a3c0513a1b4520862fc993cb6d234b1b5b83d3a2aa6c05c6c7dc14eccdf`）；变异 16 个都被杀死（`reports/runtime/t006-mutants/s7-recheck4-mutants-0ee1eefb.log`，SHA-256 `e53f56e1a59330aa602dac3c3dc9e26453062ab42b4f086a747011d5960f67d6`）。
+
+本片收口复核与再复核的高、中级条数：4、3、1、1、1、0。第 3、4 次连续两次没有减少，照规则把争议写进 ADR-053 的已知边界（`5a435b3`）以后，第 5 次通过。合并等 M1 批准以后照 `merge-pr` 按叠放的顺序进行。
