@@ -205,3 +205,22 @@
 - 第 5a 片（RC-02）在合并以后的 `771d1bf` 上 4/4（`mutants-t033-recheck-upload-771d1bfd.log` `32ea6cfe12ec9017e100bb36964d86a82ec972bdf16df47d666d6758eada8038`）：令牌被拒照旧当作没能上传；任何 403 都当作令牌被拒（第一次在 `e99b8bd` 上它存活，`mutants-t033-recheck-upload-first.log` `29d8edcfa3016d2cfb093ce414b5d70f87f103ccb2b753707679746e01c102ad`，补了“别的 403 以后会话结束什么都不留”的用例 `eb52480`）；首页卸下时不看被拒的那份草稿；命令栏改了仍留着。收口复核的 C-01 变异体（草稿写进别的账号的回执）在改写以后的用例上仍被杀死（`mutants-t033-closing-upload-c.log` `71598a3afaa924b76b274c2a2a0b0c1aac4218a8c2236d0e008ab5aa3f0050f2`）。
 
 收口再复核第 1 次：高、中级 3 条（收口复核 5 条），误报 0，比收口复核少。修好以后对这些修复做第 2 次收口再复核。
+
+## 收口再复核（第 2 次）
+
+只审第 1 次再复核以后的修复：合同片 `667961b..0db96db`（ADR-083 的改写 `10a5a15` 与第 1 次的记录），实现片的 `e8e27eb`、`1790e9f`（第 4b 片，RC-01）、`e99b8bd`、`eb52480`（第 5a 片，RC-02）。`reports/runtime/codex-review-20261211T054938Z-rclosing.TdsBUn/review.json`（SHA-256 `bc68cfd15062586cc489df8f768813f412ff27e80bc6ace46ecb467bf0b68734`）：要修改，0 高 2 中 0 低，1 条跟进。2 条都核实成立。
+
+- **RC2-01（中）上传被拒以后，只按 Tab 换了模式，旧草稿没有作废。** 核实：`App.tsx` 记下被拒的那份草稿以后，只在输入或附件变了时丢掉它，Tab 只改 `forced`；草稿带着当时的模式（`draftOf`），以后会话结束、同一用户登录回来，放回命令栏的是存入模式与附件，再按回车就又上传，与 ADR-083 第 5 条“命令栏改了就不再留”不符。修改（第 5a 片 `b1c44f5`）：上传记下当时 Tab 的选择，命令栏的输入、附件、Tab 的选择任一样变了，被拒的草稿就不再留；上传还没回答时按了 Tab 的，被拒时就不记。用例：被拒以后只按 Tab 换到搜索，再 401、同一用户登录回来，命令栏空、没有附件，只有原来的回执；上传还没回答时按 Tab、随后被拒，同样不放回（给 `refusedUnchecked` 加了上传等着回答时做的事）。前一个用例在修改以前的代码上失败（`reports/runtime/t033-mutants/rc2-01-before-fix.out`，SHA-256 `6e1b60d70cb8b13c767437310e3c7add0315e7f1cab15a37128bf466c88967ec`）；后一个是修改以后加的，由变异体证明（见下）。ADR-083 第 5 条与验收写明（`c20da8a`）。
+- **RC2-02（中）404 换号的用例在旧首页只被清空时也通过。** 核实：回执的读取回 404、`/auth/me` 是别的账号时，`inThisSession` 先 `forget()`、`dropBar()` 再 `recheck(from)`；清空命令栏的同时上传也放弃了，原来的断言（上传放弃、有输入框、没有附件与回执）不看换没换首页，漏掉 `recheck(from)` 也全部满足。修改（只改用例，`b1c44f5`）：断言原来的输入框已经卸下（换成那个账号的首页），并且下一次存入带的是那个账号的会话的 CSRF 令牌（`t-someone-else-elsewhere`，测试的服务器给 `someone-else` 的令牌）；为此测试的 `type`、`attach`、`enter` 改成对页面上现在的输入框操作，记下每次存入带的令牌。去掉 `recheck(from)` 时这个用例失败（变异体，见下）。ADR-083 的验收写明（`c20da8a`）。
+
+跟进：阅读器的表格单元格里代码的缩进在浏览器里核对（与第 1 次相同，留给 T008）。
+
+修复以后的检查（`reports/runtime/t033-review/checks-recheck2/`，`checks-e.sh` SHA-256 `05c6f658a203bd2d85ef74e8743a491f30afe806f5e1c7ae1f388f05df0422e9`，`summary-e.txt` `5e40f849926b6d831438696122a180c9ca795e301e9eef1e61bc791689e23dc4`），ADR-083 的改写逐片合并上来以后，各片在自己的提交上、工作区干净，一次只跑一样：
+
+- 合同片 `63a52c0`：docs、reference、design、manifest 四档通过，`gen_docs.py --check` 一致。
+- 第 5a 片 `baadfd8`：`npm test --workspace frontend/apps/web` 914 个通过，lint、prettier、typecheck 通过。
+- 端到端片 `782c48a`：ruff、format、mypy、lint、prettier、typecheck 通过；回归（`regress-recheck2-782c48af/`，`summary.txt` `96bcd1849a4ded3f65af1bcef2512a4d19bb630a0c2004619a3e950b583bae3f`）：网页 917 个通过；`tests/e2e/uploads.spec.ts` 三个浏览器通过；`tests/unit` 与 `tests/contract` 1629 个、`tests/security` 2481 个、`tests/integration` 394 个通过（分开的 pytest 进程，都带 `-W error`，真实 PostgreSQL 17；这次 `tests/integration` 一次通过）。
+
+变异测试（脚本 `reports/runtime/t033-mutants/mutants-t033-recheck2.py`，SHA-256 `9c20828d2d39eb951ff0894ee87c72dc636d15e06a109b63ed92a4a789fee96d`，不写字节码；每个变异体都是去掉修复），第 5a 片在 `b1c44f5` 上与合并以后的 `baadfd8` 上都是 8/8（`mutants-t033-recheck2-upload-first.log` `86d4c4dc74897286d390068656ef12a6c24a3932a03ae28f1dce24d22655c52e`、`mutants-t033-recheck2-upload-baadfd83.log` `b53d9ef0cf52009664ff1590ff90d2ce6d1a102224381a49abe8d347c09f35a5`）：第 1 次的四个（令牌被拒照旧当作没能上传；任何 403 都当作令牌被拒；首页卸下时不看被拒的草稿；命令栏改了仍留着）与这次的四个：不比较 Tab 的选择；只有 Tab 的选择变了时不检查；上传还没回答时按的 Tab 不算；404 找到别的账号以后不 `recheck(from)`（只清空命令栏）。
+
+收口再复核第 2 次：高、中级 2 条（第 1 次 3 条），误报 0，比上一次少。修好以后对这些修复做第 3 次收口再复核。
