@@ -608,18 +608,20 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
           signal.removeEventListener('abort', giveUp);
         }
         if (!live || current() !== from) return;
-        // the page catching up: if that ask is not answered either (the session not taken), checked again (C-03)
+        // the page catching up, given up with this check as the page goes into the cache (a 401 whose body is still
+        // coming ends no session then, RC1-01); if that ask is not answered either (the session not taken), checked
+        // again (C-03)
         const caughtUp = () => {
           if (live && mine === round && current() === from) again = setTimeout(check, CHECK_AGAIN_MS);
         };
         if (`${String(me.id)}:${String(me.workspace_id)}` !== owner) {
           forget(); // someone else's browser now: this account's receipts go, unseen
-          void recheck(from).then(caughtUp);
+          void recheck(from, given.signal).then(caughtUp);
         } else if (me.csrf_token !== token) {
           // the same user, another session: its receipts are retried no more (their drafts can come back) once the
           // page has caught up
           change(store.receipts.map((r) => (r.session === from ? { ...r, session: -1 } : r)));
-          void recheck(from).then(caughtUp);
+          void recheck(from, given.signal).then(caughtUp);
         } else show();
       });
     };

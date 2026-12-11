@@ -28,6 +28,7 @@ import {
 import { readFileSync } from 'node:fs';
 import { rulesOf } from './css.testing.ts';
 import { navigate } from './router.ts';
+import { AUTH_TURN_MS } from './session.tsx';
 
 const { document } = dom.window;
 const original = globalThis.fetch;
@@ -164,6 +165,7 @@ async function home(
   let retries = 0;
   const refreshes: { resource: string; body: unknown }[] = [];
   const searches: unknown[] = []; // POST /search, the live search's included
+  const tokens: (string | null)[] = []; // the CSRF token each save carried: whose session sent it
   globalThis.fetch = (async (url: string, init?: RequestInit) => {
     const path = url.replace('/api/v1', '');
     const method = init?.method ?? 'GET';
@@ -198,6 +200,7 @@ async function home(
         body: JSON.parse(String(init?.body)) as Record<string, unknown>,
       };
       posts.push(sent);
+      tokens.push(headers.get('X-CSRF-Token'));
       const answer = post
         ? post(sent, posts.length)
         : json(202, { ...RECEIPT, status_url: `/api/v1/ingestions/${ID}` });
@@ -350,6 +353,7 @@ async function home(
     retries: () => retries,
     refreshes,
     searches,
+    tokens,
     checksOut: () => checksOut,
     checks: () => checks,
     requests: () => requests,
@@ -4257,6 +4261,28 @@ test('back from the back-forward cache, the same session: text typed before the 
   assert.equal(page.searches.length, 1, 'checked: searched once');
 });
 
+test('back from the back-forward cache, the same session: text typed alone before the check is searched once it is answered (C-01)', async (t) => {
+  const held = heldChecks();
+  const page = await home(t, { meWait: held.meWait });
+  t.after(held.all);
+  await cached('pagehide');
+  held.state.holding = true;
+  await cached('pageshow');
+  await settle();
+  await page.type('向量数据库');
+  await page.wait(SECOND); // past the live search's wait
+  assert.equal(page.searches.length, 0, 'the session not checked: not searched');
+  held.state.holding = false;
+  await act(async () => held.releases[0]?.());
+  await settle();
+  await page.wait(SECOND); // the live search's wait
+  assert.deepEqual(
+    page.searches.map((sent) => (sent as { query?: unknown }).query),
+    ['向量数据库'],
+    'checked: the text searched, once',
+  );
+});
+
 test('a check given up as the page goes into the cache again, its 401 come before its body: no sign-in page, asked again (C-02)', async (t) => {
   const page = await home(t, { post: () => json(422, { error: { code: 'invalid_request' } }) });
   await page.type(ARTICLE);
@@ -4307,8 +4333,51 @@ for (const [whose, other] of [
     assert.deepEqual([page.posts.length, page.bar()?.value], [0, ARTICLE], 'Enter waits');
     await page.wait(CHECK_AGAIN_MS); // checked again: asked again, answered
     await settle();
-    assert.equal(page.field.isConnected, false, "that session's home page");
-    assert.deepEqual([page.posts.length, page.bar()?.value ?? ''], [0, ''], 'nothing sent');
+    assert.ok(asked >= 4, 'who is signed in asked again, and answered');
+    assert.equal(page.field.isConnected, false, 'the earlier home page gone');
+    assert.equal(page.bar()?.value, '', "that session's home page, its bar empty (no sign-in page)");
+    assert.equal(page.posts.length, 0, 'nothing sent');
+    await page.type(ARTICLE);
+    await page.enter();
+    assert.deepEqual(page.tokens, [other.csrf_token], "the next save is that session's");
+  });
+}
+
+for (const [whose, other] of [
+  ['another account', { id: 'u-other', workspace_id: 'w-other', csrf_token: 'elsewhere' }],
+  ['the same user in another session', { csrf_token: 'signed-in-again' }],
+] as const) {
+  test(`back under ${whose}, the second ask a 401 whose body is still coming as the page goes into the cache again: no sign-in page, the next check decides (RC1-01)`, async (t) => {
+    const first = lin();
+    let changed = false;
+    const page = await home(t, { users: [first], me: () => (changed ? { ...first, ...other } : first) });
+    const harness = globalThis.fetch;
+    let asked = 0; // GET /auth/me from here on: the second answers a 401's head at once, its body coming till given up
+    globalThis.fetch = (async (url: string, init?: RequestInit) => {
+      if (!url.endsWith('/auth/me') || (asked += 1) !== 2) return harness(url, init);
+      const body = new ReadableStream({
+        start(controller) {
+          init?.signal?.addEventListener('abort', () => controller.error(new DOMException('given up', 'AbortError')));
+        },
+      });
+      return new Response(body, { status: 401, headers: { 'Content-Type': 'application/json' } });
+    }) as typeof fetch;
+    await cached('pagehide');
+    changed = true;
+    await cached('pageshow'); // another session: who is signed in asked again, a 401's head, its body not come
+    await settle();
+    assert.equal(asked, 2);
+    await cached('pagehide'); // into the cache again: that ask given up with the check
+    await page.wait(AUTH_TURN_MS); // past the limit of the turn it is asked in
+    assert.equal(page.field.isConnected, true, 'no sign-in page: the 401 is of an ask given up');
+    await cached('pageshow'); // checked anew: that session's, taken
+    await settle();
+    await settle();
+    assert.equal(page.field.isConnected, false, 'the earlier home page gone');
+    assert.equal(page.bar()?.value, '', "that session's home page");
+    await page.type(ARTICLE);
+    await page.enter();
+    assert.deepEqual(page.tokens, [other.csrf_token], "the next save is that session's");
   });
 }
 
