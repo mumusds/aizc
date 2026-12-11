@@ -766,3 +766,61 @@ def test_a_note_s_file_uploaded_again_as_a_page_while_it_is_previewed_is_preview
     assert saver.rows("SELECT media_type, original_filename FROM artifacts WHERE id = %s", uuid.UUID(file)) == [
         ("text/html", "page.html")
     ]
+
+
+@pytest.mark.parametrize("name", ["page.html", "notes.txt"])
+@pytest.mark.parametrize(
+    "listed", [{"command": "web"}, {"command": "open_source"}, {"options": {"link_extract": "any"}}], ids=str
+)
+def test_a_request_shaped_like_a_capture_reading_its_file_s_lines_as_links_is_refused_until_t049(
+    saver: Saver, name: str, listed: dict[str, Any]
+) -> None:
+    """ADR-084 point 2, ADR-083 point 2: a request with source_url and one file whose command or option reads the
+    file's lines as links (T049) is refused as any save of files with one is, the file a page or a note's: 422
+    naming body.asset_ids, nothing written, the file staged."""
+    file = page_file(saver) if name == "page.html" else uploaded(saver, b"plain notes, no markup", name)
+    body = {"source_kind": "manual", "client": "web", "asset_ids": [file], "source_url": URL, **listed}
+    for answered in (preview(saver, body), saver.post(body)):
+        assert answered.status_code == 422, answered.text
+        assert answered.json()["error"]["details"] == {"fields": ["body.asset_ids"]}
+    assert saver.counts() == (0, 0, 0)
+    assert file_state(saver, file) == "staged"
+
+
+def test_a_capture_found_by_its_iri_s_article_looks_again_once_it_holds_it(
+    saver: Saver, run: Callable[[], None], engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ADR-084 point 3 (save review R5-01): the page saved with its path in Chinese characters (an article), then
+    captured with the browser's address: the capture's first job finds that article by the IRI's identity. Right
+    after, the browser's address is saved (an article of its own) and the first article is made a website (its short
+    body, ADR-060). The job holds the article it found, then looks for both identities again: the browser's address
+    has its own article now, which the capture is merged into and read for (processing, its extract job, the file
+    used), not the website it found first."""
+    first = saver.save(IN_CHINESE)["ingestion_id"]
+    run()
+    (item,) = saver.status(first)["items"]
+    found = item["resource_id"]
+    file = page_file(saver)
+    capture = saver.post(capture_of([file], AS_SENT)).json()["ingestion_id"]
+    real = pipeline.as_captured
+    meanwhile: list[str] = []
+
+    def looking(db: Any, ws: Any, url: str) -> str | None:
+        known = real(db, ws, url)
+        if not meanwhile:  # once, the page found: the browser's address saved, the article it found a website
+            meanwhile.append(saver.save(AS_SENT)["ingestion_id"])
+            assert worker.cycle(engine, pipeline.HANDLERS, timedelta(seconds=30))
+            saver.rows("UPDATE resources SET type = 'website' WHERE id = %s RETURNING id", uuid.UUID(found))
+        return known
+
+    monkeypatch.setattr(pipeline, "as_captured", looking)
+    assert worker.cycle(engine, pipeline.HANDLERS, timedelta(seconds=30))
+    (made_by,) = meanwhile
+    (item,) = saver.status(made_by)["items"]
+    made = item["resource_id"]
+    assert made != found
+    assert [(item["resource_id"], item["status"]) for item in saver.status(capture)["items"]] == [(made, "processing")]
+    assert [(row[0]["resource_id"], row[0]["artifact_id"]) for row in jobs_of(saver, extracting.EXTRACT)] == [
+        (made, file)
+    ]
+    assert file_state(saver, file) == "available"

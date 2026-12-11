@@ -71,7 +71,7 @@ from app.pipeline import (
     FETCH_KEY_TAIL,
     INGEST,
     ITEM_FAILED,
-    as_captured,
+    captured_identities,
     convert_versions,
     first_job_id,
     first_job_key,
@@ -434,12 +434,18 @@ def preview_ingestion(
     raw = body.model_dump(mode="json", exclude_unset=True)
     # text without a link or a file, and generated content, is one item
     asked: list[str | None] = [*links] or ([] if files else [None])
-    if page is not None:  # found as its save finds it: its own identity, else its IRI's (ADR-084 point 3, R3-01)
-        known = [as_captured(ctx.conn, ws, page)]
-    else:
-        known = [None if link is None else identity(link) for link in asked]
-    hashes = sorted({hashlib.sha256(url.encode()).hexdigest() for url in known if url is not None})
+    # a capture's page is found as its save finds it: by its own identity, else its IRI's (ADR-084 point 3, R3-01),
+    # both looked for by the statement that reads what has them, so the one found is shown as it was then (R5-01)
+    wanted: list[str | None] = (
+        [*captured_identities(page)]
+        if page is not None
+        else [None if link is None else identity(link) for link in asked]
+    )
+    hashes = sorted({hashlib.sha256(url.encode()).hexdigest() for url in wanted if url is not None})
     found = {row.normalized_url: row for row in ctx.conn.execute(KNOWN, {"ws": ws, "hashes": hashes})}
+    known = wanted
+    if page is not None:
+        known = [next((each for each in wanted if each in found), wanted[0] if wanted else None)]
     titles = ctx.principal.session_id is not None
     seen: set[str] = set()
     items = []
