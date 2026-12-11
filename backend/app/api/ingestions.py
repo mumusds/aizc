@@ -702,7 +702,9 @@ CANCEL_ITEMS = text(
 # its first), and it has no annotation. Anything else stays.
 # Their rows are locked first, in id order (MADE), and looked at again by a statement of its own (TRASH): a writer that
 # gives one another source (a save merged into it, pipeline._merge) locks its row before it writes, so the trash's
-# statement sees what such a writer committed while the cancel waited for the row.
+# statement sees what such a writer committed while the cancel waited for the row. They are locked before the
+# session's row (still_signed_in), as every request locks what it writes before that row: a refresh of images holds a
+# resource shared, then takes its session's row (ADR-084 point 4, C5-03-01-A-1).
 MADE = text(
     """SELECT r.id FROM resources r
        WHERE r.workspace_id = :ws
@@ -742,6 +744,8 @@ def cancel_ingestion(
     params = {"ws": p.workspace_id, "id": ingestion_id}
     save = conn.execute(LOCK_SAVE, params).one_or_none()
     held = conn.execute(LOCK_JOBS, params).all() if save else []
+    trashing = save is not None and DELETE_SCOPE in p.scopes  # one that may only save leaves what it made (ADR-040)
+    made = list(conn.execute(MADE, params).scalars()) if trashing else []
     still_signed_in(conn, p)  # after the locks it may have waited for, before anything found under them is answered
     if save is None:
         raise ApiError("not_found")
@@ -773,8 +777,6 @@ def cancel_ingestion(
     conn.execute(CANCEL_SAVE, params)
     conn.execute(CANCEL_JOBS, params)
     conn.execute(CANCEL_ITEMS, params | {"own": ITEM_FAILED, "again": again})
-    if DELETE_SCOPE in p.scopes:  # a caller that may only save leaves what was made (ADR-040)
-        made = list(conn.execute(MADE, params).scalars())
-        if made:
-            conn.execute(TRASH, params | {"made": made})
+    if made:
+        conn.execute(TRASH, params | {"made": made})
     return schemas.OK(ok=True)

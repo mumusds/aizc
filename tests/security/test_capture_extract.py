@@ -32,7 +32,7 @@ from test_refresh_api import refresh
 from test_save_files import app, engine, saver
 from test_versions_api import activate, revision_of
 
-from app import extracting, fetching, imaging, jobs, pipeline, structuring, worker
+from app import auth, extracting, fetching, imaging, jobs, pipeline, structuring, worker
 from app.api import resources as resource_api
 from app.config import AppConfig, RecordingEndpoint
 from app.content import canonical, sandbox
@@ -1381,6 +1381,14 @@ def settled(saver: Saver, call: Background) -> None:
         time.sleep(0.05)
 
 
+def later(saver: Saver, job: Any, than: Any) -> bool:
+    """Whether the job's created_at is strictly later than the other's (not left to the ids' order)."""
+    ((answer,),) = saver.rows(
+        "SELECT (SELECT created_at FROM jobs WHERE id = %s) > (SELECT created_at FROM jobs WHERE id = %s)", job, than
+    )
+    return bool(answer)
+
+
 def images_of(saver: Saver, resource: Any) -> list[tuple[Any, ...]]:
     """The resource's images jobs, whatever version each was queued for: id, state, dedupe key."""
     return saver.rows(
@@ -1502,6 +1510,7 @@ def test_an_images_job_a_structure_job_s_end_queues_after_one_a_refresh_queued_m
     found = {row[0]: row[1:] for row in images_of(saver, resource)}
     (after,) = set(found) - {taken}
     assert found == {taken: ("running", imaging.key(parsed, None)), after: ("queued", imaging.key(parsed, taken))}
+    assert later(saver, after, taken)
     saver.rows("""UPDATE jobs SET state = 'succeeded', lease_token = NULL, lease_expires_at = NULL
                   WHERE id IN (%s, %s) RETURNING id""", taken, after)  # fmt: skip
     response = refresh(saver, resource)
@@ -1548,9 +1557,46 @@ def test_an_images_job_a_refresh_queues_after_one_a_structure_job_s_end_queued_m
     assert response.status_code == 202, response.text
     again = uuid.UUID(response.json()["job_id"])
     assert [row[0] for row in images_of(saver, resource)] == [ended, after, again]
+    assert (later(saver, after, ended), later(saver, again, after)) == (True, True)
     assert images_of(saver, resource)[1:] == [
         (after, "succeeded", imaging.key(parsed, ended)), (again, "queued", imaging.key(parsed, after)),
     ]  # fmt: skip
+
+
+def test_a_refresh_and_a_cancel_of_a_capture_merged_into_the_article_in_one_session_both_end(
+    saver: Saver,
+    site: Site,
+    run: Callable[..., None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADR-084 point 4 (closing re-check 4, C5-03-01-A-1): an article captured with an image (its version's image
+    missing), another capture merged into it, waiting for its extraction. In one session the user refreshes the
+    article's images, the refresh held once it holds the resource shared, before it takes the session's row; and
+    cancels the later save, whose trash may take the article (its item no duplicate yet). The cancel takes the
+    resource before the session's row, as the refresh does: it waits for the refresh, and both end, the refresh 202,
+    the cancel 200; the article is kept (it has another source) and the merged item cancelled."""
+    url = link(site, "/members/a")
+    captured(saver, with_image(site, "第一次的"), url)
+    run()
+    ((resource, *_),) = resources(saver)
+    merged, _ = captured(saver, page_of("第二次的"), url)
+    run(extracts=0)
+    signing = Held(auth.still_signed_in)
+    monkeypatch.setattr(resource_api, "still_signed_in", signing)
+    asked = Background(lambda: refresh(saver, resource))
+    try:
+        assert signing.reached.wait(10)
+        cancelling = Background(lambda: cancel(saver, merged))
+        settled(saver, cancelling)
+    finally:
+        signing.go.set()
+    response = asked.finish()
+    assert response.status_code == 202, response.text
+    response = cancelling.finish()
+    assert response.status_code == 200, response.text
+    assert saver.rows("SELECT deleted_at, library_state FROM resources WHERE id = %s", resource) == [(None, "saved")]
+    status = saver.status(merged)
+    assert (status["status"], [item["status"] for item in status["items"]]) == ("cancelled", ["cancelled"])
 
 
 def test_an_earlier_structure_job_retried_in_place_is_left_the_version_and_none_is_queued_after_the_last(
