@@ -11,6 +11,7 @@ import { catalogs } from './i18n.ts';
 import { Providers } from './Providers.tsx';
 import { Root } from './Root.tsx';
 import {
+  CHECK_AGAIN_MS,
   firstLine,
   forgetReceipts,
   type IngestionItem,
@@ -3753,4 +3754,66 @@ test('fetched again and refused for its token (403 csrf_failed), that check unan
   assert.equal(asked, 2, 'whose session it is, asked once after the 403');
   assert.equal(page.gets.length, 2, 'still this session: the save read at once');
   assert.deepEqual(metas(page), [NEEDS + KEEP + AGAIN], 'read since: its remedies back');
+});
+
+test('fetched again and refused (403), another item still read meanwhile: its remedies wait for the check, then a read', async (t) => {
+  const items = [stuck('a'), article('b', { status: 'processing' })];
+  const page = await home(t, {
+    statuses: [status('processing', items)],
+    refreshed: () => new Response('<html>', { status: 403, headers: { 'Content-Type': 'text/html' } }),
+  });
+  await page.type('https://e.org/a https://e.org/b 两篇');
+  await page.enter();
+  await page.wait(0);
+  const original = globalThis.fetch;
+  let asked = 0;
+  let release = () => {};
+  t.after(() => release()); // the check let go whatever the test found: the turns after it are not held
+  globalThis.fetch = (async (url: string, init?: RequestInit) => {
+    if (url.endsWith('/auth/me') && (asked += 1) === 2) {
+      await new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      return json(503, { error: { code: 'unavailable' } });
+    }
+    return original(url, init);
+  }) as typeof fetch;
+  await act(async () => page.button(AGAIN)?.click()); // asked before it is sent, then after its 403: not answered yet
+  await settle();
+  assert.equal(page.refreshes.length, 1);
+  await page.wait(SECOND); // the save, still in progress, read on its way
+  assert.equal(page.gets.length, 2);
+  assert.equal(metas(page)[0], NEEDS, 'whose session it is, still asked: no remedies yet');
+  await act(async () => release());
+  await settle();
+  await page.wait(0);
+  assert.equal(page.gets.length, 3, 'read once the check is over');
+  assert.equal(metas(page)[0], NEEDS + KEEP + AGAIN, 'read since: its remedies back');
+});
+
+test('fetched again on the twelfth receipt, pushed out while the session is checked, the check unanswered: it goes', async (t) => {
+  let holding = false;
+  const page = await home(t, {
+    statuses: [status('partial', [stuck('b')]), status('completed', [item({ status: 'succeeded' })])],
+    meWait: () => (holding ? new Promise<void>(() => {}) : Promise.resolve()),
+  });
+  await page.type(ARTICLE);
+  await page.enter();
+  await page.wait(0);
+  for (let n = 1; n < RECEIPTS_KEPT; n += 1) {
+    await page.type(`https://e.org/${n}`);
+    await page.enter();
+    await page.wait(0);
+  }
+  holding = true;
+  await act(async () => page.button(AGAIN)?.click()); // whose session it is, asked: never answered
+  await settle();
+  await page.type('https://e.org/last');
+  await page.enter();
+  await page.wait(0);
+  assert.equal(receiptsKept(), RECEIPTS_KEPT + 1, 'its receipt kept while it is asked');
+  await page.wait(CHECK_AGAIN_MS); // the check given up: nothing sent
+  holding = false;
+  assert.equal(page.refreshes.length, 0, 'not asked');
+  assert.equal(receiptsKept(), RECEIPTS_KEPT, 'waiting no more: it goes, the latest twelve left');
 });

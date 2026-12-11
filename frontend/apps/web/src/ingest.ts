@@ -230,6 +230,19 @@ export const unsettled = (r: Receipt) =>
       !ENDED.has(r.status.status) ||
       r.status.status === 'failed' ||
       (r.status.status === 'partial' && r.status.items.some((item) => item.status === 'failed'))));
+
+/**
+ * A receipt past the latest twelve that waits no more goes (ADR-053 point 5): settled, and its draft not in the bar
+ * (leaving the home page, its receipt offers it again: reopen; the bar is not kept across pages). Whether it went.
+ */
+function letGo(id: number): boolean {
+  const at = store.receipts.findIndex((r) => r.id === id);
+  const receipt = store.receipts[at];
+  if (!receipt || at < RECEIPTS_KEPT || unsettled(receipt) || receipt.back) return false;
+  stop(id);
+  change(store.receipts.filter((r) => r.id !== id));
+  return true;
+}
 /**
  * A failed save read before its job ran again and ended: the job says it is done (not failed, not queued again), yet an
  * item its failure marked (no ITEM_FAILED of its own) is still shown failed. It is read again.
@@ -284,16 +297,8 @@ function follow(id: number, ingestion: string, wait: number, session = store.cur
               : { status, recheck, refreshing, jobState: null };
           });
           share(status, number);
-          // read so, settled and past the latest twelve, it goes (ADR-053 point 5), unless its draft is in the bar
-          // now: leaving the home page, its receipt offers it again (reopen; the bar is not kept across pages). No
-          // other receipt goes here, for the same reason.
-          const at = store.receipts.findIndex((r) => r.id === id);
-          const read = store.receipts[at];
-          if (read && at >= RECEIPTS_KEPT && !unsettled(read) && !read.back) {
-            stop(id);
-            change(store.receipts.filter((r) => r.id !== id));
-            return;
-          }
+          // read so and past the latest twelve, it goes if it waits no more (letGo); no other receipt goes here
+          if (letGo(id)) return;
           if (!ENDED.has(status.status)) again();
           // whether its job can be retried, unless it was just read as failed for good, or as no longer there
           else if (status.status === 'failed' && !jobRead(find(id))) readJob(id, session);
@@ -891,7 +896,11 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
       const resource = asked.resource_id;
       const from = current();
       update(id, (r) => ({ refreshing: [...r.refreshing, { item, after: null }] }));
-      const dropped = () => update(id, (r) => ({ refreshing: r.refreshing.filter((x) => x.item !== item) }));
+      // not asked (the session check not answered, or another session): waiting no more, past the twelve it goes
+      const dropped = () => {
+        update(id, (r) => ({ refreshing: r.refreshing.filter((x) => x.item !== item) }));
+        letGo(id);
+      };
       // Not done, the session ended or the browser's another: the save is read once the same user is back, the item
       // without its remedies till then, followed an hour from now (ADR-053 point 2); at once if the answer comes once
       // the same user is back and checked (resume has been), else when the home page resumes it.
@@ -939,16 +948,16 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
               // anything else, no answer included: the save is read again and the item can be asked again
               if (status === 202) answered(false);
               else if (status === 409 || status === 404) answered(true);
-              else if (status === 401 || status === 403) {
-                unread();
+              else if (status === 401) unread();
+              else if (status === 403) {
                 // a 403 has the session checked (as for a retry): one refused for its token, by useApi already (the
-                // turn after that check); a page still in this session after it (no answer) reads the save now
-                if (status === 403) {
-                  const token = failure instanceof ApiFailure && failure.code === 'csrf_failed';
-                  void (token ? turn(async () => undefined) : recheck(from)).then(() => {
-                    if (store.current?.() === from && find(id)) follow(id, ingestion, 0, from);
-                  });
-                }
+                // turn after that check). The item waits till then (a read on its way does not give its remedies
+                // back): then as a 401, and a page still in this session after it (no answer) reads the save now
+                const token = failure instanceof ApiFailure && failure.code === 'csrf_failed';
+                void (token ? turn(async () => undefined) : recheck(from)).then(() => {
+                  unread();
+                  if (store.current?.() === from && find(id)) follow(id, ingestion, 0, from);
+                });
               } else answered(false);
             },
           )
