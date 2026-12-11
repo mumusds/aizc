@@ -2,3 +2,4 @@
 # 格式是 git 的 gpg.ssh.allowedSignersFile：每行「邮箱 namespaces="git" 公钥类型 公钥」。
 # 私钥只放在人自己的机器上，不进开发虚拟机。没有签名人行时按“未配置”处理：
 # 除 merge_to_main 以外的授权都必须为否，检查点不能批准。配置方法见 docs/40_AUTONOMOUS_DEV_VM.md 第 7 节。
+mumusds namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINtSCvpXhNKWbkoDIJ8ibvaQ5I5SDbdj/nqQooRhMMkj
