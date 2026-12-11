@@ -252,3 +252,20 @@ ADR-053 第 6 条与验收写明（`1f117cb`）：那一问在文档进缓存时
 变异测试：脚本 `reports/runtime/t006-mutants/mutants-s7-recheck3.py`（SHA-256 `597382f36284840f7cb2fdf5a553bc7e1905fe47cf7c02444b7214f75593c051`），14 个变异体：第 2 次的 12 个照新的写法改过（首页卸下时也放弃那一问，改成那一问的信号同时跟着核对的 `given.signal`；进缓存时不放弃，改成监听器什么都不做），加上 RC3-01 的两个：那一问不挂自己的监听器；监听器只在首页还在时放弃（`&& live`）。在 `da4a57b` 上 14 个都被杀死（`s7-recheck3-mutants-da4a57b0.log`，SHA-256 `94f131ccf75eb07ec26e7ca58e98de1eaca640ad1f541ec724bb6700dabd7848`）。
 
 收口再复核第 3 次：高、中级 1 条（第 2 次也是 1 条），第一次没有减少。照规则修好以后做第 4 次；第 4 次若仍不少于 1 条，就是连续两次没有减少，把争议写进 ADR-053 的已知边界，再对它复核。
+
+## 收口再复核第 4 次
+
+只审第 3 次的修复 `0ef501b..220e464`（`1f117cb` ADR-053、`da4a57b` 界面与用例、第 3 次的记录）。`reports/runtime/codex-review-20261211T085519Z-rclosing.3puDvu/review.json`（SHA-256 `3ab8b3756668f9c96e002a40b4e44bff33891b280150e34de2487e0a042b0881`）：要修改，0 高 1 中 0 低，1 条跟进（`search.ts` 与 `retryJob` 的两条，同前）。审核认为 RC3-01 的误登出已经修好；1 条核实成立：
+
+- **RC4-01（中）同一个会话的核对每次留下一个 `pagehide` 监听器。** 核实：`check` 在比较账号、工作区与令牌以前就给 `window` 加上 `intoCache`；三样都相同时直接 `show()`，跳过了唯一摘掉它的 `caughtUp`。带着回执每从缓存或别的页面回到首页一次，就多留一个监听器与它的取消器，首页卸下也不摘。换了会话的那条路，追上会话以后再核对一次（同一个会话），同样留下一个。修改（`0ee1eef`）：先比较，同一个会话的立刻 `show()` 并返回；只有真要再问一次时才建取消器、挂监听器，问完（`caughtUp`）摘掉。用例（同一个会话、同一个用户的另一个会话各一个）：带着回执三次从缓存回来、一次从设置页回来，每次都核对了，核对以后 `window` 上的 `pagehide` 监听器与开始时一样多。两个用例在修改以前的代码上都失败（第一次从缓存回来以后多一个，4 对 3：`reports/runtime/t006-mutants/s7-recheck4-before-fix.out`，SHA-256 `6eb11a0413bb58faf6f858e04bca415a6bf10b120ff1028946f8e660b8cdbed0`）。
+
+照规则（第 3 次与第 4 次都是 1 条，连续两次没有减少），把争议写进 ADR-053（`5a435b3`）：第 6 条写明那一问的监听只在真的再问时加上、问完就去掉，核对是同一个会话的不加；验收补上多次回到首页不留下监听；“代价”里写明已知边界：随进缓存放弃的只有首页自己的核对与它发现换了会话以后的再问，命令栏的实时搜索（`search.ts`）进缓存以前发出、以后才回来的 401 仍照 401 处理（归做搜索的 T012），`retryJob` 收到 `csrf_failed` 的 403、页面那一次核对没有回答时多问一次 `/auth/me`（多一个请求，结果不变，归 ADR-040 的那一片）。这两条就是第 5 轮起每次审核的跟进，不在本片的修复差异里。
+
+检查（`0ee1eef`，工作区干净）：
+- `receipts.test.tsx` 183 个通过（变异日志里未变异的那一次）；`npm test --workspace frontend/apps/web` 819 个通过（`s7-recheck4-web.out`，`34387a5809eaa1e851785c2ff8fa371a9cb9d133d75181c5062e56b02676d91b`）；lint、prettier、typecheck 通过。
+- 端到端 `tests/e2e/blocked.spec.ts` 与 `tests/e2e/ingest.spec.ts` 在三个浏览器里 36 个通过（`s7-recheck4-e2e-0ee1eefb.out`，`57163a3c0513a1b4520862fc993cb6d234b1b5b83d3a2aa6c05c6c7dc14eccdf`）。
+- `verify.py --write-manifest`，`gen_docs.py --check`，docs、reference、design、manifest PASS。
+
+变异测试：脚本 `reports/runtime/t006-mutants/mutants-s7-recheck4.py`（SHA-256 `cee3a67e9aaf3c3a2e7fa2d4d28ba385a8d0c903d1bee93857be83e2c9451ed4`），16 个变异体：第 3 次的 14 个照新的写法改过（两条路共用一行 `recheck`，按 `someoneElse` 只改其中一条；C-03 的两个改成 `caughtUp` 在那一条路上不再核对，监听照样摘掉），加上 RC4-01 的两个：把第 3 次的写法整段换回来（先挂监听、同一个会话直接 `show()`）；`caughtUp` 不摘监听。在 `0ee1eef` 上 16 个都被杀死（`s7-recheck4-mutants-0ee1eefb.log`，SHA-256 `e53f56e1a59330aa602dac3c3dc9e26453062ab42b4f086a747011d5960f67d6`）。
+
+收口再复核第 4 次：高、中级 1 条（第 3 次也是 1 条），连续两次没有减少；争议已写进 ADR-053 的已知边界。对它做第 5 次（最后一次）再复核，只看这次的修复差异。
