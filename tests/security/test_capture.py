@@ -180,13 +180,13 @@ def test_a_capture_that_is_not_an_article_wanting_its_body_takes_nothing_from_th
     [("inherit", None, "local_only"), ("inherit", "disabled", "disabled"), ("inherit", "local_only", "local_only"),
      ("remote_allowed", None, "local_only"), ("local_only", None, "local_only"), ("disabled", None, "disabled")],
 )  # fmt: skip
-def test_a_capture_merged_into_an_article_makes_the_page_its_original(
+def test_a_capture_merged_into_an_article_queues_its_page_s_extraction(
     saver: Saver, run: Callable[[], None], before: str, preferred: str | None, after: str
 ) -> None:
     """ADR-084 point 3: the link saved first (its fetch not run yet), then captured with a key of its own: one resource
-    for the link, the page the article's original, its policy no looser than local_only nor than it inherits now
-    (R1-01), an extract job of the capture's item marked merged, the item processing till that job ends it (R1-05);
-    the first save's item as it was."""
+    for the link, its policy no looser than local_only nor than it inherits now (R1-01), an extract job of the capture's
+    item marked merged, the item processing till that job ends it (R1-05), the file available; the article's original
+    as it was (none) till that job writes the page's version (R3-02); the first save's item as it was."""
     if preferred is not None:
         prefer(saver.db, saver.account.workspace_id, saver.account.user_id, article=preferred)
     first = saver.save(URL, options={"ai_policy": before})["ingestion_id"]
@@ -198,7 +198,7 @@ def test_a_capture_merged_into_an_article_makes_the_page_its_original(
     (item,) = saver.status(second)["items"]
     assert (item["status"], item["resource_id"]) == ("processing", str(resource))
     ((_, kind, _, original, policy, *_),) = articles(saver)
-    assert (kind, str(original), policy) == ("article", file, after)
+    assert (kind, original, policy) == ("article", None, after)
     assert file_state(saver, file) == "available"
     assert [row[0] for row in jobs_of(saver, extracting.EXTRACT)] == [
         {"resource_id": str(resource), "item_id": item["id"], "artifact_id": file, "merged": pipeline.MERGED}
@@ -316,7 +316,7 @@ def test_a_source_url_that_is_not_one_http_link_is_refused_and_nothing_is_writte
 def test_a_source_url_is_one_link_whole_its_last_mark_its_own(saver: Saver, run: Callable[[], None], end: str) -> None:
     """ADR-084 point 2 (R2-07): source_url is not split as a text's links are: a page saved as a Markdown link whose
     address ends with `!` (or `.`), captured with that address as written, is the same page: existing in the preview,
-    merged into it."""
+    merged into it, its extract job the page's."""
     url = f"https://news.example.org/Yahoo{end}"
     first = saver.save(f"[雅虎]({url})")["ingestion_id"]
     run()
@@ -327,7 +327,37 @@ def test_a_source_url_is_one_link_whole_its_last_mark_its_own(saver: Saver, run:
     second = saver.post(capture_of([file], url)).json()["ingestion_id"]
     run()
     assert [i["resource_id"] for i in saver.status(second)["items"]] == [made["resource_id"]]
-    assert [str(row[3]) for row in articles(saver)] == [file]  # the page its original
+    assert [(row[0]["resource_id"], row[0]["artifact_id"]) for row in jobs_of(saver, extracting.EXTRACT)] == [
+        (made["resource_id"], file)
+    ]
+
+
+IN_CHINESE = "https://news.example.org/中文手册"
+AS_SENT = "https://news.example.org/%E4%B8%AD%E6%96%87%E6%89%8B%E5%86%8C"  # what a browser gives (ASCII, UTF-8 escaped)
+
+
+@pytest.mark.parametrize("written", [[IN_CHINESE], [AS_SENT], [IN_CHINESE, AS_SENT]])
+def test_a_page_saved_with_its_path_in_chinese_is_found_by_the_browser_s_address(
+    saver: Saver, run: Callable[[], None], written: list[str]
+) -> None:
+    """ADR-084 point 3 (R3-01): a browser gives the page's address percent-encoded; a link written in a text has its
+    identity as written (ADR-044). The page saved with its path in Chinese characters (or as the browser has it, or
+    both ways: two resources), then captured with the browser's address: existing in the preview, merged into the
+    resource saved as the browser has it, else the other; no resource more."""
+    made = {}
+    for link in written:
+        first = saver.save(link)["ingestion_id"]
+        run()
+        (item,) = saver.status(first)["items"]
+        made[link] = item["resource_id"]
+    found = made[AS_SENT] if AS_SENT in made else made[IN_CHINESE]
+    file = page_file(saver)
+    (item,) = saver.contract.check("previewIngestion", preview(saver, capture_of([file], AS_SENT)))["items"]
+    assert (item["status"], item["resource_id"]) == ("existing", found)
+    second = saver.post(capture_of([file], AS_SENT)).json()["ingestion_id"]
+    run()
+    assert [i["resource_id"] for i in saver.status(second)["items"]] == [found]
+    assert sorted(str(row[0]) for row in articles(saver)) == sorted(made.values())
 
 
 def test_a_capture_s_text_may_hold_more_links_than_a_save_takes(saver: Saver, run: Callable[[], None]) -> None:

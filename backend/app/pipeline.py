@@ -546,9 +546,7 @@ def _make(w: jobs.Writes, ws: UUID, ingestion: UUID) -> None:
         if generated:  # its one item: an article, no alias (ADR-039)
             found = _item(w, item, _article, w, ws, ingestion, raw, capture, item, note)
         elif paged:  # the page's item: a link's, its file the page as captured (ADR-084 point 3)
-            found = _item(
-                w, item, _captured, w, ws, ingestion, raw, capture, item, note, known[item.id], digests[item.id]
-            )
+            found = _item(w, item, _captured, w, ws, ingestion, raw, capture, item, note)
         elif item.asset_id is not None:
             found = _item(w, item, _document, w, ws, ingestion, raw, capture, item, note)
         else:
@@ -610,7 +608,8 @@ def _claim(
     A captured page (`page`, its file's row: _captured) is the original of the article its link makes when the save
     wants its body (ADR-084 point 3): no fetch, its extract job queued instead (captured), the file available, the
     article no looser than local_only nor than it inherits now (_private) unless the save names a policy. Another
-    type, or a save keeping the link only, is a link's item, the file left staged."""
+    type, or a save keeping the link only, is a link's item, the file left staged. Its link's identity is the one the
+    page is found by (`known`: as_captured)."""
     made = _resource(raw, item.input_url, note)
     options = raw.get("options") or {}
     link_only = _link_only(options)
@@ -680,6 +679,26 @@ def _private(w: jobs.Writes, ws: UUID, resource: UUID) -> None:
     w.execute(NO_LOOSER, {"ws": ws, "id": resource, "kept": kept})
 
 
+# Whether a resource of the workspace is known by an identity (its alias: the unique key a save claims, _claim).
+ALIASED = text("SELECT 1 FROM resource_aliases WHERE workspace_id = :ws AND url_hash = :hash")
+
+
+def as_captured(db: jobs.Writes | Connection, ws: UUID, url: str) -> str | None:
+    """The identity a capture's page (source_url) is found by (ADR-084 point 3, R3-01): its own when a resource of the
+    workspace has it; else its IRI's (links.iri: what a browser percent-encodes written as characters again) when one
+    has that, a link written in a text having its identity as written (ADR-044); else its own, the alias a new article
+    claims. None for a link without one. The save (_captured) and the preview read it alike."""
+    own = identity(url)
+    if own is None or _aliased(db, ws, own):
+        return own
+    written = identity(links.iri(url))
+    return written if written is not None and _aliased(db, ws, written) else own
+
+
+def _aliased(db: jobs.Writes | Connection, ws: UUID, known: str) -> bool:
+    return db.execute(ALIASED, {"ws": ws, "hash": hashlib.sha256(known.encode()).hexdigest()}).first() is not None
+
+
 def _captured(
     w: jobs.Writes,
     ws: UUID,
@@ -688,23 +707,25 @@ def _captured(
     capture: str,
     item: Any,
     note: str,
-    known: str | None,
-    digest: str | None,
 ) -> UUID | tuple[UUID, dict[str, Any]]:
     """A capture's item (ADR-084 point 3), its file's row held first (the order a file's item takes, then its
-    resource's): a link's item (_claim), its file the page as captured. A file no longer there to be saved (gone,
-    quarantined, deleted, or no longer a page) fails the item, as a file's does."""
+    resource's): a link's item (_claim), its file the page as captured, its link known by the identity the page is
+    found by (as_captured). A file no longer there to be saved (gone, quarantined, deleted, or no longer a page) fails
+    the item, as a file's does."""
     file = w.execute(FILE, {"ws": ws, "id": item.asset_id}).one_or_none()
     if file is None or file.state not in ("staged", "available") or file.media_type != uploads.HTML:
         raise ValueError("the item's file is no longer there to be saved")
+    known = as_captured(w, ws, item.input_url)
+    digest = None if known is None else hashlib.sha256(known.encode()).hexdigest()
     return _claim(w, ws, ingestion, raw, capture, item, note, known, digest, file)
 
 
 def captured(
     w: jobs.Writes, ws: UUID, ingestion: UUID, item: UUID, resource: UUID, page: Any, merged: bool = False
 ) -> None:
-    """A captured page made its article's original: the file available, the extract job of this item queued
-    (app.extracting, ADR-084 point 4), marked merged for an article that was there (_join)."""
+    """A captured page used for its article: the file available, the extract job of this item queued (app.extracting,
+    ADR-084 point 4), marked merged for an article that was there (_join), whose original the page becomes only when
+    that job writes the page's version (R3-02)."""
     from app import extracting  # it imports this module: the extract job's own queue, read when called
 
     w.execute(USED, {"ws": ws, "id": page.id})
@@ -808,9 +829,9 @@ def _join(
     (_merge), its source recorded, the item marked duplicate. A document still without its body (the save that made
     it cancelled, its convert job with it, say) gets a convert job of this item's (ADR-083 point 2, R1-01), marked
     merged: the item is processing till that job ends it, as a new document's item is, so this save's receipt has
-    what the conversion found (R2-04). A captured page merged into an article makes the page its original (ADR-084
-    point 3: _recaptured), unless the save keeps the link only (R1-04); its item is processing till the page's extract
-    job, marked merged, ends it duplicate, as a file's merged into its document (R1-05)."""
+    what the conversion found (R2-04). A captured page merged into an article is read for it (ADR-084 point 3:
+    _recaptured), unless the save keeps the link only (R1-04); its item is processing till the page's extract job,
+    marked merged, ends it duplicate, as a file's merged into its document (R1-05)."""
     _merge(w, ws, ingestion, resource, made, raw.get("options") or {})
     if item.asset_id is not None and item.input_url is not None:
         page = None if _link_only(raw.get("options") or {}) else _recaptured(w, ws, item, resource)
@@ -830,21 +851,18 @@ def _join(
     return resource
 
 
-# An article a captured page is merged into (ADR-084 point 3): the page its original; another type is left as it is.
-RECAPTURED = text(
-    """UPDATE resources SET source_artifact_id = :file, updated_at = statement_timestamp()
-       WHERE workspace_id = :ws AND id = :id AND type = 'article'
-       RETURNING id"""
-)
+# An article a captured page is merged into (ADR-084 point 3); another type is left as it is.
+RECAPTURED = text("SELECT 1 FROM resources WHERE workspace_id = :ws AND id = :id AND type = 'article'")
 PAGE = text("SELECT id, sha256 FROM artifacts WHERE workspace_id = :ws AND id = :id")
 
 
 def _recaptured(w: jobs.Writes, ws: UUID, item: Any, resource: UUID) -> Any:
-    """A captured page merged into the resource its link has (its row locked: _merge): an article's original from now
-    on (RECAPTURED), its policy no looser than local_only nor than it inherits now (_private); gives the page's row
-    (PAGE), for its extract job. Another type keeps its type (docs/02 section 1): None, the page not used, its file
-    left staged."""
-    if w.execute(RECAPTURED, {"ws": ws, "id": resource, "file": item.asset_id}).one_or_none() is None:
+    """A captured page merged into the resource its link has (its row locked: _merge), when that is an article
+    (RECAPTURED): its policy no looser than local_only nor than it inherits now (_private); gives the page's row
+    (PAGE), for its extract job, which makes the page the article's original when it writes the page's version (R3-02:
+    till then the article keeps its original and versions, and a job cancelled or failed leaves them so). Another
+    type keeps its type (docs/02 section 1): None, the page not used, its file left staged."""
+    if w.execute(RECAPTURED, {"ws": ws, "id": resource}).one_or_none() is None:
         return None
     _private(w, ws, resource)
     return w.execute(PAGE, {"ws": ws, "id": item.asset_id}).one()

@@ -70,6 +70,7 @@ from app.pipeline import (
     FETCH_KEY_TAIL,
     INGEST,
     ITEM_FAILED,
+    as_captured,
     convert_versions,
     first_job_id,
     first_job_key,
@@ -389,9 +390,10 @@ def preview_ingestion(
     """What createIngestion would make of the request now, item by item in its order (ADR-082), refusing what it
     refuses: a link whose identity an earlier item has is repeated (the save merges it into that one's resource); else
     one whose identity has a resource in the workspace, wherever it is (the trash, the archive, discovered: the save
-    merges into it and brings it back), is existing; else new, as a link without an identity and an item without a
-    link always are. Read only: nothing is written, queued, fetched or asked of a model. The titles are a browser
-    session's only, as getIngestion's (ADR-037)."""
+    merges into it and brings it back), is existing (a capture's page by the identity its save finds it by:
+    pipeline.as_captured); else new, as a link without an identity and an item without a link always are. Read only:
+    nothing is written, queued, fetched or asked of a model. The titles are a browser session's only, as
+    getIngestion's (ADR-037)."""
     links = _check(body)
     ws = ctx.principal.workspace_id
     if "generated_content" in body.model_fields_set:
@@ -403,7 +405,10 @@ def preview_ingestion(
     raw = body.model_dump(mode="json", exclude_unset=True)
     # text without a link or a file, and generated content, is one item
     asked: list[str | None] = [*links] or ([] if files else [None])
-    known = [None if link is None else identity(link) for link in asked]
+    if page is not None:  # found as its save finds it: its own identity, else its IRI's (ADR-084 point 3, R3-01)
+        known = [as_captured(ctx.conn, ws, page)]
+    else:
+        known = [None if link is None else identity(link) for link in asked]
     hashes = sorted({hashlib.sha256(url.encode()).hexdigest() for url in known if url is not None})
     found = {row.normalized_url: row for row in ctx.conn.execute(KNOWN, {"ws": ws, "hashes": hashes})}
     titles = ctx.principal.session_id is not None
