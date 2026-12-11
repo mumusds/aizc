@@ -3905,7 +3905,7 @@ test('back from the browser’s back-forward cache past its hour: the session ch
   assert.equal(page.gets.length, 3, 'each second at first, an hour from now');
 });
 
-test('read twice while the session is checked, its fetch begun and then blocked again: the click is spent, nothing sent', async (t) => {
+test('read twice while the session is checked, its fetch begun and then blocked again: that click spent, a later one asks', async (t) => {
   let release = () => {};
   let holding = false;
   const page = await home(t, {
@@ -3932,14 +3932,13 @@ test('read twice while the session is checked, its fetch begun and then blocked 
   await page.wait(SECOND); // and blocked again, the check still asked
   assert.equal(page.gets.length, 3);
   assert.equal(metas(page)[0], NEEDS + KEEP + AGAIN, 'the user decides again');
+  await act(async () => page.button(AGAIN)?.click()); // asked again by hand: its check after the first one's
+  await settle();
   holding = false;
   await act(async () => release());
   await settle();
   await page.wait(0);
-  assert.equal(page.refreshes.length, 0, 'the earlier click is spent: nothing sent');
-  await act(async () => page.button(AGAIN)?.click());
-  await settle();
-  assert.equal(page.refreshes.length, 1, 'asked again by hand');
+  assert.equal(page.refreshes.length, 1, 'the earlier click spent: only the later one asks');
 });
 
 test('into the back-forward cache: receipts and bar out of sight; back under another workspace, none of it shows', async (t) => {
@@ -4012,4 +4011,27 @@ test('into the back-forward cache and back under the same session: the receipts 
   await act(async () => page.button(zh['receipt.restore'])?.click());
   await settle();
   assert.equal(page.bar()?.value, LINKS, 'its receipt offers its draft again');
+});
+
+test('a save answered while the page is in the back-forward cache: its draft back in the bar once the session is checked', async (t) => {
+  let answer: (response: Response) => void = () => {};
+  const page = await home(t, {
+    post: () =>
+      new Promise<Response>((resolve) => {
+        answer = resolve;
+      }),
+  });
+  await page.type(ARTICLE);
+  await page.enter();
+  const moved = (type: 'pagehide' | 'pageshow') =>
+    act(async () => {
+      dom.window.dispatchEvent(new dom.window.PageTransitionEvent(type, { persisted: true }));
+    });
+  await moved('pagehide');
+  await act(async () => answer(json(422, { error: { code: 'invalid_request' } }))); // refused: its draft waits
+  await settle();
+  assert.equal(page.bar()?.value, '', 'out of sight: not put back');
+  await moved('pageshow');
+  await settle();
+  assert.equal(page.bar()?.value, ARTICLE, 'checked: back in the bar');
 });
