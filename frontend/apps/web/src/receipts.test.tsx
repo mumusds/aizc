@@ -4467,6 +4467,54 @@ for (const [whose, other] of [
   });
 }
 
+for (const [whose, other] of [
+  ['the same session', {}],
+  ['the same user in another session', { csrf_token: 'signed-in-again' }],
+] as const) {
+  test(`back to the home page under ${whose} again and again, from the cache and from another page: no check leaves a listener of its own behind (RC4-01)`, async (t) => {
+    const listening = new Set<unknown>(); // what listens for pagehide on the window, taken off or not
+    const { addEventListener: add, removeEventListener: remove } = dom.window;
+    dom.window.addEventListener = ((type: string, listener: unknown, options?: unknown) => {
+      if (type === 'pagehide') listening.add(listener);
+      return Reflect.apply(add, dom.window, [type, listener, options]);
+    }) as typeof add;
+    dom.window.removeEventListener = ((type: string, listener: unknown, options?: unknown) => {
+      if (type === 'pagehide') listening.delete(listener);
+      return Reflect.apply(remove, dom.window, [type, listener, options]);
+    }) as typeof remove;
+    t.after(() => {
+      Reflect.deleteProperty(dom.window, 'addEventListener');
+      Reflect.deleteProperty(dom.window, 'removeEventListener');
+    });
+    const first = lin();
+    const now = { ...first, ...other };
+    let changed = false;
+    const page = await home(t, { users: [first], me: () => (changed ? now : first) });
+    await page.type(ARTICLE);
+    await page.enter(); // a receipt: the home page checks its session as it comes back from another page too
+    await settle();
+    const before = listening.size;
+    changed = true;
+    for (let n = 1; n <= 3; n += 1) {
+      const checks = page.checks();
+      await cached('pagehide');
+      await cached('pageshow');
+      await settle();
+      await settle();
+      assert.ok(page.checks() > checks, `back from the cache ${n} times: checked`);
+      assert.equal(listening.size, before, `back from the cache ${n} times: none left`);
+    }
+    await act(async () => navigate('/settings'));
+    await settle();
+    const checks = page.checks();
+    await act(async () => navigate('/'));
+    await settle();
+    await settle();
+    assert.ok(page.checks() > checks, 'back from another page: checked');
+    assert.equal(listening.size, before, 'back from another page: none left');
+  });
+}
+
 test('Enter pressed while the check after the cache waits, the page back in the cache before it is answered: that Enter goes (C-04)', async (t) => {
   const held = heldChecks();
   const page = await home(t, { meWait: held.meWait });

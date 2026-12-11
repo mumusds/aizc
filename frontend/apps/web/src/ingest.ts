@@ -608,10 +608,15 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
           signal.removeEventListener('abort', giveUp);
         }
         if (!live || current() !== from) return;
+        const someoneElse = `${String(me.id)}:${String(me.workspace_id)}` !== owner;
+        if (!someoneElse && me.csrf_token === token) {
+          show();
+          return;
+        }
         // the page catching up with the session found: given up as the document goes into the cache, whichever page of
         // the app shows then (a 401 whose body is still coming ends no session, RC1-01, RC3-01), by a listener of its
-        // own kept till the ask ends; not as the home page goes, the session the whole app's (RC2-01). If that ask is
-        // not answered either (the session not taken), checked again (C-03)
+        // own, added only for that ask and taken off as it ends (RC4-01); not as the home page goes, the session the
+        // whole app's (RC2-01). If that ask is not answered either (the session not taken), checked again (C-03)
         const catching = new AbortController();
         const intoCache = (event: PageTransitionEvent) => {
           if (event.persisted) catching.abort();
@@ -622,15 +627,14 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
           window.removeEventListener('pagehide', intoCache);
           if (live && mine === round && current() === from) again = setTimeout(check, CHECK_AGAIN_MS);
         };
-        if (`${String(me.id)}:${String(me.workspace_id)}` !== owner) {
+        if (someoneElse) {
           forget(); // someone else's browser now: this account's receipts go, unseen
-          void recheck(from, caught).then(caughtUp);
-        } else if (me.csrf_token !== token) {
+        } else {
           // the same user, another session: its receipts are retried no more (their drafts can come back) once the
           // page has caught up
           change(store.receipts.map((r) => (r.session === from ? { ...r, session: -1 } : r)));
-          void recheck(from, caught).then(caughtUp);
-        } else show();
+        }
+        void recheck(from, caught).then(caughtUp);
       });
     };
     if (store.receipts.length === 0 && !store.held) show();
