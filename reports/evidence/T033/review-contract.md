@@ -242,3 +242,9 @@
 变异测试（脚本 `reports/runtime/t033-mutants/mutants-t033-recheck3.py`，SHA-256 `817c455e5d2db6d7a91cda68afdb4a3c0afef199f6ecd1cad31c55af34dcd718`，不写字节码；每个变异体都是去掉修复），第 5a 片在 `a3ec65d` 上与合并以后的 `d3d0bcf` 上都是 10/10（`mutants-t033-recheck3-upload-a3ec65da.log` `f0f24006bd5dde185d2df6e478073a88d7626e9a5e31144ddcf7deb83de2cb5e`、`mutants-t033-recheck3-upload-d3d0bcfa.log` `e7882f1bf3875a00653fc762a802e17e4b7c4e18e033b2835bc26e21eff36e32`）：第 1、2 次的八个（其中“上传还没回答时按的 Tab 不算”改成去掉 `switched` 的判断）与这次的两个：Tab 在上传期间不记；切回原来的模式就取消记号。
 
 收口再复核第 3 次：高、中级 1 条（第 2 次 2 条），误报 0，比上一次少。修好以后对这个修复做第 4 次收口再复核。
+
+## 收口再复核（第 4 次）
+
+只审第 3 次再复核以后的修复：合同片 `3f9b2f5..b29fe28`（ADR-083 的改写 `d5d2d86` 与第 3 次的记录），实现片的 `a3ec65d`（第 5a 片，RC3-01）。`reports/runtime/codex-review-20261211T073409Z-rclosing.2S6aMe/review.json`（SHA-256 `e40740b1c38e181cbe1e8b1e9c366af8d9d434c18907128adcf7d8faf41fe334`）：通过，0 高 0 中 0 低，1 条跟进（阅读器的表格单元格里代码的缩进在浏览器里核对，留给 T008，同前三次）。审核认为每次上传单独记下 Tab 是否换过模式、切回存入也不清除，新用例在两次切换以后才回 403 `csrf_failed`、断言同一用户登录回来以后不放回旧输入与附件、也不重发，与 ADR-083 第 5 条及验收一致。
+
+收口复核以后的高、中级条数：收口复核 5，再复核 3、2、1、0，逐次减少，第 4 次通过。T033 的审核到此结束；合并照里程碑的规则，等 M1 批准以后按 `merge-pr` 逐片开 PR。
