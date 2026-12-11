@@ -138,13 +138,17 @@ def queue(
     jobs.enqueue(w, ws, STRUCTURE, payload | extra, dedupe_key=key(version, after))
 
 
-# A structure job by its key, and whether it asked a model: a call of it in ai_runs not failed (one failed was refused,
-# not connected, or answered with an error status: no answer came; C5-02), read by its job's index.
-BY_KEY = text(
-    """SELECT j.id, j.state,
+# A version's structure jobs by their keys (key's: the first, and every one queued after another, which begin with
+# it): each one's id, state, the job it was queued after, and whether it asked a model, a call of it in ai_runs not
+# failed (one failed was refused, not connected, or answered with an error status: no answer came; C5-02). All of
+# them, not followed key by key: a row cleared after its retention (docs/16) hides none queued after it (extract
+# review R6-03).
+OF_VERSION = text(
+    """SELECT j.id, j.state, j.payload ->> 'after' AS after, j.created_at,
               EXISTS (SELECT 1 FROM ai_runs a WHERE a.workspace_id = j.workspace_id AND a.job_id = j.id
                       AND a.state <> 'failed') AS asked
-       FROM jobs j WHERE j.workspace_id = :ws AND j.dedupe_key = :key"""
+       FROM jobs j
+       WHERE j.workspace_id = :ws AND j.type = :type AND (j.dedupe_key = :first OR starts_with(j.dedupe_key, :later))"""
 )
 # A job not ended: yet to read its version (it reads it when it runs), or running (it reads it, or, having read it not
 # current, looks again as it ends: _skipped; C5-02).
@@ -152,14 +156,13 @@ UNDER_WAY = frozenset({"queued", "retry_wait", "blocked", "running"})
 
 
 def chain(w: jobs.Writes | Connection, ws: UUID, version: UUID) -> list[Any]:
-    """A version's structure jobs in turn, followed key by key, each through the jobs' unique key: each one's id, state
-    and whether it asked (BY_KEY's); none when it had none, or their rows were cleared after their retention."""
-    found: list[Any] = []
-    at = key(version)
-    while (row := w.execute(BY_KEY, {"ws": ws, "key": at}).one_or_none()) is not None:
-        found.append(row)
-        at = key(version, row.id)
-    return found
+    """A version's structure jobs (OF_VERSION's rows), the last one queued last: none queued after it (its key names
+    none after it), the newest of such when rows cleared after their retention leave more than one. None when it had
+    none, or all their rows were cleared."""
+    first = key(version)
+    rows = w.execute(OF_VERSION, {"ws": ws, "type": STRUCTURE, "first": first, "later": f"{first}:after:"}).all()
+    followed = {row.after for row in rows if row.after is not None}
+    return sorted(rows, key=lambda row: (str(row.id) not in followed, row.created_at, row.id))
 
 
 def pending(w: jobs.Writes, ws: UUID, version: UUID) -> bool:

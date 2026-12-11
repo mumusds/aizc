@@ -295,6 +295,20 @@ def test_html_in_a_page_s_mathml_keeps_no_attribute_though_mathml_has_one_so_nam
         assert ("<mtext><mstyle>w</mstyle></mtext>" in mathml, "<mstyle>z</mstyle>" in mathml) == (True, True)
 
 
+def test_a_formula_in_html_in_a_formula_keeps_mathml_s_attributes() -> None:
+    """ADR-084 point 6 (extract review R6-02): a <math> in HTML a formula holds (in mtext, or in annotation-xml whose
+    encoding is HTML) is MathML again, as a browser parses it: its elements keep MathML's attributes (a double-struck
+    R), the HTML around it none."""
+    found = cleaned(
+        '<math display="block"><semantics><mrow><mi>x</mi><mtext><span title="t" style="color:red"><math>'
+        '<mi mathvariant="double-struck">R</mi></math></span></mtext></mrow><annotation-xml encoding="text/html">'
+        '<div title="d"><math><mi mathvariant="bold">v</mi></math></div></annotation-xml></semantics></math>'
+    )
+    (mathml,) = [b["attrs"]["mathml"] for b in found if b["type"] == "math"]
+    assert '<mtext><span><math><mi mathvariant="double-struck">R</mi></math></span></mtext>' in mathml
+    assert '<div><math><mi mathvariant="bold">v</mi></math></div>' in mathml
+
+
 def test_a_glyph_s_alternative_text_and_an_annotation_s_dictionary_are_kept() -> None:
     """ADR-084 point 6 (extract review R5-04): MathML 3's attributes kept include mglyph's alt (its src, an address,
     goes) and an annotation's cd and name (its src goes)."""

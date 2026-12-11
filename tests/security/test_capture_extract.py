@@ -1134,7 +1134,7 @@ def stage_jobs(saver: Saver, kind: str, version: Any) -> list[tuple[Any, ...]]:
     )  # fmt: skip
 
 
-@pytest.mark.parametrize("old", ["exited", "refused", "asked", "waiting"])
+@pytest.mark.parametrize("old", ["exited", "refused", "asked", "waiting", "begun_before"])
 def test_a_version_made_current_again_has_its_structure_job_queued_again_when_it_asked_no_model(
     saver: Saver, site: Site, run: Callable[..., None], engine: Engine, config: AppConfig, old: str
 ) -> None:
@@ -1144,7 +1144,9 @@ def test_a_version_made_current_again_has_its_structure_job_queued_again_when_it
     structure job is queued after the one it had, whose end queues an images job after it; made current again once
     more, one after that one. So for one whose calls all failed (in ai_runs, `failed`: refused, not connected, or an
     error status; no answer came). One that asked a model (a call of it not failed) is not queued again, nor one still
-    waiting: it reads the version current when it runs."""
+    waiting: it reads the version current when it runs. The one queued after the first is still the last when the
+    write-back that queued it began its transaction before the first's did (waiting on the article's lock the other
+    held: its created_at the earlier), the next queued after it (found by key, not time: extract review R6-03)."""
     structure = {structuring.STRUCTURE: structuring.handler(config, engine)}
     url = link(site, "/members/a")
     data = page_of("第一次的")
@@ -1180,6 +1182,9 @@ def test_a_version_made_current_again_has_its_structure_job_queued_again_when_it
     (_, (again, state, key, payload)) = found
     first = f"{structuring.STRUCTURE}:{parsed}:{structuring.PROMPT_VERSION}"
     assert (state, key, payload.get("after")) == ("queued", f"{first}:after:{one}", str(one))
+    if old == "begun_before":
+        with saver.db.admin() as su:
+            su.execute("UPDATE jobs SET created_at = created_at - interval '1 hour' WHERE id = %s", (again,))
     while worker.cycle(engine, structure, timedelta(seconds=30)):
         pass
     assert [row[1] for row in stage_jobs(saver, structuring.STRUCTURE, parsed)] == ["succeeded", "succeeded"]
@@ -1376,6 +1381,40 @@ def test_an_images_job_queued_before_a_version_was_made_current_again_leaves_it_
         pass
     ((*_, current),) = resources(saver)
     assert archived(saver, current, parsed)
+
+
+def test_a_structure_job_queued_after_one_whose_row_was_cleared_still_holds_its_version(
+    saver: Saver, site: Site, run: Callable[..., None], engine: Engine, config: AppConfig
+) -> None:
+    """ADR-084 point 4 (extract review R6-03): as above, A's first structure job's end queued an images job, and A
+    captured again queued a structure job after it; the first one's row is cleared after its retention (docs/16) before
+    the images job runs. A's structure jobs are found by their keys whatever is cleared: the one queued after it has
+    not ended, so the images job writes nothing, and A captured again after B queues none after it."""
+    url = link(site, "/members/a")
+    data, other = with_image(site, "第一次的"), page_of("第二次的")
+    captured(saver, data, url)
+    run()
+    ((*_, parsed),) = resources(saver)
+    captured(saver, other, url)
+    run()
+    structure = {structuring.STRUCTURE: structuring.handler(config, engine)}
+    images = {imaging.IMAGES: imaging.handler(config, engine)}
+    while worker.cycle(engine, structure, timedelta(seconds=30)):
+        pass
+    captured(saver, data, url)
+    run()
+    (first, *_), (after, state, *_) = stage_jobs(saver, structuring.STRUCTURE, parsed)
+    assert state == "queued"
+    with saver.db.admin() as su:  # cleared after its retention
+        su.execute("DELETE FROM jobs WHERE id = %s", (first,))
+    while worker.cycle(engine, images, timedelta(seconds=30)):
+        pass
+    ((*_, current),) = resources(saver)
+    assert current == parsed
+    for page in (other, data):
+        captured(saver, page, url)
+        run()
+    assert [row[0] for row in stage_jobs(saver, structuring.STRUCTURE, parsed)] == [after]
 
 
 @pytest.mark.parametrize("images_job", ["ended", "running"])
@@ -2623,7 +2662,8 @@ def test_a_capture_merged_into_an_article_moved_to_the_trash_writes_nothing_over
     the article is not deleted (deleted_at set, or library_state deleted: either alone), looked at before the page is
     read and again under the article's lock: the article moved to the trash after the merge, before the job runs (its
     page not even read) or while the page is read, keeps its original, versions, revision and jobs as they were; the
-    item ends duplicate, as a merged one that writes nothing does."""
+    item ends duplicate, as a merged one that writes nothing does, its job failed for good (resource_deleted: it read
+    nothing for the article, R6-01)."""
     url = link(site, "/members/a")
     captured(saver, page_of("第一次的"), url)
     run()
@@ -2658,8 +2698,49 @@ def test_a_capture_merged_into_an_article_moved_to_the_trash_writes_nothing_over
     before = (resources(saver), versions(saver), saver.rows(counted, saver.account.workspace_id))
     run(fetch=False)
     assert (resources(saver), versions(saver), saver.rows(counted, saver.account.workspace_id)) == before
-    assert [item["status"] for item in saver.status(again)["items"]] == ["duplicate"]
+    (item,) = saver.status(again)["items"]
+    assert (item["status"], saver.rows("SELECT state, error_code FROM jobs WHERE item_id = %s AND type = %s",
+                                       uuid.UUID(item["id"]), extracting.EXTRACT)) == (
+        "duplicate", [("failed", "resource_deleted")],
+    )  # fmt: skip
     assert len(reads) == (1 if meanwhile else 0)  # deleted before the job ran: its page not read at all
+
+
+def test_a_capture_accepted_later_and_not_read_into_its_article_in_the_trash_leaves_an_earlier_one_its_page(
+    saver: Saver, site: Site, run: Callable[..., None]
+) -> None:
+    """ADR-084 point 4 (extract review R6-01): a capture accepted later stops an earlier one only once it was read for
+    the article. Page A captured (a version), then B (current). C captured, its save's first job put off; A's bytes
+    captured again, merged in, the article moved to the trash before that job runs: it reads nothing and fails for good
+    (resource_deleted), its item duplicate, though A's bytes have a version at that address. C's first job then
+    runs, the article back in the library, and C's page is written: its version current, its file the original."""
+    url = link(site, "/members/a")
+    data = page_of("第一次的")
+    captured(saver, data, url)
+    run()
+    captured(saver, page_of("第二次的"), url)
+    run()
+    ((resource, *_),) = resources(saver)
+    late, file = captured(saver, page_of("第三次的"), url)
+    held(saver, pipeline.first_job_id(uuid.UUID(late)))
+    again, _ = captured(saver, data, url)
+    run(extracts=0)
+    with saver.db.admin() as su:
+        su.execute("UPDATE resources SET deleted_at = now(), library_state = 'deleted' WHERE id = %s", (resource,))
+    run(fetch=False)
+    (item,) = saver.status(again)["items"]
+    assert (item["status"], saver.rows("SELECT state, error_code FROM jobs WHERE item_id = %s AND type = %s",
+                                       uuid.UUID(item["id"]), extracting.EXTRACT)) == (
+        "duplicate", [("failed", "resource_deleted")],
+    )  # fmt: skip
+    with saver.db.admin() as su:
+        su.execute("UPDATE resources SET deleted_at = NULL, library_state = 'saved' WHERE id = %s", (resource,))
+    held(saver, pipeline.first_job_id(uuid.UUID(late)), False)
+    run(fetch=False)
+    *_, (version, document, _, raw) = versions(saver)
+    ((*_, original, current),) = resources(saver)
+    assert (str(raw), str(original), current, "第三次的" in text_of(document)) == (file, file, version, True)
+    assert [item["status"] for item in saver.status(late)["items"]] == ["duplicate"]
 
 
 def test_a_version_made_current_again_and_its_page_uploaded_again_in_one_session_both_end(

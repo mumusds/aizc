@@ -73,6 +73,10 @@ RETRIED = frozenset({"PARSER_TIMEOUT"})
 STORAGE_UNAVAILABLE = "storage_unavailable"
 ORIGINAL_UNAVAILABLE = "original_unavailable"
 ORIGINAL_CORRUPT = "original_corrupt"
+# A captured page merged into an article in the trash: not read, and no read for the article, so no capture accepted
+# before it gives way to it (superseded counts succeeded jobs only); its item ends duplicate all the same (ADR-084
+# point 4, extract review R3-03, R6-01).
+RESOURCE_DELETED = "resource_deleted"
 OUTPUT = "PARSER_OUTPUT"  # an answer that is not what the entry gives (sandbox.answer's code for it)
 ANSWER = frozenset(
     {"url", "captured_at", "encoding", "title", "language", "author", "published_at", "description", "blocks", "report"}
@@ -231,11 +235,15 @@ def _failed(w: jobs.Writes, ws: UUID, payload: Mapping[str, Any], code: str) -> 
     resource has no body it can show, so it is failed while it still has no version (docs/09 section 2); its item ends
     succeeded, its link and original there. An article a captured page was merged into keeps its versions, state and
     original (ADR-084 point 4, R3-02), and the page, not kept, fails its item (ITEM_FAILED, as a file's lost original
-    does: pipeline.fail_file; R5-02)."""
+    does: pipeline.fail_file; R5-02); one not read as the article is in the trash (RESOURCE_DELETED) ends its item
+    duplicate, as a merged one writing nothing does (R3-03, R6-01)."""
     item, resource = UUID(str(payload["item_id"])), UUID(str(payload["resource_id"]))
     pipeline.lock_save(w, ws, item)
     if payload.get("merged") == pipeline.MERGED:
-        pipeline.fail_file(w, ws, item)
+        if code == RESOURCE_DELETED:
+            pipeline.end_fetch(w, ws, item, resource, blocked=False, merged=True)
+        else:
+            pipeline.fail_file(w, ws, item)
         return
     w.execute(FAIL_RESOURCE, {"ws": ws, "id": resource})
     pipeline.end_fetch(w, ws, item, resource, blocked=False)
@@ -397,6 +405,8 @@ def _kept(
         w.execute(LOCK_RESOURCE, {"ws": ws, "id": resource})
         row = w.execute(READ, _about(ws, resource, original.id, job)).one_or_none()
         written = row is not None and wanted(row, original.id, merged)
+        if merged and not written and row is not None and row.deleted:
+            raise jobs.Refused(RESOURCE_DELETED)  # moved to the trash while the page was read
         if written and row is not None:
             saved = row.title if row.title in cleaned.saved else None
             page = {"ws": ws, "id": resource, "language": cleaned.made["language"], "saved": saved,
@@ -474,6 +484,8 @@ def run(engine: Engine, config: AppConfig, job: jobs.Claimed, lost: threading.Ev
         _scope(conn, ws)
         row = conn.execute(READ, _about(ws, resource, artifact, job.id)).one_or_none()
         if row is None or not wanted(row, artifact, merged):
+            if merged and row is not None and row.deleted:
+                return worker.Fail(RESOURCE_DELETED)
             return worker.Done(write=_ended(ws, item, resource, merged, artifact))
         asked = conn.execute(ITEM, {"ws": ws, "id": item}).one_or_none()
         try:

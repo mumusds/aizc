@@ -327,7 +327,8 @@ def _why_dropped(tag: Tag) -> str | None:
 def _math_elements(math: Tag) -> Iterator[tuple[Tag, bool]]:
     """Each element of a formula, the formula first, with whether it is MathML's as a browser parses it (extract review
     R5-03): one MathML names in MathML's, but in a token element (but mglyph, malignmark) or in annotation-xml whose
-    encoding is HTML's, where a browser parses HTML; all in an element that is not MathML's are not either."""
+    encoding is HTML's, where a browser parses HTML; all in an element that is not MathML's are not either, but a
+    <math> there, a formula again (R6-02)."""
     stack = [(math, math.name in MATH_ELEMENTS)]
     while stack:
         tag, mathml = stack.pop()
@@ -335,8 +336,8 @@ def _math_elements(math: Tag) -> Iterator[tuple[Tag, bool]]:
         token = tag.name in TOKENS
         yield tag, mathml
         for child in tag.find_all(True, recursive=False):
-            inside = child.name in MATH_ELEMENTS and not html and (not token or child.name in IN_TOKENS)
-            stack.append((child, mathml and inside))
+            inside = mathml and child.name in MATH_ELEMENTS and not html and (not token or child.name in IN_TOKENS)
+            stack.append((child, child.name == "math" or inside))
 
 
 def _dropped_within(tag: Tag, top: Tag) -> bool:
