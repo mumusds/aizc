@@ -234,6 +234,12 @@ def test_past_its_bound_the_record_counts_drops() -> None:
          [{"type": "link", "start": 1, "end": 2, "href": "mailto:a@e.org"}]),
         ("<p><a href='/a'><code>f()</code> 用法</a></p>", "f() 用法",
          [{"type": "link", "start": 0, "end": 6, "href": "https://e.org/a"}, {"type": "code", "start": 0, "end": 3}]),
+        # marks over the same text: the code innermost, the link or the deletion around it (re-check RC-01)
+        ("<p><a href='/a'><code>f()</code></a></p>", "f()",
+         [{"type": "link", "start": 0, "end": 3, "href": "https://e.org/a"}, {"type": "code", "start": 0, "end": 3}]),
+        ("<p><code><del>x</del></code><sup><code>y</code></sup></p>", "xy",
+         [{"type": "del", "start": 0, "end": 1}, {"type": "code", "start": 0, "end": 1},
+          {"type": "sup", "start": 1, "end": 2}, {"type": "code", "start": 1, "end": 2}]),
         ("<p>H<sub>2</sub>O，价格<del>100</del><s>9</s></p>", "H2O，价格1009",
          [{"type": "sub", "start": 1, "end": 2}, {"type": "del", "start": 6, "end": 9},
           {"type": "del", "start": 9, "end": 10}]),

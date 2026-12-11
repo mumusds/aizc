@@ -275,6 +275,29 @@ test('the item comes with its title, type, source and the model summary, its tex
   assert.equal(text.querySelector('pre.math')?.textContent, 'a^2+b^2');
 });
 
+test("a link around a cell's code holds it: the code keeps its indent, inside the link (ADR-083, RC-01)", async () => {
+  // as the page extraction writes such cells (tests/unit/test_content_tables_math.py): the marks nest, outer first,
+  // and of marks over the same text the code is innermost
+  const link = (end: number) => ({ type: 'link', start: 0, end, href: 'https://e.org/a' });
+  const cells = [
+    [{ text: 'h', header: true }],
+    [{ text: '    xnote', marks: [link(9), { type: 'code', start: 0, end: 5 }] }],
+    [{ text: '    x', marks: [link(5), { type: 'code', start: 0, end: 5 }] }],
+  ];
+  const content = { ...CONTENT, blocks: [block('table', '', { cells })] };
+  const { container } = await reader(`/item/${ID}`, { content: () => json(200, content) });
+  assert.deepEqual(
+    [...prose(container).querySelectorAll('td')].map((td) => {
+      const a = td.querySelector('a');
+      return [td.textContent, a?.href, a?.textContent, a?.querySelector('code')?.textContent];
+    }),
+    [
+      ['    xnote', 'https://e.org/a', '    xnote', '    x'],
+      ['    x', 'https://e.org/a', '    x', '    x'],
+    ],
+  );
+});
+
 test('the contents list the headings of levels 1 to 3 and take the reader to each', async () => {
   const { container, click } = await reader();
   const toc = container.querySelector('nav.toc') as HTMLElement;
