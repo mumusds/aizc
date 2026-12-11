@@ -33,10 +33,10 @@ function stateOf(
 ): { sub: string | null; pill: string; tone: PillTone } {
   const snippet = item.resource_type === 'note' && item.resource_subtype === 'snippet';
   const saved = text(snippet ? 'receipt.saved_snippet' : 'receipt.saved_processing');
+  // kept as its link on this receipt: so from then on, whatever later reads say of it (fetched again elsewhere)
+  if (receipt.linkOnly.includes(item.id)) return { sub: text('receipt.saved'), pill: text('receipt.done'), tone: 'ok' };
   if (blocked(item)) {
-    return receipt.linkOnly.includes(item.id)
-      ? { sub: text('receipt.saved'), pill: text('receipt.done'), tone: 'ok' }
-      : { sub: text('receipt.fetch_blocked'), pill: text('state.processing.needs_action'), tone: 'warn' };
+    return { sub: text('receipt.fetch_blocked'), pill: text('state.processing.needs_action'), tone: 'warn' };
   }
   switch (item.status) {
     case 'queued':

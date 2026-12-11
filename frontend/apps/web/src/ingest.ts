@@ -174,8 +174,9 @@ function forget() {
 }
 /**
  * When the home page shows: following stops while no one is signed in (a 401), and the same user and workspace signing
- * in again resumes it; a save still in progress after its hour is read and followed an hour more, and a
- * failed save's job is read if it is not known (ADR-040).
+ * in again resumes it; a save still in progress, or one with an item fetched again and not read since, is followed an
+ * hour from now, read at once and each second at first (ADR-053 point 6), and a failed save's job is read if it is not
+ * known (ADR-040).
  */
 function resume() {
   const session = store.current?.() ?? -1;
@@ -195,20 +196,28 @@ function resume() {
     const ended = receipt.status !== null && ENDED.has(receipt.status.status);
     // in progress, or failed while its job runs again (or what was read of it is older than its job's end)
     const failedButQueued = receipt.status?.status === 'failed' && AGAIN.has(receipt.jobState?.state ?? '');
-    const goingOn = !ended || failedButQueued || stale(receipt);
+    // an item fetched again (ADR-053) whose save was not read since the answer (the session ended, or its hour did):
+    // what was read of it is from before, and the item has no remedy till it is read
+    const refetched = receipt.refreshing.some((x) => x.after !== null);
+    const goingOn = !ended || failedButQueued || stale(receipt) || refetched;
     const unread = receipt.status?.status === 'failed' && receipt.jobState === null; // its job not known yet
-    if (!goingOn && !unread) continue;
-    // an hour more from now for one past it, a read or a timer of this session still to come included (it goes on
-    // then); its job, if read now and queued again, is followed
-    if (Date.now() >= receipt.deadline) update(receipt.id, () => ({ deadline: Date.now() + POLL_FOR_MS }));
-    if (store.timers.has(receipt.id) || store.reads.has(receipt.id)) continue;
-    if (goingOn) follow(receipt.id, ingestion, 0);
-    else readJob(receipt.id, session);
+    if (goingOn) {
+      // an hour from now, its reads timed from now: a read of this session on its way goes on, and the next one is
+      // timed so; else it is read at once (follow replaces a timer still to come)
+      update(receipt.id, () => ({ deadline: Date.now() + POLL_FOR_MS }));
+      if (!store.reads.has(receipt.id)) follow(receipt.id, ingestion, 0);
+    } else if (unread) {
+      // an hour more from now for one past it, a read or a timer of this session still to come included (it goes on
+      // then); its job, if read now and queued again, is followed
+      if (Date.now() >= receipt.deadline) update(receipt.id, () => ({ deadline: Date.now() + POLL_FOR_MS }));
+      if (!store.timers.has(receipt.id) && !store.reads.has(receipt.id)) readJob(receipt.id, session);
+    }
   }
 }
 /**
  * Not settled: its outcome or its draft still waits for the user; so does a saved one still in progress (it may yet
- * fail), or one that did not make all its items, its draft not back in the bar (ADR-040).
+ * fail), or one that did not make all its items, its draft not back in the bar (ADR-040). A partial one whose items not
+ * made are all pages not to be had (none failed) waits no more: their links are saved (ADR-053 point 5).
  */
 export const unsettled = (r: Receipt) =>
   r.phase === 'sending' ||
@@ -218,7 +227,7 @@ export const unsettled = (r: Receipt) =>
     (r.status === null ||
       !ENDED.has(r.status.status) ||
       r.status.status === 'failed' ||
-      r.status.status === 'partial'));
+      (r.status.status === 'partial' && r.status.items.some((item) => item.status === 'failed'))));
 /**
  * A failed save read before its job ran again and ended: the job says it is done (not failed, not queued again), yet an
  * item its failure marked (no ITEM_FAILED of its own) is still shown failed. It is read again.
@@ -408,6 +417,9 @@ function readJob(id: number, session: number) {
     )
     .finally(() => clearTimeout(limit));
 }
+
+/** How many receipts the page keeps, shown or not (its memory, for tests). */
+export const receiptsKept = () => store.receipts.length;
 
 /** Drops this page's receipts and stops following them (a page's memory between tests, which share the module). */
 export function forgetReceipts() {

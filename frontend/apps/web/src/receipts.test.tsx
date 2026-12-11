@@ -22,6 +22,7 @@ import {
   POLL_SLOW_MS,
   READ_WAIT_MS,
   RECEIPTS_KEPT,
+  receiptsKept,
   SAVE_WAIT_MS,
 } from './ingest.ts';
 import { readFileSync } from 'node:fs';
@@ -3330,6 +3331,7 @@ test('a save whose only items not made are pages not to be had does not wait: th
   }
   assert.equal(page.rows().length, RECEIPTS_KEPT);
   assert.equal(page.button(KEEP), null, 'pushed out');
+  assert.equal(receiptsKept(), RECEIPTS_KEPT, 'and not kept out of sight either');
 });
 
 test('a save with a failed item too: its draft back on the failed one, the blocked one with its own remedies', async (t) => {
@@ -3360,4 +3362,106 @@ test('a save is followed an hour: each second for ten seconds, every three for t
   await page.later(POLL_FOR_MS); // past its hour
   await page.wait(POLL_SLOW_MS);
   assert.equal(page.gets.length, 14, 'its hour over: read no more');
+});
+
+test('fetched again, the save read after the answer met an ended session: the same user back, it is followed', async (t) => {
+  const me = lin();
+  const page = await home(t, {
+    users: [me, me],
+    statuses: [
+      status('partial', [stuck('b')]),
+      status('processing', [article('b', { status: 'processing' })]),
+      status('completed', [article('b')]),
+    ],
+  });
+  await page.type(ARTICLE);
+  await page.enter();
+  await page.wait(0);
+  const original = globalThis.fetch;
+  let ended = false;
+  globalThis.fetch = (async (url: string, init?: RequestInit) =>
+    url.includes('/ingestions/') && !ended
+      ? ((ended = true), json(401, { error: { code: 'not_authenticated' } }))
+      : original(url, init)) as typeof fetch;
+  await act(async () => page.button(AGAIN)?.click());
+  await settle();
+  assert.equal(page.refreshes.length, 1);
+  await page.wait(0); // the save read after the answer: the session has ended
+  assert.equal(page.bar(), null, 'signed out');
+  await page.signIn();
+  await page.wait(0);
+  assert.equal(page.gets.length, 2, 'read once the same user is back, though last read as partial');
+  assert.deepEqual(metas(page), [zh['state.processing.processing']]);
+  await page.wait(POLL_FIRST_MS);
+  assert.deepEqual(metas(page), [zh['receipt.done']]);
+});
+
+test('fetched again, its save not read in its hour: back on the home page, it is read and followed', async (t) => {
+  const page = await home(t, {
+    statuses: [status('partial', [stuck('b')]), status('completed', [article('b')])],
+  });
+  await page.type(ARTICLE);
+  await page.enter();
+  await page.wait(0);
+  await act(async () => page.button(AGAIN)?.click());
+  await settle();
+  assert.equal(page.refreshes.length, 1);
+  await page.later(POLL_FOR_MS); // the page held asleep before the save was read after the answer
+  await page.wait(0);
+  assert.equal(page.gets.length, 1, 'past its hour: not read');
+  assert.deepEqual(metas(page), [NEEDS], 'asked and not read since: no remedy meanwhile');
+  await act(async () => navigate('/settings'));
+  await settle();
+  await act(async () => navigate('/'));
+  await settle();
+  await page.wait(0);
+  assert.equal(page.gets.length, 2, 'read when the home page shows');
+  assert.deepEqual(metas(page), [zh['receipt.done']]);
+});
+
+test('its link kept, the item shows saved and done whatever later reads say of it (fetched again elsewhere)', async (t) => {
+  const page = await home(t, {
+    statuses: [
+      status('partial', [stuck('a'), stuck('b')]),
+      status('processing', [article('a', { status: 'processing' }), article('b', { status: 'processing' })]),
+      status('completed', [article('a'), article('b')]),
+    ],
+  });
+  await page.type('https://e.org/a https://e.org/b 两篇');
+  await page.enter();
+  await page.wait(0);
+  const [keepA] = [...(page.section()?.querySelectorAll('button') ?? [])].filter((b) => b.textContent === KEEP);
+  await act(async () => keepA?.click());
+  await settle();
+  await act(async () => page.button(AGAIN)?.click()); // the other item, fetched again: the save is read again
+  await settle();
+  await page.wait(0);
+  assert.equal(page.gets.length, 2);
+  assert.equal(subs(page)[0], zh['receipt.saved'], 'shown processing by the server: still kept as its link');
+  assert.deepEqual(metas(page), [zh['receipt.done'], zh['state.processing.processing']]);
+  await page.wait(POLL_FIRST_MS);
+  assert.equal(page.gets.length, 3);
+  assert.deepEqual(subs(page), [zh['receipt.saved'], zh['receipt.saved_processing']]);
+  assert.deepEqual(metas(page), [zh['receipt.done'], zh['receipt.done']]);
+});
+
+test('back on the home page within its hour, a save in progress is followed an hour from then, each second at first', async (t) => {
+  const page = await home(t, { statuses: [status('processing', [item({ status: 'processing' })])] });
+  await page.type(ARTICLE);
+  await page.enter();
+  await page.wait(0);
+  await page.later(POLL_FOR_MS - 60_000); // a minute of its hour left
+  await page.wait(0); // the read due: the next thirty seconds on
+  const before = page.gets.length;
+  await act(async () => navigate('/settings'));
+  await settle();
+  await act(async () => navigate('/'));
+  await settle();
+  await page.wait(0);
+  assert.equal(page.gets.length, before + 1, 'read at once');
+  for (let n = 0; n < 10; n += 1) await page.wait(POLL_FIRST_MS);
+  assert.equal(page.gets.length, before + 11, 'each second, its hour begun again');
+  await page.later(POLL_FOR_MS - 2 * 60_000); // past the hour it had, within the new one
+  await page.wait(0);
+  assert.equal(page.gets.length, before + 12, 'still followed');
 });
