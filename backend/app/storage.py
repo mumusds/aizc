@@ -243,13 +243,23 @@ SAME = text(
 )
 
 
+# Uploads of the same bytes in a workspace take turns from before they take any row: a transaction-scoped advisory
+# lock on the two (two int4 keys in a space of their own, as app.api.ai_probe's). SAME finds only rows committed: a
+# second upload of new bytes, the first's row not yet committed, would take the session's row next, and a third,
+# once the first committed, the file's, then each wait for the other's (extract review R5-02).
+UPLOAD_SPACE = 0x7570_6C64  # "upld"
+SAME_BYTES = text("SELECT pg_advisory_xact_lock(:space, hashtext(CAST(:ws AS text) || ':' || :sha256))")
+
+
 def lock_same(conn: Executes, workspace_id: UUID, data: bytes) -> None:
     """The rows `stage` (or `put`) of these bytes takes, locked now, before the caller takes another: a request takes a
     file's row before its session's, which comes last (auth.still_signed_in), so while it waits for the file it holds
     nothing a request waiting for that session needs (extract review R3-01: an upload of a page whose extract write-back
     holds the file, a refresh of its article in the same session holding the article and waiting for the session's row
-    the upload held, and the write-back waiting for the article, waited on each other in a circle)."""
+    the upload held, and the write-back waiting for the article, waited on each other in a circle). Uploads of these
+    bytes take their turns first (SAME_BYTES), so one that takes the rows has none waiting on it that holds a row."""
     sha256 = hashlib.sha256(data).hexdigest()
+    conn.execute(SAME_BYTES, {"space": UPLOAD_SPACE, "ws": workspace_id, "sha256": sha256})
     conn.execute(SAME, {"ws": workspace_id, "key": object_key(workspace_id, sha256), "sha256": sha256})
 
 

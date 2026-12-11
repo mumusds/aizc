@@ -272,13 +272,16 @@ def test_a_control_named_as_katex_s_display_math_is_dropped_with_its_formula() -
 
 @pytest.mark.parametrize("where", ["a block", "a paragraph"])
 def test_html_in_a_page_s_mathml_keeps_no_attribute_though_mathml_has_one_so_named(where: str) -> None:
-    """ADR-084 point 6 (extract review R4-01): MATH_KEPT is MathML's own: a MathML element keeps them (mstyle's
-    deprecated background, a color), HTML in the formula (annotation-xml's table) keeps none, its background (an
-    image's address) among them."""
+    """ADR-084 point 6 (extract review R4-01, R5-03): MATH_KEPT is MathML's own: a MathML element keeps them (mstyle's
+    deprecated background, a color), HTML in the formula keeps none, its background (an image's address) among them:
+    annotation-xml's table, and what a browser takes as HTML though MathML has its name, an mstyle in annotation-xml
+    whose encoding is HTML, in HTML there (a table's cell) or in a token element (mtext)."""
     math = (
-        '<math display="block"><semantics><mstyle background="#eeeeee"><mi>x</mi></mstyle>'
-        '<annotation-xml encoding="text/html"><table background="https://e.org/t.png"><tr>'
-        '<td background="https://e.org/c.png">y</td></tr></table></annotation-xml></semantics></math>'
+        '<math display="block"><semantics><mrow><mstyle background="#eeeeee"><mi>x</mi></mstyle>'
+        '<mtext><mstyle background="https://e.org/m.png">w</mstyle></mtext></mrow>'
+        '<annotation-xml encoding="TEXT/HTML"><table background="https://e.org/t.png"><tr>'
+        '<td background="https://e.org/c.png"><mstyle background="https://e.org/d.png">y</mstyle></td></tr></table>'
+        '<mstyle background="https://e.org/s.png" mathcolor="red">z</mstyle></annotation-xml></semantics></math>'
     )
     page = math if where == "a block" else f"<p>设 {math.replace(' display="block"', '')} 为正</p>"
     blocks = list(canonical.walk(cleaned(page)))
@@ -288,7 +291,22 @@ def test_html_in_a_page_s_mathml_keeps_no_attribute_though_mathml_has_one_so_nam
     for mathml in written:
         assert "e.org" not in mathml
         assert '<mstyle background="#eeeeee">' in mathml
-        assert "<table><tr><td>y</td></tr></table>" in mathml
+        assert "<table><tr><td><mstyle>y</mstyle></td></tr></table>" in mathml
+        assert ("<mtext><mstyle>w</mstyle></mtext>" in mathml, "<mstyle>z</mstyle>" in mathml) == (True, True)
+
+
+def test_a_glyph_s_alternative_text_and_an_annotation_s_dictionary_are_kept() -> None:
+    """ADR-084 point 6 (extract review R5-04): MathML 3's attributes kept include mglyph's alt (its src, an address,
+    goes) and an annotation's cd and name (its src goes)."""
+    found = cleaned(
+        '<math display="block"><semantics><mrow><mi>x</mi><mi><mglyph src="https://e.org/g.png" alt="fraktur-A"'
+        ' width="1em"></mglyph></mi></mrow><annotation encoding="text/plain" cd="arith1" name="plus"'
+        ' src="https://e.org/a">x+A</annotation></semantics></math>'
+    )
+    (mathml,) = [b["attrs"]["mathml"] for b in found if b["type"] == "math"]
+    assert "e.org" not in mathml
+    assert ('alt="fraktur-A"' in mathml, 'width="1em"' in mathml) == (True, True)
+    assert ('cd="arith1"' in mathml, 'name="plus"' in mathml, 'encoding="text/plain"' in mathml) == (True, True, True)
 
 
 def test_katex_s_display_math_is_the_formula_it_shows_not_one_in_a_control_in_it() -> None:

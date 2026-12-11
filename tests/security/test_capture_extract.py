@@ -49,6 +49,7 @@ from app import (
     worker,
 )
 from app.api import resources as resource_api
+from app.api import uploads as uploads_api
 from app.api import versions as versions_api
 from app.config import AppConfig, HostModel, RecordingEndpoint
 from app.content import canonical, sandbox
@@ -2699,3 +2700,50 @@ def test_a_version_made_current_again_and_its_page_uploaded_again_in_one_session
     assert uploading.finish() == file
     ((*_, original, current),) = resources(saver)
     assert (str(original), current) == (file, first)
+
+
+def test_three_uploads_of_new_bytes_in_one_session_all_end_with_one_file(
+    saver: Saver, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ADR-084 point 1 (extract review R5-02): three uploads of the same bytes, new to the workspace, in one session.
+    The first is held once it has staged them (their row written, the session's held, nothing committed); the second
+    waits behind it. The first commits: the second takes the session's row and is held there; the third, which can see
+    the file's row now, waits behind it. The second goes on to stage the bytes, the same file. Uploads of the same
+    bytes take their turns before either row, so none waits for a row another holds while it holds one that one waits
+    for: all three end, 201, one file."""
+    data = page_of("三次上传的")
+    staged, signed_in = Held(lambda *_: None), Held(lambda *_: None)
+    real_stage, real_signed_in = storage.stage, auth.still_signed_in
+    stages: list[int] = []
+    sign_ins: list[int] = []
+
+    def stage(conn: Any, *args: Any, **kwargs: Any) -> Any:
+        stored = real_stage(conn, *args, **kwargs)
+        stages.append(1)
+        if len(stages) == 1:
+            staged(conn)
+        return stored
+
+    def signing_in(conn: Any, principal: Any) -> None:
+        real_signed_in(conn, principal)
+        sign_ins.append(1)
+        if len(sign_ins) == 2:
+            signed_in(conn)
+
+    monkeypatch.setattr(storage, "stage", stage)
+    monkeypatch.setattr(uploads_api, "still_signed_in", signing_in)
+    first = Background(lambda: page_file(saver, data))
+    try:
+        assert staged.reached.wait(10)
+        second = Background(lambda: page_file(saver, data))
+        settled(saver, second, staged)
+    finally:
+        staged.go.set()
+    try:
+        assert signed_in.reached.wait(10)
+        third = Background(lambda: page_file(saver, data))
+        settled(saver, third, signed_in)
+    finally:
+        signed_in.go.set()
+    files = {first.finish(), second.finish(), third.finish()}
+    assert len(files) == 1

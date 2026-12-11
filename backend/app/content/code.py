@@ -13,7 +13,8 @@ from bs4.element import NavigableString, PageElement, PreformattedString, Tag
 SILENT = frozenset({"script", "style", "template", "title", "link", "meta"})  # none of a page's content
 # A form's controls: what they hold was typed in or chosen, a value, not the page's text; code is made whole before
 # cleaning drops them, so it reads none of it (ADR-084 point 6, R1-02)
-CONTROLS = frozenset({"button", "datalist", "input", "optgroup", "option", "select", "textarea"})
+# an output shows what is worked out from what was typed in, a control's value (extract review R5-01)
+CONTROLS = frozenset({"button", "datalist", "input", "optgroup", "option", "output", "select", "textarea"})
 # What the page does not show as text, which cleaning drops too (app.content.extract.DROPPED): code made whole before
 # it, its text then in their place, reads none of it either: SILENT, what a control holds, a frame's, an object's or a
 # medium's fallback (noembed's and noframes' too, R3-05), a graphic's, a dialog's (ADR-084 point 6, extract review

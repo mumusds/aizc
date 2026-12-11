@@ -64,19 +64,20 @@ SILENT = code_blocks.SILENT  # none of the page's content
 # only ones a page's MathML keeps: none that runs (on...), styles or holds an address, under any name, nor HTML's in it
 # (an image's srcset in mtext or annotation-xml): ADR-084 point 6, R1-02, extract review R2-08. MathML 3's
 # presentation attributes all (maction's choice, a table's layout, elementary math, line breaking, the deprecated
-# font and color ones: R3-04) and MathML 4's intent and arg, but none naming an address (href, src, altimg,
-# definitionURL, macros) or another element (id, xref, indenttarget). Names as the parser gives them, in lower case.
-MATH_KEPT = frozenset({"accent", "accentunder", "actiontype", "align", "alignmentscope", "alttext", "arg", "background",
-                       "bevelled", "charalign", "charspacing", "close", "color", "columnalign", "columnlines",
-                       "columnspacing", "columnspan", "columnwidth", "crossout", "decimalpoint", "denomalign", "depth",
-                       "dir", "display", "displaystyle", "edge", "encoding", "equalcolumns", "equalrows", "fence",
-                       "fontfamily", "fontsize", "fontstyle", "fontweight", "form", "frame", "framespacing",
-                       "groupalign", "height", "indentalign", "indentalignfirst", "indentalignlast", "indentshift",
-                       "indentshiftfirst", "indentshiftlast", "infixlinebreakstyle", "intent", "largeop",
+# font and color ones: R3-04) and MathML 4's intent and arg, but none naming an address (href, src, altimg, and
+# altimg's size with it, definitionURL, macros) or another element (id, xref, indenttarget); mglyph's alt and an
+# annotation's cd and name too (R5-04). Names as the parser gives them, in lower case.
+MATH_KEPT = frozenset({"accent", "accentunder", "actiontype", "align", "alignmentscope", "alt", "alttext", "arg",
+                       "background", "bevelled", "cd", "charalign", "charspacing", "close", "color", "columnalign",
+                       "columnlines", "columnspacing", "columnspan", "columnwidth", "crossout", "decimalpoint",
+                       "denomalign", "depth", "dir", "display", "displaystyle", "edge", "encoding", "equalcolumns",
+                       "equalrows", "fence", "fontfamily", "fontsize", "fontstyle", "fontweight", "form", "frame",
+                       "framespacing", "groupalign", "height", "indentalign", "indentalignfirst", "indentalignlast",
+                       "indentshift", "indentshiftfirst", "indentshiftlast", "infixlinebreakstyle", "intent", "largeop",
                        "leftoverhang", "length", "linebreak", "linebreakmultchar", "linebreakstyle", "lineleading",
                        "linethickness", "location", "longdivstyle", "lquote", "lspace", "mathbackground", "mathcolor",
                        "mathsize", "mathvariant", "maxsize", "maxwidth", "mediummathspace", "minlabelspacing",
-                       "minsize", "mode", "movablelimits", "mslinethickness", "notation", "numalign", "open",
+                       "minsize", "mode", "movablelimits", "mslinethickness", "name", "notation", "numalign", "open",
                        "overflow", "position", "rightoverhang", "rowalign", "rowlines", "rowspacing", "rowspan",
                        "rquote", "rspace", "scriptlevel", "scriptminsize", "scriptsizemultiplier", "selection",
                        "separator", "separators", "shift", "side", "stackalign", "stretchy", "subscriptshift",
@@ -85,13 +86,18 @@ MATH_KEPT = frozenset({"accent", "accentunder", "actiontype", "align", "alignmen
                        "voffset", "width", "xmlns"})  # fmt: skip
 # MathML's elements (MathML 3's presentation and annotation ones, MathML Core's): MATH_KEPT is theirs. Any other in a
 # formula, HTML in annotation-xml or mtext, keeps no attribute: a name MathML has may be an address in HTML, a table's
-# background (extract review R4-01).
+# background (extract review R4-01); so does one of their names where a browser parses HTML (_math_elements).
 MATH_ELEMENTS = frozenset({"annotation", "annotation-xml", "maction", "maligngroup", "malignmark", "math", "menclose",
                            "merror", "mfenced", "mfrac", "mglyph", "mi", "mlabeledtr", "mlongdiv", "mmultiscripts",
                            "mn", "mo", "mover", "mpadded", "mphantom", "mprescripts", "mroot", "mrow", "ms",
                            "mscarries", "mscarry", "msgroup", "msline", "mspace", "msqrt", "msrow", "mstack", "mstyle",
                            "msub", "msubsup", "msup", "mtable", "mtd", "mtext", "mtr", "munder", "munderover", "none",
                            "semantics"})  # fmt: skip
+# Where a browser parses HTML in a formula (HTML's integration points): a token element's content but mglyph and
+# malignmark, and annotation-xml's whose encoding is HTML's (R5-03).
+TOKENS = frozenset({"mi", "mn", "mo", "ms", "mtext"})
+IN_TOKENS = frozenset({"mglyph", "malignmark"})
+HTML_ENCODINGS = frozenset({"text/html", "application/xhtml+xml"})
 HEADINGS = {f"h{n}": n for n in range(1, 7)}
 CONTAINERS = frozenset(
     {
@@ -318,6 +324,21 @@ def _why_dropped(tag: Tag) -> str | None:
     return None
 
 
+def _math_elements(math: Tag) -> Iterator[tuple[Tag, bool]]:
+    """Each element of a formula, the formula first, with whether it is MathML's as a browser parses it (extract review
+    R5-03): one MathML names in MathML's, but in a token element (but mglyph, malignmark) or in annotation-xml whose
+    encoding is HTML's, where a browser parses HTML; all in an element that is not MathML's are not either."""
+    stack = [(math, math.name in MATH_ELEMENTS)]
+    while stack:
+        tag, mathml = stack.pop()
+        html = tag.name == "annotation-xml" and SPACE.sub("", str(tag.get("encoding", ""))).lower() in HTML_ENCODINGS
+        token = tag.name in TOKENS
+        yield tag, mathml
+        for child in tag.find_all(True, recursive=False):
+            inside = child.name in MATH_ELEMENTS and not html and (not token or child.name in IN_TOKENS)
+            stack.append((child, mathml and inside))
+
+
 def _dropped_within(tag: Tag, top: Tag) -> bool:
     """Whether cleaning drops the tag, or an ancestor of it below `top` (extract review R4-02)."""
     node: Tag | None = tag
@@ -486,13 +507,13 @@ class _Cleaner:
 
     def mathml(self, math: Tag) -> str | None:
         """The page's own MathML for `math`, each of MathML's elements with the attributes MathML shows it with only
-        (MATH_KEPT), any other element in it (HTML) with none: nothing it could run or reach (R4-01); past a block's
-        text bound the page is refused."""
+        (MATH_KEPT), any other element in it (HTML, _math_elements) with none: nothing it could run or reach (R4-01,
+        R5-03); past a block's text bound the page is refused."""
         if id(math) in self.made:
             return None
         kept = copy.copy(math)  # a copy: the page's own is read on
-        for tag in [kept, *kept.find_all(True)]:
-            allowed = MATH_KEPT if tag.name in MATH_ELEMENTS else frozenset()
+        for tag, mathml in _math_elements(kept):
+            allowed = MATH_KEPT if mathml else frozenset()
             for name in [name for name in tag.attrs if name.lower() not in allowed]:
                 del tag[name]
         markup = str(kept)

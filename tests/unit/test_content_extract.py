@@ -222,6 +222,15 @@ def test_what_a_form_offers_is_no_body_the_text_around_it_kept(control: str) -> 
     assert ("LISTED" in text, "CHOSEN" in text, "地址：" in text, "其余的正文" in text) == (False, False, True, True)
 
 
+def test_what_a_form_s_output_shows_is_no_body_the_text_around_it_kept() -> None:
+    """ADR-084 point 6 (extract review R5-01): an output shows what is worked out from what was typed in, a control's
+    value: dropped as a control is (tag:output), the text before and after it kept."""
+    found = cleaned("<div><p>合计：<output name='total' for='a b'>COMPUTED</output>其余的正文</p></div>")
+    text = shown(found)
+    assert ("COMPUTED" in text, "合计：" in text, "其余的正文" in text) == (False, True, True)
+    assert [r["rule"] for r in found["report"]["removed"]] == ["tag:output"]
+
+
 @pytest.mark.parametrize(
     "html",
     [
