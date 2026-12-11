@@ -524,14 +524,17 @@ def test_a_merged_capture_s_extract_job_cancelled_by_an_administrator_shows_canc
     assert cancel(saver, second).status_code == 409
 
 
+@pytest.mark.parametrize("saved", [f"{IN_CHINESE} {AS_SENT}", IN_CHINESE])
 def test_a_capture_finds_the_browser_s_address_first_whatever_a_save_commits_while_it_looks(
-    saver: Saver, engine: Engine, monkeypatch: pytest.MonkeyPatch
+    saver: Saver, engine: Engine, monkeypatch: pytest.MonkeyPatch, saved: str
 ) -> None:
-    """ADR-084 point 3 (save review R1-03, R2-03): the capture's first job looks for the page by both its identities
-    (the browser's address, and its IRI's) in one statement, the browser's first. A save of the page both ways (two
-    resources), committed right after the job's first statement looking for them (before a second could), leaves the
-    capture merged into the browser's address's: the one statement found neither, and the alias the capture then
-    claims is the browser's address's."""
+    """ADR-084 point 3 (save review R1-03, R2-03, R7-01): the capture's first job looks for the page by both its
+    identities (the browser's address, and its IRI's) in one statement, the browser's first. A save committed right
+    after the job's first statement looking for them (before a second could) is not seen by it: the one statement
+    found neither, and the alias the capture then claims is the browser's address's. A save of the page both ways (two
+    resources) leaves the capture merged into the browser's address's; one of the IRI's way alone (an article) leaves
+    the capture an article of its own, read for (its extract job not merged), the IRI's one apart: a second statement
+    would have found that, and the job, holding it and looking again, merged the capture into it."""
     file = page_file(saver)
     second = saver.post(capture_of([file], AS_SENT)).json()["ingestion_id"]
     real = pipeline.as_captured
@@ -547,7 +550,7 @@ def test_a_capture_finds_the_browser_s_address_first_whatever_a_save_commits_whi
         def execute(self, *args: Any, **kwargs: Any) -> Any:
             answered = self.db.execute(*args, **kwargs)
             if not other:
-                other.append(saver.save(f"{IN_CHINESE} {AS_SENT}")["ingestion_id"])
+                other.append(saver.save(saved)["ingestion_id"])
                 assert worker.cycle(engine, pipeline.HANDLERS, timedelta(seconds=30))
             return answered
 
@@ -559,8 +562,14 @@ def test_a_capture_finds_the_browser_s_address_first_whatever_a_save_commits_whi
     assert worker.cycle(engine, pipeline.HANDLERS, timedelta(seconds=30))
     (made_by,) = other
     made = {i["link"]: i["resource_id"] for i in saver.status(made_by)["items"]}
-    assert [i["resource_id"] for i in saver.status(second)["items"]] == [made[AS_SENT]]
-    assert made[AS_SENT] != made[IN_CHINESE]
+    (captured,) = [i["resource_id"] for i in saver.status(second)["items"]]
+    assert captured != made[IN_CHINESE]
+    if AS_SENT in made:
+        assert captured == made[AS_SENT]
+    else:
+        assert [(row[0]["resource_id"], "merged" in row[0]) for row in jobs_of(saver, extracting.EXTRACT)] == [
+            (captured, False)
+        ]
 
 
 def test_a_capture_and_a_save_of_its_link_and_its_file_do_not_wait_on_each_other_in_turn(
