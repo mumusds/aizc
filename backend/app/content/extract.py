@@ -402,7 +402,8 @@ class _Inline:
         its ends, outer before inner. A <pre>'s text is kept as written, its indents too (D11: a cell's code that starts
         with an indent keeps it, closing check C-02): no mark is trimmed of the spaces in it, so its code mark keeps
         them, and a mark around it still holds it (re-check RC-01: marks nest, none cross); inline code is trimmed as
-        any mark is."""
+        any mark is. Of marks over the same text the code is innermost: a code mark holds no other where it is shown
+        (the reader, the Markdown export), so a link around it is kept."""
         whole = "".join(self.parts)
         lead = min([len(whole) - len(whole.lstrip(" \n")), *(start for start, _ in self.written)])
         text = whole[lead : max([len(whole.rstrip(" \n")), *(end for _, end in self.written)])]
@@ -420,7 +421,7 @@ class _Inline:
                 end -= 1
             if end > start:
                 marks.append({**mark, "start": start, "end": end})
-        return text, sorted(marks, key=lambda m: (m["start"], -m["end"], m["type"]))
+        return text, sorted(marks, key=lambda m: (m["start"], -m["end"], m["type"] == "code", m["type"]))
 
 
 class _Cleaner:

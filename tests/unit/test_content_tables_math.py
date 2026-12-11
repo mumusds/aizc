@@ -109,12 +109,14 @@ BODY = "<p>" + "正文的一段话，" * 40 + "</p>"  # the page's body around t
          [{"type": "link", "start": 0, "end": 9, "href": "https://e.org/a"}, {"type": "code", "start": 0, "end": 5}]),
         ("<del><pre>  y</pre>z</del>", "  yz",
          [{"type": "del", "start": 0, "end": 4}, {"type": "code", "start": 0, "end": 3}]),
+        ("<a href='/a'><pre>    x</pre></a>", "    x",
+         [{"type": "link", "start": 0, "end": 5, "href": "https://e.org/a"}, {"type": "code", "start": 0, "end": 5}]),
     ],
 )  # fmt: skip
 def test_a_mark_around_a_cell_s_code_holds_it_with_its_spaces(cell: str, text: str, marks: list[Any]) -> None:
     """ADR-083 point 3 (closing check C-02, its re-check RC-01): a cell's <pre> keeps its indents, and a mark around it
     (a link, a deletion) is trimmed only of the spaces outside it: it still holds the code, the marks nest (a reader
-    shows marks that nest or are apart, not ones that cross)."""
+    shows marks that nest or are apart, not ones that cross); one over the same text holds the code too."""
     row = f"<tr><td>{cell}</td><td>b</td></tr>"
     html = f"<article>{BODY}<table><tr><th>h</th><th>i</th></tr>{row}</table>{BODY}</article>"
     entry = table(html)["attrs"]["cells"][1][0]
