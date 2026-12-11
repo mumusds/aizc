@@ -22,7 +22,8 @@ the items become is the worker's (app.pipeline).
   naming body.asset_ids: not saved as notes meanwhile (R1-07, R2-02).
 
 A capture (T005, ADR-084 point 2): source_url written with exactly one file, an HTML one (purpose capture). Then
-source_url must be one http(s) link as the text's are read (links_in), else 422 naming body.source_url; the save is one
+source_url must be one http(s) link as the text's are read (links_in), with an identity (pipeline.identity), else 422
+naming body.source_url; the save is one
 item, the page at source_url, its file the page as captured; the text gives #tags only, as generated content's does,
 its links neither items nor counted, its note hints.note alone. Its file is left staged: the first job makes it
 available when the capture is used (app.pipeline). Whether a request is one is known once its file is read, with the
@@ -153,15 +154,16 @@ def _capturing(body: schemas.IngestionRequest) -> bool:
 
 def _page(body: schemas.IngestionRequest, files: list[Any], links: list[str]) -> str | None:
     """The page a capture is of, once its file is read (`files`, _files' rows): source_url, one http(s) link as the
-    text's are read, else 422 naming body.source_url (ADR-084 point 2). None for a request that is no capture, its
-    items counted then (_counted)."""
+    text's are read, with an identity a merge can find it by (a port past 65535 or a bracket left open has none), else
+    422 naming body.source_url (ADR-084 point 2). None for a request that is no capture, its items counted then
+    (_counted)."""
     if not _capturing(body):
         return None
     if files[0].media_type != uploads.HTML:  # one file, not a page: a note, as any (ADR-083)
         _counted(links, 1)
         return None
     url = str(body.source_url)
-    if links_in(url, 1) != [url]:
+    if links_in(url, 1) != [url] or identity(url) is None:  # merged by its identity, as a link (R1-07)
         raise ApiError("invalid_request", "捕获的页面地址须是一个链接。", details={"fields": ["body.source_url"]})
     return url
 

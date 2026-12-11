@@ -27,8 +27,8 @@ address first (the item's source_url); the version's source is that address, the
 was received and the capturing save's source kind, its parser CAPTURE_PARSER; the title replaced (ADR-059) when it is
 still the link of the item that made the article; an article with a version already is read all the same (wanted),
 the new version its current one; and one merged into an article that was there (the job
-marked merged) is never kept as a link, nor failed by an extraction failed for good, and its item, duplicate already,
-is left as it is (pipeline.end_fetch ends a processing one only).
+marked merged) is never kept as a link, nor failed by an extraction failed for good, and its item, processing till
+then, ends duplicate (pipeline.end_fetch; ADR-084 point 3, R1-05).
 """
 
 import json
@@ -132,13 +132,14 @@ FAIL_RESOURCE = text(
 def _failed(w: jobs.Writes, ws: UUID, payload: Mapping[str, Any], code: str) -> None:
     """An extraction failed for good (its own failure, its attempts used up, its handler raising each time): the
     resource has no body it can show, so it is failed while it still has no version (docs/09 section 2); its item ends
-    succeeded, its link and original there. An article a captured page was merged into keeps its versions and state,
-    its original the page (ADR-084 point 4)."""
+    succeeded (duplicate, a captured page merged into an article: ADR-084 point 4), its link and original there. An
+    article a captured page was merged into keeps its versions and state, its original the page (ADR-084 point 4)."""
     item, resource = UUID(str(payload["item_id"])), UUID(str(payload["resource_id"]))
     pipeline.lock_save(w, ws, item)
-    if payload.get("merged") != pipeline.MERGED:
+    merged = payload.get("merged") == pipeline.MERGED
+    if not merged:
         w.execute(FAIL_RESOURCE, {"ws": ws, "id": resource})
-    pipeline.end_fetch(w, ws, item, resource, blocked=False)
+    pipeline.end_fetch(w, ws, item, resource, blocked=False, merged=merged)
 
 
 jobs.register(
@@ -170,8 +171,8 @@ def queue(
     merged: bool = False,
 ) -> None:
     """The extract job of an original just kept (a fetched page's, or a captured page's: ADR-084), in the write-back
-    that keeps it (docs/16 section 3); the item waits for it, unless it was merged into an article that was there
-    (marked merged: the item is duplicate already)."""
+    that keeps it (docs/16 section 3); the item waits for it, which ends it (duplicate, marked merged: a captured
+    page merged into an article that was there, R1-05)."""
     payload = {"resource_id": str(resource), "item_id": str(item), "artifact_id": str(artifact)}
     jobs.enqueue(
         w, ws, EXTRACT, payload | ({"merged": pipeline.MERGED} if merged else {}),
@@ -190,9 +191,9 @@ def wanted(row: Any, artifact: UUID) -> bool:
     )
 
 
-def _ended(ws: UUID, item: UUID, resource: UUID) -> jobs.WriteBack:
-    """The item ended with no version written: succeeded, its link and original there."""
-    return lambda w: pipeline.end_fetch(w, ws, item, resource, blocked=False)
+def _ended(ws: UUID, item: UUID, resource: UUID, merged: bool) -> jobs.WriteBack:
+    """The item ended with no version written: succeeded (duplicate, merged), its link and original there."""
+    return lambda w: pipeline.end_fetch(w, ws, item, resource, blocked=False, merged=merged)
 
 
 def _scope(conn: Connection, ws: UUID) -> None:
@@ -253,9 +254,11 @@ def page_title(made: Mapping[str, Any]) -> str | None:
     return None if title == made["source"]["url"] else title
 
 
-def _kept(ws: UUID, item: UUID, resource: UUID, original: storage.Stored, cleaned: Cleaned) -> jobs.WriteBack:
+def _kept(
+    ws: UUID, item: UUID, resource: UUID, original: storage.Stored, cleaned: Cleaned, merged: bool
+) -> jobs.WriteBack:
     """The version written and made the resource's current one, or the resource kept as a link, when it still wants
-    its body (wanted); the item ends either way."""
+    its body (wanted); the item ends either way (duplicate, merged)."""
 
     def write(w: jobs.Writes) -> None:
         pipeline.lock_save(w, ws, item)
@@ -266,7 +269,7 @@ def _kept(ws: UUID, item: UUID, resource: UUID, original: storage.Stored, cleane
                 w.execute(AS_LINK, page | {"description": cleaned.description})
             else:
                 _version(w, ws, resource, original, cleaned, page)
-        pipeline.end_fetch(w, ws, item, resource, blocked=False)
+        pipeline.end_fetch(w, ws, item, resource, blocked=False, merged=merged)
 
     return write
 
@@ -295,11 +298,12 @@ def run(engine: Engine, config: AppConfig, job: jobs.Claimed, lost: threading.Ev
     ws = job.workspace_id
     resource, item = UUID(str(job.payload["resource_id"])), UUID(str(job.payload["item_id"]))
     artifact = UUID(str(job.payload["artifact_id"]))
+    merged = job.payload.get("merged") == pipeline.MERGED  # a captured page merged into an article (ADR-084 point 3)
     with engine.begin() as conn:
         _scope(conn, ws)
         row = conn.execute(READ, {"ws": ws, "id": resource}).one_or_none()
         if row is None or not wanted(row, artifact):
-            return worker.Done(write=_ended(ws, item, resource))
+            return worker.Done(write=_ended(ws, item, resource, merged))
         asked = conn.execute(ITEM, {"ws": ws, "id": item}).one_or_none()
         try:
             original, data = storage.read(conn, config, ws, artifact)
@@ -336,13 +340,12 @@ def run(engine: Engine, config: AppConfig, job: jobs.Claimed, lost: threading.Ev
     made_by = row.made_by if captured else written
     saved = None if made_by is None else pipeline.title_of({}, "", made_by)
     # /网页 is kept as an article (ADR-060 point 3), and so is an article a captured page was merged into (ADR-084)
-    merged = job.payload.get("merged") == pipeline.MERGED
     as_link = body_length(made) < SHORT_CHARS and named != "article" and not merged
     cleaned = Cleaned(
         made, report, saved, as_link, found["description"], None if saver is None else UUID(str(saver)),
         CAPTURE_PARSER if captured else PARSER_VERSION,
     )  # fmt: skip
-    return worker.Done(write=_kept(ws, item, resource, original, cleaned))
+    return worker.Done(write=_kept(ws, item, resource, original, cleaned, merged))
 
 
 def handler(config: AppConfig, engine: Engine | None = None) -> worker.Handler:

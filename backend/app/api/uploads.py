@@ -67,11 +67,14 @@ async def _received(request: Request) -> uploads.Upload:
 
 
 def _staged(request: Request, principal: Principal, upload: uploads.Upload, media_type: str) -> storage.Stored:
+    """The upload staged, unless the same bytes are kept as a kind its purpose does not take (storage.OtherKind): a
+    page's WARC a fetch kept, or for a capture anything but a page (ADR-084 point 1)."""
     config: AppConfig = request.app.state.config
+    kinds = frozenset({uploads.HTML}) if upload.purpose == "capture" else uploads.TYPES
     with request.app.state.engine.begin() as conn:
         set_context(conn, workspace_id=principal.workspace_id, user_id=principal.user_id)
         still_signed_in(conn, principal)
-        return storage.stage(conn, config, principal.workspace_id, upload.data, media_type, upload.filename)
+        return storage.stage(conn, config, principal.workspace_id, upload.data, media_type, upload.filename, kinds)
 
 
 @router.post("/api/v1/assets", operation_id="uploadAsset", status_code=201)
@@ -93,16 +96,14 @@ async def upload_asset(request: Request) -> schemas.Asset:
         stored = await run_in_threadpool(_staged, request, principal, upload, media_type)
     except storage.Quarantined:
         raise ApiError("invalid_state") from None
+    except storage.OtherKind:  # the same bytes kept first as another kind: nothing written (R1-08)
+        raise ApiError("unsupported_media_type") from None
     except storage.StorageUnavailable as error:
         log.warning("uploadAsset: object store unavailable (%s)", error)
         raise ApiError("unavailable") from None
     except storage.Corrupt:
         log.error("uploadAsset: the store's row of the content contradicts it")
         raise ApiError("internal_error") from None
-    if stored.media_type not in uploads.TYPES:  # the same bytes kept as another kind first: no upload to save
-        raise ApiError("unsupported_media_type")
-    if upload.purpose == "capture" and stored.media_type != uploads.HTML:  # the same bytes first uploaded as another
-        raise ApiError("unsupported_media_type")
     asked = upload.purpose
     return schemas.Asset(
         id=stored.id, size_bytes=stored.size_bytes, media_type=stored.media_type,

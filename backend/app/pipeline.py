@@ -223,13 +223,14 @@ def lock_save(w: jobs.Writes, ws: UUID, item: UUID) -> UUID | None:
     return saved
 
 
-def end_fetch(w: jobs.Writes, ws: UUID, item: UUID, resource: UUID, blocked: bool) -> None:
+def end_fetch(w: jobs.Writes, ws: UUID, item: UUID, resource: UUID, blocked: bool, merged: bool = False) -> None:
     """A fetch's item ends (by the fetch job, or by the extract job after it once the page is kept: ADR-058):
-    succeeded, or needs_action with FETCH_BLOCKED and its resource needs_action (docs/09 section 2: only the link, its
-    body not to be had); its ingestion's state follows. An item a cancel ended first
-    stays as the cancel left it, and so do its resource and ingestion."""
+    succeeded (duplicate, a captured page merged into an article that was there: ADR-084 point 4), or needs_action
+    with FETCH_BLOCKED and its resource needs_action (docs/09 section 2: only the link, its body not to be had); its
+    ingestion's state follows. An item a cancel ended first stays as the cancel left it, and so do its resource and
+    ingestion."""
     lock_save(w, ws, item)
-    state, code = ("needs_action", FETCH_BLOCKED) if blocked else ("succeeded", None)
+    state, code = ("needs_action", FETCH_BLOCKED) if blocked else ("duplicate" if merged else "succeeded", None)
     ended = w.execute(END_FETCH, {"ws": ws, "item": item, "state": state, "code": code}).one_or_none()
     if ended is None:
         return
@@ -608,17 +609,15 @@ def _claim(
 
     A captured page (`page`, its file's row: _captured) is the original of the article its link makes when the save
     wants its body (ADR-084 point 3): no fetch, its extract job queued instead (captured), the file available, the
-    article local_only unless the save names a policy. Another type, or a save keeping the link only, is a link's
-    item, the file left staged."""
+    article no looser than local_only nor than it inherits now (_private) unless the save names a policy. Another
+    type, or a save keeping the link only, is a link's item, the file left staged."""
     made = _resource(raw, item.input_url, note)
     options = raw.get("options") or {}
-    link_only = options.get("fetch_content") is False or options.get("archive_policy") == "link_only"
+    link_only = _link_only(options)
     page = page if made["type"] == "article" and not link_only else None
     asked = options.get("ai_policy", "inherit")
     w.execute(text("SAVEPOINT made"))
-    resource = _insert(
-        w, ws, raw, made, LOCAL if page is not None and asked == "inherit" else asked, None if page is None else page.id
-    )
+    resource = _insert(w, ws, raw, made, asked, None if page is None else page.id)
     if known is not None and digest is not None:
         claimed = w.execute(
             text(
@@ -643,6 +642,8 @@ def _claim(
             return found.resource_id, made
     w.execute(text("RELEASE SAVEPOINT made"))
     if page is not None:
+        if asked == "inherit":
+            _private(w, ws, resource)
         _source(w, ws, ingestion, raw, capture, item, resource, "processing")
         captured(w, ws, ingestion, item.id, resource, page)
         return resource
@@ -659,8 +660,24 @@ def _claim(
     return resource
 
 
-LOCAL = "local_only"  # a captured page's article unless the save names a policy: no public content (ADR-084 point 3)
+LOCAL = "local_only"  # a captured page's article at the loosest: no public content (ADR-084 point 3)
 USED = text("UPDATE artifacts SET state = 'available' WHERE workspace_id = :ws AND id = :id AND state = 'staged'")
+NO_LOOSER = text("UPDATE resources SET ai_policy = :kept WHERE workspace_id = :ws AND id = :id AND ai_policy <> :kept")
+
+
+def _link_only(options: Mapping[str, Any]) -> bool:
+    """Whether a save keeps its links only (R039): nothing fetched, no captured page used (ADR-084 point 3)."""
+    return options.get("fetch_content") is False or options.get("archive_policy") == "link_only"
+
+
+def _private(w: jobs.Writes, ws: UUID, resource: UUID) -> None:
+    """A captured page's article no looser than local_only (ADR-084 point 3, R1-01): the policy in effect for it now,
+    an inherited one too (the strictest of the members' preferences: disabled when one says so), written on it, so that
+    no preference loosened later loosens it; local_only when that is looser. Its row locked already."""
+    row = w.execute(text(policy.READ_POLICIES), {"ws": ws, "ids": [resource]}).one()
+    now = policy.effective_from_rows([(row.id, row.type, row.ai_policy, row.preferences)], {row.id})[row.id].policy
+    kept = now if policy.STRICTNESS[now] > policy.STRICTNESS[LOCAL] else LOCAL
+    w.execute(NO_LOOSER, {"ws": ws, "id": resource, "kept": kept})
 
 
 def _captured(
@@ -792,11 +809,14 @@ def _join(
     it cancelled, its convert job with it, say) gets a convert job of this item's (ADR-083 point 2, R1-01), marked
     merged: the item is processing till that job ends it, as a new document's item is, so this save's receipt has
     what the conversion found (R2-04). A captured page merged into an article makes the page its original (ADR-084
-    point 3: recaptured)."""
+    point 3: _recaptured), unless the save keeps the link only (R1-04); its item is processing till the page's extract
+    job, marked merged, ends it duplicate, as a file's merged into its document (R1-05)."""
     _merge(w, ws, ingestion, resource, made, raw.get("options") or {})
     if item.asset_id is not None and item.input_url is not None:
-        _source(w, ws, ingestion, raw, capture, item, resource, "duplicate")
-        _recaptured(w, ws, ingestion, item, resource)
+        page = None if _link_only(raw.get("options") or {}) else _recaptured(w, ws, item, resource)
+        _source(w, ws, ingestion, raw, capture, item, resource, "duplicate" if page is None else "processing")
+        if page is not None:
+            captured(w, ws, ingestion, item.id, resource, page, merged=True)
         return resource
     sha256 = None
     if item.asset_id is not None:
@@ -810,23 +830,24 @@ def _join(
     return resource
 
 
-# An article a captured page is merged into (ADR-084 point 3): the page its original, its policy local_only when it
-# was inherit or remote_allowed (never looser); another type is left as it is.
+# An article a captured page is merged into (ADR-084 point 3): the page its original; another type is left as it is.
 RECAPTURED = text(
-    """UPDATE resources SET source_artifact_id = :file, updated_at = statement_timestamp(),
-              ai_policy = CASE WHEN ai_policy IN ('inherit', 'remote_allowed') THEN 'local_only' ELSE ai_policy END
+    """UPDATE resources SET source_artifact_id = :file, updated_at = statement_timestamp()
        WHERE workspace_id = :ws AND id = :id AND type = 'article'
        RETURNING id"""
 )
 PAGE = text("SELECT id, sha256 FROM artifacts WHERE workspace_id = :ws AND id = :id")
 
 
-def _recaptured(w: jobs.Writes, ws: UUID, ingestion: UUID, item: Any, resource: UUID) -> None:
-    """A captured page merged into the resource its link has: an article's original from now on (RECAPTURED), and
-    read by an extract job of this item's, marked merged (captured); the item stays duplicate whatever that job finds.
-    Another type keeps its type (docs/02 section 1): the page is not used, its file left staged."""
-    if w.execute(RECAPTURED, {"ws": ws, "id": resource, "file": item.asset_id}).one_or_none() is not None:
-        captured(w, ws, ingestion, item.id, resource, w.execute(PAGE, {"ws": ws, "id": item.asset_id}).one(), True)
+def _recaptured(w: jobs.Writes, ws: UUID, item: Any, resource: UUID) -> Any:
+    """A captured page merged into the resource its link has (its row locked: _merge): an article's original from now
+    on (RECAPTURED), its policy no looser than local_only nor than it inherits now (_private); gives the page's row
+    (PAGE), for its extract job. Another type keeps its type (docs/02 section 1): None, the page not used, its file
+    left staged."""
+    if w.execute(RECAPTURED, {"ws": ws, "id": resource, "file": item.asset_id}).one_or_none() is None:
+        return None
+    _private(w, ws, resource)
+    return w.execute(PAGE, {"ws": ws, "id": item.asset_id}).one()
 
 
 # A file's document with no content version yet: its file's hash (the convert job's key), else nothing.

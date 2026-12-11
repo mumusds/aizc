@@ -14,6 +14,7 @@ import pytest
 from conftest import browser, writes
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from test_ai_policy import prefer
 from test_cancel_retry_api import cancel, issue
 from test_ingestion_preview import preview
 from test_ingestions_api import Saver
@@ -136,6 +137,20 @@ def test_a_new_page_s_article_is_local_only_unless_the_save_names_a_policy(
 
 
 @pytest.mark.parametrize(
+    ("preferred", "kept"), [("disabled", "disabled"), ("local_only", "local_only"), ("remote_allowed", "local_only")]
+)
+def test_a_new_page_s_article_is_no_looser_than_what_an_article_inherits_now(
+    saver: Saver, run: Callable[[], None], preferred: str, kept: str
+) -> None:
+    """ADR-084 point 3 (R1-01): no policy named, the stricter of local_only and what an article inherits now (the
+    members' strictest preference), written on it: a member who keeps articles from every model keeps this one too."""
+    prefer(saver.db, saver.account.workspace_id, saver.account.user_id, article=preferred)
+    assert saver.post(capture_of([page_file(saver)])).status_code == 202
+    run()
+    assert [row[4] for row in articles(saver)] == [kept]
+
+
+@pytest.mark.parametrize(
     ("url", "fields", "made"),
     [
         (REPO, {}, ("project", None)),  # a repository is a project, as a link is (ADR-084 point 3)
@@ -161,16 +176,19 @@ def test_a_capture_that_is_not_an_article_wanting_its_body_takes_nothing_from_th
 
 
 @pytest.mark.parametrize(
-    ("before", "after"),
-    [("inherit", "local_only"), ("remote_allowed", "local_only"), ("local_only", "local_only"),
-     ("disabled", "disabled")],
+    ("before", "preferred", "after"),
+    [("inherit", None, "local_only"), ("inherit", "disabled", "disabled"), ("inherit", "local_only", "local_only"),
+     ("remote_allowed", None, "local_only"), ("local_only", None, "local_only"), ("disabled", None, "disabled")],
 )  # fmt: skip
 def test_a_capture_merged_into_an_article_makes_the_page_its_original(
-    saver: Saver, run: Callable[[], None], before: str, after: str
+    saver: Saver, run: Callable[[], None], before: str, preferred: str | None, after: str
 ) -> None:
     """ADR-084 point 3: the link saved first (its fetch not run yet), then captured with a key of its own: one resource
-    for the link, the capture's item duplicate, the page the article's original, its policy never looser, an extract
-    job of the capture's item marked merged; the first save's item as it was."""
+    for the link, the page the article's original, its policy no looser than local_only nor than it inherits now
+    (R1-01), an extract job of the capture's item marked merged, the item processing till that job ends it (R1-05);
+    the first save's item as it was."""
+    if preferred is not None:
+        prefer(saver.db, saver.account.workspace_id, saver.account.user_id, article=preferred)
     first = saver.save(URL, options={"ai_policy": before})["ingestion_id"]
     run()
     ((resource, *_),) = articles(saver)
@@ -178,7 +196,7 @@ def test_a_capture_merged_into_an_article_makes_the_page_its_original(
     second = saver.post(capture_of([file])).json()["ingestion_id"]
     run()
     (item,) = saver.status(second)["items"]
-    assert (item["status"], item["resource_id"]) == ("duplicate", str(resource))
+    assert (item["status"], item["resource_id"]) == ("processing", str(resource))
     ((_, kind, _, original, policy, *_),) = articles(saver)
     assert (kind, str(original), policy) == ("article", file, after)
     assert file_state(saver, file) == "available"
@@ -187,6 +205,58 @@ def test_a_capture_merged_into_an_article_makes_the_page_its_original(
     ]
     assert [row[4] for row in jobs_of(saver, "fetch")] == ["queued"]  # the first save's, still to run
     assert [i["status"] for i in saver.status(first)["items"]] == ["processing"]
+
+
+@pytest.mark.parametrize("options", [{"fetch_content": False}, {"archive_policy": "link_only"}])
+def test_a_capture_keeping_the_link_only_merged_into_an_article_takes_nothing_from_the_page(
+    saver: Saver, run: Callable[[], None], options: dict[str, Any]
+) -> None:
+    """ADR-084 point 3 (R1-04): merged as a link's item is, whatever the article has: its original and policy as
+    they were, no extract job of its own, the file left staged, the item duplicate."""
+    page = page_file(saver)
+    made = saver.post(capture_of([page])).json()["ingestion_id"]
+    run()
+    (before,) = articles(saver)
+    other = page_file(saver, PAGE.replace(b"only", b"still"), "again.html")
+    second = saver.post(capture_of([other], options=options)).json()["ingestion_id"]
+    run()
+    ((resource, kind, _, original, policy_now, *_),) = articles(saver)
+    assert (resource, kind, str(original), policy_now) == (before[0], "article", page, before[4])
+    (made_item,) = saver.status(made)["items"]
+    assert [row[3] for row in jobs_of(saver, extracting.EXTRACT)] == [uuid.UUID(made_item["id"])]
+    assert file_state(saver, other) == "staged"
+    assert [i["status"] for i in saver.status(second)["items"]] == ["duplicate"]
+
+
+def test_a_capture_merged_into_an_article_may_be_cancelled_till_its_extraction_ends(
+    saver: Saver, run: Callable[[], None]
+) -> None:
+    """ADR-084 points 3 and 5 (R1-05): its item waits for its extract job, so the save is in progress: a cancel is 200,
+    the job and the item cancelled; the article, another save's, stays out of the trash; that save's item as it
+    was."""
+    first = saver.save(URL)["ingestion_id"]
+    run()
+    ((resource, *_),) = articles(saver)
+    second = saver.post(capture_of([page_file(saver)])).json()["ingestion_id"]
+    run()
+    assert saver.status(second)["status"] == "processing"
+    assert cancel(saver, second).status_code == 200
+    assert [i["status"] for i in saver.status(second)["items"]] == ["cancelled"]
+    assert [row[4] for row in jobs_of(saver, extracting.EXTRACT)] == ["cancelled"]
+    assert saver.rows("SELECT type, deleted_at FROM resources WHERE id = %s", resource) == [("article", None)]
+    assert [i["status"] for i in saver.status(first)["items"]] == ["processing"]
+
+
+def test_a_capture_of_another_address_of_the_same_page_is_merged_into_it(saver: Saver, run: Callable[[], None]) -> None:
+    """ADR-084 point 2 (R1-07): source_url's identity is the one a merge finds it by: the address with a tracking
+    parameter is the same page."""
+    saver.post(capture_of([page_file(saver)]))
+    run()
+    other = page_file(saver, PAGE.replace(b"only", b"again"), "again.html")
+    second = saver.post(capture_of([other], f"{URL}?utm_source=feed")).json()["ingestion_id"]
+    run()
+    ((resource, *_),) = articles(saver)
+    assert [i["resource_id"] for i in saver.status(second)["items"]] == [str(resource)]
 
 
 def test_a_capture_merged_into_another_type_changes_nothing_of_it(saver: Saver, run: Callable[[], None]) -> None:
@@ -206,11 +276,13 @@ def test_a_capture_merged_into_another_type_changes_nothing_of_it(saver: Saver, 
 
 @pytest.mark.parametrize(
     "url",
-    ["ftp://news.example.org/story", "https://news.example.org/story.", "mailto:someone@example.org", "not a link"],
-)
+    ["ftp://news.example.org/story", "https://news.example.org/story.", "mailto:someone@example.org", "not a link",
+     "http://news.example.org:70000/story", "https://[::1/story"],
+)  # fmt: skip
 def test_a_source_url_that_is_not_one_http_link_is_refused_and_nothing_is_written(saver: Saver, url: str) -> None:
-    """ADR-084 point 2: read as the text's links are, source_url must be one http(s) link, whole; else 422 naming
-    body.source_url, before anything is written (preview the same)."""
+    """ADR-084 point 2: read as the text's links are, source_url must be one http(s) link, whole, with an identity a
+    merge finds it by (R1-07: not a port past 65535, nor a bracket left open); else 422 naming body.source_url, before
+    anything is written (preview the same)."""
     file = page_file(saver)
     for answered in (preview(saver, capture_of([file], url)), saver.post(capture_of([file], url))):
         assert answered.status_code == 422, answered.text
