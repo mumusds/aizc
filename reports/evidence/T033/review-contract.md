@@ -180,3 +180,28 @@
 - 第 5a 片（C-01）：在 `d19351c` 与 `b2a0cac` 上都是 1/1，草稿写进别的账号的回执（`mutants-t033-closing-upload.log` `c7e8e14589062ff75c69e93c7b327a0b493f02c387d8ddd2f6c34799eb84ef7c`、`mutants-t033-closing-upload-b.log` `ec73b5078e91f42c1e1cdead2ff2031988181bc82478cba6644135110c7f62e7`）。
 
 收口复核：高、中级 5 条，误报 0，都是第 8 轮修复带进来的或没写准的（C-01、C-02、C-05 是代码，C-03、C-04 是合同的说法）。按项目的做法（2026-12-01 人授权代理处理收口复核，`reports/evidence/T018/review.md` 的“收口再复核”）：修好以后只对这些修复再做一次收口复核，不加轮。
+
+## 收口再复核（第 1 次）
+
+只审收口复核以后的修复：合同片 `39f94f8..667961b`（ADR-083 的改写 `0fc85e5` 与收口复核的记录），实现片的 `d19351c`、`b2a0cac`（第 5a 片，C-01）、`8ddd784`、`8ca1d2a`（第 4b 片，C-02）、`bf74c8e`（第 4a 片，C-05），与经 `a872fef` 合并进来的 `ff31f40`。`reports/runtime/codex-review-20261211T040107Z-rclosing.9qV8Ns/review.json`（SHA-256 `d94803ca4a0379d6cc1ae151da973b61cf6bf6da329f40335e73efbcd055b4f7`）：要修改，0 高 3 中 0 低，2 条跟进。3 条都核实成立。
+
+- **RC-01（中）C-02 保住了代码的缩进，包着代码的链接却可能丢了。** 核实：`_Inline.done()` 对 `<pre>` 自己的 `code` 标记不去空白，包着它的链接、删除线照旧去两端的空白；`<a href><pre>    x</pre>note</a>` 成了 `code` 0–5 与链接 4–9，两个标记交叉，阅读器（ADR-074：跨过另一个标记边界的去掉）里链接没了。表格里有别的正文时才复现（单独一张表时页面选了别的正文，第一次写的用例因此没有失败）。另查出一处同源的：范围相同的几个标记按类型的名字排，`code` 在 `link` 前，阅读器与 Markdown 导出都不在代码里放别的标记，`<a href><code>f()</code></a>`（网页与 Markdown 的段落里也是）的链接同样没了。修改（第 4b 片 `e8e27eb`、`1790e9f`）：去两端的空白时只去 `<pre>` 的文字以外的空格与换行，外面的标记仍包住整段代码；范围相同的标记里代码排在最里层。用例：表格单元格里被链接、删除线包着的缩进代码，与只有链接包着的代码（`tests/unit/test_content_tables_math.py`）；段落里范围相同的链接与代码、删除线与代码、上标与代码（`tests/unit/test_content_extract.py`）；阅读器的表格单元格里链接包着代码、代码保留缩进（`frontend/apps/web/src/reader.test.tsx`；把用例的标记手工换成原来交叉的、代码在外的，这个用例都失败，没有存日志）。ADR-083 第 3 条与验收写明（`10a5a15`）。
+- **RC-02（中）C-01 的换号用例走的不是真实的路径。** 核实：两个用例都让回执的轮询（`GET`）回 403 `csrf_failed`；读取不带 CSRF 令牌，真实的服务器不这样回。别的账号的会话下，旧回执的读取是 404（找不到那次存入），由 `store.confirm` 核对、换过去；同一个账号的新会话下读取照常回 200，只有写请求因令牌被拒才看得出，而上传自己正是写请求：上传回 403 `csrf_failed` 时 `upload()` 当作没能上传，`uploadThen` 清掉了上传中的记号，`useApi()` 的重查随即换首页，旧首页卸下时草稿就丢了（审核的第 2 条跟进）。修改（第 5a 片 `e99b8bd`、`eb52480`）：上传因令牌被拒是单独的一种结果（`refused`），提示照旧是没能上传，页面记下这份草稿，首页卸下时会话已变的照会话结束留在回执里；命令栏改了、再按回车就不再记；别的 403 照旧是没能上传。用例改成真实的路径：别的账号——回执的读取 404、`/auth/me` 是新账号，命令栏空、没有附件、没有回执；同一个账号——第二个附件的上传回 403 `csrf_failed`，换到新会话的首页，输入与附件回到命令栏、回执说没存成、什么都没有发。另加三个：令牌被拒、重查回 503（会话没变），以后回执的读取回 401、同一用户登录回来，命令栏没改的草稿放回、改过的不放回；别的 403 以后会话结束，什么都不留。ADR-083 第 5 条与验收写明（`10a5a15`）。
+- **RC-03（中）C-04 把“原来的任务不能重试”写成了“文件不能再转”。** 核实：`pipeline._join` 对还没有正文的文档（`current_version_id` 为空）给新的项排一个转换任务（键是新项的 id），按当时的规则转换；原来的任务、项与回执不动。修改（只改合同的说法，`10a5a15`）：ADR-083 第 3 条与代价写明原来的结果不变、升级以后再存一次同一个文件按新的规则转，T036 的回滚演练分清这两种操作。
+
+跟进：阅读器的表格单元格用行内的 `<code>`，`reader.css` 的 `white-space: pre` 只给代码块与公式，单元格里代码的四个空格在浏览器里会并成一个（转出的文字里缩进在，显示时看不出）：留给阅读器的任务（T008）在浏览器里核对；上传自己因令牌被拒的那一条已在 RC-02 里修好。
+
+修复以后的检查（`reports/runtime/t033-review/checks-recheck1/`，`checks-d.sh` SHA-256 `7fb76f7fee4e90ad860a0f01619366d896b5c40c448966881084c6239b6a4ce3`，`summary-d.txt` `f69062bdd4fdd1319696c4b2a10fbc11462917bd0b2e7ee49df6e58d2e8c6f4f`），ADR-083 的改写逐片合并上来以后，各片在自己的提交上、工作区干净，一次只跑一样：
+
+- 新用例在修改以前的代码上失败：RC-01 两个（`reports/runtime/t033-mutants/rc01-before-fix.out`，SHA-256 `2616535cefdb4484a84b9604fffeb6cc35ac515dc02cb95c7e916b4174b57cb3`），RC-02 同一个账号的那个（`rc02-before-fix.out`，`de8fbbec4a3281249efb8fea25a6e995b8bb41c17198cea8aa9c989ede988503`；改写成 404 的别的账号的用例在原来的代码上本来就通过）。
+- 合同片 `10a5a15`：docs、reference、design、manifest 四档通过，`gen_docs.py --check` 一致。
+- 第 4b 片 `c1b1fd4`：`tests/unit` 与 `tests/contract` 1629 个通过；抽取网页的那组（转换、存入文件、抽取、抓取、图片、元数据、结构七个文件）315 个通过；ruff、`ruff format --check`、mypy 通过。
+- 第 5a 片 `771d1bf`：`npm test --workspace frontend/apps/web` 912 个通过，lint、prettier、typecheck 通过。
+- 端到端片 `0f7d59c`：ruff、format、mypy、lint、prettier、typecheck 通过；回归（`regress-recheck1-0f7d59c7/`，`summary.txt` `0cfee936595ff33dd69f51f7e70d1c3aa50ba10360314aa324d15885218eee74`）：网页 915 个通过；`tests/e2e/uploads.spec.ts` 三个浏览器通过；`tests/unit` 与 `tests/contract` 1629 个、`tests/security` 2481 个通过（分开的 pytest 进程，都带 `-W error`，真实 PostgreSQL 17）；`tests/integration` 第一次 1 个失败 1 个错误（`integration.out`，`9f1480a72cdbea2f348be632c0c9a0cca486fd29858283c00aa058e1be0061c0`）：失败的是已知不稳的 `test_worker.py::test_a_database_that_stops_answering_an_open_connection_ends_the_worker`（等子进程超过 20 秒），错误是它被杀的子进程留下的未关闭管道在 `-W error` 下算到下一个用例的准备阶段；单独再跑一次全部 394 个通过（`integration-2.out`，`d73427ea75801ab67215420f1639228cbb03d890ffb45c4710b45fddd6357386`），与收口复核那次相同，不是这次的修改。
+
+变异测试（脚本 `reports/runtime/t033-mutants/mutants-t033-recheck.py`，SHA-256 `48a90be763f64974a2d1b65ea0a62efb10837e72f648c69f7b7acad11d4ac485`，不写字节码；每个变异体都是去掉修复）：
+
+- 第 4b 片（RC-01）在合并以后的 `c1b1fd4` 上 3/3（`mutants-t033-recheck-convert-docs-c1b1fd41.log` `fcbe9f8e19611e5a9332bed40890073588544ed2867c437c42861ed496fbdfbf`）：包着 `<pre>` 的标记照旧去开头的空格；所有标记都去空白（`<pre>` 自己的代码标记也去）；范围相同的标记按类型的名字排（代码在外）。第一次在 `e8e27eb` 上跑时还有一个“照旧去末尾的空格”，它存活（`mutants-t033-recheck-convert-docs-first.log` `7167652b2ff582b3e3783eefb8a61d35408a4fd49be2929b51532b4a0170584b`）：`<pre>` 的文字结尾的空白已经去掉（T046 的规则），标记的末尾落不到代码里的空格上，这个变异体与原来的代码等价，从脚本里去掉了。
+- 第 5a 片（RC-02）在合并以后的 `771d1bf` 上 4/4（`mutants-t033-recheck-upload-771d1bfd.log` `32ea6cfe12ec9017e100bb36964d86a82ec972bdf16df47d666d6758eada8038`）：令牌被拒照旧当作没能上传；任何 403 都当作令牌被拒（第一次在 `e99b8bd` 上它存活，`mutants-t033-recheck-upload-first.log` `29d8edcfa3016d2cfb093ce414b5d70f87f103ccb2b753707679746e01c102ad`，补了“别的 403 以后会话结束什么都不留”的用例 `eb52480`）；首页卸下时不看被拒的那份草稿；命令栏改了仍留着。收口复核的 C-01 变异体（草稿写进别的账号的回执）在改写以后的用例上仍被杀死（`mutants-t033-closing-upload-c.log` `71598a3afaa924b76b274c2a2a0b0c1aac4218a8c2236d0e008ab5aa3f0050f2`）。
+
+收口再复核第 1 次：高、中级 3 条（收口复核 5 条），误报 0，比收口复核少。修好以后对这些修复做第 2 次收口再复核。
