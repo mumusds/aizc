@@ -16,10 +16,11 @@ SILENT = frozenset({"script", "style", "template", "title", "link", "meta"})  # 
 CONTROLS = frozenset({"button", "datalist", "input", "optgroup", "option", "select", "textarea"})
 # What the page does not show as text, which cleaning drops too (app.content.extract.DROPPED): code made whole before
 # it, its text then in their place, reads none of it either: SILENT, what a control holds, a frame's, an object's or a
-# medium's fallback, a graphic's, a dialog's (ADR-084 point 6, extract review R2-02). Navigation is shown: cleaning
+# medium's fallback (noembed's and noframes' too, R3-05), a graphic's, a dialog's (ADR-084 point 6, extract review
+# R2-02). Navigation is shown: cleaning
 # drops it as such, but not in code, which it never reaches into (ADR-068).
-UNREAD = SILENT | CONTROLS | frozenset({"noscript", "iframe", "frame", "frameset", "object", "embed", "applet",
-                                        "video", "audio", "canvas", "svg", "dialog"})  # fmt: skip
+UNREAD = SILENT | CONTROLS | frozenset({"noscript", "iframe", "frame", "frameset", "noframes", "object", "embed",
+                                        "noembed", "applet", "video", "audio", "canvas", "svg", "dialog"})  # fmt: skip
 # Decoration a class names (docs/36 section 3.2): line numbers, rows of them, a WeChat snippet's index.
 DECOR = ("gutter", "lineno", "linenos", "line-numbers-rows", "line-number", "code-snippet__line-index",
          "hljs-ln-numbers")  # fmt: skip

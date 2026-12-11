@@ -62,15 +62,27 @@ DROPPED = code_blocks.UNREAD | {"nav"}
 SILENT = code_blocks.SILENT  # none of the page's content
 # The attributes MathML shows a formula with (MathML Core and MathML 3's presentation and annotation attributes), the
 # only ones a page's MathML keeps: none that runs (on...), styles or holds an address, under any name, nor HTML's in it
-# (an image's srcset in mtext or annotation-xml): ADR-084 point 6, R1-02, extract review R2-08. Names as the parser
-# gives them, in lower case.
-MATH_KEPT = frozenset({"accent", "accentunder", "align", "alttext", "bevelled", "close", "columnalign", "columnlines",
-                       "columnspacing", "columnspan", "denomalign", "depth", "dir", "display", "displaystyle",
-                       "encoding", "equalcolumns", "equalrows", "fence", "form", "frame", "framespacing", "height",
-                       "largeop", "linethickness", "lquote", "lspace", "mathbackground", "mathcolor", "mathsize",
-                       "mathvariant", "maxsize", "minsize", "movablelimits", "notation", "numalign", "open", "rowalign",
-                       "rowlines", "rowspacing", "rowspan", "rquote", "rspace", "scriptlevel", "separator",
-                       "separators", "stretchy", "symmetric", "voffset", "width", "xmlns"})  # fmt: skip
+# (an image's srcset in mtext or annotation-xml): ADR-084 point 6, R1-02, extract review R2-08. MathML 3's
+# presentation attributes all (maction's choice, a table's layout, elementary math, line breaking, the deprecated
+# font and color ones: R3-04) and MathML 4's intent and arg, but none naming an address (href, src, altimg,
+# definitionURL, macros) or another element (id, xref, indenttarget). Names as the parser gives them, in lower case.
+MATH_KEPT = frozenset({"accent", "accentunder", "actiontype", "align", "alignmentscope", "alttext", "arg", "background",
+                       "bevelled", "charalign", "charspacing", "close", "color", "columnalign", "columnlines",
+                       "columnspacing", "columnspan", "columnwidth", "crossout", "decimalpoint", "denomalign", "depth",
+                       "dir", "display", "displaystyle", "edge", "encoding", "equalcolumns", "equalrows", "fence",
+                       "fontfamily", "fontsize", "fontstyle", "fontweight", "form", "frame", "framespacing",
+                       "groupalign", "height", "indentalign", "indentalignfirst", "indentalignlast", "indentshift",
+                       "indentshiftfirst", "indentshiftlast", "infixlinebreakstyle", "intent", "largeop",
+                       "leftoverhang", "length", "linebreak", "linebreakmultchar", "linebreakstyle", "lineleading",
+                       "linethickness", "location", "longdivstyle", "lquote", "lspace", "mathbackground", "mathcolor",
+                       "mathsize", "mathvariant", "maxsize", "maxwidth", "mediummathspace", "minlabelspacing",
+                       "minsize", "mode", "movablelimits", "mslinethickness", "notation", "numalign", "open",
+                       "overflow", "position", "rightoverhang", "rowalign", "rowlines", "rowspacing", "rowspan",
+                       "rquote", "rspace", "scriptlevel", "scriptminsize", "scriptsizemultiplier", "selection",
+                       "separator", "separators", "shift", "side", "stackalign", "stretchy", "subscriptshift",
+                       "superscriptshift", "symmetric", "thickmathspace", "thinmathspace", "valign",
+                       "verythickmathspace", "verythinmathspace", "veryverythickmathspace", "veryverythinmathspace",
+                       "voffset", "width", "xmlns"})  # fmt: skip
 HEADINGS = {f"h{n}": n for n in range(1, 7)}
 CONTAINERS = frozenset(
     {
@@ -480,8 +492,10 @@ class _Cleaner:
             self.replace(script, math)
             self.made.add(id(math))
         for wrapper in self.soup.find_all(class_="katex-display"):
+            if wrapper.decomposed or _why_dropped(wrapper) is not None:  # a control so named is dropped (R3 follow-up)
+                continue
             shown = wrapper.find("math")
-            if isinstance(shown, Tag) and not wrapper.decomposed:
+            if isinstance(shown, Tag):
                 shown["display"] = "block"
                 self.replace(wrapper, shown.extract())
 

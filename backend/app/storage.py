@@ -233,6 +233,24 @@ def put(
     return _saved(conn, config, workspace_id, data, media_type, original_filename, "available")
 
 
+# The rows an upload of some bytes takes: the row at their key, and any other of the same content (a key written
+# another way).
+SAME = text(
+    """SELECT id, object_key, sha256, size_bytes, state, media_type FROM artifacts
+       WHERE workspace_id = :ws AND (object_key = :key OR sha256 = :sha256) ORDER BY id FOR UPDATE"""
+)
+
+
+def lock_same(conn: Executes, workspace_id: UUID, data: bytes) -> None:
+    """The rows `stage` (or `put`) of these bytes takes, locked now, before the caller takes another: a request takes a
+    file's row before its session's, which comes last (auth.still_signed_in), so while it waits for the file it holds
+    nothing a request waiting for that session needs (extract review R3-01: an upload of a page whose extract write-back
+    holds the file, a refresh of its article in the same session holding the article and waiting for the session's row
+    the upload held, and the write-back waiting for the article, waited on each other in a circle)."""
+    sha256 = hashlib.sha256(data).hexdigest()
+    conn.execute(SAME, {"ws": workspace_id, "key": object_key(workspace_id, sha256), "sha256": sha256})
+
+
 def stage(
     conn: Executes,
     config: AppConfig,
@@ -295,13 +313,7 @@ def _put(
             {"ws": workspace_id, "key": key, "media_type": media_type, "sha256": sha256, "size": len(data),
              "name": original_filename, "state": state},
         )  # fmt: skip
-        rows = conn.execute(  # the row at the key, and any other of the same content (a key written another way)
-            text(
-                """SELECT id, object_key, sha256, size_bytes, state, media_type FROM artifacts
-                   WHERE workspace_id = :ws AND (object_key = :key OR sha256 = :sha256) ORDER BY id FOR UPDATE"""
-            ),
-            {"ws": workspace_id, "key": key, "sha256": sha256},
-        ).all()
+        rows = conn.execute(SAME, {"ws": workspace_id, "key": key, "sha256": sha256}).all()
         if rows:
             break
     else:

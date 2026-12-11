@@ -240,7 +240,8 @@ def test_a_model_changes_no_code_but_its_language() -> None:
     ]  # fmt: skip
 
 
-UNREAD = ["noscript", "iframe", "object", "applet", "video", "audio", "canvas", "svg", "dialog", "frameset"]
+UNREAD = ["noscript", "iframe", "object", "applet", "video", "audio", "canvas", "svg", "dialog", "frameset",
+          "noembed", "noframes"]  # fmt: skip
 
 
 @pytest.mark.parametrize("element", UNREAD)
@@ -256,6 +257,7 @@ UNREAD = ["noscript", "iframe", "object", "applet", "video", "audio", "canvas", 
 def test_what_cleaning_drops_is_no_code(element: str, page: str) -> None:
     """ADR-084 point 6 (extract review R2-02): code is made whole before the page is cleaned, and its text replaces it,
     so it reads nothing the page does not show as text, which cleaning drops (a frame's, an object's or a medium's
-    fallback, a graphic's, a dialog's): read from the top, or line by line (a LINES class, an <li>). Navigation is
-    shown, and stays code (ADR-068: test_cleaning_never_reaches_into_code)."""
+    fallback, noembed's and noframes' among them: extract review R3-05; a graphic's, a dialog's): read from the top,
+    or line by line (a LINES class, an <li>). Navigation is shown, and stays code (ADR-068:
+    test_cleaning_never_reaches_into_code)."""
     assert codes(page.format(element)) == [{"language": None, "code": "x = 1\ny = 2"}]

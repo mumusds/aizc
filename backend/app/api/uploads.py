@@ -68,11 +68,14 @@ async def _received(request: Request) -> uploads.Upload:
 
 def _staged(request: Request, principal: Principal, upload: uploads.Upload, media_type: str) -> storage.Stored:
     """The upload staged, unless the same bytes are kept as a kind its purpose does not take (storage.OtherKind): a
-    page's WARC a fetch kept, or for a capture anything but a page (ADR-084 point 1)."""
+    page's WARC a fetch kept, or for a capture anything but a page (ADR-084 point 1). The file's row, if it is there,
+    is taken before the session's, then nothing is written before the session is found still signed in (extract
+    review R3-01)."""
     config: AppConfig = request.app.state.config
     kinds = frozenset({uploads.HTML}) if upload.purpose == "capture" else uploads.TYPES
     with request.app.state.engine.begin() as conn:
         set_context(conn, workspace_id=principal.workspace_id, user_id=principal.user_id)
+        storage.lock_same(conn, principal.workspace_id, upload.data)
         still_signed_in(conn, principal)
         return storage.stage(conn, config, principal.workspace_id, upload.data, media_type, upload.filename, kinds)
 

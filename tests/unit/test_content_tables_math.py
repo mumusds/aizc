@@ -248,3 +248,23 @@ def test_the_page_s_mathml_keeps_only_what_mathml_shows_a_formula_with(where: st
         assert "e.org" not in mathml
         assert '<mi mathvariant="bold">x</mi>' in mathml
         assert '<annotation-xml encoding="text/html">' in mathml
+
+
+def test_the_page_s_mathml_keeps_what_picks_and_lays_out_the_expression_shown() -> None:
+    """ADR-084 point 6 (extract review R3-04): what picks the expression a formula shows (maction's actiontype and
+    selection) and lays its table out (mtable's columnwidth) are MathML's own, kept as written."""
+    page = (
+        '<math display="block"><maction actiontype="toggle" selection="2"><mi>a</mi><mi>b</mi></maction>'
+        '<mtable columnwidth="2em auto"><mtr><mtd><mn>1</mn></mtd><mtd><mn>2</mn></mtd></mtr></mtable></math>'
+    )
+    (mathml,) = [b["attrs"]["mathml"] for b in canonical.walk(cleaned(page)) if b["type"] == "math"]
+    assert '<maction actiontype="toggle" selection="2">' in mathml
+    assert '<mtable columnwidth="2em auto">' in mathml
+
+
+def test_a_control_named_as_katex_s_display_math_is_dropped_with_its_formula() -> None:
+    """ADR-084 point 6 (extract review round 3, a follow-up): KaTeX's display math is taken as a formula, but not a
+    control (a button) whose class names it: cleaning drops that, and what it holds with it."""
+    found = cleaned('<p>前</p><button class="katex-display"><math><mi>HIDDEN</mi></math></button><p>后</p>')
+    assert [b["type"] for b in found] == ["paragraph", "paragraph"]
+    assert "HIDDEN" not in str(found)

@@ -83,7 +83,8 @@ DESCRIPTION_MAX = 1000
 # docs/09 2.0: a page with less body than this, in characters, is kept as a link (Readability's charThreshold; ADR-060)
 SHORT_CHARS = 500
 
-# The resource (_about's parameters); its title; when the job's file was received (a captured page's, not yet the
+# The resource (_about's parameters); its title; whether it is deleted (a capture merged into it is read only while
+# it is not: ADR-084 point 4, extract review R3-03); when the job's file was received (a captured page's, not yet the
 # original of an article it was merged into: ADR-084 point 3, R3-02); the links its items were written with (a
 # captured page's: ADR-084 point 4, the title to replace while it is still one of them, ADR-059: the article was made
 # by one, not always the item accepted first, extract review R1-07); whether a capture of the article accepted after
@@ -96,7 +97,7 @@ SHORT_CHARS = 500
 # same content it found there: ADR-084 point 4); one that ended writing nothing (the article edited meanwhile, say)
 # does not (extract review R1-02).
 RESOURCE = """SELECT r.type, r.title, r.source_artifact_id, r.current_version_id, r.source_kind,
-                      a.created_at AS received,
+                      r.deleted_at IS NOT NULL OR r.library_state = 'deleted' AS deleted, a.created_at AS received,
                       (SELECT array_agg(i.input_url ORDER BY i.created_at, i.ordinal, i.id) FROM ingestion_items i
                        WHERE i.workspace_id = r.workspace_id AND i.resource_id = r.id AND i.input_url IS NOT NULL
                       ) AS links,
@@ -158,18 +159,24 @@ SAME_VERSION = text(
 )
 # The same content read again (ADR-084 point 4, R2-03, R3-03): its version and those made of it step by step (the
 # structure job's, app.structuring; the images job's, app.imaging: each one's source the content of the one before, the
-# same parser, its pipeline that one's and a step more), the newest first: one made of another is made after it.
+# same parser, its pipeline that one's and a step more): those nothing was made of first, the newest of them first.
+# Not by when they were written alone: a version's created_at is when its transaction began, and an images job's
+# write-back begun before the structure job's, waiting for the resource while that one committed, makes its version
+# of that one's, the older of the two (extract review R3-02).
 NEWEST = text(
     """WITH RECURSIVE ours AS (
-           SELECT id, content_hash, pipeline_version, created_at FROM content_versions
+           SELECT id, content_hash, source_hash, pipeline_version, created_at FROM content_versions
            WHERE workspace_id = :ws AND resource_id = :resource AND id = :version
          UNION
-           SELECT v.id, v.content_hash, v.pipeline_version, v.created_at
+           SELECT v.id, v.content_hash, v.source_hash, v.pipeline_version, v.created_at
            FROM content_versions v
            JOIN ours o ON v.source_hash = o.content_hash AND starts_with(v.pipeline_version, o.pipeline_version || ' ')
            WHERE v.workspace_id = :ws AND v.resource_id = :resource AND v.parser_version = :parser
        )
-       SELECT id FROM ours ORDER BY created_at DESC, id DESC"""
+       SELECT o.id FROM ours o
+       ORDER BY EXISTS (SELECT 1 FROM ours m WHERE m.source_hash = o.content_hash
+                                                 AND starts_with(m.pipeline_version, o.pipeline_version || ' ')),
+                o.created_at DESC, o.id DESC"""
 )
 # A capture merged into the resource, its extract job not cancelled (ADR-084 point 4, R2-01).
 MERGED_IN = text(
@@ -280,15 +287,16 @@ def _about(ws: UUID, resource: UUID, artifact: UUID, job: UUID) -> dict[str, Any
 def wanted(row: Any, artifact: UUID, merged: bool) -> bool:
     """Whether the resource is there, still an article, and wants this original read: a fetched page's, or a new
     article's captured page, while the resource points at it with no version yet; a captured page merged into an
-    article (the job marked merged) whatever versions and original it has; a new article's captured page also when the
-    original is a page read for a save accepted before its own (earlier: C5-01). A capture never once a capture of the
-    article accepted later has been read (superseded; ADR-084 point 4, R3-02, R5-03, C5-01). The same bytes are one
-    file (ADR-058), so a new article's capture whose job comes after a merged one's that wrote finds this original too:
-    it writes nothing then (R1-03)."""
+    article (the job marked merged) whatever versions and original it has, while the article is not deleted (ADR-084
+    point 4, extract review R3-03: a fetched page's original is read in the trash too, ADR-058); a new article's
+    captured page also when the original is a page read for a save accepted before its own (earlier: C5-01). A
+    capture never once a capture of the article accepted later has been read (superseded; ADR-084 point 4, R3-02,
+    R5-03, C5-01). The same bytes are one file (ADR-058), so a new article's capture whose job comes after a merged
+    one's that wrote finds this original too: it writes nothing then (R1-03)."""
     if row is None or row.type != "article":
         return False
     if merged:
-        return not row.superseded
+        return not row.deleted and not row.superseded
     own = row.source_artifact_id == artifact and row.current_version_id is None
     return own or (row.earlier and not row.superseded)
 

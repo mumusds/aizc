@@ -183,6 +183,7 @@ def test_the_body_is_the_part_of_the_page_that_holds_its_text(html: str, expecte
         ("<nav>menu</nav>", "tag:nav"), ("<iframe>f</iframe>", "tag:iframe"), ("<video>v</video>", "tag:video"),
         ("<svg><text>s</text></svg>", "tag:svg"), ("<button>b</button>", "tag:button"),
         ("<noscript>n</noscript>", "tag:noscript"), ("<span aria-hidden='true'>#</span>", "hidden"),
+        ("<noembed>e</noembed>", "tag:noembed"), ("<noframes>f</noframes>", "tag:noframes"),
         ("<div data-ad>buy</div>", "advertising"), ("<div class='box AdsByGoogle'>buy</div>", "advertising"),
         ("<div id=sponsored>buy</div>", "advertising"), ("<img src=/t.gif width=0>", "tracking_pixel"),
         ("<img src=/t.gif height=' 1 '>", "tracking_pixel"),

@@ -7,6 +7,7 @@ kept as a link, nor failed; an earlier capture's job coming late writes nothing;
 version is written; the same content read again keeps the versions made of it step by step."""
 
 import json
+import time
 import types
 import uuid
 from collections.abc import Callable
@@ -20,7 +21,7 @@ from conftest import LiveDatabase, browser
 from fastapi import FastAPI
 from sqlalchemy import Engine
 from test_ai_policy import add_member
-from test_cancel_retry_api import Background, behind, cancel, end, issue
+from test_cancel_retry_api import Background, behind, cancel, end, issue, waiting
 from test_capture import Held, capture_of, page_file, settled
 from test_egress import routing, settings
 from test_egress_settlement import NOWHERE, add_entry
@@ -34,7 +35,7 @@ from test_save_files import app, engine, saver
 from test_structure_job import answer
 from test_versions_api import activate, revision_of
 
-from app import annotating, auth, extracting, fetching, imaging, jobs, pipeline, structuring, worker
+from app import annotating, auth, converting, extracting, fetching, imaging, jobs, pipeline, structuring, worker
 from app.api import resources as resource_api
 from app.api import versions as versions_api
 from app.config import AppConfig, HostModel, RecordingEndpoint
@@ -2479,3 +2480,153 @@ def test_a_structure_job_whose_own_earlier_call_got_no_reply_read_asks_again(
     while worker.cycle(engine, answering, timedelta(seconds=30)):
         pass
     assert asked(saver, model) == [parsed]
+
+
+def test_a_refresh_and_an_upload_of_the_page_again_in_one_session_while_its_capture_is_written_all_end(
+    saver: Saver,
+    site: Site,
+    run: Callable[..., None],
+    engine: Engine,
+    config: AppConfig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADR-084 points 1 and 4 (extract review R3-01): an article captured with an image (its version's image missing),
+    another page captured and merged into it; that one's extract write-back held once it holds the page's file
+    (converting.held), before it takes the article. In one session the user uploads the same page again, which waits
+    for the file, and refreshes the article, which holds it shared, then takes the session's row. The upload takes the
+    file's row before the session's, so the refresh does not wait for it; let go, the write-back takes the article,
+    the upload the file once that commits: the refresh 202, the upload the same file, the job succeeded at once."""
+    url = link(site, "/members/a")
+    captured(saver, with_image(site, "第一次的"), url)
+    run()
+    ((resource, *_),) = resources(saver)
+    data = page_of("第二次的")
+    _, file = captured(saver, data, url)
+    run(extracts=0)
+    holding, real = Held(lambda *_: None), converting.held
+
+    def file_held(w: jobs.Writes, ws: Any, original: Any) -> None:
+        real(w, ws, original)
+        holding(w)
+
+    monkeypatch.setattr(extracting, "converting", types.SimpleNamespace(**{**vars(converting), "held": file_held}))
+    extract = {extracting.EXTRACT: extracting.handler(config, engine)}
+    writing = Background(lambda: worker.cycle(engine, extract, timedelta(seconds=30)))
+    try:
+        assert holding.reached.wait(30)
+        uploading = Background(lambda: page_file(saver, data))
+        settled(saver, uploading, holding)
+        asked = Background(lambda: refresh(saver, resource))
+        deadline = time.monotonic() + 10
+        while asked.is_alive() and len(waiting(saver)) < 2:
+            assert time.monotonic() < deadline, "the refresh neither waited nor ended"
+            time.sleep(0.05)
+    finally:
+        holding.go.set()
+    writing.finish(60)
+    assert uploading.finish() == file
+    response = asked.finish()
+    assert response.status_code == 202, response.text
+    _, (job, _) = jobs_held(saver)
+    assert saver.rows("SELECT state, attempt FROM jobs WHERE id = %s", job) == [("succeeded", 1)]
+
+
+def test_the_same_bytes_captured_again_take_back_the_images_version_written_in_a_transaction_begun_before_its_source(
+    saver: Saver,
+    site: Site,
+    run: Callable[..., None],
+    engine: Engine,
+    config: AppConfig,
+    model: Hosting,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADR-084 point 4 (extract review R3-02): a version's created_at is when its transaction began. An images job
+    the user's refresh queued writes back in a transaction begun before the structure job's, held there until that
+    one commits its version: it reads that version and makes its own of it, the older of the two. Other content made
+    current, then the same bytes captured again: the images job's version is made current, nothing being made of it,
+    not its source, whichever transaction began later."""
+    url = link(site, "/members/a")
+    data = with_image(site, "第一次的")
+    captured(saver, data, url)
+    run()
+    ((resource, *_, parsed),) = resources(saver)
+    assert refresh(saver, resource).status_code == 202
+    ((document,),) = saver.rows("SELECT canonical_ast FROM content_versions WHERE id = %s", parsed)
+    (block,) = [b["id"] for b in canonical.walk(document["blocks"]) if b["text"] == "第一次的"]
+    model.serve()
+    model.reply_for(structuring.PURPOSE, answer({"op": "set_heading", "block_ids": [block], "level": 2},
+                                                version=parsed))  # fmt: skip
+    begun, keep = Held(lambda *_: None), imaging._kept
+
+    def kept(*args: Any) -> jobs.WriteBack:
+        write = keep(*args)
+
+        def held_first(w: jobs.Writes) -> None:
+            begun(w)
+            write(w)
+
+        return held_first
+
+    monkeypatch.setattr(imaging, "_kept", kept)
+    images = {imaging.IMAGES: imaging.handler(config, engine)}
+    structure = {structuring.STRUCTURE: structuring.handler(hosted(config), engine, fake=model)}
+    writing = Background(lambda: worker.cycle(engine, images, timedelta(seconds=30)))
+    try:
+        assert begun.reached.wait(30)
+        while worker.cycle(engine, structure, timedelta(seconds=30)):
+            pass
+    finally:
+        begun.go.set()
+    writing.finish(60)
+    made = saver.rows("SELECT id, pipeline_version FROM content_versions WHERE resource_id = %s", resource)
+    (heading,) = [version for version, steps in made if steps.endswith(structuring.PROMPT_VERSION)]
+    (last,) = [version for version, steps in made if steps.endswith(imaging.STEP)]
+    assert archived(saver, last, heading)
+    older = """SELECT (SELECT created_at FROM content_versions WHERE id = %s)
+                   < (SELECT created_at FROM content_versions WHERE id = %s)"""
+    assert saver.rows(older, last, heading) == [(True,)]
+    captured(saver, page_of("另一次的"), url)
+    run()
+    ((*_, other),) = resources(saver)
+    assert other not in (parsed, heading, last)
+    captured(saver, data, url)
+    run()
+    ((*_, current),) = resources(saver)
+    assert current == last
+
+
+@pytest.mark.parametrize("meanwhile", [False, True])
+def test_a_capture_merged_into_an_article_moved_to_the_trash_writes_nothing_over_it(
+    saver: Saver, site: Site, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch, meanwhile: bool
+) -> None:
+    """ADR-084 point 4 (extract review R3-03): a capture merged into an article is read and written only while the
+    article is not deleted, looked at before the page is read and again under the article's lock: the article moved
+    to the trash after the merge, before the job runs or while the page is read, keeps its original, versions,
+    revision and jobs as they were; the item ends duplicate, as a merged one that writes nothing does."""
+    url = link(site, "/members/a")
+    captured(saver, page_of("第一次的"), url)
+    run()
+    ((resource, *_),) = resources(saver)
+    again, _ = captured(saver, page_of(SIGNED_IN), url)
+    run(extracts=0)
+
+    def trashed() -> None:
+        with saver.db.admin() as su:
+            su.execute("UPDATE resources SET library_state = 'deleted', deleted_at = now() WHERE id = %s", (resource,))
+
+    if meanwhile:
+        real = sandbox.run
+
+        def read_then_trashed(entry: str, data: bytes, wall_s: float) -> Any:
+            found = real(entry, data, wall_s)
+            trashed()
+            return found
+
+        monkeypatch.setattr(sandbox, "run", read_then_trashed)
+    else:
+        trashed()
+    counted = "SELECT type, count(*) FROM jobs WHERE workspace_id = %s GROUP BY type ORDER BY type"
+    before = (resources(saver), versions(saver), saver.rows(counted, saver.account.workspace_id))
+    run(fetch=False)
+    assert (resources(saver), versions(saver), saver.rows(counted, saver.account.workspace_id)) == before
+    assert [item["status"] for item in saver.status(again)["items"]] == ["duplicate"]
