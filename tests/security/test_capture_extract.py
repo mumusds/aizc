@@ -20,9 +20,9 @@ import pytest
 from annotated import anchored_on, waiting_elsewhere
 from conftest import browser
 from fastapi import FastAPI
-from sqlalchemy import Engine
+from sqlalchemy import Engine, text
 from test_ai_policy import add_member
-from test_cancel_retry_api import Background, behind, cancel, issue, waiting
+from test_cancel_retry_api import Background, behind, blockers, cancel, issue, waiting
 from test_capture import capture_of, page_file
 from test_fetch import Site, reply, sites
 from test_fetch_job import HTML, admin_job, alone, dns, link, site
@@ -1279,17 +1279,20 @@ def test_a_structure_job_retried_in_place_has_an_images_job_queued_after_the_one
     assert archived(saver, current, parsed)
 
 
+@pytest.mark.parametrize("waiting", ["queued", "retry_wait"])
 def test_an_images_job_a_refresh_queued_before_the_structure_job_ended_is_the_only_one(
     saver: Saver,
     site: Site,
     run: Callable[..., None],
     engine: Engine,
     config: AppConfig,
+    waiting: str,
 ) -> None:
     """ADR-084 point 4 (closing re-check 2, C5-03-01): a page captured with an image, its structure job not run yet;
-    the user's refresh queues an images job (ADR-071: the resource had none, its key after none); the structure job's
-    end then finds the resource's latest images job yet to run and queues none (it would have had the same key: a
-    refresh and a structure job's end queue one between them). That one, run after, archives the image."""
+    the user's refresh queues an images job (ADR-071: the resource had none, its key after none), still queued or, its
+    first attempt failed, waiting for another try; the structure job's end then finds the resource's latest images job
+    yet to run and queues none (it would have had the same key: a refresh and a structure job's end queue one between
+    them). That one, run after, archives the image."""
     url = link(site, "/members/a")
     captured(saver, with_image(site, "第一次的"), url)
     run()
@@ -1297,17 +1300,56 @@ def test_an_images_job_a_refresh_queued_before_the_structure_job_ended_is_the_on
     response = refresh(saver, resource)
     assert response.status_code == 202, response.text
     queued = uuid.UUID(response.json()["job_id"])
+    if waiting == "retry_wait":  # as jobs.fail leaves a retryable failure with attempts left, claimable at once
+        with saver.db.admin() as su:
+            su.execute("UPDATE jobs SET state = 'retry_wait', attempt = 1, next_run_at = now() WHERE id = %s",
+                       (queued,))  # fmt: skip
     structure = {structuring.STRUCTURE: structuring.handler(config, engine)}
     while worker.cycle(engine, structure, timedelta(seconds=30)):
         pass
     assert [row[:3] for row in stage_jobs(saver, imaging.IMAGES, parsed)] == [
-        (queued, "queued", f"{imaging.IMAGES}:{parsed}:{imaging.STEP}:after:none"),
+        (queued, waiting, f"{imaging.IMAGES}:{parsed}:{imaging.STEP}:after:none"),
     ]  # fmt: skip
     images = {imaging.IMAGES: imaging.handler(config, engine)}
     while worker.cycle(engine, images, timedelta(seconds=30)):
         pass
     ((*_, current),) = resources(saver)
     assert archived(saver, current, parsed)
+
+
+def test_a_structure_job_s_end_finds_the_latest_images_job_waiting_not_the_first_that_ended(
+    saver: Saver,
+    site: Site,
+    run: Callable[..., None],
+    engine: Engine,
+    config: AppConfig,
+) -> None:
+    """ADR-084 point 4 (closing re-check 3, C5-03-01-A: the resource's latest images job, whatever version it was
+    queued for): a page captured with an image, its structure job ended and its images job ended (the image still
+    missing); the user's refresh queues another after it. The page captured again with other text, its version
+    current: its structure job's end finds the latest images job yet to run (it reads the version current when it
+    runs) and queues none; not one after the first, which ended."""
+    url = link(site, "/members/a")
+    captured(saver, with_image(site, "第一次的"), url)
+    run()
+    ((resource, *_, first),) = resources(saver)
+    structure = {structuring.STRUCTURE: structuring.handler(config, engine)}
+    while worker.cycle(engine, structure, timedelta(seconds=30)):
+        pass
+    ((ended, *_),) = stage_jobs(saver, imaging.IMAGES, first)
+    saver.rows("UPDATE jobs SET state = 'succeeded' WHERE id = %s RETURNING id", ended)  # it ran, archived nothing
+    response = refresh(saver, resource)
+    assert response.status_code == 202, response.text
+    waiting = uuid.UUID(response.json()["job_id"])
+    captured(saver, with_image(site, "第二次的"), url)
+    run()
+    ((*_, second),) = resources(saver)
+    assert second != first
+    while worker.cycle(engine, structure, timedelta(seconds=30)):
+        pass
+    assert images_of(saver, resource) == [
+        (ended, "succeeded", imaging.key(first, None)), (waiting, "queued", imaging.key(first, ended)),
+    ]  # fmt: skip
 
 
 def test_a_structure_job_s_end_waits_for_a_worker_taking_the_images_job_a_refresh_queued(
@@ -1354,12 +1396,16 @@ def test_a_structure_job_s_end_waits_for_a_worker_taking_the_images_job_a_refres
 
 
 class Held:
-    """A call held at its start, in whichever thread makes it, until let go (`go`); `reached` once it is held."""
+    """A call held at its start, in whichever thread makes it, until let go (`go`); `reached` once it is held. A call
+    whose first argument is a connection (or a write-back's) gives its backend's id (`pid`), read before it is held."""
 
     def __init__(self, call: Callable[..., Any]) -> None:
         self.call, self.reached, self.go = call, threading.Event(), threading.Event()
+        self.pid: int | None = None
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        if args and hasattr(args[0], "execute"):
+            self.pid = int(args[0].execute(text("SELECT pg_backend_pid()")).scalar_one())
         self.reached.set()
         assert self.go.wait(30), "never let go"
         return self.call(*args, **kwargs)
@@ -1373,10 +1419,11 @@ def holding_enqueue(monkeypatch: pytest.MonkeyPatch, module: Any) -> Held:
     return held
 
 
-def settled(saver: Saver, call: Background) -> None:
-    """Once the call in the background waits on a lock, or has ended."""
+def settled(saver: Saver, call: Background, held: Held) -> None:
+    """Once the call in the background waits on a lock the held call's connection has, or has ended."""
+    assert held.pid is not None
     deadline = time.monotonic() + 10
-    while call.is_alive() and not waiting(saver):
+    while call.is_alive() and not any(held.pid in blockers(saver, pid) for pid in waiting(saver)):
         assert time.monotonic() < deadline, "the call neither waited nor ended"
         time.sleep(0.05)
 
@@ -1429,7 +1476,7 @@ def test_a_refresh_waits_for_a_structure_job_s_end_queueing_an_images_job_for_an
     try:
         assert held.reached.wait(10)
         asked = Background(lambda: refresh(saver, resource))
-        settled(saver, asked)
+        settled(saver, asked, held)
     finally:
         held.go.set()
     ending.finish()
@@ -1464,7 +1511,7 @@ def test_a_structure_job_s_end_waits_for_a_refresh_queueing_an_images_job_for_an
         asked = Background(lambda: refresh(saver, resource))
         assert held.reached.wait(10)
         asking.go.set()
-        settled(saver, ending)
+        settled(saver, ending, held)
     finally:
         asking.go.set()
         held.go.set()
@@ -1587,7 +1634,7 @@ def test_a_refresh_and_a_cancel_of_a_capture_merged_into_the_article_in_one_sess
     try:
         assert signing.reached.wait(10)
         cancelling = Background(lambda: cancel(saver, merged))
-        settled(saver, cancelling)
+        settled(saver, cancelling, signing)
     finally:
         signing.go.set()
     response = asked.finish()
@@ -1864,6 +1911,48 @@ def test_a_capture_merged_into_an_article_cancelled_before_its_extraction_ends_w
     assert (kind, state, original) == ("article", "needs_action", None)  # no original yet (R3-02)
     (again,) = saver.status(first)["items"]
     assert (again["status"], again["warnings"]) == ("needs_action", ["FETCH_BLOCKED"])
+
+
+def test_a_merged_capture_failed_for_its_original_and_retried_after_a_later_one_wrote_stays_failed(
+    saver: Saver, site: Site, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ADR-084 point 4 (R5-02): as above, the capture's job failed for good (its original quarantined after the child
+    read it), the original available again; a capture accepted after it is merged in and writes its page first. An
+    administrator then retries the first job: it writes nothing (a capture accepted after it wrote), and its item and
+    save stay failed; the article's version and original the later capture's."""
+    site.routes["/a"] = reply(200, page_of("请先登录", FILLER), HTML)
+    url = link(site, "/a")
+    saver.save(url)
+    run()
+    ingestion, file = captured(saver, page_of(SIGNED_IN), url)
+    run(extracts=0)
+    real = sandbox.run
+
+    def quarantined(entry: str, data: bytes, wall_s: float) -> Any:
+        found = real(entry, data, wall_s)
+        with saver.db.admin() as su:
+            su.execute("UPDATE artifacts SET state = 'quarantined' WHERE id = %s", (uuid.UUID(file),))
+        return found
+
+    monkeypatch.setattr(sandbox, "run", quarantined)
+    run(fetch=False)
+    assert saver.status(ingestion)["status"] == "failed"
+    monkeypatch.setattr(sandbox, "run", real)
+    with saver.db.admin() as su:
+        su.execute("UPDATE artifacts SET state = 'available' WHERE id = %s", (uuid.UUID(file),))
+    _, later = captured(saver, page_of("后来的"), url)
+    run(fetch=False)
+    *_, (version, *_) = versions(saver)
+    _, (job, _), _ = jobs_held(saver)
+    admin_job(saver, job, "retry")
+    run(fetch=False)
+    assert saver.rows("SELECT state FROM jobs WHERE id = %s", job) == [("succeeded",)]
+    ((*_, original, current),) = resources(saver)
+    assert (str(original), current) == (later, version)
+    shown = saver.status(ingestion)
+    assert (shown["status"], [(item["status"], item["warnings"]) for item in shown["items"]]) == (
+        "failed", [("failed", [pipeline.ITEM_FAILED])],
+    )  # fmt: skip
 
 
 @pytest.mark.parametrize("before", ["none", "partial", "with a version", "blocked"])
