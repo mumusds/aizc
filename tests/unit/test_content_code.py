@@ -238,3 +238,24 @@ def test_a_model_changes_no_code_but_its_language() -> None:
     assert [b["attrs"].get("language") for b in canonical.walk(found.document["blocks"]) if b["type"] == "code"] == [
         "sql", "python", "sql", "console",
     ]  # fmt: skip
+
+
+UNREAD = ["noscript", "iframe", "object", "applet", "video", "audio", "canvas", "svg", "dialog", "frameset"]
+
+
+@pytest.mark.parametrize("element", UNREAD)
+@pytest.mark.parametrize(
+    "page",
+    [
+        "<pre>x = 1\n<{0}>HIDDEN</{0}>y = 2</pre>",
+        "<pre><span class='line'>x = 1</span><{0}><span class='line'>HIDDEN</span></{0}>"
+        "<span class='line'>y = 2</span></pre>",
+        "<pre><ol><li>x = 1</li><li>y = 2</li></ol><{0}><li>HIDDEN</li></{0}></pre>",
+    ],
+)
+def test_what_cleaning_drops_is_no_code(element: str, page: str) -> None:
+    """ADR-084 point 6 (extract review R2-02): code is made whole before the page is cleaned, and its text replaces it,
+    so it reads nothing the page does not show as text, which cleaning drops (a frame's, an object's or a medium's
+    fallback, a graphic's, a dialog's): read from the top, or line by line (a LINES class, an <li>). Navigation is
+    shown, and stays code (ADR-068: test_cleaning_never_reaches_into_code)."""
+    assert codes(page.format(element)) == [{"language": None, "code": "x = 1\ny = 2"}]

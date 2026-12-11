@@ -151,7 +151,7 @@ BY_KEY = text(
 UNDER_WAY = frozenset({"queued", "retry_wait", "blocked", "running"})
 
 
-def chain(w: jobs.Writes, ws: UUID, version: UUID) -> list[Any]:
+def chain(w: jobs.Writes | Connection, ws: UUID, version: UUID) -> list[Any]:
     """A version's structure jobs in turn, followed key by key, each through the jobs' unique key: each one's id, state
     and whether it asked (BY_KEY's); none when it had none, or their rows were cleared after their retention."""
     found: list[Any] = []
@@ -308,6 +308,15 @@ def _checked(w: jobs.Writes | Connection, ws: UUID, run: UUID | None, valid: boo
         w.execute(suggest.CHECKED, {"ws": ws, "run": run, "valid": valid})
 
 
+def _answered(engine: Engine, job: jobs.Claimed, version: UUID) -> bool:
+    """Whether another of the version's structure jobs (chain) asked a model: what came of it is kept, not asked
+    again (ADR-084 point 4: an earlier one an administrator retried in place, and the one queued after it, both yet to
+    run; extract review R2-05)."""
+    with engine.begin() as conn:
+        set_context(conn, workspace_id=job.workspace_id, user_id=UUID(str(job.payload["requested_by"])))
+        return any(row.asked and row.id != job.id for row in chain(conn, job.workspace_id, version))
+
+
 def _spent(engine: Engine, job: jobs.Claimed) -> int:
     """The job's calls whose reply was read, or may yet be, and not taken (suggest.SPENT)."""
     with engine.begin() as conn:
@@ -378,6 +387,8 @@ def run(engine: Engine, config: AppConfig, job: jobs.Claimed, *, fake: Fake | No
     version = _read(engine, job)
     if version is None:
         return worker.Done(write=functools.partial(_skipped, ws=ws, job=job.id, payload=job.payload))
+    if _answered(engine, job, version.id):
+        return worker.Done()
     while _spent(engine, job) < TRIES:
         got = _ask(engine, config, job, version, fake)
         if not isinstance(got, Answer):

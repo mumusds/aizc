@@ -14,6 +14,12 @@ SILENT = frozenset({"script", "style", "template", "title", "link", "meta"})  # 
 # A form's controls: what they hold was typed in or chosen, a value, not the page's text; code is made whole before
 # cleaning drops them, so it reads none of it (ADR-084 point 6, R1-02)
 CONTROLS = frozenset({"button", "datalist", "input", "optgroup", "option", "select", "textarea"})
+# What the page does not show as text, which cleaning drops too (app.content.extract.DROPPED): code made whole before
+# it, its text then in their place, reads none of it either: SILENT, what a control holds, a frame's, an object's or a
+# medium's fallback, a graphic's, a dialog's (ADR-084 point 6, extract review R2-02). Navigation is shown: cleaning
+# drops it as such, but not in code, which it never reaches into (ADR-068).
+UNREAD = SILENT | CONTROLS | frozenset({"noscript", "iframe", "frame", "frameset", "object", "embed", "applet",
+                                        "video", "audio", "canvas", "svg", "dialog"})  # fmt: skip
 # Decoration a class names (docs/36 section 3.2): line numbers, rows of them, a WeChat snippet's index.
 DECOR = ("gutter", "lineno", "linenos", "line-numbers-rows", "line-number", "code-snippet__line-index",
          "hljs-ln-numbers")  # fmt: skip
@@ -36,15 +42,15 @@ def _decor(tag: Tag) -> bool:
 
 
 def _strings(tag: Tag) -> Iterator[str]:
-    """`tag`'s text as written, in order: its strings, a <br> a line break; not what no page shows (SILENT) nor what a
-    form's control holds (CONTROLS), comments, CDATA or declarations."""
+    """`tag`'s text as written, in order: its strings, a <br> a line break; nothing cleaning drops (UNREAD), comments,
+    CDATA or declarations."""
     stack: list[PageElement] = list(reversed(tag.contents))
     while stack:
         node = stack.pop()
         if isinstance(node, Tag):
             if node.name == "br":
                 yield "\n"
-            elif node.name not in SILENT and node.name not in CONTROLS:
+            elif node.name not in UNREAD:
                 stack.extend(reversed(node.contents))
         elif isinstance(node, NavigableString) and not isinstance(node, PreformattedString):
             yield str(node)
@@ -138,17 +144,18 @@ def _between(tag: Tag, container: Tag) -> Iterator[Tag]:
 
 
 def _shown(tag: Tag, container: Tag) -> bool:
-    """Whether a line picked from all of `container` is text the page shows: neither it nor an element between it and
-    the container is what no page shows (SILENT) or a form's control (CONTROLS), as _strings reads from the top
-    (ADR-084 point 6, extract review R1-01)."""
-    return all(each.name not in SILENT and each.name not in CONTROLS for each in (tag, *_between(tag, container)))
+    """Whether a line picked from all of `container` is text cleaning keeps: neither it nor an element between it and
+    the container is one cleaning drops (UNREAD), as _strings reads from the top (ADR-084 point 6, extract review
+    R1-01, R2-02)."""
+    return all(each.name not in UNREAD for each in (tag, *_between(tag, container)))
 
 
 def text(container: Tag) -> str:
     """The code, decoration already taken out (section 3.3, then 3.4): a line for each <code> right in the container
     when there are several (WeChat), else for each outermost element a LINES class names, else for each <li> (neither
-    one a page does not show: _shown), else its text as written; then no-break spaces as spaces, any line ending as a
-    line feed, no blank lines before the code and no space after it. Indentation and blank lines within are kept."""
+    one cleaning drops, nor in one: _shown), else its text as written; then no-break spaces as spaces, any line ending
+    as a line feed, no blank lines before the code and no space after it. Indentation and blank lines within are
+    kept."""
     codes = container.find_all("code", recursive=False)
     lined = [tag for tag in _top_lines(container) if _shown(tag, container)]
     items = [tag for tag in container.find_all("li") if _shown(tag, container)]

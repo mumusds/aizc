@@ -55,15 +55,22 @@ DESCRIPTION_MAX = 1000  # resources.page_description's CHECK (ADR-081 point 2)
 URL_MAX = 4_096  # a link's or an image's address; a longer one is not kept
 PROMO_MAX = 120  # a paragraph longer than this is no such call, whatever it says
 
-# A form's controls and what they offer: a datalist's options, an option or optgroup outside a select too (ADR-084
-# point 6, R2-04), none of them body; the text around them is.
-DROPPED = frozenset({"script", "style", "noscript", "template", "title", "link", "meta", "iframe", "frame", "frameset",
-                     "object", "embed", "applet", "video", "audio", "canvas", "svg", "input", "button", "select",
-                     "datalist", "option", "optgroup", "textarea", "nav", "dialog"})  # fmt: skip
+# What cleaning drops: what the page does not show as text (app.content.code.UNREAD, which code, made whole first, does
+# not read either: a form's controls and what they offer, a datalist's options, an option or optgroup outside a select
+# too, ADR-084 point 6, R2-04), and navigation; none of them body, the text around them is.
+DROPPED = code_blocks.UNREAD | {"nav"}
 SILENT = code_blocks.SILENT  # none of the page's content
-# What a page's MathML could run or reach, not kept with it (ADR-084 point 6, R1-02): besides its handlers (on...), its
-# styles and the attributes that hold an address. Names as the parser gives them, in lower case.
-MATH_UNSAFE = frozenset({"style", "href", "xlink:href", "src", "altimg", "definitionurl"})
+# The attributes MathML shows a formula with (MathML Core and MathML 3's presentation and annotation attributes), the
+# only ones a page's MathML keeps: none that runs (on...), styles or holds an address, under any name, nor HTML's in it
+# (an image's srcset in mtext or annotation-xml): ADR-084 point 6, R1-02, extract review R2-08. Names as the parser
+# gives them, in lower case.
+MATH_KEPT = frozenset({"accent", "accentunder", "align", "alttext", "bevelled", "close", "columnalign", "columnlines",
+                       "columnspacing", "columnspan", "denomalign", "depth", "dir", "display", "displaystyle",
+                       "encoding", "equalcolumns", "equalrows", "fence", "form", "frame", "framespacing", "height",
+                       "largeop", "linethickness", "lquote", "lspace", "mathbackground", "mathcolor", "mathsize",
+                       "mathvariant", "maxsize", "minsize", "movablelimits", "notation", "numalign", "open", "rowalign",
+                       "rowlines", "rowspacing", "rowspan", "rquote", "rspace", "scriptlevel", "separator",
+                       "separators", "stretchy", "symmetric", "voffset", "width", "xmlns"})  # fmt: skip
 HEADINGS = {f"h{n}": n for n in range(1, 7)}
 CONTAINERS = frozenset(
     {
@@ -447,13 +454,13 @@ class _Cleaner:
         return _Inline(self)
 
     def mathml(self, math: Tag) -> str | None:
-        """The page's own MathML for `math`, with nothing it could run or reach (its handlers, MATH_UNSAFE); past a
-        block's text bound the page is refused."""
+        """The page's own MathML for `math`, each element with the attributes MathML shows it with only (MATH_KEPT):
+        nothing it could run or reach; past a block's text bound the page is refused."""
         if id(math) in self.made:
             return None
         kept = copy.copy(math)  # a copy: the page's own is read on
         for tag in [kept, *kept.find_all(True)]:
-            for name in [name for name in tag.attrs if name.lower().startswith("on") or name.lower() in MATH_UNSAFE]:
+            for name in [name for name in tag.attrs if name.lower() not in MATH_KEPT]:
                 del tag[name]
         markup = str(kept)
         if len(markup) > TEXT_MAX:

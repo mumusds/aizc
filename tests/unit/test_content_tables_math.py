@@ -223,3 +223,28 @@ def test_mathml_past_a_block_s_bound_is_refused_not_cut_short() -> None:
         with pytest.raises(Invalid) as caught:
             extracting.extract(html, URL)
         assert caught.value.code == "AST_LIMIT_EXCEEDED"
+
+
+ADDRESSED_MATH = (
+    '<math display="block"><semantics><mrow><mi mathvariant="bold">x</mi><mo>+</mo>'
+    '<mtext><img srcset="https://e.org/a.png 1x" lowsrc="https://e.org/b.png" alt="a"></mtext></mrow>'
+    '<annotation-xml encoding="text/html"><img srcset="https://e.org/c.png 2x" data-src="https://e.org/d.png">'
+    '<a ping="https://e.org/p" xml:base="https://e.org/">y</a></annotation-xml></semantics></math>'
+)
+INLINE_MATH = ADDRESSED_MATH.replace(' display="block"', "")
+
+
+@pytest.mark.parametrize("where", ["a block", "a paragraph"])
+def test_the_page_s_mathml_keeps_only_what_mathml_shows_a_formula_with(where: str) -> None:
+    """ADR-084 point 6 (extract review R2-08): an attribute is kept only when MathML shows a formula with it
+    (MATH_KEPT): HTML in it (an image in mtext or annotation-xml, a link) keeps no address under any name, srcset
+    among them; the rest as written."""
+    page = ADDRESSED_MATH if where == "a block" else f"<p>设 {INLINE_MATH} 为正</p>"
+    blocks = list(canonical.walk(cleaned(page)))
+    written = [b["attrs"]["mathml"] for b in blocks if b["type"] == "math"]
+    written += [m["mathml"] for b in blocks for m in b["attrs"].get("marks", []) if "mathml" in m]
+    assert written
+    for mathml in written:
+        assert "e.org" not in mathml
+        assert '<mi mathvariant="bold">x</mi>' in mathml
+        assert '<annotation-xml encoding="text/html">' in mathml

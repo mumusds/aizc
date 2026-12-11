@@ -55,6 +55,13 @@ LATEST = text(
        ORDER BY created_at DESC, id DESC LIMIT 1 FOR UPDATE"""
 )
 DOCUMENT = text("SELECT canonical_ast FROM content_versions WHERE workspace_id = :ws AND id = :id")
+# Whether an images job of the resource has not ended, the latest or an earlier one (a later one may end first: two
+# workers; extract review R2-06), other than the one the refresh's key names (two refreshes at once after the same
+# latest: the job the first queued is the second's too, ADR-071 point 2).
+IMAGES_UNDER_WAY = text(
+    """SELECT EXISTS (SELECT 1 FROM jobs WHERE workspace_id = :ws AND type = :type AND payload->>'resource_id' = :id
+                      AND state = ANY(:states) AND dedupe_key <> :key)"""
+)
 
 
 def readable(row: Any) -> bool:
@@ -80,27 +87,29 @@ def images_left(conn: Connection, ws: Any, row: Any) -> bool:
 
 
 def _images(conn: Connection, p: Any, resource_id: Any) -> schemas.JobReceipt:
-    """An images job queued after the resource's latest, none of its own under way (ADR-071 point 2), the resource
-    locked shared first (SHARED), later than that one in the jobs' order (ADR-084 point 4). The resource is read again
-    under the lock, by a statement of its own: the job is for the version current then (one made current since the
-    first read, which took no lock, is: two refreshes either side of it queue one job, extract review R1-05); none
-    with an image missing then, 409."""
-    conn.execute(SHARED, {"ws": p.workspace_id, "id": resource_id})
-    resource = conn.execute(RESOURCE, {"ws": p.workspace_id, "id": resource_id}).one_or_none()
-    if resource is None:
-        raise ApiError("not_found")
-    if not images_left(conn, p.workspace_id, resource):
-        raise ApiError("invalid_state")
+    """An images job queued after the resource's latest, none of its own under way (ADR-071 point 2: not the latest
+    nor an earlier one, IMAGES_UNDER_WAY), the resource locked shared first (SHARED), later than that one in the jobs'
+    order (ADR-084 point 4). The resource is read again under the lock, by a statement of its own: the job is for the
+    version current then (one made current since the first read, which took no lock, is: two refreshes either side of
+    it queue one job, extract review R1-05); none with an image missing then, 409. Whatever it finds there, the caller
+    is still signed in first, as after any lock it may have waited for (R2-07)."""
+    ws = p.workspace_id
+    conn.execute(SHARED, {"ws": ws, "id": resource_id})
+    resource = conn.execute(RESOURCE, {"ws": ws, "id": resource_id}).one_or_none()
+    if resource is None or not images_left(conn, ws, resource):
+        still_signed_in(conn, p)
+        raise ApiError("not_found" if resource is None else "invalid_state")
     version = resource.current_version_id
     job = conn.execute(
-        LATEST, {"ws": p.workspace_id, "type": imaging.IMAGES, "id": str(resource_id), "artifact": None}
+        LATEST, {"ws": ws, "type": imaging.IMAGES, "id": str(resource_id), "artifact": None}
     ).one_or_none()
     still_signed_in(conn, p)
-    if job is not None and job.state in UNDER_WAY:
-        raise ApiError("invalid_state")
-    payload = {"resource_id": str(resource_id), "version_id": str(version)}
     after, later_than = (None, None) if job is None else (job.id, job.created_at)
     key = imaging.key(version, after)  # a structure job's end queues by it too (ADR-084)
+    under_way = {"ws": ws, "type": imaging.IMAGES, "id": str(resource_id), "states": sorted(UNDER_WAY), "key": key}
+    if job is not None and (job.state in UNDER_WAY or conn.execute(IMAGES_UNDER_WAY, under_way).scalar_one()):
+        raise ApiError("invalid_state")
+    payload = {"resource_id": str(resource_id), "version_id": str(version)}
     queued = jobs.enqueue(conn, p.workspace_id, imaging.IMAGES, payload, dedupe_key=key, later_than=later_than)
     return schemas.JobReceipt(job_id=queued, status_url=f"/api/v1/jobs/{queued}")
 
