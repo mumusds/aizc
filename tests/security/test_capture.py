@@ -228,6 +228,27 @@ def test_a_capture_keeping_the_link_only_merged_into_an_article_takes_nothing_fr
     assert [i["status"] for i in saver.status(second)["items"]] == ["duplicate"]
 
 
+@pytest.mark.parametrize(("asked", "kept"), [({}, "inherit"), ({"ai_policy": "disabled"}, "disabled")])
+def test_a_capture_keeping_the_link_only_merged_into_an_article_merges_its_policy_as_a_link_s_save_does(
+    saver: Saver, run: Callable[[], None], asked: dict[str, str], kept: str
+) -> None:
+    """ADR-084 point 3 (R2-05): the page left alone (its original as it was, no extract job), its policy merged as a
+    link's save merges it (ADR-044, pipeline.merged_policy): the save's own ai_policy makes it stricter, and one with
+    none makes an explicit grant inherit again (ADR-028), as a link's does; the capture itself makes it no stricter (not
+    local_only)."""
+    saver.post(capture_of([page_file(saver)], options={"ai_policy": "remote_allowed"}))
+    run()
+    (before,) = articles(saver)
+    assert before[4] == "remote_allowed"
+    other = page_file(saver, PAGE.replace(b"only", b"still"), "again.html")
+    second = saver.post(capture_of([other], options={"archive_policy": "link_only", **asked})).json()["ingestion_id"]
+    run()
+    ((resource, kind, _, original, policy_now, *_),) = articles(saver)
+    assert (resource, kind, original, policy_now) == (before[0], "article", before[3], kept)
+    assert len(jobs_of(saver, extracting.EXTRACT)) == 1  # the first save's alone
+    assert [i["status"] for i in saver.status(second)["items"]] == ["duplicate"]
+
+
 def test_a_capture_merged_into_an_article_may_be_cancelled_till_its_extraction_ends(
     saver: Saver, run: Callable[[], None]
 ) -> None:
@@ -276,19 +297,37 @@ def test_a_capture_merged_into_another_type_changes_nothing_of_it(saver: Saver, 
 
 @pytest.mark.parametrize(
     "url",
-    ["ftp://news.example.org/story", "https://news.example.org/story.", "mailto:someone@example.org", "not a link",
-     "http://news.example.org:70000/story", "https://[::1/story"],
+    ["ftp://news.example.org/story", "mailto:someone@example.org", "not a link", "https://news.example.org/a story",
+     "http:///story", "http://news.example.org:70000/story", "https://[::1/story"],
 )  # fmt: skip
 def test_a_source_url_that_is_not_one_http_link_is_refused_and_nothing_is_written(saver: Saver, url: str) -> None:
-    """ADR-084 point 2: read as the text's links are, source_url must be one http(s) link, whole, with an identity a
-    merge finds it by (R1-07: not a port past 65535, nor a bracket left open); else 422 naming body.source_url, before
-    anything is written (preview the same)."""
+    """ADR-084 point 2: source_url must be one http(s) link, an absolute address with a host and no space, with an
+    identity a merge finds it by (R1-07: not a port past 65535, nor a bracket left open); else 422 naming
+    body.source_url, before anything is written (preview the same)."""
     file = page_file(saver)
     for answered in (preview(saver, capture_of([file], url)), saver.post(capture_of([file], url))):
         assert answered.status_code == 422, answered.text
         assert answered.json()["error"]["details"]["fields"] == ["body.source_url"]
     assert saver.counts() == (0, 0, 0)
     assert file_state(saver, file) == "staged"
+
+
+@pytest.mark.parametrize("end", ["!", "."])
+def test_a_source_url_is_one_link_whole_its_last_mark_its_own(saver: Saver, run: Callable[[], None], end: str) -> None:
+    """ADR-084 point 2 (R2-07): source_url is not split as a text's links are: a page saved as a Markdown link whose
+    address ends with `!` (or `.`), captured with that address as written, is the same page: existing in the preview,
+    merged into it."""
+    url = f"https://news.example.org/Yahoo{end}"
+    first = saver.save(f"[雅虎]({url})")["ingestion_id"]
+    run()
+    (made,) = saver.status(first)["items"]
+    file = page_file(saver)
+    (item,) = saver.contract.check("previewIngestion", preview(saver, capture_of([file], url)))["items"]
+    assert (item["status"], item["resource_id"]) == ("existing", made["resource_id"])
+    second = saver.post(capture_of([file], url)).json()["ingestion_id"]
+    run()
+    assert [i["resource_id"] for i in saver.status(second)["items"]] == [made["resource_id"]]
+    assert [str(row[3]) for row in articles(saver)] == [file]  # the page its original
 
 
 def test_a_capture_s_text_may_hold_more_links_than_a_save_takes(saver: Saver, run: Callable[[], None]) -> None:
