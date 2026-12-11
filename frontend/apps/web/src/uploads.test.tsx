@@ -624,6 +624,23 @@ test('an upload refused for its token after Tab chose search while it went up: i
   assert.deepEqual([page.saves.length, page.uploads.length], [1, 1], 'nothing sent by itself');
 });
 
+test('an upload refused for its token after Tab chose search and save again while it went up: its draft not kept either', async (t) => {
+  const page = await refusedUnchecked(
+    t,
+    async () => {},
+    'csrf_failed',
+    async (bar) => {
+      assert.equal(await bar.tab(), false);
+      assert.equal(bar.label(), zh['command.mode.search']);
+      assert.equal(await bar.tab(), false);
+      assert.equal(bar.label(), zh['command.mode.save'], 'back to the mode it went up in');
+    },
+  );
+  assert.equal(page.bar()?.value, '');
+  assert.deepEqual([page.held(), page.receipts()], [[], [link(1)]]);
+  assert.deepEqual([page.saves.length, page.uploads.length], [1, 1], 'nothing sent by itself');
+});
+
 test('an upload refused for anything else (403), the session ending later: as one not answered, its draft not kept', async (t) => {
   const page = await refusedUnchecked(t, async () => {}, 'forbidden');
   assert.equal(page.bar()?.value, '');
