@@ -174,14 +174,17 @@ def _page(
 
     A request that may be a capture (_capturing) is checked in ADR-083 point 2's order once its file's type is read
     (save review R2-02): one whose file is no page saves a note, its items (the text's links and the file) counted
-    before anything else is checked, then the command, then the file; a page's text makes no item."""
+    before anything else is checked, then the command, then the file; a page's text makes no item. The file's row is
+    read once (_named), and each check reads that: a file uploaded again meanwhile as another type (a deleted one's
+    row takes the new type) is checked as it was read (save review R3-01)."""
+    rows = _named(conn, ws, files)
     if not _capturing(body):
-        _files(conn, ws, files)
+        _files(rows, files)
         return None
-    if conn.execute(MEDIA, {"ws": ws, "id": files[0]}).scalar() != uploads.HTML:  # a note, as any (ADR-083)
+    if not any(row.media_type == uploads.HTML for row in rows):  # a note, as any (ADR-083)
         _counted(links, 1)
     _not_listed(body, 1)
-    (file,) = _files(conn, ws, files)
+    (file,) = _files(rows, files)
     if file.media_type != uploads.HTML:
         return None
     url = str(body.source_url)
@@ -227,24 +230,27 @@ def _cited(conn: Connection, ws: UUID, sources: list[UUID]) -> None:
 
 
 FILES = text("SELECT id, state, media_type, size_bytes FROM artifacts WHERE workspace_id = :ws AND id = ANY(:ids)")
-MEDIA = text("SELECT media_type FROM artifacts WHERE workspace_id = :ws AND id = :id")  # what it is, checked or not
 SAVED_FILES = text(
     "UPDATE artifacts SET state = 'available' WHERE workspace_id = :ws AND id = ANY(:ids) AND state = 'staged'"
 )
 
 
-def _files(conn: Connection, ws: UUID, files: list[UUID]) -> list[Any]:
-    """The request's files are the workspace's uploads still there, of a type a save takes, together at most
-    batch_files_max_bytes (ADR-083 point 2), a file named more than once counted each time (the limit is on the bytes
-    of one drop, docs/31: the same bytes dropped twice were sent twice, though they are one upload and each naming an
-    item, R4-02, R6-02); else 422 naming body.asset_ids. Which one is at fault goes unsaid, as for cited resources. One
-    quarantined or deleted after this and before the save's first job fails its item there (app.pipeline). Gives
-    their rows, one for each naming, in the order named (a capture's one file, ADR-084 point 2)."""
+def _named(conn: Connection, ws: UUID, files: list[UUID]) -> list[Any]:
+    """The rows of the files the request names, as they are now, in one statement: what _files checks."""
+    return list(conn.execute(FILES, {"ws": ws, "ids": list(set(files))}).all()) if files else []
+
+
+def _files(rows: list[Any], files: list[UUID]) -> list[Any]:
+    """The request's files, by their rows as _named read them, are the workspace's uploads still there, of a type a
+    save takes, together at most batch_files_max_bytes (ADR-083 point 2), a file named more than once counted each
+    time (the limit is on the bytes of one drop, docs/31: the same bytes dropped twice were sent twice, though they
+    are one upload and each naming an item, R4-02, R6-02); else 422 naming body.asset_ids. Which one is at fault goes
+    unsaid, as for cited resources. One quarantined or deleted after this and before the save's first job fails its
+    item there (app.pipeline). Gives their rows, one for each naming, in the order named (a capture's one file,
+    ADR-084 point 2)."""
     if not files:
         return []
-    named = set(files)
-    rows = conn.execute(FILES, {"ws": ws, "ids": list(named)}).all()
-    if len(rows) != len(named) or any(
+    if len(rows) != len(set(files)) or any(
         row.state not in ("staged", "available") or row.media_type not in uploads.TYPES for row in rows
     ):
         raise ApiError("invalid_request", "文件须是本工作区上传的、还在的。", details={"fields": ["body.asset_ids"]})

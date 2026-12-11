@@ -29,6 +29,7 @@ from test_ingestions_api import Saver
 from test_save_files import app, documents, engine, file_state, run, saver, uploaded
 
 from app import converting, extracting, pipeline, uploads, worker
+from app.api import ingestions
 from app.api.ingestions import LINKS_MAX
 from app.config import AppConfig
 
@@ -684,3 +685,44 @@ def test_a_text_file_with_a_source_url_and_too_many_links_is_refused_for_their_n
         "fields": ["body.asset_ids", "body.input_text"], "limit": "batch_max_items",
     }  # fmt: skip
     assert saver.counts() == (0, 0, 0)
+
+
+@pytest.mark.parametrize("operation", ["preview", "create"])
+def test_a_file_uploaded_again_as_another_type_while_its_save_is_checked_is_checked_as_it_was_read(
+    app: FastAPI, saver: Saver, monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    """ADR-084 point 2 (save review R3-01): the request's file is read once, and every check reads that row. Text named
+    as a page (HTML by its name), deleted, is uploaded again as text (the same row, its type now plain text, staged)
+    while a save naming it, with 200 links in its text, is checked: it is checked as it was read, a page's file
+    deleted, 422; never a note's save of 201 items. Nothing written."""
+    data = b"plain notes, no markup"
+    file = uploaded(saver, data, "page.html")
+    assert saver.rows("SELECT media_type FROM artifacts WHERE id = %s", uuid.UUID(file)) == [("text/html",)]
+    saver.rows("UPDATE artifacts SET state = 'deleted', deleted_at = now() WHERE id = %s RETURNING id", uuid.UUID(file))
+    _, token = issue(saver, ["ingest:write"])
+    client = browser(app)  # its own cookie jar and credential: the save's session is not waited for
+    real = ingestions._files
+    again: list[str] = []
+
+    def files(*args: Any, **kwargs: Any) -> Any:
+        if not again:  # once, while the save is checked: the same bytes uploaded again, as text
+            response = client.post(
+                "/api/v1/assets", files={"file": ("notes.txt", data, "application/octet-stream")},
+                data={"purpose": "upload"}, headers=token,
+            )  # fmt: skip
+            assert response.status_code == 201, response.text
+            again.append(str(response.json()["id"]))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(ingestions, "_files", files)
+    body: dict[str, Any] = {
+        "source_kind": "manual", "client": "web", "asset_ids": [file], "source_url": URL,
+        "input_text": " ".join(f"https://example.org/{n}" for n in range(LINKS_MAX)),
+    }  # fmt: skip
+    answered = preview(saver, body) if operation == "preview" else saver.post(body)
+    assert again == [file]  # the same row, uploaded again meanwhile
+    assert answered.status_code == 422, answered.text
+    assert saver.counts() == (0, 0, 0)
+    assert saver.rows("SELECT media_type, state FROM artifacts WHERE id = %s", uuid.UUID(file)) == [
+        ("text/plain", "staged")  # as uploaded again, made available by no save
+    ]
