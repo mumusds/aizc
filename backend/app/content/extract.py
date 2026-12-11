@@ -55,9 +55,11 @@ DESCRIPTION_MAX = 1000  # resources.page_description's CHECK (ADR-081 point 2)
 URL_MAX = 4_096  # a link's or an image's address; a longer one is not kept
 PROMO_MAX = 120  # a paragraph longer than this is no such call, whatever it says
 
+# A form's controls and what they offer: a datalist's options, an option or optgroup outside a select too (ADR-084
+# point 6, R2-04), none of them body; the text around them is.
 DROPPED = frozenset({"script", "style", "noscript", "template", "title", "link", "meta", "iframe", "frame", "frameset",
                      "object", "embed", "applet", "video", "audio", "canvas", "svg", "input", "button", "select",
-                     "textarea", "nav", "dialog"})  # fmt: skip
+                     "datalist", "option", "optgroup", "textarea", "nav", "dialog"})  # fmt: skip
 SILENT = code_blocks.SILENT  # none of the page's content
 # What a page's MathML could run or reach, not kept with it (ADR-084 point 6, R1-02): besides its handlers (on...), its
 # styles and the attributes that hold an address. Names as the parser gives them, in lower case.

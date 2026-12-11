@@ -206,6 +206,22 @@ def test_tags_that_hold_none_of_the_page_s_content_are_dropped_unrecorded() -> N
 
 
 @pytest.mark.parametrize(
+    "control",
+    [
+        "<datalist id='d'>LISTED<option value='CHOSEN'>LISTED</option></datalist>",
+        "<option value='CHOSEN'>LISTED</option>",
+        "<optgroup label='CHOSEN'>LISTED</optgroup>",
+    ],
+)
+def test_what_a_form_offers_is_no_body_the_text_around_it_kept(control: str) -> None:
+    """ADR-084 point 6 (R2-04): a datalist, its options and the text it has for a browser with no list (an option or
+    optgroup outside a select too) are dropped as a select is: none of what they offer is read; the text before and
+    after them is."""
+    text = shown(cleaned(f"<p>地址：{control}其余的正文</p>"))
+    assert ("LISTED" in text, "CHOSEN" in text, "地址：" in text, "其余的正文" in text) == (False, False, True, True)
+
+
+@pytest.mark.parametrize(
     "html",
     [
         "<div style='display: none'>hidden by a style</div>", "<div style='visibility:hidden'>hidden by a style</div>",

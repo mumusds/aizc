@@ -3,7 +3,8 @@ the test's own directory and a local site the test controls: the extract job rea
 the child's `capture` entry, its address the item's source_url; the version's source is that address, the time the
 file was received and the capturing save's source kind, its parser capture/; an article with a version already takes
 the captured one as its current version; an article a page was merged into is never kept as a link, nor failed; an
-earlier capture's job coming late writes nothing."""
+earlier capture's job coming late writes nothing; the original is looked at again as the version is written; the same
+content read again keeps the version the structure job made of it."""
 
 import json
 import uuid
@@ -17,14 +18,15 @@ from annotated import anchored_on, waiting_elsewhere
 from conftest import browser
 from fastapi import FastAPI
 from sqlalchemy import Engine
+from test_ai_policy import add_member
 from test_cancel_retry_api import cancel, issue
 from test_capture import capture_of, page_file
 from test_fetch import Site, reply, sites
-from test_fetch_job import HTML, alone, dns, link, site
+from test_fetch_job import HTML, admin_job, alone, dns, link, site
 from test_ingestions_api import Saver
 from test_save_files import app, engine, saver
 
-from app import extracting, fetching, pipeline, worker
+from app import extracting, fetching, pipeline, structuring, worker
 from app.config import AppConfig, RecordingEndpoint
 from app.content import canonical, sandbox
 
@@ -228,6 +230,7 @@ def test_the_page_s_scripts_styles_controls_and_handlers_are_not_in_its_version(
         "<p onclick=\"send('HANDLED')\">可见的段落</p><iframe srcdoc='FRAMED'></iframe>"
         "<pre><code>print(1)\n<textarea>CODED</textarea><select><option>OPTED</option></select></code></pre>"
         "<p>公式 <math onclick=\"send('MATHED')\" href='javascript:MATHLINK'><mi style='MATHSTYLE'>x</mi></math></p>"
+        "<p>地址 <datalist id='d'><option value='OFFERED'>LISTED</option></datalist>之后</p>"
     )
     captured(saver, page_of(SIGNED_IN, hidden + FILLER), link(site, "/members/a"))
     run()
@@ -235,7 +238,7 @@ def test_the_page_s_scripts_styles_controls_and_handlers_are_not_in_its_version(
     written = json.dumps(document, ensure_ascii=False)
     assert "可见的段落" in text_of(document)
     planted = ("SCRIPTED", "STYLED", "HIDDEN", "TYPED", "WRITTEN", "CHOSEN", "PRESSED", "HANDLED", "FRAMED", "CODED",
-               "OPTED", "MATHED", "MATHLINK", "MATHSTYLE")  # fmt: skip
+               "OPTED", "MATHED", "MATHLINK", "MATHSTYLE", "OFFERED", "LISTED")  # fmt: skip
     assert [mark for mark in planted if mark in written] == []
     found = list(canonical.walk(document["blocks"]))  # the code and the formula kept, without what was in the way
     assert [block["text"] for block in found if block["type"] == "code"] == ["print(1)"]
@@ -365,6 +368,211 @@ def test_the_same_bytes_captured_again_and_written_while_the_first_capture_reads
     assert [item["status"] for item in saver.status(first)["items"] + saver.status(second)["items"]] == [
         "succeeded", "duplicate",
     ]  # fmt: skip
+
+
+def test_the_same_bytes_captured_again_and_the_new_article_read_first_keep_an_article_with_its_version(
+    saver: Saver, site: Site, run: Callable[..., None]
+) -> None:
+    """ADR-084 point 4 (R2-01): as above, the other order: the new article's job first, once the capture merged in: it
+    keeps no link (a capture merged into the article, its job not cancelled), its short body a version; the merged
+    one's, the same content, changes nothing (R2-03): an article, one readable version, each receipt ended."""
+    url = link(site, "/members/a")
+    data = page_of(SIGNED_IN, more="")  # too little body for a new article (ADR-060)
+    first, file = captured(saver, data, url)
+    run(extracts=0)
+    second, again = captured(saver, data, url)
+    assert again == file  # one file
+    run(extracts=0)
+    (made, made_marked), (merged, merged_marked) = jobs_held(saver)
+    assert (made_marked, merged_marked) == (False, True)
+    saver.rows("UPDATE jobs SET next_run_at = now() + interval '1 hour' WHERE id = %s RETURNING id", merged)
+    run(fetch=False)
+    ((resource, kind, subtype, state, revision, *_, current),) = resources(saver)
+    assert (kind, subtype, state, current is not None) == ("article", None, "ready", True)
+    saver.rows("UPDATE jobs SET next_run_at = now() WHERE id = %s RETURNING id", merged)
+    run(fetch=False)
+    assert saver.rows("SELECT state FROM jobs WHERE id IN (%s, %s)", made, merged) == [("succeeded",)] * 2
+    assert [(*row[:5], row[8]) for row in resources(saver)] == [(resource, "article", None, "ready", revision, current)]
+    ((version, document, *_),) = versions(saver)
+    assert version == current and SIGNED_IN in text_of(document)
+    assert [item["status"] for item in saver.status(first)["items"] + saver.status(second)["items"]] == [
+        "succeeded", "duplicate",
+    ]  # fmt: skip
+
+
+def test_a_capture_merged_in_and_cancelled_leaves_the_new_article_s_short_page_a_link(
+    saver: Saver, site: Site, run: Callable[..., None]
+) -> None:
+    """ADR-084 point 4 (R2-01): only a capture merged in whose extract job is not cancelled keeps a new article's short
+    page an article: the second save cancelled before the jobs ran, the first one's keeps it as a link (ADR-060)."""
+    url = link(site, "/members/a")
+    data = page_of(SIGNED_IN, more="")  # too little body for a new article (ADR-060)
+    first, _ = captured(saver, data, url)
+    run(extracts=0)
+    second, _ = captured(saver, data, url)
+    run(extracts=0)
+    assert cancel(saver, second).status_code == 200
+    run(fetch=False)
+    ((_, kind, subtype, state, *_, current),) = resources(saver)
+    assert (kind, subtype, state, current, versions(saver)) == ("website", "bookmark", "ready", None, [])
+    assert [item["status"] for item in saver.status(first)["items"] + saver.status(second)["items"]] == [
+        "succeeded", "cancelled",
+    ]  # fmt: skip
+
+
+def structured(saver: Saver, version: Any, prompt: str = structuring.PROMPT_VERSION) -> Any:
+    """What the structure job makes of `version` with this prompt (ADR-062: its source the version's content, the same
+    parser, its pipeline the version's and the prompt's), made the resource's current one, that job succeeded: its
+    id."""
+    with saver.db.admin() as su:
+        row = su.execute(
+            """INSERT INTO content_versions(workspace_id, resource_id, raw_artifact_id, canonical_ast, content_hash,
+                                           source_hash, parser_version, pipeline_version, status, author_kind)
+               SELECT workspace_id, resource_id, raw_artifact_id, canonical_ast, content_hash, content_hash,
+                      parser_version, pipeline_version || ' ' || %s, 'validated', 'parser'
+               FROM content_versions WHERE id = %s RETURNING id, resource_id""",
+            (prompt, version),
+        ).fetchone()
+        assert row is not None
+        su.execute("UPDATE resources SET current_version_id = %s, revision = revision + 1 WHERE id = %s", row)
+        done = su.execute(
+            "UPDATE jobs SET state = 'succeeded' WHERE type = %s AND payload ->> 'version_id' = %s RETURNING id",
+            (structuring.STRUCTURE, str(version)),
+        ).fetchall()
+        assert len(done) == 1
+    return row[0]
+
+
+@pytest.mark.parametrize("whose", ["the same member", "another member"])
+def test_the_same_bytes_captured_again_after_the_structure_job_keep_the_structured_version(
+    saver: Saver, site: Site, run: Callable[..., None], whose: str
+) -> None:
+    """ADR-084 point 4 (R2-03): the same content read again writes no version and queues no structure job: the version
+    the structure job made of it, current, stays so (its revision as it was), whoever captured it again; the item
+    duplicate."""
+    url = link(site, "/members/a")
+    data = page_of(SIGNED_IN)
+    captured(saver, data, url)
+    run()
+    ((*_, parsed),) = resources(saver)
+    now = structured(saver, parsed)
+    second, _ = captured(saver, data, url)
+    if whose == "another member":
+        member = add_member(saver.db, saver.account)
+        saver.rows("UPDATE ingestions SET created_by = %s WHERE id = %s RETURNING id", member, uuid.UUID(second))
+    run(extracts=0)
+    ((resource, *_, revision, _, _, _, current),) = resources(saver)  # the capture merged in (its sources, its policy)
+    assert current == now
+    run()
+    assert [(row[0], row[4], row[8]) for row in resources(saver)] == [(resource, revision, now)]
+    assert saver.rows(
+        "SELECT state FROM jobs WHERE workspace_id = %s AND type = %s", saver.account.workspace_id,
+        structuring.STRUCTURE,
+    ) == [("succeeded",)]  # fmt: skip
+    assert {row[0] for row in saver.rows(
+        "SELECT state FROM jobs WHERE workspace_id = %s AND type = 'extract'", saver.account.workspace_id
+    )} == {"succeeded"}  # fmt: skip
+    assert [item["status"] for item in saver.status(second)["items"]] == ["duplicate"]
+
+
+def test_the_same_bytes_captured_again_after_other_content_take_back_their_structured_version(
+    saver: Saver, site: Site, run: Callable[..., None]
+) -> None:
+    """ADR-084 point 4 (R2-03): the same content read again once other content is current: the newest of its versions,
+    the structure job's first (one made with an earlier prompt, then one with this one), made current again, the
+    revision one more, the annotations following it (ADR-078); no version written, no structure job queued."""
+    url = link(site, "/members/a")
+    data = page_of(SIGNED_IN)
+    captured(saver, data, url)
+    run()
+    ((resource, *_, parsed),) = resources(saver)
+    earlier = structured(saver, parsed, "structure-v1")
+    now = structured(saver, parsed)
+    captured(saver, page_of("另一次的"), url)
+    run()
+    ((*_, other),) = resources(saver)
+    assert other not in (parsed, earlier, now)
+    note = waiting_elsewhere(saver, resource, SIGNED_IN)
+    third, _ = captured(saver, data, url)
+    run(extracts=0)
+    ((*_, revision, _, _, _, _),) = resources(saver)  # the capture merged in (its sources, its policy)
+    run()
+    assert [(row[0], row[4], row[8]) for row in resources(saver)] == [(resource, revision + 1, now)]
+    assert anchored_on(saver, note) == (now, "relocated")
+    assert len(versions(saver)) == 4  # the first page's, what the structure job made of it twice, the other page's
+    assert saver.rows(
+        "SELECT count(*) FROM jobs WHERE workspace_id = %s AND type = %s", saver.account.workspace_id,
+        structuring.STRUCTURE,
+    ) == [(2,)]  # fmt: skip
+    assert [item["status"] for item in saver.status(third)["items"]] == ["duplicate"]
+
+
+@pytest.mark.parametrize("merged", [False, True])
+def test_an_original_quarantined_after_the_page_was_read_is_written_nowhere(
+    saver: Saver, site: Site, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch, merged: bool
+) -> None:
+    """ADR-084 point 4 (R2-02): the write-back checks the original under its lock, as a conversion's does (ADR-083
+    point 3): quarantined after the child read it, the job fails for good (original_unavailable), nothing written, no
+    structure job: a new article failed with no version, an article merged into its version, state and revision as
+    they were; the item ended (succeeded, duplicate)."""
+    url = link(site, "/a" if merged else "/members/a")
+    if merged:  # what the server fetched was the sign-in page, made a version
+        site.routes["/a"] = reply(200, page_of("请先登录", FILLER), HTML)
+        saver.save(url)
+        run()
+    ingestion, file = captured(saver, page_of(SIGNED_IN), url)
+    run(extracts=0)
+    before = resources(saver)
+    real = sandbox.run
+
+    def quarantined(entry: str, data: bytes, wall_s: float) -> Any:
+        found = real(entry, data, wall_s)
+        with saver.db.admin() as su:
+            su.execute("UPDATE artifacts SET state = 'quarantined' WHERE id = %s", (uuid.UUID(file),))
+        return found
+
+    monkeypatch.setattr(sandbox, "run", quarantined)
+    run(fetch=False)
+    assert saver.rows(
+        """SELECT state, error_code FROM jobs WHERE workspace_id = %s AND type = 'extract' AND payload ->> 'item_id' =
+           (SELECT id::text FROM ingestion_items WHERE ingestion_id = %s)""",
+        saver.account.workspace_id, uuid.UUID(ingestion),
+    ) == [("failed", extracting.ORIGINAL_UNAVAILABLE)]  # fmt: skip
+    ((_, kind, _, state, *_, current),) = resources(saver)
+    if merged:
+        assert [(*row[:5], row[8]) for row in resources(saver)] == [(*before[0][:5], before[0][8])]
+        assert len(versions(saver)) == 1  # the fetched page's
+    else:
+        assert (kind, state, current, versions(saver)) == ("article", "failed", None, [])
+    assert saver.rows(
+        "SELECT count(*) FROM jobs WHERE workspace_id = %s AND type = %s", saver.account.workspace_id,
+        structuring.STRUCTURE,
+    ) == [(1 if merged else 0,)]  # fmt: skip
+    assert [item["status"] for item in saver.status(ingestion)["items"]] == ["duplicate" if merged else "succeeded"]
+
+
+def test_an_earlier_merged_capture_s_job_cancelled_by_an_administrator_shows_cancelled_on_its_receipt(
+    saver: Saver, site: Site, run: Callable[..., None]
+) -> None:
+    """ADR-084 point 4 (R2-06): an item's extract job is found by its own file, not the article's original now: the
+    page captured again (another file) before the first capture's job ran, an administrator cancels that job: its
+    receipt shows the item cancelled, and the user's cancel finds the save ended (409); the later capture's as its job
+    leaves it."""
+    site.routes["/members/a"] = reply(403)
+    url = link(site, "/members/a")
+    saver.save(url)
+    run()
+    one, _ = captured(saver, page_of("第一次的"), url)
+    run(extracts=0)
+    two, _ = captured(saver, page_of("第二次的"), url)
+    run(extracts=0)
+    (job, _), _ = jobs_held(saver)
+    admin_job(saver, job, "cancel")
+    for _ in range(2):  # before the worker's cycle and after it
+        assert [item["status"] for item in saver.status(one)["items"]] == ["cancelled"]
+        assert cancel(saver, one).status_code == 409
+        run(fetch=False)
+    assert [item["status"] for item in saver.status(two)["items"]] == ["duplicate"]
 
 
 def test_the_same_bytes_captured_from_two_entries_and_addresses_are_one_version_its_source_the_first_s(

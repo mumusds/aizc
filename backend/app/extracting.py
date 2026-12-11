@@ -15,11 +15,15 @@ there), so the receipt follows the save until the page is read (ADR-058 point 2)
 4. ends. The version is written (validated, by the parser), the original its source artifact, and made the resource's
    current one, the resource ready and titled by the page (ADR-059: when its title is still the link the save gave it),
    and its structure job queued (app.structuring, ADR-062); a page with less body than SHORT_CHARS, saved with no type
-   named, is kept as a link instead, no version written (ADR-060). The item ends, in the transaction that ends the job:
-   the save's row first (the order a fetch and a cancel take), then the resource's, which is checked again under its
-   lock. A child out of time (PARSER_TIMEOUT) and a store that cannot be read are tried again; any other failure fails
-   the job with its code, and an extraction failed for good leaves the resource failed (when_failed), its link and
-   original kept, and ends the item.
+   named, is kept as a link instead, no version written (ADR-060). The same content read again (its version there:
+   docs/06) queues no structure job: nothing changes while that version, or one the structure job made of it, is
+   current; else the newest of them, a structured one first, is made current (NEWEST; ADR-084 point 4, R2-03). The item
+   ends, in the transaction that ends the job: the save's row first (the order a fetch and a cancel take), then the
+   original's (held as a conversion holds its file, app.converting.held: one no longer available or no longer these
+   bytes since it was read fails the job, ORIGINAL_UNAVAILABLE or ORIGINAL_CORRUPT, nothing written; R2-02), then the
+   resource's, which is checked again under its lock. A child out of time (PARSER_TIMEOUT) and a store that cannot be
+   read are tried again; any other failure fails the job with its code, and an extraction failed for good leaves the
+   resource failed (when_failed), its link and original kept, and ends the item.
 
 A captured page's original is its HTML file (uploads.HTML; a fetched page's is a WARC record), queued by the save that
 captured it (app.pipeline.captured). It differs in that: the child's `capture` entry reads it, given the page's
@@ -28,7 +32,8 @@ was received and the capturing save's source kind, its parser CAPTURE_PARSER; th
 still the link of the item that made the article; and one merged into an article that was there (the job marked
 merged) is read whatever versions the article has, the new version its current one (a new article's only while it has
 none: wanted, R1-03), is never kept as a link, nor failed by an extraction failed for good, and its item, processing
-till then, ends duplicate (pipeline.end_fetch; ADR-084 point 3, R1-05).
+till then, ends duplicate (pipeline.end_fetch; ADR-084 point 3, R1-05). Nor is a new article's page kept as a link
+once a capture was merged into the article, its job not cancelled (MERGED_IN, R2-01).
 """
 
 import json
@@ -42,7 +47,7 @@ from uuid import UUID
 
 from sqlalchemy import Connection, Engine, text
 
-from app import annotating, jobs, pipeline, storage, structuring, uploads, worker
+from app import annotating, converting, jobs, pipeline, storage, structuring, uploads, worker
 from app.config import AppConfig
 from app.content import canonical, sandbox
 from app.content.canonical import Invalid
@@ -98,9 +103,24 @@ ADD_VERSION = text(
        RETURNING id"""
 )
 SAME_VERSION = text(
-    """SELECT id FROM content_versions
+    """SELECT id, content_hash FROM content_versions
        WHERE workspace_id = :ws AND resource_id = :resource AND source_hash = :source
          AND parser_version = :parser AND pipeline_version = :pipeline"""
+)
+# The same content read again (ADR-084 point 4, R2-03): its version and those the structure job made of it (their
+# source its content, the same parser, their pipeline its and the prompt's: app.structuring), a structured one first,
+# the newest first.
+NEWEST = text(
+    """SELECT id FROM content_versions
+       WHERE workspace_id = :ws AND resource_id = :resource
+         AND (id = :version OR (source_hash = :hash AND parser_version = :parser
+                                AND starts_with(pipeline_version, :derived)))
+       ORDER BY id = :version, created_at DESC, id DESC"""
+)
+# A capture merged into the resource, its extract job not cancelled (ADR-084 point 4, R2-01).
+MERGED_IN = text(
+    """SELECT EXISTS (SELECT 1 FROM jobs WHERE workspace_id = :ws AND type = :type AND state <> 'cancelled'
+                      AND payload ->> 'resource_id' = :resource AND payload ->> 'merged' = :merged)"""
 )
 ADD_SOURCE = text(
     """INSERT INTO version_artifacts(workspace_id, version_id, artifact_id, role)
@@ -258,28 +278,41 @@ def page_title(made: Mapping[str, Any]) -> str | None:
 def _kept(
     ws: UUID, item: UUID, resource: UUID, original: storage.Stored, cleaned: Cleaned, merged: bool
 ) -> jobs.WriteBack:
-    """The version written and made the resource's current one, or the resource kept as a link, when it still wants
-    its body (wanted); the item ends either way (duplicate, merged)."""
+    """The version written and made the resource's current one, or the resource kept as a link (not once a capture
+    was merged into it: MERGED_IN, R2-01), when its original is still the one read (converting.held: else the job fails
+    for it, R2-02) and it still wants its body (wanted); the item ends either way (duplicate, merged)."""
 
     def write(w: jobs.Writes) -> None:
         pipeline.lock_save(w, ws, item)
-        if wanted(w.execute(LOCK_RESOURCE, {"ws": ws, "id": resource}).one_or_none(), original.id, merged):
+        converting.held(w, ws, original)  # quarantined, deleted or changed since it was read: nothing from it
+        row = w.execute(LOCK_RESOURCE, {"ws": ws, "id": resource}).one_or_none()
+        if row is not None and wanted(row, original.id, merged):
             page = {"ws": ws, "id": resource, "language": cleaned.made["language"], "saved": cleaned.saved,
                     "title": page_title(cleaned.made)}  # fmt: skip
-            if cleaned.as_link:
+            joined = {"ws": ws, "type": EXTRACT, "resource": str(resource), "merged": pipeline.MERGED}
+            if cleaned.as_link and not w.execute(MERGED_IN, joined).scalar_one():
                 w.execute(AS_LINK, page | {"description": cleaned.description})
             else:
-                _version(w, ws, resource, original, cleaned, page)
+                _version(w, ws, resource, original, cleaned, page, row.current_version_id)
         pipeline.end_fetch(w, ws, item, resource, blocked=False, merged=merged)
 
     return write
 
 
 def _version(
-    w: jobs.Writes, ws: UUID, resource: UUID, original: storage.Stored, cleaned: Cleaned, page: dict[str, Any]
+    w: jobs.Writes,
+    ws: UUID,
+    resource: UUID,
+    original: storage.Stored,
+    cleaned: Cleaned,
+    page: dict[str, Any],
+    current: UUID | None,
 ) -> None:
     """A version of the checked document, the original its source, made the resource's current one (docs/06), with
-    what the page gives the resource (`page`: READ_PAGE's)."""
+    what the page gives the resource (`page`: READ_PAGE's), and its structure job queued (ADR-062). The same content
+    read again, its version there, queues none (its job was queued when it was first made current): while it, or one
+    the structure job made of it, is the resource's current version (`current`, read under its lock) nothing changes;
+    else the newest of them, a structured one first, is made current (NEWEST; ADR-084 point 4, R2-03)."""
     made, report = cleaned.made, cleaned.report
     params = {"ws": ws, "resource": resource, "artifact": original.id, "source": original.sha256,
               "parser": cleaned.parser, "pipeline": PIPELINE_VERSION}  # fmt: skip
@@ -287,12 +320,21 @@ def _version(
         ADD_VERSION,
         params | {"ast": json.dumps(made), "hash": canonical.document_hash(made), "report": json.dumps(report)},
     ).scalar_one_or_none()
-    current = made_id if made_id is not None else w.execute(SAME_VERSION, params).scalar_one()
-    w.execute(ADD_SOURCE, {"ws": ws, "version": current, "artifact": original.id})
-    w.execute(MAKE_CURRENT, page | {"version": current})
-    annotating.relocate(w, ws, resource, current)  # the resource's annotations follow it (ADR-078)
+    if made_id is None:
+        there = w.execute(SAME_VERSION, params).one()
+        ours = w.execute(
+            NEWEST, {"ws": ws, "resource": resource, "version": there.id, "hash": there.content_hash,
+                     "parser": cleaned.parser, "derived": f"{PIPELINE_VERSION} "},
+        ).scalars().all()  # fmt: skip
+        if current not in ours:
+            w.execute(MAKE_CURRENT, page | {"version": ours[0]})
+            annotating.relocate(w, ws, resource, ours[0])
+        return
+    w.execute(ADD_SOURCE, {"ws": ws, "version": made_id, "artifact": original.id})
+    w.execute(MAKE_CURRENT, page | {"version": made_id})
+    annotating.relocate(w, ws, resource, made_id)  # the resource's annotations follow it (ADR-078)
     if cleaned.saver is not None:
-        structuring.queue(w, ws, resource, current, cleaned.saver)  # the next stage (ADR-062)
+        structuring.queue(w, ws, resource, made_id, cleaned.saver)  # the next stage (ADR-062)
 
 
 def run(engine: Engine, config: AppConfig, job: jobs.Claimed, lost: threading.Event) -> worker.Outcome:
