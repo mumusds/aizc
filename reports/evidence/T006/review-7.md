@@ -104,3 +104,22 @@
 变异测试：脚本 `reports/runtime/t006-mutants/mutants-s7-r4.py`（SHA-256 `1df47541cbaa07dabb47b118edd4cb513e93981757af4a7c7f05f92389f4e7f9`），4 个变异体：读到以后原文在命令栏里的也走；令牌被拒的 403 再核对一次；令牌被拒的 403 不读；“只留链接”发一次存入。在 `16e0704`、工作区干净时 4 个都被杀死（日志 `s7-r4-mutants-16e07040.log`，SHA-256 `7b6f2588823f1d225b19f33038aacb97c8104ae07ef64c61ec2a1900dd4aabbb`）。
 
 第 4 轮：高、中级 3 条，误报 0。各轮 4、5、4、3，比第 3 轮少，接着做第 5 轮。
+
+## 第 5 轮
+
+审核 `agent/T006-fetch-retry` 到 `ecc2358`，重点是第 4 轮的修复 `ad9a12e..ecc2358`。`reports/runtime/codex-review-20261211T044640Z-r5.ImQ4D0/review.json`（SHA-256 `b51de37b79224f8259012c349572a8a37fcbb12500443f8718c39e73f12d4e5a`）：要修改，0 高 2 中 0 低，1 条跟进。2 条都核实成立。
+
+- **R5-01（中）403 以后核对会话还没结束，回执的轮询就把补救还了回来。** 核实：同一张回执 A 受阻、B 还在处理，回执本来就在轮询；A 重试回 403，`unread()` 立刻把 `after` 记成当时的读取号，核对 `/auth/me` 挂着时下一次轮询就清掉 A 的等待，“重试”“只留链接”回来；读到 `partial` 以后同一使用者的新会话核对完成，`resume()` 把它当已结束，不再读。修改（`17fd9dc`）：403 的回答等核对结束才记下（照 401 的样子），在那以前这一项照样等着；核对没有回答、页面仍是这个会话的，这时就读。ADR-053 第 2 条与验收写明（`ffa6cd9`）。用例：A 受阻、B 处理中，A 重试回 403、核对挂着，轮询读了一次，A 仍没有补救；核对回 503，再读一次，补救回来。
+- **R5-02（中）第十二张回执重试时核对会话没有回答、其间又存了一条，它留在第十三张不走。** 核实：核对放弃（`CHECK_AGAIN_MS`）只去掉等待的这一项，没有读取来触发挤掉，回执与完整的原文一直留在页面的内存里。修改（`17fd9dc`）：读到以后与“重试”没有发出去时用同一个判断（`letGo`）：在最近十二张以外、不再等着、原文不在命令栏的，这时就走。ADR-053 第 5 条与验收写明（`ffa6cd9`）。用例：第十二张回执重试、核对挂着时存一条新的，核对放弃：没有发 `refreshResource`，只剩十二张。
+
+跟进（不在这一轮的修复里，照旧记下）：`retryJob` 的 403 `csrf_failed` 也会在 `useApi()` 核对以后再核对一次（ADR-040 的既有路径，R4-02 只改了 `refreshResource`），第一次核对没有回答时多问一次 `/auth/me`；不影响读存入（`retryJob` 的 403 不读存入），留给 ADR-040 的那一片。
+
+检查（`17fd9dc`，工作区干净）：
+- 新用例在修改以前的代码上 2 个失败（`reports/runtime/t006-mutants/s7-r5-before-fix.out`，SHA-256 `b5fbb8aff4b3b810361cf19621084e5d959edab7d9442ff486b0e0c43c0afc67`）；第一次写的用例在失败时没有放开挂着的核对，挡住了后面用例的会话（页面一直没有首页），改为测试结束时总放开（`t.after`）。修改以后 `receipts.test.tsx` 156 个通过。
+- `npm test --workspace frontend/apps/web` 792 个通过（`s7-r5-web.out`，`34a19876b448c1e82a1c9c8d03a13bb231cb28df750e2d3801e0c73fbb5689a1`）；lint、prettier、typecheck 通过。
+- 端到端 `tests/e2e/blocked.spec.ts` 与 `tests/e2e/ingest.spec.ts` 在三个浏览器里 36 个通过（`s7-r5-e2e-17fd9dc8.out`，`23c7be0d7706a32251ff28300f8364fbaceb06e0730da3c8212a2b9e85dee492`）。
+- `verify.py --write-manifest`，`gen_docs.py --check`，docs、reference、design、manifest PASS。
+
+变异测试：脚本 `reports/runtime/t006-mutants/mutants-s7-r5.py`（SHA-256 `b7f7595443b8fde1cff7a9e82911ee5362e2987fe51b20fbe6b9188c33581f53`），4 个变异体：403 的回答在核对以前就记下；核对以后不记下；“重试”没发出去时谁也不走；走的判断不看原文是否在命令栏。在 `17fd9dc`、工作区干净时 4 个都被杀死（日志 `s7-r5-mutants-17fd9dc8.log`，SHA-256 `d9be6c60de32d80cdbd7f3874f9f9455f35d9d561c64d88fe7643b1a6d829d69`）。
+
+第 5 轮：高、中级 2 条，误报 0。各轮 4、5、4、3、2，比第 4 轮少，接着做第 6 轮。
