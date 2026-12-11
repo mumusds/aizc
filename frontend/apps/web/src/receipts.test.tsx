@@ -3904,3 +3904,108 @@ test('back from the browser’s back-forward cache past its hour: the session ch
   await page.wait(SECOND);
   assert.equal(page.gets.length, 3, 'each second at first, an hour from now');
 });
+
+test('read twice while the session is checked, its fetch begun and then blocked again: the click is spent, nothing sent', async (t) => {
+  let release = () => {};
+  let holding = false;
+  const page = await home(t, {
+    statuses: [
+      status('processing', [stuck('a'), article('b', { status: 'processing' })]),
+      status('processing', [article('a', { status: 'processing' }), article('b', { status: 'processing' })]),
+      status('processing', [stuck('a'), article('b', { status: 'processing' })]),
+    ],
+    meWait: () =>
+      holding
+        ? new Promise<void>((resolve) => {
+            release = resolve;
+          })
+        : Promise.resolve(),
+  });
+  t.after(() => release()); // the check let go whatever the test found: the turns after it are not held
+  await page.type('https://e.org/a https://e.org/b 两篇');
+  await page.enter();
+  await page.wait(0);
+  holding = true;
+  await act(async () => page.button(AGAIN)?.click()); // whose session it is, asked: not answered yet
+  await settle();
+  await page.wait(SECOND); // its page being fetched again (a retry elsewhere)
+  await page.wait(SECOND); // and blocked again, the check still asked
+  assert.equal(page.gets.length, 3);
+  assert.equal(metas(page)[0], NEEDS + KEEP + AGAIN, 'the user decides again');
+  holding = false;
+  await act(async () => release());
+  await settle();
+  await page.wait(0);
+  assert.equal(page.refreshes.length, 0, 'the earlier click is spent: nothing sent');
+  await act(async () => page.button(AGAIN)?.click());
+  await settle();
+  assert.equal(page.refreshes.length, 1, 'asked again by hand');
+});
+
+test('into the back-forward cache: receipts and bar out of sight; back under another workspace, none of it shows', async (t) => {
+  const first = lin();
+  let other = false;
+  let release = () => {};
+  let holding = false;
+  const page = await home(t, {
+    users: [first],
+    statuses: [status('processing', [article('b', { status: 'processing' })])],
+    me: () => (other ? { ...first, id: 'u-other', workspace_id: 'w-other' } : first),
+    meWait: () =>
+      holding
+        ? new Promise<void>((resolve) => {
+            release = resolve;
+          })
+        : Promise.resolve(),
+  });
+  t.after(() => release());
+  await page.type(ARTICLE);
+  await page.enter();
+  await page.wait(0);
+  await page.type('还没存的话');
+  assert.equal(page.rows().length, 1);
+  const moved = (type: 'pagehide' | 'pageshow') =>
+    act(async () => {
+      dom.window.dispatchEvent(new dom.window.PageTransitionEvent(type, { persisted: true }));
+    });
+  await moved('pagehide');
+  assert.deepEqual([page.rows().length, page.bar()?.value], [0, ''], 'out of sight as the page goes');
+  const reads = page.gets.length;
+  other = true;
+  holding = true;
+  await moved('pageshow');
+  await settle();
+  await page.wait(SECOND);
+  assert.deepEqual([page.rows().length, page.bar()?.value], [0, ''], 'whose session it is, not answered: nothing shown');
+  assert.equal(page.gets.length, reads, 'nor read');
+  holding = false;
+  await act(async () => release());
+  await settle();
+  await settle();
+  assert.deepEqual([page.rows().length, page.bar()?.value ?? ''], [0, ''], 'another workspace: none of it is theirs');
+});
+
+test('into the back-forward cache and back under the same session: the receipts show once checked, the draft offered again', async (t) => {
+  const page = await home(t, {
+    statuses: [status('failed', failed())],
+    jobs: [job({ attempt: SPENT })],
+  });
+  await page.type(LINKS);
+  await page.enter();
+  await page.wait(0);
+  await act(async () => page.button(zh['receipt.restore'])?.click());
+  await settle();
+  assert.equal(page.bar()?.value, LINKS);
+  const moved = (type: 'pagehide' | 'pageshow') =>
+    act(async () => {
+      dom.window.dispatchEvent(new dom.window.PageTransitionEvent(type, { persisted: true }));
+    });
+  await moved('pagehide');
+  assert.deepEqual([page.rows().length, page.bar()?.value], [0, '']);
+  await moved('pageshow');
+  await settle();
+  assert.equal(page.rows().length, 2, 'checked: shown again');
+  await act(async () => page.button(zh['receipt.restore'])?.click());
+  await settle();
+  assert.equal(page.bar()?.value, LINKS, 'its receipt offers its draft again');
+});

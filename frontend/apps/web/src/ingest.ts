@@ -30,6 +30,7 @@
 // does not wait for the user, and its draft is not offered back (Receipts.tsx: only failed items wait, and the remedy
 // is on the first of them): its links are saved.
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import { ApiFailure } from './api.ts';
 import { type Call, useApi, useSession } from './session.tsx';
 
@@ -93,9 +94,10 @@ export interface Receipt {
   // answered); 'save', its save (queued again). A save read begun at 'save' ends it.
   recheck: 'job' | 'save' | null;
   // Of its items whose page was not to be had (ADR-053): those asked to be fetched again, each until a status read
-  // begun after the answer lands (`after`: the reads begun by the answer; null till it comes); those the server said
-  // have nothing more to fetch (409, 404); those the user kept as their link.
-  refreshing: { item: string; after: number | null }[];
+  // begun after the answer lands (`after`: the reads begun by the answer; null till it comes), and while the click
+  // waits for its session check (`asking`: the click's number; a read that finds the item no longer blocked spends
+  // it); those the server said have nothing more to fetch (409, 404); those the user kept as their link.
+  refreshing: { item: string; after: number | null; asking?: number }[];
   refused: string[];
   linkOnly: string[];
 }
@@ -131,6 +133,7 @@ export const blocked = (item: IngestionItem) => item.status === 'needs_action' &
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 let numbered = 0; // receipts are numbered across the page's sessions, so kept ones never meet another's number
+let clicks = 0; // the clicks of "retry" on a blocked item (ADR-053), numbered: a spent one sends nothing
 let begun = 0; // status reads are numbered as they begin: a later one's answer is as new as an earlier one's, or newer
 
 /** The receipts of this page, for the user and workspace they belong to; a change of either empties it. */
@@ -297,8 +300,14 @@ function follow(id: number, ingestion: string, wait: number, session = store.cur
           // in progress again: what was read of its job before is no longer so (read again if it ends failed)
           update(id, (r) => {
             const recheck = stage === 'save' && r.recheck === 'save' ? null : r.recheck;
-            // an item asked to be fetched again is shown as this read has it, once the read began after the answer
-            const refreshing = r.refreshing.filter((x) => x.after === null || number <= x.after);
+            // an item asked to be fetched again is shown as this read has it, once the read began after the answer; one
+            // whose click still waits for its session check, as soon as it is no longer blocked (fetched again
+            // elsewhere): the click is spent, and if it is blocked again the user decides again (R7-02)
+            const refreshing = r.refreshing.filter(
+              (x) =>
+                (x.after === null || number <= x.after) &&
+                !(x.asking !== undefined && !status.items.some((one) => one.id === x.item && blocked(one))),
+            );
             return ENDED.has(status.status)
               ? { status, recheck, refreshing }
               : { status, recheck, refreshing, jobState: null };
@@ -531,6 +540,9 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
   // in this visit shows at once.
   const [checked, setChecked] = useState(() => store.receipts.length === 0);
   const checkedNow = useRef(checked);
+  // in the browser's back-forward cache, or back from it and not checked yet: nothing of this account shows (R7-01)
+  const [away, setAway] = useState(false);
+  const awayNow = useRef(false);
   const receipts = store.receipts;
   const putBackRef = useRef(putBack);
   putBackRef.current = putBack;
@@ -539,13 +551,16 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
     const listener = () => redraw((n) => n + 1);
     store.changed.add(listener);
     // before the check, only a receipt made in this visit may fill the bar: an earlier one may be another account's
-    store.putBack = (receipt) => (checkedNow.current || receipt.visit === visit) && putBackRef.current(receipt);
+    store.putBack = (receipt) =>
+      !awayNow.current && (checkedNow.current || receipt.visit === visit) && putBackRef.current(receipt);
     let live = true;
     let again: ReturnType<typeof setTimeout> | undefined;
     let asking: AbortController | undefined;
     const show = () => {
       checkedNow.current = true;
       setChecked(true);
+      awayNow.current = false;
+      setAway(false);
       store.verified = current();
       // the latest draft from before that was not saved goes into the bar if it is empty (an unknown one stays in its
       // receipt: Enter would save it again)
@@ -603,12 +618,23 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
       if (store.receipts.length === 0) show();
       else check();
     };
+    // Into the cache: the page may come back under another account (signed in elsewhere meanwhile), so what it shows
+    // of this one goes out of sight at once, before the page is kept, and its reads stop; back, it shows again once
+    // its session is checked (restored). The bar empties as when the page goes (App).
+    const hidden = (event: PageTransitionEvent) => {
+      if (!event.persisted || !live) return;
+      awayNow.current = true;
+      for (const receipt of store.receipts) stop(receipt.id);
+      flushSync(() => setAway(true));
+    };
     window.addEventListener('pageshow', restored);
+    window.addEventListener('pagehide', hidden);
     return () => {
       live = false;
       clearTimeout(again);
       asking?.abort();
       window.removeEventListener('pageshow', restored);
+      window.removeEventListener('pagehide', hidden);
       store.changed.delete(listener);
       store.putBack = null;
     };
@@ -919,10 +945,11 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
       const { ingestion } = receipt;
       const resource = asked.resource_id;
       const from = current();
-      update(id, (r) => ({ refreshing: [...r.refreshing, { item, after: null }] }));
+      const click = (clicks += 1);
+      update(id, (r) => ({ refreshing: [...r.refreshing, { item, after: null, asking: click }] }));
       // not asked (the session check not answered, or another session): waiting no more, past the twelve it goes
       const dropped = () => {
-        update(id, (r) => ({ refreshing: r.refreshing.filter((x) => x.item !== item) }));
+        update(id, (r) => ({ refreshing: r.refreshing.filter((x) => !(x.item === item && x.asking === click)) }));
         letGo(id);
       };
       // Not done, the session ended or the browser's another: the save is read once the same user is back, the item
@@ -954,13 +981,15 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
       };
       inThisSession(() => {
         const now = find(id);
-        if (!now?.refreshing.some((x) => x.item === item)) return;
+        // this click still waiting: not spent by a read that found the item fetched again meanwhile (R7-02)
+        if (!now?.refreshing.some((x) => x.item === item && x.asking === click)) return;
         // read meanwhile as no longer blocked (fetched again elsewhere, say): nothing to ask, its save followed on
         const still = now.status?.items.find((x) => x.id === item);
         if (!still || !blocked(still) || still.resource_id !== resource) {
           dropped();
           return;
         }
+        update(id, (r) => ({ refreshing: r.refreshing.map((x) => (x.asking === click ? { item, after: null } : x)) }));
         const wait = new AbortController();
         const timer = setTimeout(() => wait.abort(), SAVE_WAIT_MS);
         call<unknown>(
@@ -1027,7 +1056,7 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
   const clear = useCallback(() => forget(), []);
 
   return {
-    receipts: checked ? receipts : receipts.filter((r) => r.visit === visit),
+    receipts: away ? [] : checked ? receipts : receipts.filter((r) => r.visit === visit),
     save,
     retry,
     retryable,

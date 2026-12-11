@@ -1,4 +1,5 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import { COMMANDS, commandWord, parseCommand, trim } from '../../../packages/command-core/src/commands.ts';
 import {
   type AutoMode,
@@ -132,6 +133,23 @@ export function App() {
     },
     [],
   );
+  // Into the browser's back-forward cache: the page may come back under another account, so the bar empties now, before
+  // the page is kept, as when the page goes (a draft put back is offered again by its receipt; ADR-053 point 6, R7-01).
+  useEffect(() => {
+    const hidden = (event: PageTransitionEvent) => {
+      if (!event.persisted) return;
+      if (fromReceipt.current !== null) reopen(fromReceipt.current.id);
+      fromReceipt.current = null;
+      barNow.current = { typed: '', files: 0 };
+      flushSync(() => {
+        setTyped('');
+        setForced(null);
+        setFiles([]);
+      });
+    };
+    window.addEventListener('pagehide', hidden);
+    return () => window.removeEventListener('pagehide', hidden);
+  }, []);
   const field = useRef<HTMLTextAreaElement>(null);
   const listId = useId();
   // The result Up and Down are on, in the answer it belongs to (a new answer starts again from none), and the answer
