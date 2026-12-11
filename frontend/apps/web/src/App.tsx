@@ -128,6 +128,7 @@ export function App() {
     value: string;
     files: File[];
     chosen: AutoMode | null; // Tab's choice the draft keeps
+    switched: boolean; // Tab chose another mode while they went up, back again too: the draft, if refused, not kept
     controller: AbortController;
     session: number;
     keep: () => void;
@@ -137,8 +138,6 @@ export function App() {
   // session ended while they went up (closing check C-01, re-check RC-02); text, files and Tab's choice alike
   // (re-check RC2-01)
   const refused = useRef<typeof uploading.current>(null);
-  const forcedNow = useRef(forced);
-  forcedNow.current = forced;
   const [progress, setProgress] = useState<{ n: number; total: number } | null>(null);
   const [previewed, setPreviewed] = useState<{
     value: string;
@@ -184,6 +183,7 @@ export function App() {
     const was = refused.current; // a refused upload's draft is the bar's no more
     if (was && (was.value !== typed || was.files !== files || was.chosen !== forced)) refused.current = null;
     const going = uploading.current;
+    if (going && going.chosen !== forced) going.switched = true; // the draft is not the bar's, even if Tab comes back
     if (going === null || (going.value === typed && going.files === files)) return;
     going.controller.abort();
     uploading.current = null;
@@ -357,7 +357,15 @@ export function App() {
     asking.current?.abort();
     asking.current = null;
     const keep = () => receipts.keep(draftOf(value, chosen, held), sent);
-    const going = { value, files: held, chosen, controller: new AbortController(), session: sessionNow(), keep };
+    const going = {
+      value,
+      files: held,
+      chosen,
+      switched: false,
+      controller: new AbortController(),
+      session: sessionNow(),
+      keep,
+    };
     uploading.current = going;
     refused.current = null;
     setNotice(null);
@@ -383,8 +391,8 @@ export function App() {
         }
         if (answer.kind === 'failed' || answer.kind === 'refused') {
           uploading.current = null;
-          // kept while the bar holds its draft: Tab may have chosen another mode while it went up
-          if (answer.kind === 'refused' && forcedNow.current === chosen) refused.current = going;
+          // kept while the bar holds its draft: not once Tab chose another mode while it went up (RC3-01)
+          if (answer.kind === 'refused' && !going.switched) refused.current = going;
           setProgress(null);
           setNotice({ value, files: held, says: 'upload_failed' });
           return;
