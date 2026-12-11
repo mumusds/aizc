@@ -366,3 +366,65 @@ T033 按 ADR-083 分片做，每片一个分支，叠在前一片上：
 在 `1094c96`（工作区干净）：`npm test --workspace frontend/apps/web` 903 个通过；`npm run lint`、`npm run format:check`、`npm run typecheck` 通过。检查的脚本与输出同第 3 片一节（`checks-r6/`）。
 
 变异测试：同一个脚本。`file-receipts` 组 1 个变异体（文档也给图片的重试），在 `1094c96`（工作区干净）跑 `node --import tsx --test src/reader.test.tsx`（在 `frontend/apps/web`）；日志 `reports/runtime/t033-mutants/mutants-t033-r6-file-receipts.log`（SHA-256 `eb7a432f32e37cb0ba661111d781f731a248889316a650cf4bdbe8c501ce0ff9`）：未变异的运行通过（退出码 0），1 个被杀。
+
+## 合同审核第 7 轮以后的修改（第 3 片）
+
+合同第 7 轮审核（`reports/evidence/T033/review-contract.md`）的 R7-02 落在第 3 片（`agent/T033-save-files`，`dd1654c`、`27d466a`；中间合并了第 2b 片 `bfe08b7`，带来合同片的第 7 轮修改 `3364c7f`）：`pipeline._merge` 带上存入的 id，合并进的资源只有这次存入一个来源时（同一次存入先建了它：同一个文件或链接在这次存入里写了两次），`user_revision` 不加；资源有别的来源、或还没有这次存入的来源时照旧加一。用例：同一个文件写两次的存入，转换以前撤销，文档的 `user_revision` 是 1、进回收站；另一份文件被第二次存入合并进去（`user_revision` 是 2），撤销第一次存入，它不进回收站；另一次存入建的文档被一次存入写两次，两次合并各加一（`user_revision` 是 3）。
+
+在 `27d466a`（工作区干净）：`tests/security/test_save_files.py`、`tests/security/test_ingestion_preview.py`、`tests/security/test_uploads_api.py`、`tests/security/test_ingestions_api.py`、`tests/security/test_cancel_retry_api.py` 261 个通过；`ruff check`、`ruff format --check`、`mypy`（179 个文件）通过。都带 `-W error`，真实 PostgreSQL 17。检查由 `reports/runtime/t033-review/checks-r7/checks.sh`（SHA-256 `89b71eff233c60f2dd752f1fb174f6dbbf3933430b620b56533adcaf69ba8fe8`）逐片切到各片的提交跑，输出在同一目录，`summary.txt` 的 SHA-256 是 `327ae69d33f5d1cdb2ec2b7ddbba13d249f892e290115e4df29d015d3b7f556c`。第 2a、2b 片只合并了合同片（ADR-083 与清单），没有代码的修改。
+
+变异测试：脚本 `reports/runtime/t033-mutants/mutants-t033-r7.py`（SHA-256 `63f541556ea5a7ec1abaa4eb7dfd414619b6fb3c4875039983b434dddd554ba2`，按片分组，不写字节码、每次改写与复原以后删掉缓存）。`save-files` 组 3 个变异体（合并进这次存入自己新建的资源也加一、哪一次合并都不加、不看资源别的来源），在 `27d466a`（工作区干净）跑 `tests/security/test_save_files.py -k "names_its_file_twice or files_are_items or merged_into_its_document_still"`（`-x -W error`）；日志 `reports/runtime/t033-mutants/mutants-t033-r7-save-files.log`（SHA-256 `fea48bbc42bb80a4529f67df01444e8ee9203fccafb3711e99f0e81a79fff906`）：未变异 3 个通过，3 个全部被杀。
+
+## 合同审核第 7 轮以后的修改（第 4a 片）
+
+合同第 7 轮审核（`reports/evidence/T033/review-contract.md`）的 R7-03、R7-04 与后续事项落在第 4a 片（`agent/T033-convert`，`c2a528f`、`2806847`、`b706219`；中间合并了第 3 片 `9ec3fe5`、`1c34d64`）：
+
+- R7-03：`converting.SAVER` 多读存入的状态；`run` 开始时这一项所在的存入已撤销的，照“不再要正文”结束，不跑转换器；`_kept` 的写回在 `pipeline.lock_save` 以后再读一次，已撤销的什么都不写。用例：一批两个文件，一个因原件被隔离失败、另一个排队时撤销，原件放回以后管理员重试失败的那个，转换器没有跑，任务 `succeeded`，没有版本、没有结构任务，两项照撤销时的样子；子进程转完、写回以前把存入改成撤销，没有版本、没有结构任务，文档仍没有正文。原有的用例照旧：另一次存入合并进同一份文档的，先建它的那次撤销以后照样转出来。
+- R7-04：`pipeline.convert_versions`（从 1 到现在的版本）；回执的转换任务子查询用 `dedupe_key = ANY(…)` 查各个版本的键，按 `created_at`、`id` 取最后排的。用例：管理员取消排队中的转换任务以后把 `pipeline.CONVERT_VERSION` 加一（不重排），回执仍是 `cancelled`、存入 `partial`；再以新的版本排一次转换任务，回执的项与存入回到 `processing`（读最后排的那个）。
+- 后续事项：`cancelIngestion` 的 `LOCK_JOBS` 多读 `created_at`，转换任务按排的先后并进逐项的状态（取最后排的），与 `getIngestion` 相同。用例：唯一的项的转换任务被管理员取消以后，撤销回 409（`invalid_state`，按 OpenAPI 校验），文档不进回收站；以新的版本再排以后，撤销回 200，新的任务 `cancelled`，文档进回收站。
+
+在 `b706219`（工作区干净）：`tests/security/test_convert_job.py`、`tests/security/test_save_files.py`、`tests/security/test_ingestions_api.py`、`tests/security/test_cancel_retry_api.py` 253 个通过；`ruff check`、`ruff format --check`、`mypy`（183 个文件）通过。第 4b 片只合并了第 4a 片（`c44eb82`），没有别的修改；在 `c44eb82`（工作区干净）：`tests/security/test_convert_job.py`、`tests/security/test_save_files.py`、`tests/unit/test_content_convert.py`、`tests/unit/test_uploads.py` 359 个通过，`ruff`、`mypy` 通过。都带 `-W error`，真实 PostgreSQL 17。检查的脚本与输出同第 3 片一节（`checks-r7/`）。
+
+变异测试：同一个脚本。`convert` 组 6 个变异体（开始时不看存入是否撤销、写回时不再看、回执只按现在的版本的键读、回执读最先排的任务、撤销不看转换任务、撤销读最先排的转换任务），在 `b706219`（工作区干净）跑 `tests/security/test_convert_job.py -k "cancelled_save_s_item or cancelled_while_its_file or last_queued or cancel_of_a_queued or keyed_by_the_convert_version or markdown_file_becomes or leaves_the_conversion_to_the_one_merged"`；日志 `reports/runtime/t033-mutants/mutants-t033-r7-convert.log`（SHA-256 `2ac0759c713d63c715ae27184bfb08a0e5d1b7c2574187d2fe19d655bd029e35`）：未变异 7 个通过，6 个全部被杀。
+
+## 合同审核第 7 轮以后的修改（第 5a 片）
+
+合同第 7 轮审核（`reports/evidence/T033/review-contract.md`）的 R7-01 落在第 5a 片（`agent/T033-upload`，`588997c`；之后合并了第 4b 片 `9b1c099`、`e47ade7`、`f8d1d7b`）：`uploads.upload` 对 401 回 `signed_out`；`App.uploadThen` 遇到它不再上传剩下的，把草稿（输入、输入模式与附件，`draftOf`）交给 `receipts.keep`；`ingest.useReceipts` 的 `keep` 与 `save` 共用建回执的一步，`keep` 建的回执是 `refused`、不发请求。同一用户在同一工作区重新登录以后，草稿照因会话被拒的回执（ADR-037）放回空着的命令栏；换了用户的丢弃。用例（真的登录页）：两个附件，第二个上传时 401，页面是登录页；同一用户登录以后命令栏里是原来的文字与两个附件，回执说没存成，没有存入的请求；换了用户登录的，命令栏是空的，没有回执，也没有存入的请求。
+
+在 `f8d1d7b`（工作区干净）：`npm test --workspace frontend/apps/web` 902 个通过；`npm run lint`、`npm run format:check`、`npm run typecheck` 通过。检查的脚本与输出同第 3 片一节（`checks-r7/`）。第 5b 片与端到端片只合并了下面各片，没有代码的修改。
+
+变异测试：同一个脚本。`upload` 组 4 个变异体（401 当作上传失败、会话结束时不留草稿、留下的草稿照样发出、留下的回执仍是发送中），在 `f8d1d7b`（工作区干净）跑 `node --import tsx --test src/uploads.test.tsx`（在 `frontend/apps/web`）；日志 `reports/runtime/t033-mutants/mutants-t033-r7-upload.log`（SHA-256 `7cd88fa7947c975a51fea8cbc87187d87b2eef67ca29c362505a5bd185b1c0e1`）：未变异的运行通过（退出码 0），4 个全部被杀。
+
+## 合同审核第 7 轮以后的修改（第 4a 片，补）
+
+端到端片合并以后（`1d35f26`，工作区干净）的回归里，`tests/security` 有 3 个失败（日志 `reports/runtime/t033-review/regress-r7-1d35f26/security.out`，SHA-256 `9866e79b57b893aa89e6dc33eca26331f8f653bca7e7a2e674a0e922bb6e2d1e`）：`test_generated_content_api.py` 的两个与 `test_intent_tags_api.py` 的一个自己读状态行，按 `**KEY_ENDS` 给 `READ_STATUS` 的参数，第 7 轮给 `READ_STATUS` 加的 `convert_versions` 只有 `getIngestion` 给了，这三个用例因此报“缺参数”。第 4a 片的检查只跑了转换与存入的几组用例，没有跑到它们。修改（`127a879`）：`KEY_ENDS` 改为 `key_ends()`，调用时读，连同 `convert_versions()`（版本加一时也读得到），`getIngestion` 与两个用例文件都用它。
+
+在 `127a879`（工作区干净）：`tests/security/test_generated_content_api.py`、`tests/security/test_intent_tags_api.py`、`tests/security/test_convert_job.py`、`tests/security/test_save_files.py`、`tests/security/test_ingestions_api.py`、`tests/security/test_cancel_retry_api.py` 297 个通过；`ruff check`、`ruff format --check`、`mypy`（183 个文件）通过。都带 `-W error`，真实 PostgreSQL 17。脚本 `reports/runtime/t033-review/checks-r7/checks-b.sh`（SHA-256 `ebb3a063b9a950d86d7d85d43f1d40987d92d5d52691479110f9e48bb70b78d3`），`summary-b.txt` 的 SHA-256 是 `1a181590b96018ee430acd42890cf37f617ebb39575217b674770e693cf7173f`。回归改在合并了这一修改的端到端片上重跑。
+
+## 合同审核第 8 轮以后的修改（第 5a 片）
+
+合同第 8 轮审核（`reports/evidence/T033/review-contract.md`）的 R8-01 落在第 5a 片（`agent/T033-upload`，`307087b`；之后合并了第 4b 片）：每次上传记下开始时的会话（`useSession().current`）与留下草稿的办法（`keep`，就是上传自己回 401 时那一步：`receipts.keep(draftOf(...))`）；首页卸下时还在传、会话已经变了的（别的请求先回 401，比如回执的轮询；在本页或别的标签页退出），放弃剩下的上传，草稿同样留在本页的回执里：同一用户重新登录以后放回空着的命令栏，换了用户的丢弃。会话没有变、只是离开首页的，照旧什么都不留。用例（真的登录页）：先存一个链接，第二个附件上传时挂起，回执的轮询回 401：页面是登录页；同一用户登录以后命令栏里是原来的文字与两个附件，回执说没存成，只有先前那一次存入、两次上传；换了用户登录的，命令栏是空的，没有回执；会话没变、离开首页再回来的，没有回执。
+
+在 `7e779a6`（工作区干净）：`npm test --workspace frontend/apps/web` 905 个通过；`npm run lint`、`npm run format:check`、`npm run typecheck` 通过。检查的脚本与输出同第 4a 片一节（`checks-r8/`）。第 5b 片与端到端片只合并了下面各片，没有代码的修改。
+
+变异测试：同一个脚本。`upload` 组 3 个变异体（会话因别的请求结束时不留草稿、离开首页都留草稿、上传自己回 401 时不留草稿），在 `7e779a6`（工作区干净）跑 `node --import tsx --test src/uploads.test.tsx`（在 `frontend/apps/web`）；日志 `reports/runtime/t033-mutants/mutants-t033-r8-upload.log`（SHA-256 `42e4d3109ccc1cdb13fa641dea4b37e31ac23de3461cacbe71adca9ec9f086c4`）：未变异的运行通过（退出码 0），3 个全部被杀。
+
+## 合同审核第 8 轮以后的修改（第 4b 片）
+
+合同第 8 轮审核（`reports/evidence/T033/review-contract.md`）的 R8-02 落在第 4b 片（`agent/T033-convert-docs`，`78bd10b`；之后合并了第 4a 片）：Word 的表格（不按单元格的内容认排版，`by_content=False`）单元格里套着表格的，`extract._laid_out` 不再按容器读，仍是一个表格块，外层的行、列与合并照原文，套着的表格成为那个单元格的文字（它的每个单元格一行）；`extract.extract` 对 Word 的文件数出这样的表格（`tables_in_cells`），`convert._cleaned` 据此给项加 `CONTENT_REVIEW_REQUIRED`，`docx_file` 的 `PARTIAL_MEDIA` 加在它前面。只有一个单元格的表格照旧按容器读，网页的表格照旧。用例：一张三列的报价表，一个单元格套着一张两行两列的表，合计一行跨两列：仍是一个表格块，三行的单元格与 `colspan` 照原文，套着的表格是那个单元格的四行文字，项的警告是 `CONTENT_REVIEW_REQUIRED`；原有的用例改为只有一个单元格的外层表格（里面的表格成为自己的表格块，没有警告）。
+
+在 `7f31926`（工作区干净）：`tests/security/test_convert_job.py`、`tests/security/test_save_files.py` 110 个通过；`tests/unit` 与 `tests/contract` 1624 个通过；`ruff check`、`ruff format --check`、`mypy`（183 个文件）通过。都带 `-W error`，真实 PostgreSQL 17。检查的脚本与输出同第 4a 片一节（`checks-r8/`）。
+
+变异测试：同一个脚本。`convert-docs` 组 4 个变异体（单元格里套着表格的 Word 表格又按容器读、不数这样的表格、不加 `CONTENT_REVIEW_REQUIRED`、`PARTIAL_MEDIA` 顶掉别的警告），在 `7f31926`（工作区干净）跑 `tests/security/test_convert_job.py -k "docx or word or table"`；日志 `reports/runtime/t033-mutants/mutants-t033-r8-convert-docs.log`（SHA-256 `c08caf5c37edcffa4d25b4579e60618c029c0761467213ab97f3bbf23a0d108a`）：未变异 17 个通过，4 个全部被杀。
+
+## 合同审核第 8 轮以后的修改（第 4a 片）
+
+合同第 8 轮审核（`reports/evidence/T033/review-contract.md`）的 R8-04 与两条后续事项落在第 4a 片（`agent/T033-convert`，`398cf82`、`6645f52`、`a39ff1a`；中间合并了合同片的 `d476b35`）：
+
+- R8-04：回执与撤销按同一个转换任务看各项。`ingestions.CONVERT_JOB` 是两者共用的一段查询（按文件现在的哈希与从 1 到现在的各个版本拼键，取最后排的那个）；`READ_STATUS` 用它，`cancelIngestion` 先用 `SHOWN_CONVERTS` 读出每一项回执上的那个任务，锁住的转换任务里只并进它（不另按存入的全部任务看）；`LOCK_JOBS` 不再读 `created_at`。用例：管理员取消排队中的转换任务以后，把文件的行的哈希改掉，回执的项与存入是 `processing`，撤销回 200（两者一致）。
+- 后续事项（已有正文的文档）：`converting.bodied`（文档已有内容版本）；`run` 开始时文档已有正文的，项照“转出来了”结束（`_ended(..., converted=True)`），已撤销的存入除外；写回时（`_kept`）发现别的任务刚写了正文的也是这样（`done = made or bodied(...)`）。用例：一个文件的项因原件被隔离失败（`ITEM_FAILED`），放回以后另一次存入合并进来并转出正文，管理员重试前一个任务：任务 `succeeded`，项 `succeeded`、没有警告，存入 `completed`，只有一个版本；同样失败的项，管理员重试它的任务、转换期间另一次存入的任务先写了正文：重试的任务不再写版本，项 `succeeded`、没有警告（`a39ff1a`，见下面的变异测试）；撤销了的存入里读不出（`FILE_UNREADABLE`）的项，另一次存入转出正文以后管理员重试它的任务，项仍带 `FILE_UNREADABLE`，存入仍是 `cancelled`。
+- 后续事项（`<base>`）：`extract.extract` 只在有页面地址时用 `<base>`。用例：上传的 HTML 文件带绝对地址的 `<base>` 与不带的，相对的链接都没有地址（链接标记的位置照旧）。
+
+在 `6645f52`（工作区干净）：`tests/security/test_convert_job.py`、`tests/security/test_save_files.py`、`tests/security/test_ingestions_api.py`、`tests/security/test_cancel_retry_api.py`、`tests/security/test_generated_content_api.py`、`tests/security/test_intent_tags_api.py`（读状态行的用例都在里面）301 个通过；`tests/unit` 与 `tests/contract` 1602 个通过；`ruff check`、`ruff format --check`、`mypy`（183 个文件）通过。补了用例以后在 `a39ff1a`（工作区干净）：同样的六个文件 302 个通过，`ruff`、`mypy` 通过（脚本 `checks-b.sh`，SHA-256 `a0949f0a2eddb3dfc62480fc7549a7269ee6e51320e53667724b1db74532c541`；`summary-b.txt` 的 SHA-256 `fbaa542c9e75dbabb1bcbcd60690ca55eb8798256aadaab17b6f7104dace2ee8`）。都带 `-W error`，真实 PostgreSQL 17。脚本 `reports/runtime/t033-review/checks-r8/checks.sh`（SHA-256 `7a88aada952f527d411ef3f437dc4655c61e724d1d024a9aea7544ef9d06e815`），输出在同一目录，`summary.txt` 的 SHA-256 是 `da3527c7435855a0e80cace942fc655241e575b3ba48652d397b6c4d5c611788`。
+
+变异测试：脚本 `reports/runtime/t033-mutants/mutants-t033-r8.py`（SHA-256 `e72d0c5e007df8f4d0ff96346ab2ea543c6922c27c95371cd8dde362f2e399a9`，不写字节码）。`convert` 组 8 个变异体（撤销看这一项的全部转换任务、撤销不看转换任务、回执与撤销读最先排的任务、回执只按现在的版本的键读、开始时已有正文的项不算转出来、撤销了的存入的项也算转出来、写回时别的任务刚写了正文的不算转出来、上传的 HTML 文件用 `<base>` 的地址），跑 `tests/security/test_convert_job.py`。在 `6645f52`（工作区干净）：未变异 56 个通过，7 个被杀，“写回时别的任务刚写了正文的不算转出来”活下来了：这条规则没有用例（日志 `reports/runtime/t033-mutants/mutants-t033-r8-convert.log`，SHA-256 `0789799cef8ea832da3c668356426d52bef83e1141e6105d2f8bbc4f2dd95071`）。补了上面的用例（`a39ff1a`：重试的任务在子进程里转换时，让另一次存入的任务跑完、写出正文）；先在原代码上通过，换上这个变异体失败在“项 `succeeded`”那一句。在 `a39ff1a`（工作区干净）再跑：未变异 57 个通过，8 个全部被杀（日志 `reports/runtime/t033-mutants/mutants-t033-r8-convert-b.log`，SHA-256 `27d03402ca40424c4b91d6167368700da868f7a48330e40067175a39dee5f4e4`）。

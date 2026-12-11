@@ -423,6 +423,45 @@ def test_a_file_named_again_counts_again_in_the_total(saver: Saver, run: Callabl
     assert saver.post(asked).status_code == 202
 
 
+def test_a_save_that_names_its_file_twice_is_cancelled_and_its_document_goes_to_the_trash(
+    saver: Saver, run: Callable[[], None]
+) -> None:
+    """ADR-083 point 2 (R7-02): the second naming merges into the document the first made, in the same save: no user's
+    change, its user revision still its first, so a cancel of the save before the conversion moves the document to the
+    trash (ADR-040). One another save merged into has another source and a user revision more: it stays. A save that
+    names twice a file whose document another save made adds one for each naming: the document has another source."""
+
+    def user_revision(document: Any) -> int:
+        ((revision,),) = saver.rows("SELECT user_revision FROM resources WHERE id = %s", document)
+        return int(revision)
+
+    file = uploaded(saver, b"# twice", "a.md")
+    ingestion = str(save(saver, [file, file]).json()["ingestion_id"])
+    run()
+    ((document, *_, trashed),) = documents(saver)
+    assert (user_revision(document), trashed) == (1, False)
+    assert cancel(saver, ingestion).status_code == 200
+    assert [(row[0], row[6]) for row in documents(saver)] == [(document, True)]
+
+    other = uploaded(saver, b"# kept", "b.md")
+    first = str(save(saver, [other]).json()["ingestion_id"])
+    run()
+    assert save(saver, [other]).status_code == 202
+    run()
+    kept = next(row[0] for row in documents(saver) if row[2] == uuid.UUID(other))
+    assert user_revision(kept) == 2
+    assert cancel(saver, first).status_code == 200
+    assert [(row[0], row[6]) for row in documents(saver)] == [(document, True), (kept, False)]
+
+    third = uploaded(saver, b"# third", "c.md")
+    assert save(saver, [third]).status_code == 202
+    run()
+    assert save(saver, [third, third]).status_code == 202
+    run()
+    merged = next(row[0] for row in documents(saver) if row[2] == uuid.UUID(third))
+    assert user_revision(merged) == 3
+
+
 def test_the_same_bytes_dropped_twice_are_two_items_and_one_document(saver: Saver, run: Callable[[], None]) -> None:
     """ADR-083 point 2 (R4-02): two files of the same bytes are one upload; named twice in asset_ids, each naming is an
     item, in order, as a link written twice is: the preview has the second repeated, the save makes one document and

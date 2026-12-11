@@ -30,10 +30,14 @@ export function tooBig(file: File): boolean {
 /**
  * What one upload came to: the file stored (its asset's id); not taken, for its size (413) or for anything else the
  * server says of the file itself (415 its kind, 409 a file quarantined, 422 an empty one: the same again whenever it
- * is sent); or no answer that says (offline, a server error, a refused session, no answer in time).
+ * is sent); the session ended (401: the page goes to the sign-in page, R7-01); or no answer that says (offline, a
+ * server error, a refused request, no answer in time).
  */
 export type Uploaded =
-  { kind: 'stored'; id: string } | { kind: 'unsupported'; why: 'type' | 'size' } | { kind: 'failed' };
+  | { kind: 'stored'; id: string }
+  | { kind: 'unsupported'; why: 'type' | 'size' }
+  | { kind: 'signed_out' }
+  | { kind: 'failed' };
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const NOT_TAKEN = new Set([409, 415, 422]);
@@ -53,6 +57,7 @@ export async function upload(call: Call, file: File, signal: AbortSignal): Promi
   } catch (failure) {
     const status = failure instanceof ApiFailure ? failure.status : 0;
     if (status === 413) return { kind: 'unsupported', why: 'size' };
+    if (status === 401) return { kind: 'signed_out' };
     return NOT_TAKEN.has(status) ? { kind: 'unsupported', why: 'type' } : { kind: 'failed' };
   } finally {
     clearTimeout(timer);
