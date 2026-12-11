@@ -94,13 +94,15 @@ class Image:
 
 
 # A resource's type: a document's images are never fetched, loading them would tell their sites that a private file
-# was opened (ADR-083 point 3).
-KIND = text("SELECT type FROM resources WHERE workspace_id = :ws AND id = :id")
+# was opened (ADR-083 point 3). Its row locked: a refresh, which takes it shared (api.resources), queues its images job
+# before this looks at them, or after (ADR-084 point 4, C5-03-01-A).
+KIND = text("SELECT type FROM resources WHERE workspace_id = :ws AND id = :id FOR UPDATE")
 # The resource's latest images job, whatever version it was queued for, its row locked, as refreshResource takes it
-# (ADR-071 point 2): a wait for the lock ends with the row as it is then (an images job's write-back that left the
-# version to a structure job not ended, C5-03, ended with its job).
+# (ADR-071 point 2), by a statement of its own after KIND's: it sees what was committed while that one waited, and a
+# wait for this lock ends with the row as it is then (a worker's claim of it).
 LATEST = text(
-    """SELECT id, state FROM jobs WHERE workspace_id = :ws AND type = :type AND payload->>'resource_id' = :id
+    """SELECT id, state, created_at FROM jobs
+       WHERE workspace_id = :ws AND type = :type AND payload->>'resource_id' = :id
        ORDER BY created_at DESC, id DESC LIMIT 1 FOR UPDATE"""
 )
 WAITING = frozenset({"queued", "retry_wait", "blocked"})  # a job yet to read the version: it reads it when it runs
@@ -117,14 +119,16 @@ def queue(w: jobs.Writes, ws: UUID, resource: UUID, version: UUID) -> None:
     document (an uploaded file's: its images are not fetched, ADR-083 point 3), nor while the resource's latest images
     job is yet to run (LATEST: it reads the version current when it runs). After one running or ended, which may have
     done another version or left this one to a structure job not ended then (C5-03: one queued again after another, or
-    retried in place), or none, one is queued, its key after it (ADR-084 point 4)."""
+    retried in place), or none, one is queued, its key after it, later than it in the jobs' order (ADR-084 point 4,
+    C5-03-01-B: this transaction may have begun before that one was queued)."""
     if w.execute(KIND, {"ws": ws, "id": resource}).scalar_one_or_none() == "document":
         return
     latest = w.execute(LATEST, {"ws": ws, "type": IMAGES, "id": str(resource)}).one_or_none()
     if latest is not None and latest.state in WAITING:
         return
     payload = {"resource_id": str(resource), "version_id": str(version)}
-    jobs.enqueue(w, ws, IMAGES, payload, dedupe_key=key(version, None if latest is None else latest.id))
+    after, later_than = (None, None) if latest is None else (latest.id, latest.created_at)
+    jobs.enqueue(w, ws, IMAGES, payload, dedupe_key=key(version, after), later_than=later_than)
 
 
 def kind(data: bytes) -> str | None:

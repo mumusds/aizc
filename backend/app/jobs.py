@@ -281,12 +281,15 @@ def enqueue(
     ingestion_id: UUID | None = None,
     item_id: UUID | None = None,
     job_id: UUID | None = None,
+    later_than: datetime | None = None,
 ) -> UUID:
     """Queue a job in the caller's transaction (or a write-back's), which must be scoped to workspace_id.
 
     The same dedupe key returns the job already there when it is the same job: same type, payload, ingestion and
     item. Otherwise DuplicateJob. `job_id`, when given, is the new job's id: a caller that must name the job again
     after it is gone (a receipt replayed after the retention cleanup removed the job) derives it from its own record.
+    `later_than`, when given, is the created_at of a job the new one follows: the new one's is later (created_at is
+    the transaction's start, which may come before the other's).
     """
     stored = check_payload(job_type, payload)
     params = {
@@ -299,6 +302,7 @@ def enqueue(
         "priority": priority,
         "max": max_attempts,
         "id": job_id,
+        "later": later_than,
     }
     for _ in range(ENQUEUE_TRIES):
         new = conn.execute(INSERT_JOB, params).scalar_one_or_none()
@@ -323,9 +327,10 @@ def _uuid(value: object) -> UUID | None:
 
 
 INSERT_JOB = text("""
-INSERT INTO jobs(id, workspace_id, ingestion_id, item_id, type, payload, dedupe_key, priority, max_attempts)
+INSERT INTO jobs(id, workspace_id, ingestion_id, item_id, type, payload, dedupe_key, priority, max_attempts,
+                 created_at)
 VALUES (COALESCE(CAST(:id AS uuid), gen_random_uuid()), :ws, :ingestion, :item, :type, CAST(:payload AS jsonb), :key,
-        :priority, :max)
+        :priority, :max, GREATEST(now(), CAST(:later AS timestamptz) + interval '1 microsecond'))
 ON CONFLICT (workspace_id, dedupe_key) DO NOTHING
 RETURNING id
 """)

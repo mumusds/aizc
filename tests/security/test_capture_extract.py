@@ -7,6 +7,9 @@ kept as a link, nor failed; an earlier capture's job coming late writes nothing;
 version is written; the same content read again keeps the versions made of it step by step."""
 
 import json
+import threading
+import time
+import types
 import uuid
 from collections.abc import Callable
 from datetime import timedelta
@@ -19,7 +22,7 @@ from conftest import browser
 from fastapi import FastAPI
 from sqlalchemy import Engine
 from test_ai_policy import add_member
-from test_cancel_retry_api import behind, cancel, issue
+from test_cancel_retry_api import Background, behind, cancel, issue, waiting
 from test_capture import capture_of, page_file
 from test_fetch import Site, reply, sites
 from test_fetch_job import HTML, admin_job, alone, dns, link, site
@@ -29,7 +32,8 @@ from test_refresh_api import refresh
 from test_save_files import app, engine, saver
 from test_versions_api import activate, revision_of
 
-from app import extracting, fetching, imaging, pipeline, structuring, worker
+from app import extracting, fetching, imaging, jobs, pipeline, structuring, worker
+from app.api import resources as resource_api
 from app.config import AppConfig, RecordingEndpoint
 from app.content import canonical, sandbox
 
@@ -1347,6 +1351,206 @@ def test_a_structure_job_s_end_waits_for_a_worker_taking_the_images_job_a_refres
         pass
     ((*_, current),) = resources(saver)
     assert archived(saver, current, parsed)
+
+
+class Held:
+    """A call held at its start, in whichever thread makes it, until let go (`go`); `reached` once it is held."""
+
+    def __init__(self, call: Callable[..., Any]) -> None:
+        self.call, self.reached, self.go = call, threading.Event(), threading.Event()
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        self.reached.set()
+        assert self.go.wait(30), "never let go"
+        return self.call(*args, **kwargs)
+
+
+def holding_enqueue(monkeypatch: pytest.MonkeyPatch, module: Any) -> Held:
+    """The module's jobs.enqueue held at its start (its other names of app.jobs as they are): the caller has read and
+    locked all it does before it queues."""
+    held = Held(jobs.enqueue)
+    monkeypatch.setattr(module, "jobs", types.SimpleNamespace(**{**vars(jobs), "enqueue": held}))
+    return held
+
+
+def settled(saver: Saver, call: Background) -> None:
+    """Once the call in the background waits on a lock, or has ended."""
+    deadline = time.monotonic() + 10
+    while call.is_alive() and not waiting(saver):
+        assert time.monotonic() < deadline, "the call neither waited nor ended"
+        time.sleep(0.05)
+
+
+def images_of(saver: Saver, resource: Any) -> list[tuple[Any, ...]]:
+    """The resource's images jobs, whatever version each was queued for: id, state, dedupe key."""
+    return saver.rows(
+        """SELECT id, state, dedupe_key FROM jobs WHERE workspace_id = %s AND type = %s
+             AND payload ->> 'resource_id' = %s ORDER BY created_at, id""",
+        saver.account.workspace_id, imaging.IMAGES, str(resource),
+    )  # fmt: skip
+
+
+def two_captured(saver: Saver, site: Site, run: Callable[..., None]) -> tuple[Any, Any, Any]:
+    """A page captured with an image, then another with one (current): the resource, the first version, the second."""
+    url = link(site, "/members/a")
+    captured(saver, with_image(site, "第一次的"), url)
+    run()
+    ((resource, *_, first),) = resources(saver)
+    captured(saver, with_image(site, "第二次的"), url)
+    run()
+    ((*_, second),) = resources(saver)
+    return resource, first, second
+
+
+def test_a_refresh_waits_for_a_structure_job_s_end_queueing_an_images_job_for_another_version(
+    saver: Saver,
+    site: Site,
+    run: Callable[..., None],
+    engine: Engine,
+    config: AppConfig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADR-084 point 4 (closing re-check 3, C5-03-01-A): A captured with an image, then B (current); A's structure job
+    ends having read A not current, held just before it queues an images job (A's: the resource had none). The user's
+    refresh for B, another version and another key, waits for the resource that end holds, then finds its images job
+    queued: 409, and the resource has that one images job."""
+    resource, first, _ = two_captured(saver, site, run)
+    structure = {structuring.STRUCTURE: structuring.handler(config, engine)}
+    held = holding_enqueue(monkeypatch, imaging)
+    ending = Background(lambda: worker.cycle(engine, structure, timedelta(seconds=30)))
+    try:
+        assert held.reached.wait(10)
+        asked = Background(lambda: refresh(saver, resource))
+        settled(saver, asked)
+    finally:
+        held.go.set()
+    ending.finish()
+    response = asked.finish()
+    assert response.status_code == 409, response.text
+    assert [row[1:] for row in images_of(saver, resource)] == [("queued", imaging.key(first, None))]
+
+
+def test_a_structure_job_s_end_waits_for_a_refresh_queueing_an_images_job_for_another_version(
+    saver: Saver,
+    site: Site,
+    run: Callable[..., None],
+    engine: Engine,
+    config: AppConfig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADR-084 point 4 (closing re-check 3, C5-03-01-A): A captured with an image, then B, then A made current again;
+    A's structure job reads A current and, about to ask (no model: it ends having done nothing, with no write-back to
+    lock the resource), waits while B is made current and the user's refresh for B is held just before it queues an
+    images job (the resource had none). The structure job's end waits for the resource the refresh holds, then finds
+    its images job queued and queues none: the resource has the refresh's one images job."""
+    resource, first, second = two_captured(saver, site, run)
+    assert activate(saver, resource, first, revision_of(saver, resource)).status_code == 200
+    asking = Held(structuring._ask)
+    monkeypatch.setattr(structuring, "_ask", asking)
+    held = holding_enqueue(monkeypatch, resource_api)
+    structure = {structuring.STRUCTURE: structuring.handler(config, engine)}
+    ending = Background(lambda: worker.cycle(engine, structure, timedelta(seconds=30)))
+    try:
+        assert asking.reached.wait(10)
+        assert activate(saver, resource, second, revision_of(saver, resource)).status_code == 200
+        asked = Background(lambda: refresh(saver, resource))
+        assert held.reached.wait(10)
+        asking.go.set()
+        settled(saver, ending)
+    finally:
+        asking.go.set()
+        held.go.set()
+    ending.finish()
+    response = asked.finish()
+    assert response.status_code == 202, response.text
+    queued = uuid.UUID(response.json()["job_id"])
+    assert images_of(saver, resource) == [(queued, "queued", imaging.key(second, None))]
+
+
+def test_an_images_job_a_structure_job_s_end_queues_after_one_a_refresh_queued_meanwhile_is_the_latest(
+    saver: Saver,
+    site: Site,
+    run: Callable[..., None],
+    engine: Engine,
+    config: AppConfig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADR-084 point 4 (closing re-check 3, C5-03-01-B): a page captured with an image; its structure job ends (no
+    model: having done nothing), held, its ending transaction begun, just before it queues the images job. The user's
+    refresh queues one meanwhile (the resource had none) and a worker takes it; the end then queues one after it, the
+    later of the two in the jobs' order though its transaction began first. Both ended, the image still missing, a
+    refresh queues a new images job, after that one."""
+    url = link(site, "/members/a")
+    captured(saver, with_image(site, "第一次的"), url)
+    run()
+    ((resource, *_, parsed),) = resources(saver)
+    queueing = Held(imaging.queue)
+    monkeypatch.setattr(imaging, "queue", queueing)
+    structure = {structuring.STRUCTURE: structuring.handler(config, engine)}
+    ending = Background(lambda: worker.cycle(engine, structure, timedelta(seconds=30)))
+    try:
+        assert queueing.reached.wait(10)
+        response = refresh(saver, resource)
+        assert response.status_code == 202, response.text
+        taken = uuid.UUID(response.json()["job_id"])
+        saver.rows("""UPDATE jobs SET state = 'running', lease_token = gen_random_uuid(),
+                                      lease_expires_at = now() + interval '1 hour' WHERE id = %s RETURNING id""",
+                   taken)  # fmt: skip
+    finally:
+        queueing.go.set()
+    ending.finish()
+    found = {row[0]: row[1:] for row in images_of(saver, resource)}
+    (after,) = set(found) - {taken}
+    assert found == {taken: ("running", imaging.key(parsed, None)), after: ("queued", imaging.key(parsed, taken))}
+    saver.rows("""UPDATE jobs SET state = 'succeeded', lease_token = NULL, lease_expires_at = NULL
+                  WHERE id IN (%s, %s) RETURNING id""", taken, after)  # fmt: skip
+    response = refresh(saver, resource)
+    assert response.status_code == 202, response.text
+    again = uuid.UUID(response.json()["job_id"])
+    assert (again in found, images_of(saver, resource)[-1]) == (False, (again, "queued", imaging.key(parsed, after)))
+
+
+def test_an_images_job_a_refresh_queues_after_one_a_structure_job_s_end_queued_meanwhile_is_the_latest(
+    saver: Saver,
+    site: Site,
+    run: Callable[..., None],
+    engine: Engine,
+    config: AppConfig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADR-084 point 4 (closing re-check 3, C5-03-01-B, refreshResource's side): a page captured with an image; the
+    user's refresh, its transaction begun, is held before it looks at the images jobs; the structure job's end queues
+    one meanwhile (the resource had none), which ends. The refresh queues one after it, the later of the two in the
+    jobs' order though its transaction began first; that one ended too, the image still missing, a refresh queues a
+    new images job, after it."""
+    url = link(site, "/members/a")
+    captured(saver, with_image(site, "第一次的"), url)
+    run()
+    ((resource, *_, parsed),) = resources(saver)
+    looking = Held(resource_api.images_left)
+    monkeypatch.setattr(resource_api, "images_left", looking)
+    asked = Background(lambda: refresh(saver, resource))
+    structure = {structuring.STRUCTURE: structuring.handler(config, engine)}
+    try:
+        assert looking.reached.wait(10)
+        while worker.cycle(engine, structure, timedelta(seconds=30)):
+            pass
+        ((ended, _, key),) = images_of(saver, resource)
+        assert key == imaging.key(parsed, None)
+        saver.rows("UPDATE jobs SET state = 'succeeded' WHERE id = %s RETURNING id", ended)
+    finally:
+        looking.go.set()
+    response = asked.finish()
+    assert response.status_code == 202, response.text
+    after = uuid.UUID(response.json()["job_id"])
+    saver.rows("UPDATE jobs SET state = 'succeeded' WHERE id = %s RETURNING id", after)
+    response = refresh(saver, resource)
+    assert response.status_code == 202, response.text
+    again = uuid.UUID(response.json()["job_id"])
+    assert [row[0] for row in images_of(saver, resource)] == [ended, after, again]
+    assert images_of(saver, resource)[1:] == [
+        (after, "succeeded", imaging.key(parsed, ended)), (again, "queued", imaging.key(parsed, after)),
+    ]  # fmt: skip
 
 
 def test_an_earlier_structure_job_retried_in_place_is_left_the_version_and_none_is_queued_after_the_last(

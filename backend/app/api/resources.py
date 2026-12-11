@@ -44,8 +44,13 @@ RESOURCE = text(
 # extract job's, R5-05), its row locked: none
 # when it never had one, or when the row was cleared after its retention (docs/16). A wait for the lock ends with the
 # row as it is then (its state and attempt read afresh).
+# The resource's row locked shared, before its images jobs are looked at: a structure job's end, which locks it
+# (app.imaging), queues its images job before, or after; two refreshes do not wait for each other here (ADR-084 point
+# 4, C5-03-01-A).
+SHARED = text("SELECT 1 FROM resources WHERE workspace_id = :ws AND id = :id FOR SHARE")
 LATEST = text(
-    """SELECT id, state, attempt FROM jobs WHERE workspace_id = :ws AND type = :type AND payload->>'resource_id' = :id
+    """SELECT id, state, attempt, created_at FROM jobs
+       WHERE workspace_id = :ws AND type = :type AND payload->>'resource_id' = :id
          AND (CAST(:artifact AS text) IS NULL OR (payload->>'artifact_id' = :artifact AND payload->>'merged' IS NULL))
        ORDER BY created_at DESC, id DESC LIMIT 1 FOR UPDATE"""
 )
@@ -75,7 +80,9 @@ def images_left(conn: Connection, ws: Any, row: Any) -> bool:
 
 
 def _images(conn: Connection, p: Any, resource_id: Any, version: Any) -> schemas.JobReceipt:
-    """An images job queued after the resource's latest, none of its own under way (ADR-071 point 2)."""
+    """An images job queued after the resource's latest, none of its own under way (ADR-071 point 2), the resource
+    locked shared first (SHARED), later than that one in the jobs' order (ADR-084 point 4)."""
+    conn.execute(SHARED, {"ws": p.workspace_id, "id": resource_id})
     job = conn.execute(
         LATEST, {"ws": p.workspace_id, "type": imaging.IMAGES, "id": str(resource_id), "artifact": None}
     ).one_or_none()
@@ -83,8 +90,9 @@ def _images(conn: Connection, p: Any, resource_id: Any, version: Any) -> schemas
     if job is not None and job.state in UNDER_WAY:
         raise ApiError("invalid_state")
     payload = {"resource_id": str(resource_id), "version_id": str(version)}
-    key = imaging.key(version, None if job is None else job.id)  # a structure job's end queues by it too (ADR-084)
-    queued = jobs.enqueue(conn, p.workspace_id, imaging.IMAGES, payload, dedupe_key=key)
+    after, later_than = (None, None) if job is None else (job.id, job.created_at)
+    key = imaging.key(version, after)  # a structure job's end queues by it too (ADR-084)
+    queued = jobs.enqueue(conn, p.workspace_id, imaging.IMAGES, payload, dedupe_key=key, later_than=later_than)
     return schemas.JobReceipt(job_id=queued, status_url=f"/api/v1/jobs/{queued}")
 
 
@@ -97,7 +105,8 @@ def refresh_resource(
     """The resource's latest fetch job queued again (ADR-052), or its latest extract job (ADR-063), or an images job
     queued (ADR-071); another workspace's resource, or none, is not found.
     The resource is read before the job's row is locked, and only that row is locked (as retryJob does): a change to
-    the resource after the read is the worker's to find (ADR-050 point 5)."""
+    the resource after the read is the worker's to find (ADR-050 point 5). An images job's refresh locks the resource
+    shared too, before it looks at the images jobs (_images)."""
     conn, p = ctx.conn, ctx.principal
     resource = conn.execute(RESOURCE, {"ws": p.workspace_id, "id": resource_id}).one_or_none()
     if resource is None:
