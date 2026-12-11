@@ -21,7 +21,8 @@ the items become is the worker's (app.pipeline).
   which the command bar sends as its command, not as link_extract: a text file's lines as links, T049's) are 422
   naming body.asset_ids: not saved as notes meanwhile (R1-07, R2-02).
 
-A capture (T005, ADR-084 point 2): source_url written with exactly one file, an HTML one (purpose capture). Then
+A capture (T005, ADR-084 point 2): source_url written with exactly one file, an HTML one (purpose capture), no
+document named (hints.type_hint). Then
 source_url must be one http(s) link, read whole (not split as the text's are, R2-07), with an identity
 (pipeline.identity), else 422 naming body.source_url (_page); the save is one
 item, the page at source_url, its file the page as captured; the text gives #tags only, as generated content's does,
@@ -143,13 +144,15 @@ def _counted(links: list[str], files: int) -> None:
 
 def _capturing(body: schemas.IngestionRequest) -> bool:
     """Whether the request may be a capture (ADR-084 point 2): source_url written, exactly one file, no generated
-    content. It is one when that file is HTML (_page)."""
+    content, and no type named but a document's (a save naming it wants the file itself, a document as any file is:
+    ADR-083; R5-01). It is one when that file is HTML (_page)."""
     given = body.model_fields_set
     return (
         "generated_content" not in given
         and body.source_url is not None
         and "asset_ids" in given
         and len(body.asset_ids) == 1
+        and body.hints.type_hint != "document"
     )
 
 
