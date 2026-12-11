@@ -11,7 +11,9 @@ race for the current version. An attempt:
    when the reply is 2xx and its first bytes are one of the five kinds the reader shows (getAsset's inline ones); its
    media type is the kind found, never the reply's. Taken ones add up in document order to MAX_TOTAL at most: one
    that does not fit is left, later ones that fit are taken. A lost lease stops it, nothing written;
-3. ends, under the resource's lock, on the version current then (maybe not the one read): each of its blocks still
+3. ends, under the resource's lock, on the version current then (maybe not the one read), unless that version has
+   a structure job not ended (one queued after it was made current again: ADR-084 point 4, C5-03), whose end queues
+   the images job that does it (structuring.pending): nothing is written. Each of its blocks still
    missing whose address was taken has the image stored (storage.put) and is made archived, pointing at it, its
    content hash made again; a quarantined content is left. When a block changed, the document is checked whole and
    kept as a new version made current (validated, by the parser, the same original; the version's hash its source
@@ -47,7 +49,7 @@ TIMEOUT = 30.0  # seconds, one image
 FETCH_TIME = 300.0  # seconds, all of them: the worker's step (10 minutes) holds the write-back too
 ACCEPT = "image/avif,image/webp,image/png,image/jpeg,image/gif;q=0.9,*/*;q=0.5"
 
-CURRENT = """SELECT v.canonical_ast, v.content_hash, v.raw_artifact_id, v.parser_version, v.pipeline_version,
+CURRENT = """SELECT v.id, v.canonical_ast, v.content_hash, v.raw_artifact_id, v.parser_version, v.pipeline_version,
                     v.cleaning_report
              FROM resources r JOIN content_versions v ON v.workspace_id = r.workspace_id AND v.id = r.current_version_id
              WHERE r.workspace_id = :ws AND r.id = :id"""
@@ -170,8 +172,10 @@ def _kept(config: AppConfig, ws: UUID, resource: UUID, taken: Mapping[str, Image
     """The images taken stored and pointed at, in a new version of the version current then (point 3)."""
 
     def write(w: jobs.Writes) -> None:
+        from app import structuring  # it imports this module: its jobs' chain, read when called
+
         row = w.execute(LOCK, {"ws": ws, "id": resource}).one_or_none()
-        if row is None:
+        if row is None or structuring.pending(w, ws, row.id):  # its structure job's end queues one (C5-03)
             return
         document = copy.deepcopy(row.canonical_ast)
         stored: dict[str, UUID | None] = {}

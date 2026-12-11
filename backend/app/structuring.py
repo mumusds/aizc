@@ -5,7 +5,8 @@ The extract job queues one structure job (queue) in the write-back that makes a 
 attempt:
 
 1. reads the version and whether it is still its resource's current one: when it is not (a newer one was made
-   current) or the resource is gone, nothing is done;
+   current) or the resource is gone, nothing is done; but a version made current again by the time the job ends (a
+   page captured again, ADR-084 point 4) has another queued after it then, under the resource's lock (_skipped);
 2. asks the model (generate.step, purpose `structure`, its content routed as any generation's: no model, generation
    off, or content no model may take, and nothing is asked) with prompts/structure.md and the contract's schema, then
    the version's blocks (`shown`): at most MAX_BLOCKS, in document order, each with its id, type, parent, whether it
@@ -138,26 +139,52 @@ def queue(
     jobs.enqueue(w, ws, STRUCTURE, payload | extra, dedupe_key=key(version, after))
 
 
-# A structure job by its key, and whether it asked a model (a call of it in ai_runs, read by its job's index).
+# A structure job by its key, and whether it asked a model: a call of it in ai_runs not failed (one failed was refused,
+# not connected, or answered with an error status: no answer came; C5-02), read by its job's index.
 BY_KEY = text(
     """SELECT j.id, j.state,
-              EXISTS (SELECT 1 FROM ai_runs a WHERE a.workspace_id = j.workspace_id AND a.job_id = j.id) AS asked
+              EXISTS (SELECT 1 FROM ai_runs a WHERE a.workspace_id = j.workspace_id AND a.job_id = j.id
+                      AND a.state <> 'failed') AS asked
        FROM jobs j WHERE j.workspace_id = :ws AND j.dedupe_key = :key"""
 )
-WAITING = frozenset({"queued", "retry_wait", "blocked"})  # a job yet to read its version: it reads it when it runs
+# A job not ended: yet to read its version (it reads it when it runs), or running (it reads it, or, having read it not
+# current, looks again as it ends: _skipped; C5-02).
+UNDER_WAY = frozenset({"queued", "retry_wait", "blocked", "running"})
+
+
+def last(w: jobs.Writes, ws: UUID, version: UUID) -> Any:
+    """The last of a version's structure jobs, followed key by key, each through the jobs' unique key (its id, state
+    and whether it asked: BY_KEY's); None when it had none, or its rows were cleared after their retention."""
+    found, at = None, key(version)
+    while (row := w.execute(BY_KEY, {"ws": ws, "key": at}).one_or_none()) is not None:
+        found, at = row, key(version, row.id)
+    return found
+
+
+def pending(w: jobs.Writes, ws: UUID, version: UUID) -> bool:
+    """Whether a version has a structure job not ended (the images job leaves it be: app.imaging, C5-03)."""
+    found = last(w, ws, version)
+    return found is not None and found.state in UNDER_WAY
 
 
 def again(w: jobs.Writes, ws: UUID, resource: UUID, version: UUID, requested_by: UUID) -> None:
     """A version made current again, nothing made of it yet (a page read again, its content the same: ADR-084 point 4,
-    R5-07): the last of its structure jobs (followed key by key, each through the jobs' unique key) running or ended
-    having asked no model (it found the version not current, ADR-062 point 2, or no model to ask), another is queued
-    after it; one yet to read the version reads it current, and one that asked keeps what came of it. None left (its
-    row cleared after its retention): one queued as the first."""
-    last, at = None, key(version)
-    while (found := w.execute(BY_KEY, {"ws": ws, "key": at}).one_or_none()) is not None:
-        last, at = found, key(version, found.id)
-    if last is None or (last.state not in WAITING and not last.asked):
-        queue(w, ws, resource, version, requested_by, None if last is None else last.id)
+    R5-07): the last of its structure jobs ended having asked no model (it found the version not current, ADR-062
+    point 2, or no model to ask, or its calls all failed), another is queued after it; one not ended reads the version
+    current when it runs, or, having read it not current, queues one after itself as it ends (_skipped: C5-02); one
+    that asked keeps what came of it. None left: one queued as the first."""
+    found = last(w, ws, version)
+    if found is None or (found.state not in UNDER_WAY and not found.asked):
+        queue(w, ws, resource, version, requested_by, None if found is None else found.id)
+
+
+def _skipped(w: jobs.Writes, ws: UUID, job: UUID, payload: Mapping[str, Any]) -> None:
+    """A job that read its version not current ends: the version made current again since (again found the job
+    running), nothing made of it, has another queued after this one, under the resource's lock, as again() takes it
+    (ADR-084 point 4, C5-02)."""
+    resource, version = UUID(str(payload["resource_id"])), UUID(str(payload["version_id"]))
+    if w.execute(LOCK_RESOURCE, {"ws": ws, "id": resource}).scalar_one_or_none() == version:
+        queue(w, ws, resource, version, UUID(str(payload["requested_by"])), job)
 
 
 def shown(document: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -331,10 +358,10 @@ def _read(engine: Engine, job: jobs.Claimed) -> Version | None:
 
 
 def run(engine: Engine, config: AppConfig, job: jobs.Claimed, *, fake: Fake | None = None) -> worker.Outcome:
+    ws = job.workspace_id
     version = _read(engine, job)
     if version is None:
-        return worker.Done()
-    ws = job.workspace_id
+        return worker.Done(write=functools.partial(_skipped, ws=ws, job=job.id, payload=job.payload))
     while _spent(engine, job) < TRIES:
         got = _ask(engine, config, job, version, fake)
         if not isinstance(got, Answer):

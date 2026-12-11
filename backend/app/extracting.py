@@ -33,13 +33,14 @@ address first (the item's source_url), so the address is in the version's source
 address are another version (R3-04); the version's source is that address, the time the file was received and the
 capturing save's source kind, its parser CAPTURE_PARSER; the title replaced (ADR-059) when it is still the link of the
 item that made the article; and one merged into an article that was there (the job marked merged) is read whatever
-versions and original the article has, unless a capture merged in after it (its save accepted later: R5-03) has been
-read since (superseded; ADR-084 point 4, R3-02), the new version its current one and the page its original then
-(MAKE_CURRENT: a new article's only while it points at its page with no version, wanted, R1-03), is never kept as a
-link, nor failed by an extraction failed for good (the article's original, versions and state as they were; its item
-fails then, ITEM_FAILED: the page not kept, R5-02), and its item, processing till then, ends duplicate otherwise
-(pipeline.end_fetch; ADR-084 point 3, R1-05). Nor is a new article's page kept as a link once a capture was
-merged into the article, its job not cancelled (MERGED_IN, R2-01).
+versions and original the article has, unless a capture of the article accepted later (its save's acceptance: R5-03;
+merged in, or the one that made it: C5-01) has been read since (superseded; ADR-084 point 4, R3-02), the new version
+its current one and the page its original then (MAKE_CURRENT: a new article's only while it points at its page with no
+version, R1-03, or at a page read for a save accepted before its own, C5-01: wanted), is never kept as a link, nor
+failed by an extraction failed for good (the article's original, versions and state as they were; its item fails
+then, ITEM_FAILED: the page not kept, R5-02), and its item, processing till then, ends duplicate otherwise
+(pipeline.end_fetch; ADR-084 point 3, R1-05). Nor is a new article's page kept as a link once a capture was merged
+into the article, its job not cancelled (MERGED_IN, R2-01).
 """
 
 import hashlib
@@ -84,21 +85,33 @@ SHORT_CHARS = 500
 
 # The resource (_about's parameters); when the job's file was received (a captured page's, not yet the original of an
 # article it was merged into: ADR-084 point 3, R3-02); the link the earliest item that made it was written with (a
-# captured page's: ADR-084 point 4, the title to replace when it is still that link, ADR-059); and whether a capture
-# merged in after this job's has been read since (superseded: its extract job, marked merged, succeeded, its save
-# accepted later: the saves' created_at and id, fixed when createIngestion answered 202, not the jobs' own order, which
-# a first job tried again turns round, R5-03).
+# captured page's: ADR-084 point 4, the title to replace when it is still that link, ADR-059); whether a capture of
+# the article accepted after this job's (merged in, or the one that made it: C5-01; its item has its file, a fetched
+# page's none) has been read since (superseded: its extract job succeeded; the saves' created_at and id, fixed when
+# createIngestion answered 202, not the jobs' own order, which a first job tried again turns round, R5-03); and, for a
+# capture's job, whether the original is a file read for the article for a save accepted before this one's (earlier:
+# its first job late, merged into the article this one made and read first, C5-01).
 RESOURCE = """SELECT r.type, r.source_artifact_id, r.current_version_id, r.source_kind, a.created_at AS received,
                      (SELECT i.input_url FROM ingestion_items i
                       WHERE i.workspace_id = r.workspace_id AND i.resource_id = r.id AND i.input_url IS NOT NULL
                       ORDER BY i.created_at, i.ordinal, i.id LIMIT 1) AS made_by,
                      EXISTS (SELECT 1 FROM jobs l
+                             JOIN ingestion_items li ON li.workspace_id = l.workspace_id AND li.id = l.item_id
                              JOIN ingestions lg ON lg.workspace_id = l.workspace_id AND lg.id = l.ingestion_id
                              JOIN jobs j ON j.workspace_id = l.workspace_id AND j.id = :job
                              JOIN ingestions jg ON jg.workspace_id = j.workspace_id AND jg.id = j.ingestion_id
                              WHERE l.workspace_id = r.workspace_id AND l.type = :type AND l.state = 'succeeded'
-                               AND l.payload ->> 'resource_id' = r.id::text AND l.payload ->> 'merged' = :merged
-                               AND (lg.created_at, lg.id) > (jg.created_at, jg.id)) AS superseded
+                               AND l.payload ->> 'resource_id' = r.id::text AND li.asset_id IS NOT NULL
+                               AND (lg.created_at, lg.id) > (jg.created_at, jg.id)) AS superseded,
+                     EXISTS (SELECT 1 FROM jobs l
+                             JOIN ingestions lg ON lg.workspace_id = l.workspace_id AND lg.id = l.ingestion_id
+                             JOIN jobs j ON j.workspace_id = l.workspace_id AND j.id = :job
+                             JOIN ingestion_items ji ON ji.workspace_id = j.workspace_id AND ji.id = j.item_id
+                             JOIN ingestions jg ON jg.workspace_id = j.workspace_id AND jg.id = j.ingestion_id
+                             WHERE l.workspace_id = r.workspace_id AND l.type = :type AND ji.asset_id IS NOT NULL
+                               AND l.payload ->> 'resource_id' = r.id::text
+                               AND l.payload ->> 'artifact_id' = r.source_artifact_id::text
+                               AND (lg.created_at, lg.id) < (jg.created_at, jg.id)) AS earlier
               FROM resources r LEFT JOIN artifacts a ON a.workspace_id = r.workspace_id AND a.id = :artifact
               WHERE r.workspace_id = :ws AND r.id = :id"""
 READ = text(RESOURCE)
@@ -234,20 +247,23 @@ def queue(
 
 def _about(ws: UUID, resource: UUID, artifact: UUID, job: UUID) -> dict[str, Any]:
     """RESOURCE's parameters: the job's resource, file and own id."""
-    return {"ws": ws, "id": resource, "artifact": artifact, "job": job, "type": EXTRACT, "merged": pipeline.MERGED}
+    return {"ws": ws, "id": resource, "artifact": artifact, "job": job, "type": EXTRACT}
 
 
 def wanted(row: Any, artifact: UUID, merged: bool) -> bool:
     """Whether the resource is there, still an article, and wants this original read: a fetched page's, or a new
     article's captured page, while the resource points at it with no version yet; a captured page merged into an
-    article (the job marked merged) whatever versions and original it has, unless a capture merged in after it has
-    been read since (superseded; ADR-084 point 4, R3-02). The same bytes are one file (ADR-058), so a new article's
-    capture whose job comes after a merged one's that wrote finds this original too: it writes nothing then (R1-03)."""
-    return (
-        row is not None
-        and row.type == "article"
-        and (not row.superseded if merged else row.source_artifact_id == artifact and row.current_version_id is None)
-    )
+    article (the job marked merged) whatever versions and original it has; a new article's captured page also when the
+    original is a page read for a save accepted before its own (earlier: C5-01). A capture never once a capture of the
+    article accepted later has been read (superseded; ADR-084 point 4, R3-02, R5-03, C5-01). The same bytes are one
+    file (ADR-058), so a new article's capture whose job comes after a merged one's that wrote finds this original too:
+    it writes nothing then (R1-03)."""
+    if row is None or row.type != "article":
+        return False
+    if merged:
+        return not row.superseded
+    own = row.source_artifact_id == artifact and row.current_version_id is None
+    return own or (row.earlier and not row.superseded)
 
 
 def _ended(ws: UUID, item: UUID, resource: UUID, merged: bool) -> jobs.WriteBack:
