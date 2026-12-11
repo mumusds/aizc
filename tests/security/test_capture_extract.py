@@ -299,6 +299,51 @@ def test_the_same_bytes_captured_again_and_read_first_are_not_made_a_link_by_the
     ]  # fmt: skip
 
 
+def test_the_same_bytes_captured_again_and_written_while_the_first_capture_reads_are_not_made_a_link_by_it(
+    saver: Saver,
+    site: Site,
+    run: Callable[..., None],
+    engine: Engine,
+    config: AppConfig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADR-084 point 4 (R1-03): as above, but the merged capture's job runs to its end while the first's reads the page
+    (after it found the article with no version): the first's write-back looks again under the lock and writes
+    nothing; an article still, the merged capture's version its current one, each receipt ended."""
+    url = link(site, "/members/a")
+    data = page_of(SIGNED_IN, more="")  # too little body for a new article (ADR-060)
+    first, file = captured(saver, data, url)
+    run(extracts=0)
+    second, again = captured(saver, data, url)
+    assert again == file  # one file
+    run(extracts=0)
+    (late, late_marked), (merged, merged_marked) = jobs_held(saver)
+    assert (late_marked, merged_marked) == (False, True)
+    real, inner = sandbox.run, {extracting.EXTRACT: extracting.handler(config, engine)}
+    seen: list[Any] = []
+
+    def meanwhile(entry: str, page: bytes, wall_s: float) -> Any:
+        found = real(entry, page, wall_s)
+        if not seen:  # the first job's read: the merged one, still queued, run to its end now
+            seen.append(saver.rows("SELECT id, state FROM jobs WHERE id IN (%s, %s) ORDER BY id", late, merged))
+            seen.append(worker.cycle(engine, inner, timedelta(seconds=30)))
+            seen.append(saver.rows("SELECT state FROM jobs WHERE id = %s", merged))
+        return found
+
+    monkeypatch.setattr(sandbox, "run", meanwhile)
+    run(fetch=False)
+    assert seen == [
+        sorted([(late, "running"), (merged, "queued")]), True, [("succeeded",)],
+    ]  # fmt: skip
+    assert saver.rows("SELECT state FROM jobs WHERE id IN (%s, %s)", late, merged) == [("succeeded",)] * 2
+    ((_, kind, subtype, state, *_, current),) = resources(saver)
+    ((version, _, _, raw),) = versions(saver)
+    assert (kind, subtype, state, current, str(raw)) == ("article", None, "ready", version, file)
+    assert [item["status"] for item in saver.status(first)["items"] + saver.status(second)["items"]] == [
+        "succeeded", "duplicate",
+    ]  # fmt: skip
+
+
 def test_the_same_bytes_captured_from_two_entries_and_addresses_are_one_version_its_source_the_first_s(
     saver: Saver, site: Site, run: Callable[..., None]
 ) -> None:
