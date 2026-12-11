@@ -8,20 +8,24 @@ the extract job's (tests of the capture entry)."""
 import json
 import uuid
 from collections.abc import Callable
+from datetime import timedelta
+from pathlib import Path
 from typing import Any
 
 import pytest
 from conftest import browser, writes
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from sqlalchemy import Engine
 from test_ai_policy import prefer
 from test_cancel_retry_api import cancel, issue
 from test_ingestion_preview import preview
 from test_ingestions_api import Saver
 from test_save_files import app, documents, engine, file_state, run, saver, uploaded
 
-from app import extracting, pipeline
+from app import converting, extracting, pipeline, uploads, worker
 from app.api.ingestions import LINKS_MAX
+from app.config import AppConfig
 
 __all__ = ["app", "engine", "run", "saver"]  # fixtures
 URL = "https://news.example.org/members/story"
@@ -385,6 +389,36 @@ def test_a_source_url_with_two_files_or_one_not_a_page_saves_notes(
     run()
     assert sorted(str(row[2]) for row in documents(saver)) == sorted(files)
     assert jobs_of(saver, extracting.EXTRACT) == []
+
+
+def test_a_page_saved_as_a_document_with_its_address_is_a_file_s_note(
+    saver: Saver, run: Callable[[], None], engine: Engine, live_config: AppConfig, tmp_path: Path
+) -> None:
+    """ADR-084 point 2 (R5-01): a save naming the type document (hints.type_hint) is no capture, its one HTML file
+    a document as any file is (ADR-083), source_url the address of its source record (F09): previewed as the file's
+    (titled by its name), no extract job, its body converted from the page, its original the bytes sent."""
+    file = page_file(saver)
+    body = capture_of([file], hints={"type_hint": "document"})
+    (shown,) = saver.contract.check("previewIngestion", preview(saver, body))["items"]
+    title = uploads.title_of("page.html", uploads.HTML)
+    assert (shown["status"], shown["resource_type"], shown["title"]) == ("new", "document", title)
+    response = saver.post(body)
+    assert response.status_code == 202, response.text
+    run()
+    config = live_config.model_copy(update={"object_store_path": tmp_path / "objects"})  # the app's store (app)
+    converts = {converting.CONVERT: converting.handler(config, engine)}
+    while worker.cycle(engine, converts, timedelta(seconds=30)):
+        pass
+    ((resource, made, original, state, *_),) = documents(saver)
+    assert (made, str(original), state) == (title, file, "ready")
+    assert jobs_of(saver, extracting.EXTRACT) == []
+    document = saver.contract.check("getContent", saver.page.get(f"/api/v1/resources/{resource}/content"))
+    assert "only signed in" in json.dumps(document["blocks"], ensure_ascii=False)
+    got = saver.contract.check("getResource", saver.page.get(f"/api/v1/resources/{resource}"))
+    downloaded = saver.page.get(f"/api/v1/assets/{got['original_asset_id']}")
+    assert (downloaded.status_code, downloaded.content) == (200, PAGE)
+    assert saver.rows("SELECT source_url FROM resource_sources WHERE resource_id = %s", resource) == [(URL,)]
+    assert [item["status"] for item in saver.status(response.json()["ingestion_id"])["items"]] == ["succeeded"]
 
 
 def test_a_capture_is_previewed_as_its_link_s_item(saver: Saver, run: Callable[[], None]) -> None:
