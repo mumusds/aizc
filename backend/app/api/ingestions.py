@@ -128,11 +128,15 @@ def _check(body: schemas.IngestionRequest) -> list[str]:
     return links
 
 
+def _listed(body: schemas.IngestionRequest) -> bool:
+    """Whether the request's command or an option reads a file's lines as links (T049's, ADR-082)."""
+    return body.options.link_extract != "none" or ("command" in body.model_fields_set and body.command in LINK_LISTS)
+
+
 def _not_listed(body: schemas.IngestionRequest, files: int) -> None:
     """Files with a command or an option that reads a file's lines as links: T049's (ADR-082), 422 naming
     body.asset_ids until then."""
-    listed = body.options.link_extract != "none" or ("command" in body.model_fields_set and body.command in LINK_LISTS)
-    if files and listed:
+    if files and _listed(body):
         raise ApiError("invalid_request", "按行拆链接的命令还不能带文件。", details={"fields": ["body.asset_ids"]})
 
 
@@ -316,6 +320,11 @@ def _create(conn: Connection, ctx: AuthContext, key: str, body: schemas.Ingestio
         )
         return ingestion
 
+    if _capturing(body) and _listed(body):
+        # refused whatever the key named before, as the request's schema refuses it (IngestionRequest's allOf): _page
+        # checks it in ADR-083 point 2's order, the file's type read once, a note's items counted first, then the
+        # command (save review R6-02)
+        _page(conn, ws, body, files, links)
     created = idempotency.create_once(conn, idempotency.INGESTION, workspace_id=ws, key=key, body=body, create=create)
     return created.id
 
