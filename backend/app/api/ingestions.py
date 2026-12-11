@@ -22,8 +22,8 @@ the items become is the worker's (app.pipeline).
   naming body.asset_ids: not saved as notes meanwhile (R1-07, R2-02).
 
 A capture (T005, ADR-084 point 2): source_url written with exactly one file, an HTML one (purpose capture). Then
-source_url must be one http(s) link as the text's are read (links_in), with an identity (pipeline.identity), else 422
-naming body.source_url; the save is one
+source_url must be one http(s) link, read whole (_a_link: not split as the text's are, R2-07), with an identity
+(pipeline.identity), else 422 naming body.source_url; the save is one
 item, the page at source_url, its file the page as captured; the text gives #tags only, as generated content's does,
 its links neither items nor counted, its note hints.note alone. Its file is left staged: the first job makes it
 available when the capture is used (app.pipeline). Whether a request is one is known once its file is read, with the
@@ -48,6 +48,7 @@ workspace's has that file as its source (ADR-083 point 2), repeated when an earl
 import hashlib
 import json
 from typing import Annotated, Any
+from urllib.parse import urlsplit
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Path, Request
@@ -152,10 +153,21 @@ def _capturing(body: schemas.IngestionRequest) -> bool:
     )
 
 
+def _a_link(url: str) -> bool:
+    """Whether source_url (an absolute URI: the schema's format) is one http(s) link (ADR-084 point 2): with a host,
+    read whole, not split as a text's links are (a last `!` or `.` is its own, as a Markdown link's target's is: R2-07),
+    and with an identity a merge can find it by (a port past 65535 or a bracket left open has none: R1-07)."""
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+    except ValueError:  # a bracket left open, a port that is no number
+        return False
+    return parts.scheme.lower() in ("http", "https") and bool(host) and identity(url) is not None
+
+
 def _page(body: schemas.IngestionRequest, files: list[Any], links: list[str]) -> str | None:
-    """The page a capture is of, once its file is read (`files`, _files' rows): source_url, one http(s) link as the
-    text's are read, with an identity a merge can find it by (a port past 65535 or a bracket left open has none), else
-    422 naming body.source_url (ADR-084 point 2). None for a request that is no capture, its items counted then
+    """The page a capture is of, once its file is read (`files`, _files' rows): source_url, one http(s) link (_a_link),
+    else 422 naming body.source_url (ADR-084 point 2). None for a request that is no capture, its items counted then
     (_counted)."""
     if not _capturing(body):
         return None
@@ -163,7 +175,7 @@ def _page(body: schemas.IngestionRequest, files: list[Any], links: list[str]) ->
         _counted(links, 1)
         return None
     url = str(body.source_url)
-    if links_in(url, 1) != [url] or identity(url) is None:  # merged by its identity, as a link (R1-07)
+    if not _a_link(url):
         raise ApiError("invalid_request", "捕获的页面地址须是一个链接。", details={"fields": ["body.source_url"]})
     return url
 
