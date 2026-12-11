@@ -15,19 +15,20 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
+import psycopg
 import pytest
 from conftest import browser, writes
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine, text
 from test_ai_policy import prefer
-from test_cancel_retry_api import Background, blockers, cancel, issue, waiting
+from test_cancel_retry_api import Background, behind, blockers, cancel, issue, waiting
 from test_fetch_job import admin_job
 from test_ingestion_preview import preview
 from test_ingestions_api import Saver
 from test_save_files import app, documents, engine, file_state, run, saver, uploaded
 
-from app import converting, extracting, links, pipeline, uploads, worker
+from app import converting, extracting, pipeline, uploads, worker
 from app.api.ingestions import LINKS_MAX
 from app.config import AppConfig
 
@@ -525,23 +526,35 @@ def test_a_merged_capture_s_extract_job_cancelled_by_an_administrator_shows_canc
 def test_a_capture_finds_the_browser_s_address_first_whatever_a_save_commits_while_it_looks(
     saver: Saver, engine: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """ADR-084 point 3 (save review R1-03): the capture's first job looks for the page by both its identities (the
-    browser's address, and its IRI's) in one statement, the browser's first. A save of the page both ways (two
-    resources), committed while the job works out the IRI, leaves the capture merged into the browser's address's."""
+    """ADR-084 point 3 (save review R1-03, R2-03): the capture's first job looks for the page by both its identities
+    (the browser's address, and its IRI's) in one statement, the browser's first. A save of the page both ways (two
+    resources), committed right after the job's first statement looking for them (before a second could), leaves the
+    capture merged into the browser's address's: the one statement found neither, and the alias the capture then
+    claims is the browser's address's."""
     file = page_file(saver)
     second = saver.post(capture_of([file], AS_SENT)).json()["ingestion_id"]
-    real = links.iri
-    entered: list[bool] = []  # marked before the other save, which works out IRIs too
+    real = pipeline.as_captured
     other: list[str] = []
 
-    def iri(uri: str) -> str:
-        if not entered:  # once, in the capture's first job: the other save made and committed meanwhile
-            entered.append(True)
-            other.append(saver.save(f"{IN_CHINESE} {AS_SENT}")["ingestion_id"])
-            assert worker.cycle(engine, pipeline.HANDLERS, timedelta(seconds=30))
-        return real(uri)
+    class Between:
+        """The capture's first job's connection: once its first statement in as_captured is answered, the other save
+        is made and committed."""
 
-    monkeypatch.setattr(links, "iri", iri)
+        def __init__(self, db: Any) -> None:
+            self.db = db
+
+        def execute(self, *args: Any, **kwargs: Any) -> Any:
+            answered = self.db.execute(*args, **kwargs)
+            if not other:
+                other.append(saver.save(f"{IN_CHINESE} {AS_SENT}")["ingestion_id"])
+                assert worker.cycle(engine, pipeline.HANDLERS, timedelta(seconds=30))
+            return answered
+
+    def looking(db: Any, ws: Any, url: str) -> str | None:
+        between: Any = Between(db)  # answers as the connection does
+        return real(between, ws, url)
+
+    monkeypatch.setattr(pipeline, "as_captured", looking)
     assert worker.cycle(engine, pipeline.HANDLERS, timedelta(seconds=30))
     (made_by,) = other
     made = {i["link"]: i["resource_id"] for i in saver.status(made_by)["items"]}
@@ -556,15 +569,20 @@ def test_a_capture_and_a_save_of_its_link_and_its_file_do_not_wait_on_each_other
     capture of that page by that link take the file's row and the link's alias in one order: the files first. The
     link's hash comes before the file's id, so the save claims its alias before it makes its file's document, where
     its first job is held; the capture's waits for it, and both end at their first attempt."""
-    file = uploaded(saver, PAGE, "page.html")
-    assert page_file(saver) == file  # the same bytes: the same file
 
     def digest(link: str) -> str:
         known = pipeline.identity(link)
         assert known is not None
         return hashlib.sha256(known.encode()).hexdigest()
 
-    link = next(f"{OTHER}/{n}" for n in range(1000) if digest(f"{OTHER}/{n}") < file)
+    link = min((f"{OTHER}/{n}" for n in range(1000)), key=digest)  # its hash begins 0001780d (save review R2-04)
+    for n in range(5):  # a file's id comes after it but for one in 44,000 or so: then other bytes, another file
+        page = PAGE.replace(b"only signed in", b"only signed in " + str(n).encode())
+        file = uploaded(saver, page, "page.html")
+        if digest(link) < file:
+            break
+    assert digest(link) < file
+    assert page_file(saver, page) == file  # the same bytes: the same file
     plain = saver.post({"input_text": link, "source_kind": "manual", "client": "web", "asset_ids": [file]})
     assert plain.status_code == 202, plain.text
     capture = saver.post(capture_of([file], link))
@@ -604,3 +622,65 @@ def test_a_capture_naming_the_extension_without_a_client_is_the_extension_s(
         "SELECT capture_method FROM resource_sources WHERE workspace_id = %s AND ingestion_id = %s",
         saver.account.workspace_id, uuid.UUID(response.json()["ingestion_id"]),
     ) == [("extension",)]  # fmt: skip
+
+
+def test_a_page_captured_again_and_a_version_written_from_its_file_meanwhile_do_not_wait_on_each_other_in_turn(
+    saver: Saver, engine: Engine, run: Callable[[], None]
+) -> None:
+    """ADR-084 point 3 (save review R2-01): the same page captured again: its first job locks the file (FILES, FILE),
+    then waits for the article's row, which a write-back holds (a structure or images job's, activateContentVersion)
+    that then writes a row naming the file (a version made of it: its foreign key takes the file's row KEY SHARE). The
+    first job locks the file FOR NO KEY UPDATE, which that does not wait for: the write-back goes on, and the first job
+    ends at its first attempt."""
+    ws = saver.account.workspace_id
+    assert saver.post(capture_of([page_file(saver)], URL)).status_code == 202
+    run()
+    ((resource, file),) = saver.rows("SELECT id, source_artifact_id FROM resources WHERE workspace_id = %s", ws)
+    assert saver.post(capture_of([page_file(saver)], URL)).status_code == 202
+    with saver.db.admin() as holder:
+        holder.autocommit = False
+        holder.execute("SELECT 1 FROM resources WHERE id = %s FOR UPDATE", (resource,))
+        capturing = behind(saver, holder, lambda: worker.cycle(engine, pipeline.HANDLERS, timedelta(seconds=30)))
+        try:
+            holder.execute(
+                """INSERT INTO content_versions(workspace_id, resource_id, raw_artifact_id, canonical_ast, content_hash,
+                                                source_hash, parser_version, pipeline_version, status, author_kind)
+                   VALUES (%s, %s, %s, '{}', repeat('a', 64), repeat('a', 64), 'x', 'x', 'candidate', 'parser')""",
+                (ws, resource, file),
+            )
+            wrote = True
+        except psycopg.errors.DeadlockDetected:
+            wrote = False
+        holder.rollback()  # the write-back's locks were what counted, not the row
+    capturing.finish()
+    assert wrote
+    assert saver.rows(
+        "SELECT state, attempt FROM jobs WHERE workspace_id = %s AND type = %s ORDER BY created_at",
+        ws, pipeline.INGEST,
+    ) == [("succeeded", 1), ("succeeded", 1)]  # fmt: skip
+
+
+@pytest.mark.parametrize("operation", ["preview", "create"])
+@pytest.mark.parametrize("fault", ["a command that lists links", "the file quarantined"])
+def test_a_text_file_with_a_source_url_and_too_many_links_is_refused_for_their_number_first(
+    saver: Saver, operation: str, fault: str
+) -> None:
+    """ADR-084 point 2 (save review R2-02): a request shaped like a capture (source_url, one file) whose file is no page
+    (a text file) is a save of a note and its links (ADR-083), checked in ADR-083 point 2's order: 200 links in its
+    text and the file are 201 items, 422 naming the fields and the limit, before what else is wrong (a command that
+    reads a file's lines as links, the file quarantined); nothing written."""
+    file = uploaded(saver, b"notes", "notes.txt")
+    if fault == "the file quarantined":
+        saver.rows("UPDATE artifacts SET state = 'quarantined' WHERE id = %s RETURNING id", uuid.UUID(file))
+    body: dict[str, Any] = {
+        "source_kind": "manual", "client": "web", "asset_ids": [file], "source_url": URL,
+        "input_text": " ".join(f"https://example.org/{n}" for n in range(LINKS_MAX)),
+    }  # fmt: skip
+    if fault == "a command that lists links":
+        body["command"] = "web"
+    answered = preview(saver, body) if operation == "preview" else saver.post(body)
+    assert answered.status_code == 422, answered.text
+    assert answered.json()["error"]["details"] == {
+        "fields": ["body.asset_ids", "body.input_text"], "limit": "batch_max_items",
+    }  # fmt: skip
+    assert saver.counts() == (0, 0, 0)
