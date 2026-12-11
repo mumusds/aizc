@@ -197,3 +197,24 @@ ADR-053 第 6 条与验收写明（`51d4b28`），并补了一句：核对以前
 变异测试：脚本 `reports/runtime/t006-mutants/mutants-s7-closing.py`（SHA-256 `80e1ffc61f8a416154fd5c00fa69bf131b3cda934af50337676301e210d9338c`），5 个变异体：实时搜索不看 `held`；核对不传 `stale`；别的账号、同一个用户的另一个会话两条路上 `recheck` 以后不再核对；进缓存时不清 `waiting`。在 `87caa4b` 上 5 个都被杀死（`s7-closing-mutants-87caa4b2.log`，SHA-256 `a0d1731f30f58dbc5cefb350eaf3c605cea48f61613daa116524bcfadf05fb8b`）；第 8 轮的 12 个在 `87caa4b` 上也都被杀死（`s7-r8-mutants-87caa4b2.log`，`46e729558f81d278714ea35dc198fe6e61e001a6501165a937e5949c373af59e`）。另有一个没放进脚本：再核对时不看会话是否已经换过去。会话换过去时首页按会话重新挂载，卸下时清掉那个定时器，所以它与原来的代码等价；单独跑它，174 个照样通过（`equivalent-s7-closing.py` `d8159e9087502b7bea6732b084a3f5d4b165404c2dd29c432f4e8be1e1da8db5`，`s7-closing-equivalent-87caa4b2.log` `8dc88c67ce86c439983c997c659245a3986cc1c953e6437c69e6a29aa94ee186`）。
 
 收口复核：高、中级 4 条，误报 0，没有通过。照规则修好以后，对这些修复做收口再复核（只看修复差异，最多 5 次）。
+
+## 收口再复核第 1 次
+
+只审收口复核的修复 `4b23c90..1e40864`（`51d4b28` ADR-053、`87caa4b` 界面与用例、收口复核的记录）。`reports/runtime/codex-review-20261211T074143Z-rclosing.TPdKBI/review.json`（SHA-256 `8c0901e1cab1e5ed9e4eb3c297cbd996474bc6524250ae2ddcc115a2615328ca`）：要修改，0 高 3 中 0 低，2 条跟进。审核认为 C-01 已挡住核对以前的实时搜索、C-04 已清掉等着的回车。3 条都核实成立：
+
+- **RC1-01（中）再进缓存时，换会话以后的第二次核对仍能把页面送回登录页。** 核实：核对发现换了账号、工作区或会话以后，两条路都 `recheck(from)`，没有传这次核对的取消信号；第二次 `/auth/me` 已收到 401 的响应头、正文还在路上时进缓存，`asking.abort()` 取消不了它，`session.tsx` 照 401 结束会话，轮次的比较在那以后才轮到。修改（`1ce63cb`）：两条路都 `recheck(from, given.signal)`。用例（别的账号、同一个用户的另一个会话各一个）：第二次 `/auth/me` 立刻回 401 的响应头、正文等到请求放弃才中止；那时再进缓存、过了核对的时限，命令栏仍在（没有回登录页）；再恢复时由新的核对换到那个会话的首页，命令栏是空的，接着的存入带那个会话的令牌。两个用例在修改以前的代码上都失败，失败在“没有回登录页”那一句（`reports/runtime/t006-mutants/s7-recheck1-before-fix.out`，SHA-256 `03c09b6a36219d2eb49715277b9907df4b424e6e149ffb72575ec7fe0a9a46b5`；177 个里 2 个失败，就是这两个）。
+- **RC1-02（中）C-01 的用例验不出“不按回车时实时搜索照常恢复”。** 核实：用例在放行核对以前按了回车，漏掉 `held` 这个依赖时，等着的回车照样搜一次，断言照样成立。修改：加一个只输入、不按回车的用例：核对以前没有请求，放行核对、推进防抖的时钟以后恰好一次 `/search`，带着原来的查询。只改用例。
+- **RC1-03（中）C-03 的用例会把回登录页当成换到那个会话。** 核实：“旧命令栏已卸下”在回登录页时也成立。修改：断言再问过谁在登录（`asked` 至少 4 次）、新首页的命令栏在且是空的（不是“没有命令栏”）、旧的回车什么都没发，接着在新首页存一次，请求带那个会话的 CSRF 令牌。只改用例。
+
+ADR-053 第 6 条与验收写明（`dfaa0e0`）：换会话以后再问的谁在登录，与核对一起放弃；验收补上这种情况，以及“换到那个会话的首页（命令栏在、是空的），以后的存入带那个会话的令牌”“核对以前只输入、不按回车的文字，核对以后实时搜索一次”。
+
+检查（`1ce63cb`，工作区干净）：
+- `receipts.test.tsx` 177 个通过；`npm test --workspace frontend/apps/web` 813 个通过（`s7-recheck1-web.out`，`61e1dbe66409c521c00c7dc11018723ba142dec1a7a5c9efd75bc327f0682928`）；lint、prettier、typecheck 通过。
+- 端到端 `tests/e2e/blocked.spec.ts` 与 `tests/e2e/ingest.spec.ts` 在三个浏览器里 36 个通过（`s7-recheck1-e2e-1ce63cb5.out`，`bc04839b3ce547803ab3290eb14e63faafb79f95169b726bde942c1ec5536fb4`）。
+- `verify.py --write-manifest`，`gen_docs.py --check`，docs、reference、design、manifest PASS。
+
+变异测试：脚本 `reports/runtime/t006-mutants/mutants-s7-recheck1.py`（SHA-256 `4610e52ea64706fa7367006bc24938806435fd243f50ef3f30f00f69b52e942f`），8 个变异体：实时搜索不看 `held`；`held` 不是实时搜索的依赖（核对以后不再搜）；核对不传 `stale`；别的账号、同一个用户的另一个会话两条路上 `recheck` 以后不再核对；两条路上第二次核对不随这次核对放弃（RC1-01，各一个）；进缓存时不清 `waiting`。在 `1ce63cb` 上 8 个都被杀死（`s7-recheck1-mutants-1ce63cb5.log`，SHA-256 `cd0d306abe64b84a40afdf29d06991e285e0aad03a996644eb824c52c7fd2bf4`）。
+
+跟进（审核的 follow_ups，不在本片）：`search.ts` 的搜索丢弃过期的结果，但发出的搜索没有给 `useApi` 传 `stale`，进缓存以前发出、迟到的 401 仍可能结束会话；`retryJob` 的那条同第 5 轮。两条照旧记在这里，留给做会话与搜索的那一片（`retryJob` 的归 ADR-040 的那一片）。
+
+收口再复核第 1 次：高、中级 3 条（收口复核 4 条），在减少。照规则修好以后做第 2 次（只看这次的修复差异）。
