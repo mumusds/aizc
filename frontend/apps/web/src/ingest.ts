@@ -284,11 +284,12 @@ function follow(id: number, ingestion: string, wait: number, session = store.cur
               : { status, recheck, refreshing, jobState: null };
           });
           share(status, number);
-          // read so, settled and past the latest twelve, it goes (ADR-053 point 5); no other receipt does here (one
-          // whose draft was put back may be offered again: the bar is not kept across pages)
+          // read so, settled and past the latest twelve, it goes (ADR-053 point 5), unless its draft is in the bar
+          // now: leaving the home page, its receipt offers it again (reopen; the bar is not kept across pages). No
+          // other receipt goes here, for the same reason.
           const at = store.receipts.findIndex((r) => r.id === id);
           const read = store.receipts[at];
-          if (read && at >= RECEIPTS_KEPT && !unsettled(read)) {
+          if (read && at >= RECEIPTS_KEPT && !unsettled(read) && !read.back) {
             stop(id);
             change(store.receipts.filter((r) => r.id !== id));
             return;
@@ -940,19 +941,21 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
               else if (status === 409 || status === 404) answered(true);
               else if (status === 401 || status === 403) {
                 unread();
-                // a 403 has the session checked (as for a retry); a page still in this session after it (no answer)
-                // reads the save now
-                if (status === 403)
-                  void recheck(from).then(() => {
+                // a 403 has the session checked (as for a retry): one refused for its token, by useApi already (the
+                // turn after that check); a page still in this session after it (no answer) reads the save now
+                if (status === 403) {
+                  const token = failure instanceof ApiFailure && failure.code === 'csrf_failed';
+                  void (token ? turn(async () => undefined) : recheck(from)).then(() => {
                     if (store.current?.() === from && find(id)) follow(id, ingestion, 0, from);
                   });
+                }
               } else answered(false);
             },
           )
           .finally(() => clearTimeout(timer));
       }, dropped);
     },
-    [refreshable, inThisSession, call, current, recheck],
+    [refreshable, inThisSession, call, current, recheck, turn],
   );
   // The item's link kept as it is: on this receipt only, nothing sent (no operation makes an article a bookmark).
   const keepLink = useCallback(

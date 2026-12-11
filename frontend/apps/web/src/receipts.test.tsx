@@ -155,6 +155,7 @@ async function home(
   let started = false;
   let checksOut = 0; // GET /auth/me requests the page has not had answered nor given up
   let checks = 0; // GET /auth/me requests once the page is up
+  let requests = 0; // every request once the page is up
   let hangReads = false; // status reads that never answer (until given up)
   const posts: Sent[] = [];
   const gets: string[] = [];
@@ -164,6 +165,7 @@ async function home(
   globalThis.fetch = (async (url: string, init?: RequestInit) => {
     const path = url.replace('/api/v1', '');
     const method = init?.method ?? 'GET';
+    if (started) requests += 1;
     if (path === '/auth/me') {
       if (started) {
         const given = new Promise<never>((_, reject) =>
@@ -343,6 +345,7 @@ async function home(
     refreshes,
     checksOut: () => checksOut,
     checks: () => checks,
+    requests: () => requests,
   };
 }
 
@@ -3300,9 +3303,11 @@ test('its link kept: nothing is sent, and the item shows saved and done, read ag
   await page.enter();
   await page.wait(0);
   const [keepA] = [...(page.section()?.querySelectorAll('button') ?? [])].filter((b) => b.textContent === KEEP);
+  const before = page.requests();
   await act(async () => keepA?.click());
   await settle();
-  assert.equal(page.checks(), 0, 'nothing asked');
+  await page.wait(0);
+  assert.equal(page.requests(), before, 'nothing sent, nor asked');
   assert.deepEqual(subs(page), [zh['receipt.saved'], zh['receipt.fetch_blocked']]);
   assert.deepEqual(metas(page), [zh['receipt.done'], NEEDS + KEEP + AGAIN]);
   await act(async () => page.button(AGAIN)?.click()); // the other item, fetched again: the save is read again
@@ -3676,4 +3681,76 @@ test('fetched again past its hour and refused (403), the check of the session un
   assert.equal(page.refreshes.length, 1);
   assert.equal(page.gets.length, 2, 'read at once, an hour from the answer');
   assert.deepEqual(metas(page), [NEEDS + KEEP + AGAIN]);
+});
+
+test('a receipt with a failed item, its blocked one fetched again and its draft put back past the twelve: a read keeps it', async (t) => {
+  let answer: (response: Response) => void = () => {};
+  const own = item({ id: 'x', status: 'failed', warnings: ['ITEM_FAILED'], title: 'https://e.org/x' });
+  const mixed = status('partial', [own, stuck('b')]);
+  const page = await home(t, {
+    post: (_, n) =>
+      json(202, n === 1 ? RECEIPT : { ...RECEIPT, ingestion_id: save(n), status_url: `/api/v1/ingestions/${save(n)}` }),
+    statuses: [
+      mixed,
+      ...Array.from({ length: RECEIPTS_KEPT }, (_, n) => ({
+        ...status('completed', [item({ status: 'succeeded' })]),
+        id: save(n + 2),
+      })),
+      mixed,
+    ],
+    refreshed: () =>
+      new Promise<Response>((resolve) => {
+        answer = resolve;
+      }),
+  });
+  const draft = 'https://e.org/x https://e.org/b 两篇';
+  await page.type(draft);
+  await page.enter();
+  await page.wait(0);
+  await act(async () => page.button(AGAIN)?.click()); // asked, not answered yet: its receipt waits
+  await settle();
+  for (let n = 0; n < RECEIPTS_KEPT; n += 1) {
+    await page.type(`https://e.org/${n}`);
+    await page.enter();
+    await page.wait(0);
+  }
+  assert.equal(receiptsKept(), RECEIPTS_KEPT + 1, 'the fetch asked: kept');
+  await act(async () => page.button(zh['receipt.restore'])?.click());
+  await settle();
+  assert.equal(page.bar()?.value, draft);
+  await act(async () => answer(json(202, { job_id: FETCH_JOB, status_url: `/api/v1/jobs/${FETCH_JOB}` })));
+  await settle();
+  await page.wait(0);
+  assert.equal(page.gets.length, RECEIPTS_KEPT + 2, 'read after the answer');
+  assert.equal(receiptsKept(), RECEIPTS_KEPT + 1, 'its draft in the bar: kept');
+  await act(async () => navigate('/settings'));
+  await settle();
+  await act(async () => navigate('/'));
+  await settle();
+  await act(async () => page.button(zh['receipt.restore'])?.click());
+  await settle();
+  assert.equal(page.bar()?.value, draft, 'its receipt offers its draft again (ADR-037)');
+});
+
+test('fetched again and refused for its token (403 csrf_failed), that check unanswered: the save read, no second check', async (t) => {
+  const page = await home(t, {
+    statuses: [status('partial', [stuck('b')])],
+    refreshed: () => json(403, { error: { code: 'csrf_failed' } }),
+  });
+  await page.type(ARTICLE);
+  await page.enter();
+  await page.wait(0);
+  const original = globalThis.fetch;
+  let asked = 0;
+  globalThis.fetch = (async (url: string, init?: RequestInit) =>
+    url.endsWith('/auth/me') && (asked += 1) > 1
+      ? json(503, { error: { code: 'unavailable' } })
+      : original(url, init)) as typeof fetch;
+  await act(async () => page.button(AGAIN)?.click()); // asked before it is sent, then once for its token: no answer
+  await settle();
+  await page.wait(0);
+  assert.equal(page.refreshes.length, 1);
+  assert.equal(asked, 2, 'whose session it is, asked once after the 403');
+  assert.equal(page.gets.length, 2, 'still this session: the save read at once');
+  assert.deepEqual(metas(page), [NEEDS + KEEP + AGAIN], 'read since: its remedies back');
 });
