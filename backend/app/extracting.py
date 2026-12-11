@@ -115,7 +115,10 @@ RESOURCE = """SELECT r.type, r.source_artifact_id, r.current_version_id, r.sourc
               FROM resources r LEFT JOIN artifacts a ON a.workspace_id = r.workspace_id AND a.id = :artifact
               WHERE r.workspace_id = :ws AND r.id = :id"""
 READ = text(RESOURCE)
-LOCK_RESOURCE = text(RESOURCE + " FOR UPDATE OF r")
+# The resource's row locked, and nothing read: what it reads is read by a statement of its own after this one (READ),
+# which sees what was committed before the lock came (a later capture's job ended with the write-back it waited for); a
+# statement that locks and reads at once reads the other jobs as they were when it began.
+LOCK_RESOURCE = text("SELECT 1 FROM resources WHERE workspace_id = :ws AND id = :id FOR UPDATE")
 # The item's link as written (a capture's: its source_url), the type its save named (hints.type_hint), if any, who
 # saved it, and the save's source kind (a captured page's version's, ADR-084 point 4).
 ITEM = text(
@@ -341,7 +344,8 @@ def _kept(
     def write(w: jobs.Writes) -> None:
         pipeline.lock_save(w, ws, item)
         converting.held(w, ws, original)  # quarantined, deleted or changed since it was read: nothing from it
-        row = w.execute(LOCK_RESOURCE, _about(ws, resource, original.id, job)).one_or_none()
+        w.execute(LOCK_RESOURCE, {"ws": ws, "id": resource})
+        row = w.execute(READ, _about(ws, resource, original.id, job)).one_or_none()
         written = row is not None and wanted(row, original.id, merged)
         if written:
             page = {"ws": ws, "id": resource, "language": cleaned.made["language"], "saved": cleaned.saved,
@@ -379,7 +383,7 @@ def _version(
     """A version of the checked document, the original its source, made the resource's current one and the original
     the resource's (docs/06; MAKE_CURRENT), with what the page gives the resource (`page`: READ_PAGE's), and its
     structure job queued (ADR-062). The same content read again, its version there: while it, or one made of it step by
-    step, is the resource's current version (`row`, LOCK_RESOURCE's), nothing changes (its file the original already: a
+    step, is the resource's current version (`row`), nothing changes (its file the original already: a
     version made current again makes its own file the original, api.versions, R5-04); else the newest of them is made
     current (NEWEST; ADR-084 point 4, R2-03, R3-03), and when that is the version itself, its structure job is queued
     again if the last it had asked no model (structuring.again, R5-07)."""
