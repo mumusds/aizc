@@ -42,8 +42,9 @@
         "scripts/verify.py 的 docs、reference、design 三档通过",
         "里程碑报告写入 reports/evidence/milestone-M1.md"
       ],
-      "approved_at": null,
-      "approved_by": null
+      "approved_at": "2026-12-11T17:49:35Z",
+      "approved_by": "mumusds",
+      "approved_commit": "428a2a41ee7a74b6c338d648bc9a7f01cd14d6da"
     },
     {
       "id": "M2",
