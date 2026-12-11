@@ -123,3 +123,21 @@
 变异测试：脚本 `reports/runtime/t006-mutants/mutants-s7-r5.py`（SHA-256 `b7f7595443b8fde1cff7a9e82911ee5362e2987fe51b20fbe6b9188c33581f53`），4 个变异体：403 的回答在核对以前就记下；核对以后不记下；“重试”没发出去时谁也不走；走的判断不看原文是否在命令栏。在 `17fd9dc`、工作区干净时 4 个都被杀死（日志 `s7-r5-mutants-17fd9dc8.log`，SHA-256 `d9be6c60de32d80cdbd7f3874f9f9455f35d9d561c64d88fe7643b1a6d829d69`）。
 
 第 5 轮：高、中级 2 条，误报 0。各轮 4、5、4、3、2，比第 4 轮少，接着做第 6 轮。
+
+## 第 6 轮
+
+审核 `agent/T006-fetch-retry` 到 `4986c1e`，重点是第 5 轮的修复 `ecc2358..4986c1e`。`reports/runtime/codex-review-20261211T045849Z-r6.o7dP8H/review.json`（SHA-256 `a28ffc64ba024a422ec816f29b65c65d49320c9454fe57fcf9940349f316396b`）：要修改，0 高 3 中 0 低，1 条跟进（与第 5 轮记下的 `retryJob` 那条相同）。3 条都核实成立。
+
+- **R6-01（中）核对会话期间读到这一项已在抓取，核对以后仍发 `refreshResource`。** 核实：按下“重试”以后的核对只看等待的记号，不看这一项现在的样子；别处重试了、轮询先读到它 `processing`，核对以后照发，真实的服务器回 409（ADR-052：任务在跑），`answered(true)` 把它记作服务器拒绝，以后再受阻也没有“重试”。修改（`05e188e`）：核对以后先看这一项：不再是同一资源的受阻项的，不发请求，去掉等待的记号，存入照旧跟随。ADR-053 第 2 条与验收写明（`9e81b98`）。用例：A 受阻、B 处理中，A 重试、核对挂着时读到 A 在处理，核对以后没有发请求；再读到 A 又受阻，“重试”回来。
+- **R6-02（中）任务读不到时一小时里一直每三秒问一次。** 核实：期限改为一小时以后，`readJob()` 失败的再问固定用 `POLL_LATER_MS`，`getJob` 一直 503 时一小时问约 1200 次（后五十分钟 1000 次）。修改（`05e188e`）：存入的读与任务的再问用同一个间隔（`pollWait`）：任务每三秒、过了十分钟每三十秒、过了一小时不再问。ADR-053 第 6 条与验收写明（`9e81b98`）。用例：失败的存入、任务一直 503：十分钟前五秒仍每三秒，过了十分钟每三十秒，过了一小时不再问。
+- **R6-03（中）浏览器从往返缓存恢复首页时不接着跟随。** 核实：`resume()` 只在首页挂上时由 `show()` 调用；往返缓存恢复的页面组件没有重新挂，计时器在缓存里停着，恢复时期限已过就不再读。修改（`05e188e`）：`pageshow` 且 `persisted` 时照另一次来首页：核对会话（已在核对的不再问），再 `show()`、`resume()`（同 `Models.tsx` 的做法）。ADR-053 第 6 条与验收写明（`9e81b98`）。用例：存入处理中，页面停在缓存里过了一小时，恢复（`persisted` 为假的 `pageshow` 什么都不做）：核对一次会话，立刻读，之后每秒一次。
+
+检查（`05e188e`，工作区干净）：
+- 新用例在修改以前的代码上 3 个失败（`reports/runtime/t006-mutants/s7-r6-before-fix.out`，SHA-256 `9c013587586462b51c396dc94faa559aa0196ae2842196c90667052cee030476`；修改以前的 `ingest.ts` 取自 `4986c1e`，跑完放回修改以后的）。修改以后 `receipts.test.tsx` 159 个通过。
+- `npm test --workspace frontend/apps/web` 795 个通过（`s7-r6-web.out`，`16edd01549434f2224b94300223d6dc0d1ee5dbb45a9083f2ad0292b03be4253`）；lint、prettier、typecheck 通过。
+- 端到端 `tests/e2e/blocked.spec.ts` 与 `tests/e2e/ingest.spec.ts` 在三个浏览器里 36 个通过（`s7-r6-e2e-05e188ec.out`，`b6a1193cf57aafb7158e2b56a4d9688712aaa2a92fb08c7feaf47797b79fdd7b`）。
+- `verify.py --write-manifest`，`gen_docs.py --check`，docs、reference、design、manifest PASS。
+
+变异测试：脚本 `reports/runtime/t006-mutants/mutants-s7-r6.py`（SHA-256 `e2cebebaf61184fb8021bdb0cb0912bcbbbc236243bc28ebffbd71b963f82fbf`），5 个变异体：读到不再受阻仍发请求；任务一小时里一直每三秒再问；恢复页面时什么都不做；不看 `persisted`；恢复时不核对会话就接着跟随。在 `05e188e`、工作区干净时 5 个都被杀死（日志 `s7-r6-mutants-05e188ec.log`，SHA-256 `fd4bc02b31499aea2c2e92226f6bec785b8f122dceed0314d9dd62195334395b`）。
+
+第 6 轮：高、中级 3 条，误报 0。各轮 4、5、4、3、2、3：第 6 轮比第 5 轮多，第 5 轮比第 4 轮少，还没有连续两轮不降，接着做第 7 轮（上限 8 轮）。
