@@ -259,6 +259,15 @@ const stale = (r: Receipt) =>
  * Follows a saved receipt's items until it ends: at once, then each second for ten seconds, every three for ten
  * minutes, then every thirty, the times counted from when its hour began.
  */
+/**
+ * How long till a receipt's next read, by how far into its hour it is (ADR-053): each second for ten seconds, every
+ * three for ten minutes, then every thirty. A read asked again of its job starts at every three (`first`).
+ */
+function pollWait(receipt: Receipt, first = POLL_FIRST_MS): number {
+  const since = Date.now() - (receipt.deadline - POLL_FOR_MS);
+  return since < 10 * POLL_FIRST_MS ? first : since < POLL_FAST_FOR_MS ? POLL_LATER_MS : POLL_SLOW_MS;
+}
+
 function follow(id: number, ingestion: string, wait: number, session = store.current?.() ?? -1) {
   clearTimeout(store.timers.get(id)?.timer); // one timer for a receipt at a time
   const timer = setTimeout(() => {
@@ -277,9 +286,7 @@ function follow(id: number, ingestion: string, wait: number, session = store.cur
     const again = () => {
       const now = find(id);
       if (!now || Date.now() >= now.deadline) return; // cleared, pushed out, or past its hour
-      const since = Date.now() - (now.deadline - POLL_FOR_MS);
-      const wait = since < 10 * POLL_FIRST_MS ? POLL_FIRST_MS : since < POLL_FAST_FOR_MS ? POLL_LATER_MS : POLL_SLOW_MS;
-      follow(id, ingestion, wait, session);
+      follow(id, ingestion, pollWait(now), session);
     };
     store
       .call<IngestionStatus>('GET', `/ingestions/${ingestion}`, undefined, { signal: read.signal })
@@ -402,13 +409,15 @@ function readJob(id: number, session: number) {
         if (failure instanceof ApiFailure && failure.status === 401) return;
         const askAgain = () => {
           const kept = find(id);
-          if (!kept || Date.now() + POLL_LATER_MS >= kept.deadline) return;
+          if (!kept) return;
+          const wait = pollWait(kept, POLL_LATER_MS); // every thirty past ten minutes, as its save's reads (R6-02)
+          if (Date.now() + wait >= kept.deadline) return;
           const timer = setTimeout(() => {
             store.timers.delete(id);
             const still = find(id);
             // not past its hour (a page held asleep meanwhile reads nothing): else when the home page shows
             if (still && Date.now() < still.deadline) readJob(id, session);
-          }, POLL_LATER_MS);
+          }, wait);
           store.timers.set(id, { timer, session });
         };
         if (failure instanceof ApiFailure && failure.status === 404) {
@@ -544,7 +553,9 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
       if (waiting && putBackRef.current(waiting)) update(waiting.id, () => ({ back: true }));
       resume();
     };
+    let checking = false; // a check asked, not answered nor given up yet
     const check = () => {
+      checking = true;
       const from = current();
       asking = new AbortController();
       const given = asking;
@@ -577,14 +588,27 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
           change(store.receipts.map((r) => (r.session === from ? { ...r, session: -1 } : r)));
           void recheck(from);
         } else show();
+      }).finally(() => {
+        checking = false;
       });
     };
     if (store.receipts.length === 0) show();
     else check();
+    // Back from the browser's back-forward cache (the page kept as it was, its timers stopped meanwhile, not shown again
+    // by the router): its session checked again and what it kept resumed, as on another visit (ADR-053 point 6). A
+    // check already on its way does that when answered.
+    const restored = (event: PageTransitionEvent) => {
+      if (!event.persisted || !live || checking) return;
+      clearTimeout(again);
+      if (store.receipts.length === 0) show();
+      else check();
+    };
+    window.addEventListener('pageshow', restored);
     return () => {
       live = false;
       clearTimeout(again);
       asking?.abort();
+      window.removeEventListener('pageshow', restored);
       store.changed.delete(listener);
       store.putBack = null;
     };
@@ -931,6 +955,12 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
       inThisSession(() => {
         const now = find(id);
         if (!now?.refreshing.some((x) => x.item === item)) return;
+        // read meanwhile as no longer blocked (fetched again elsewhere, say): nothing to ask, its save followed on
+        const still = now.status?.items.find((x) => x.id === item);
+        if (!still || !blocked(still) || still.resource_id !== resource) {
+          dropped();
+          return;
+        }
         const wait = new AbortController();
         const timer = setTimeout(() => wait.abort(), SAVE_WAIT_MS);
         call<unknown>(

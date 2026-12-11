@@ -3817,3 +3817,90 @@ test('fetched again on the twelfth receipt, pushed out while the session is chec
   assert.equal(page.refreshes.length, 0, 'not asked');
   assert.equal(receiptsKept(), RECEIPTS_KEPT, 'waiting no more: it goes, the latest twelve left');
 });
+
+test('fetched again elsewhere while the session is checked: nothing sent, the item followed, its retry back if blocked again', async (t) => {
+  let release = () => {};
+  let holding = false;
+  const page = await home(t, {
+    statuses: [
+      status('processing', [stuck('a'), article('b', { status: 'processing' })]),
+      status('processing', [article('a', { status: 'processing' }), article('b', { status: 'processing' })]),
+      status('partial', [stuck('a'), article('b')]),
+    ],
+    meWait: () =>
+      holding
+        ? new Promise<void>((resolve) => {
+            release = resolve;
+          })
+        : Promise.resolve(),
+  });
+  t.after(() => release()); // the check let go whatever the test found: the turns after it are not held
+  await page.type('https://e.org/a https://e.org/b 两篇');
+  await page.enter();
+  await page.wait(0);
+  holding = true;
+  await act(async () => page.button(AGAIN)?.click()); // whose session it is, asked: not answered yet
+  await settle();
+  await page.wait(SECOND); // read meanwhile: its page being fetched again (a retry elsewhere)
+  assert.equal(page.gets.length, 2);
+  holding = false;
+  await act(async () => release());
+  await settle();
+  await page.wait(0);
+  assert.equal(page.refreshes.length, 0, 'not asked: its fetch already under way');
+  await page.wait(SECOND); // followed: blocked again
+  assert.equal(page.gets.length, 3);
+  assert.equal(metas(page)[0], NEEDS + KEEP + AGAIN, 'its retry back');
+});
+
+test('a failed save whose job cannot be read: asked every three seconds, every thirty past ten minutes, not past its hour', async (t) => {
+  const page = await home(t, { statuses: [status('failed', failed())], jobs: ['fail'] });
+  await page.type(LINKS);
+  await page.enter();
+  const saved = Date.now();
+  await page.wait(0);
+  assert.equal(page.jobGets.length, 1);
+  await page.wait(3 * SECOND);
+  assert.equal(page.jobGets.length, 2, 'every three');
+  await page.later(saved + 10 * MINUTE - 5 * SECOND - Date.now()); // five seconds short of ten minutes: the read due
+  await page.wait(0);
+  assert.equal(page.jobGets.length, 3);
+  await page.wait(3 * SECOND);
+  assert.equal(page.jobGets.length, 4, 'every three till ten minutes');
+  await page.later(saved + 10 * MINUTE + SECOND - Date.now()); // past ten minutes: the read due, the next thirty on
+  await page.wait(0);
+  assert.equal(page.jobGets.length, 5);
+  await page.wait(30 * SECOND - 1);
+  assert.equal(page.jobGets.length, 5);
+  await page.wait(1);
+  assert.equal(page.jobGets.length, 6, 'every thirty');
+  await page.later(saved + HOUR + SECOND - Date.now()); // its hour over
+  await page.wait(30 * SECOND);
+  assert.equal(page.jobGets.length, 6, 'its hour over: read no more');
+});
+
+test('back from the browser’s back-forward cache past its hour: the session checked, the save read at once, an hour on', async (t) => {
+  const page = await home(t, { statuses: [status('processing', [article('b', { status: 'processing' })])] });
+  await page.type(ARTICLE);
+  await page.enter();
+  await page.wait(0);
+  assert.equal(page.gets.length, 1);
+  await page.later(HOUR + MINUTE); // the page kept asleep, no timer run
+  await page.wait(SECOND); // its read due long ago: past its hour, not read
+  assert.equal(page.gets.length, 1);
+  const checks = page.checks();
+  const shown = (persisted: boolean) =>
+    act(async () => {
+      dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pageshow', { persisted }));
+    });
+  await shown(false); // a page loaded anew: the home page's own check does that
+  await settle();
+  assert.equal(page.checks(), checks);
+  await shown(true);
+  await settle();
+  await page.wait(0);
+  assert.equal(page.checks(), checks + 1, 'whose session it is, asked again');
+  assert.equal(page.gets.length, 2, 'read at once');
+  await page.wait(SECOND);
+  assert.equal(page.gets.length, 3, 'each second at first, an hour from now');
+});
