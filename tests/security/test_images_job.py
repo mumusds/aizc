@@ -132,7 +132,7 @@ def test_a_structure_job_ended_queues_the_images_job(saver: Saver, site: Site, r
     made, _, first, *_ = resource(saver, url)
     assert [state for _, state, *_ in structure_jobs(saver)] == ["succeeded"]
     payload = {"resource_id": str(made), "version_id": str(first)}
-    assert images_jobs(saver) == [("queued", payload, f"images:{first}:images/1", None, None)]
+    assert images_jobs(saver) == [("queued", payload, f"images:{first}:images/1:after:none", None, None)]
 
 
 def test_a_structure_job_failed_for_good_queues_it_too(
@@ -143,7 +143,7 @@ def test_a_structure_job_failed_for_good_queues_it_too(
     made, _, first, *_ = resource(saver, url)
     assert [(state, code) for _, state, code, *_ in structure_jobs(saver)] == [("failed", "invalid_output")]
     assert images_jobs(saver) == [("queued", {"resource_id": str(made), "version_id": str(first)},
-                                   f"images:{first}:images/1", None, None)]  # fmt: skip
+                                   f"images:{first}:images/1:after:none", None, None)]  # fmt: skip
 
 
 def test_the_images_are_kept_and_a_new_current_version_points_at_them(

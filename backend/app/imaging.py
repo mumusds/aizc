@@ -94,28 +94,37 @@ class Image:
 
 
 # A resource's type: a document's images are never fetched, loading them would tell their sites that a private file
-# was opened (ADR-083 point 3). Its row locked: an images job's write-back under way, which may leave the version to a
-# structure job not ended (C5-03), ends first, or waits for this.
-KIND = text("SELECT type FROM resources WHERE workspace_id = :ws AND id = :id FOR UPDATE")
-BY_KEY = text("SELECT id, state FROM jobs WHERE workspace_id = :ws AND dedupe_key = :key")
+# was opened (ADR-083 point 3).
+KIND = text("SELECT type FROM resources WHERE workspace_id = :ws AND id = :id")
+# The resource's latest images job, whatever version it was queued for, its row locked, as refreshResource takes it
+# (ADR-071 point 2): a wait for the lock ends with the row as it is then (an images job's write-back that left the
+# version to a structure job not ended, C5-03, ended with its job).
+LATEST = text(
+    """SELECT id, state FROM jobs WHERE workspace_id = :ws AND type = :type AND payload->>'resource_id' = :id
+       ORDER BY created_at DESC, id DESC LIMIT 1 FOR UPDATE"""
+)
 WAITING = frozenset({"queued", "retry_wait", "blocked"})  # a job yet to read the version: it reads it when it runs
+
+
+def key(version: Any, after: Any) -> str:
+    """An images job's dedupe key: the stage, the version, the step, and the resource's latest images job before it
+    (its id, or none): refreshResource's (ADR-071 point 2) and a structure job's end's alike, so the two queue one."""
+    return f"{IMAGES}:{version}:{STEP}:after:{'none' if after is None else after}"
 
 
 def queue(w: jobs.Writes, ws: UUID, resource: UUID, version: UUID) -> None:
     """The images job of a resource, after the structure job of its version ended (ADR-070 point 1); none for a
-    document (an uploaded file's: its images are not fetched, ADR-083 point 3). The version's images jobs are followed
-    key by key (the first's key, then each one's with `:after:` and the id of the one before: refreshResource's way,
-    ADR-071): one still waiting reads the version current when it runs, and none is queued; after one running or
-    ended, which may have left the version to a structure job not ended then (C5-03: one queued again after another,
-    or retried in place), one is queued (ADR-084 point 4)."""
+    document (an uploaded file's: its images are not fetched, ADR-083 point 3), nor while the resource's latest images
+    job is yet to run (LATEST: it reads the version current when it runs). After one running or ended, which may have
+    done another version or left this one to a structure job not ended then (C5-03: one queued again after another, or
+    retried in place), or none, one is queued, its key after it (ADR-084 point 4)."""
     if w.execute(KIND, {"ws": ws, "id": resource}).scalar_one_or_none() == "document":
         return
-    first = at = f"{IMAGES}:{version}:{STEP}"
-    while (row := w.execute(BY_KEY, {"ws": ws, "key": at}).one_or_none()) is not None:
-        if row.state in WAITING:
-            return
-        at = f"{first}:after:{row.id}"
-    jobs.enqueue(w, ws, IMAGES, {"resource_id": str(resource), "version_id": str(version)}, dedupe_key=at)
+    latest = w.execute(LATEST, {"ws": ws, "type": IMAGES, "id": str(resource)}).one_or_none()
+    if latest is not None and latest.state in WAITING:
+        return
+    payload = {"resource_id": str(resource), "version_id": str(version)}
+    jobs.enqueue(w, ws, IMAGES, payload, dedupe_key=key(version, None if latest is None else latest.id))
 
 
 def kind(data: bytes) -> str | None:

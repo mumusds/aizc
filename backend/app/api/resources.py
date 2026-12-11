@@ -82,9 +82,8 @@ def _images(conn: Connection, p: Any, resource_id: Any, version: Any) -> schemas
     still_signed_in(conn, p)
     if job is not None and job.state in UNDER_WAY:
         raise ApiError("invalid_state")
-    after = "none" if job is None else job.id
     payload = {"resource_id": str(resource_id), "version_id": str(version)}
-    key = f"{imaging.IMAGES}:{version}:{imaging.STEP}:after:{after}"
+    key = imaging.key(version, None if job is None else job.id)  # a structure job's end queues by it too (ADR-084)
     queued = jobs.enqueue(conn, p.workspace_id, imaging.IMAGES, payload, dedupe_key=key)
     return schemas.JobReceipt(job_id=queued, status_url=f"/api/v1/jobs/{queued}")
 

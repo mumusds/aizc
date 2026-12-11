@@ -1045,7 +1045,7 @@ def test_a_version_made_current_again_has_its_structure_job_queued_again_when_it
     captured(saver, page_of("第二次的"), url)
     run()
     ((one, *_),) = stage_jobs(saver, structuring.STRUCTURE, parsed)
-    images = f"{imaging.IMAGES}:{parsed}:{imaging.STEP}"
+    images = imaging.key(parsed, None)  # the first images job of the resource's: after none
     if old != "waiting":
         while worker.cycle(engine, structure, timedelta(seconds=30)):
             pass
@@ -1142,7 +1142,7 @@ def test_a_version_made_current_again_while_its_structure_job_runs_is_asked_abou
     assert (current, asked) == (parsed, [] if when == "after it read, having asked before" else [parsed])
     found = stage_jobs(saver, structuring.STRUCTURE, parsed)
     first = f"{structuring.STRUCTURE}:{parsed}:{structuring.PROMPT_VERSION}"
-    images = f"{imaging.IMAGES}:{parsed}:{imaging.STEP}"
+    images = imaging.key(parsed, None)  # the first images job of the resource's: after none
     assert [row[2] for row in stage_jobs(saver, imaging.IMAGES, parsed)] == [images]  # the first's, not run
     if when != "after it read":
         assert [row[:3] for row in found] == [(one, "succeeded", first)]
@@ -1189,9 +1189,10 @@ def test_an_images_job_queued_before_a_version_was_made_current_again_leaves_it_
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """ADR-084 point 4 (closing check C5-03): A captured with an image; B made current before A's structure job ran,
-    which ends having done nothing, its images job queued, as B's queues one. A captured again (a structure job queued
-    after its first): the images jobs queued before run first and write nothing (their write-back, under the resource's
-    lock, finds the current version's structure job not ended); that job then reads A current and asks about it, and
+    which ends having done nothing, its images job queued (B's end queues none: that one is yet to run). A captured
+    again (a structure job queued after its first): the images job queued before runs first and writes nothing (its
+    write-back, under the resource's lock, finds the current version's structure job not ended); that job then reads A
+    current and asks about it, and
     the images job its end queued archives A's image: the current version made of A by the images step."""
     url = link(site, "/members/a")
     data = with_image(site, "第一次的")
@@ -1209,7 +1210,7 @@ def test_an_images_job_queued_before_a_version_was_made_current_again_leaves_it_
     stale = [row[0] for row in saver.rows(
         "SELECT id FROM jobs WHERE workspace_id = %s AND type = %s", saver.account.workspace_id, imaging.IMAGES
     )]  # fmt: skip
-    assert len(stale) == 2  # A's first structure job's, B's
+    assert len(stale) == 1  # A's first structure job's
     while worker.cycle(engine, images, timedelta(seconds=30)):
         pass
     ((*_, current),) = resources(saver)
@@ -1236,8 +1237,8 @@ def test_a_structure_job_retried_in_place_has_an_images_job_queued_after_the_one
     """ADR-084 point 4 (closing re-check 1, C5-03-01): a page captured with an image, its structure job ended failed,
     its images job queued (ADR-070). An administrator's retry queues the structure job again in place, its id the
     same: the images job, run before it, leaves the version to it (writes nothing); its end then queues an images job
-    after that one (its key that one's id after `:after:`, refreshResource's way), which archives the image. So too
-    when that images job is still running as the structure job ends (it may yet leave the version)."""
+    after that one (refreshResource's key, ADR-071), which archives the image. So too when that images job is still
+    running as the structure job ends (it may yet leave the version)."""
     url = link(site, "/members/a")
     captured(saver, with_image(site, "第一次的"), url)
     run()
@@ -1262,11 +1263,43 @@ def test_a_structure_job_retried_in_place_has_an_images_job_queued_after_the_one
                    left)  # fmt: skip
     while worker.cycle(engine, structure, timedelta(seconds=30)):
         pass
-    first = f"{imaging.IMAGES}:{parsed}:{imaging.STEP}"
-    assert [row[2] for row in stage_jobs(saver, imaging.IMAGES, parsed)] == [first, f"{first}:after:{left}"]
+    assert [row[2] for row in stage_jobs(saver, imaging.IMAGES, parsed)] == [
+        imaging.key(parsed, None), imaging.key(parsed, left),
+    ]  # fmt: skip
     if images_job == "running":  # it left the version
         saver.rows("UPDATE jobs SET state = 'succeeded', lease_token = NULL, lease_expires_at = NULL WHERE id = %s "
                    "RETURNING id", left)  # fmt: skip
+    while worker.cycle(engine, images, timedelta(seconds=30)):
+        pass
+    ((*_, current),) = resources(saver)
+    assert archived(saver, current, parsed)
+
+
+def test_an_images_job_a_refresh_queued_before_the_structure_job_ended_is_the_only_one(
+    saver: Saver,
+    site: Site,
+    run: Callable[..., None],
+    engine: Engine,
+    config: AppConfig,
+) -> None:
+    """ADR-084 point 4 (closing re-check 2, C5-03-01): a page captured with an image, its structure job not run yet;
+    the user's refresh queues an images job (ADR-071: the resource had none, its key after none); the structure job's
+    end then finds the resource's latest images job yet to run and queues none (it would have had the same key: a
+    refresh and a structure job's end queue one between them). That one, run after, archives the image."""
+    url = link(site, "/members/a")
+    captured(saver, with_image(site, "第一次的"), url)
+    run()
+    ((resource, *_, parsed),) = resources(saver)
+    response = refresh(saver, resource)
+    assert response.status_code == 202, response.text
+    queued = uuid.UUID(response.json()["job_id"])
+    structure = {structuring.STRUCTURE: structuring.handler(config, engine)}
+    while worker.cycle(engine, structure, timedelta(seconds=30)):
+        pass
+    assert [row[:3] for row in stage_jobs(saver, imaging.IMAGES, parsed)] == [
+        (queued, "queued", f"{imaging.IMAGES}:{parsed}:{imaging.STEP}:after:none"),
+    ]  # fmt: skip
+    images = {imaging.IMAGES: imaging.handler(config, engine)}
     while worker.cycle(engine, images, timedelta(seconds=30)):
         pass
     ((*_, current),) = resources(saver)
