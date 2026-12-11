@@ -161,6 +161,12 @@ const find = (id: number) => store.receipts.find((r) => r.id === id);
 function update(id: number, edit: (r: Receipt) => Partial<Receipt>) {
   change(store.receipts.map((r) => (r.id === id ? { ...r, ...edit(r) } : r)));
 }
+/** The latest twelve kept, and every one not settled however far back; the others go, their following stopped. */
+function keep(next: Receipt[]) {
+  const kept = next.filter((r, i) => i < RECEIPTS_KEPT || unsettled(r));
+  for (const gone of next) if (!kept.includes(gone)) stop(gone.id);
+  if (next !== store.receipts || kept.length !== next.length) change(kept);
+}
 function stop(id: number) {
   clearTimeout(store.timers.get(id)?.timer);
   store.timers.delete(id);
@@ -217,11 +223,13 @@ function resume() {
 /**
  * Not settled: its outcome or its draft still waits for the user; so does a saved one still in progress (it may yet
  * fail), or one that did not make all its items, its draft not back in the bar (ADR-040). A partial one whose items not
- * made are all pages not to be had (none failed) waits no more: their links are saved (ADR-053 point 5).
+ * made are all pages not to be had (none failed) waits no more: their links are saved; but one with an item asked to
+ * be fetched again and not read since does, its outcome to come (ADR-053 point 5).
  */
 export const unsettled = (r: Receipt) =>
   r.phase === 'sending' ||
   ((r.phase === 'unknown' || r.phase === 'offline' || r.phase === 'refused') && !r.back) ||
+  (r.phase === 'saved' && r.refreshing.length > 0) ||
   (r.phase === 'saved' &&
     !r.back &&
     (r.status === null ||
@@ -282,6 +290,7 @@ function follow(id: number, ingestion: string, wait: number, session = store.cur
               : { status, recheck, refreshing, jobState: null };
           });
           share(status, number);
+          keep(store.receipts); // settled now and past the latest twelve: it goes (ADR-053 point 5)
           if (!ENDED.has(status.status)) again();
           // whether its job can be retried, unless it was just read as failed for good, or as no longer there
           else if (status.status === 'failed' && !jobRead(find(id))) readJob(id, session);
@@ -657,10 +666,7 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
         linkOnly: [],
       };
       // the latest twelve, and every one not settled however far back (its draft or its outcome waits)
-      const next = [receipt, ...store.receipts];
-      const kept = next.filter((r, i) => i < RECEIPTS_KEPT || unsettled(r));
-      for (const gone of next) if (!kept.includes(gone)) stop(gone.id);
-      change(kept);
+      keep([receipt, ...store.receipts]);
       send(receipt);
     },
     [send, current],
@@ -880,6 +886,10 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
       const from = current();
       update(id, (r) => ({ refreshing: [...r.refreshing, { item, after: null }] }));
       const dropped = () => update(id, (r) => ({ refreshing: r.refreshing.filter((x) => x.item !== item) }));
+      // not done, the session ended or the browser's another: the save is read once the same user is back (resume),
+      // the item without its remedies till then (ADR-053 point 2)
+      const unread = () =>
+        update(id, (r) => ({ refreshing: r.refreshing.map((x) => (x.item === item ? { item, after: begun } : x)) }));
       // Answered (queued, refused, or not answered in time): the save is read again and followed an hour from now,
       // the item without its retry till a read begun after this lands; one the server refused has none on this
       // receipt from now on. Either in the session that asked, or one the server has since said these receipts
@@ -916,8 +926,13 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
               if (status === 202) answered(false);
               else if (status === 409 || status === 404) answered(true);
               else if (status === 401 || status === 403) {
-                dropped();
-                if (status === 403) void recheck(from);
+                unread();
+                // a 403 has the session checked (as for a retry); a page still in this session after it (no answer)
+                // reads the save now
+                if (status === 403)
+                  void recheck(from).then(() => {
+                    if (store.current?.() === from && find(id)) follow(id, ingestion, 0, from);
+                  });
               } else answered(false);
             },
           )

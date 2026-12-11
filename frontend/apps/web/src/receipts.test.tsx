@@ -15,7 +15,6 @@ import {
   forgetReceipts,
   type IngestionItem,
   type IngestionStatus,
-  POLL_FAST_FOR_MS,
   POLL_FIRST_MS,
   POLL_FOR_MS,
   POLL_LATER_MS,
@@ -3197,7 +3196,7 @@ test('fetched again and answered 403: nothing is read, and the browser is anothe
   await settle();
   await page.wait(10_000);
   assert.equal(page.refreshes.length, 1);
-  assert.equal(page.gets.length, 1, 'not done: the save is not read');
+  assert.equal(page.gets.length, 2, 'not done: the save read again once the page has caught up (ADR-053 point 2)');
   // before it is sent (inThisSession); after its 403, once (recheck); then the home page's own check of its session
   assert.equal(page.checks() - checks, 3);
   assert.deepEqual(metas(page), [NEEDS + KEEP], 'saved in another session now: not fetched again (ADR-037)');
@@ -3216,7 +3215,7 @@ test('fetched again and refused (403) with a body that never came whole: whose s
   await settle();
   await page.wait(10_000);
   assert.equal(page.refreshes.length, 1);
-  assert.equal(page.gets.length, 1, 'not done: the save is not read');
+  assert.equal(page.gets.length, 2, 'not done: the save read again once the page has caught up (ADR-053 point 2)');
   // before it is sent (inThisSession); after its 403 (recheck: useApi asks nothing for this body); then the home
   // page's own check of its session
   assert.equal(page.checks() - checks, 3);
@@ -3343,25 +3342,34 @@ test('a save with a failed item too: its draft back on the failed one, the block
   assert.deepEqual(metas(page), [FAILED + zh['receipt.restore'], NEEDS + KEEP + AGAIN]);
 });
 
+// ADR-053's times, written out rather than taken from the implementation
+const SECOND = 1000;
+const MINUTE = 60 * SECOND;
+const HOUR = 60 * MINUTE;
+
 test('a save is followed an hour: each second for ten seconds, every three for ten minutes, then every thirty', async (t) => {
   const page = await home(t, { statuses: [status('processing', [item({ status: 'processing' })])] });
   await page.type(ARTICLE);
   await page.enter();
+  const saved = Date.now();
   await page.wait(0);
-  for (let n = 0; n < 10; n += 1) await page.wait(POLL_FIRST_MS);
+  for (let n = 0; n < 10; n += 1) await page.wait(SECOND);
   assert.equal(page.gets.length, 11, 'each second for ten seconds');
-  await page.wait(POLL_LATER_MS);
+  await page.wait(3 * SECOND);
   assert.equal(page.gets.length, 12, 'then every three');
-  await page.later(POLL_FAST_FOR_MS); // ten minutes on: the read due now, the next thirty seconds after it
+  await page.later(10 * MINUTE); // ten minutes on: the read due now, the next thirty seconds after it
   await page.wait(0);
   assert.equal(page.gets.length, 13);
-  await page.wait(POLL_SLOW_MS - 1);
+  await page.wait(30 * SECOND - 1);
   assert.equal(page.gets.length, 13);
   await page.wait(1);
   assert.equal(page.gets.length, 14, 'every thirty');
-  await page.later(POLL_FOR_MS); // past its hour
-  await page.wait(POLL_SLOW_MS);
-  assert.equal(page.gets.length, 14, 'its hour over: read no more');
+  await page.later(saved + HOUR - MINUTE - Date.now()); // a minute of its hour left: the read due now
+  await page.wait(0);
+  assert.equal(page.gets.length, 15, 'still followed in its last minute');
+  await page.later(saved + HOUR + SECOND - Date.now()); // its hour over
+  await page.wait(30 * SECOND);
+  assert.equal(page.gets.length, 15, 'its hour over: read no more');
 });
 
 test('fetched again, the save read after the answer met an ended session: the same user back, it is followed', async (t) => {
@@ -3450,7 +3458,7 @@ test('back on the home page within its hour, a save in progress is followed an h
   await page.type(ARTICLE);
   await page.enter();
   await page.wait(0);
-  await page.later(POLL_FOR_MS - 60_000); // a minute of its hour left
+  await page.later(HOUR - MINUTE); // a minute of its hour left
   await page.wait(0); // the read due: the next thirty seconds on
   const before = page.gets.length;
   await act(async () => navigate('/settings'));
@@ -3459,9 +3467,105 @@ test('back on the home page within its hour, a save in progress is followed an h
   await settle();
   await page.wait(0);
   assert.equal(page.gets.length, before + 1, 'read at once');
-  for (let n = 0; n < 10; n += 1) await page.wait(POLL_FIRST_MS);
+  for (let n = 0; n < 10; n += 1) await page.wait(SECOND);
   assert.equal(page.gets.length, before + 11, 'each second, its hour begun again');
-  await page.later(POLL_FOR_MS - 2 * 60_000); // past the hour it had, within the new one
+  await page.later(HOUR - 2 * MINUTE); // past the hour it had, within the new one
   await page.wait(0);
   assert.equal(page.gets.length, before + 12, 'still followed');
+});
+
+test('fetched again and answered 401: once the same user is back, the save is read again', async (t) => {
+  const me = lin();
+  const page = await home(t, {
+    users: [me, me],
+    statuses: [status('partial', [stuck('b')]), status('completed', [article('b')])],
+    refreshed: () => json(401, { error: { code: 'not_authenticated' } }),
+  });
+  await page.type(ARTICLE);
+  await page.enter();
+  await page.wait(0);
+  await act(async () => page.button(AGAIN)?.click());
+  await settle();
+  assert.equal(page.refreshes.length, 1);
+  assert.equal(page.bar(), null, 'signed out');
+  await page.signIn();
+  await page.wait(0);
+  assert.equal(page.gets.length, 2, 'read again once the same user is back (fetched elsewhere meanwhile)');
+  assert.deepEqual(metas(page), [zh['receipt.done']]);
+});
+
+test('fetched again while the session is checked, a new save does not push its receipt out: the fetch is asked', async (t) => {
+  let release = () => {};
+  let holding = false;
+  const page = await home(t, {
+    statuses: [status('partial', [stuck('b')]), status('completed', [item({ status: 'succeeded' })])],
+    meWait: () =>
+      holding
+        ? new Promise<void>((resolve) => {
+            release = resolve;
+          })
+        : Promise.resolve(),
+  });
+  await page.type(ARTICLE);
+  await page.enter();
+  await page.wait(0);
+  for (let n = 1; n < RECEIPTS_KEPT; n += 1) {
+    await page.type(`https://e.org/${n}`);
+    await page.enter();
+    await page.wait(0);
+  }
+  assert.ok(page.button(AGAIN), 'the twelfth receipt, still in view');
+  holding = true;
+  await act(async () => page.button(AGAIN)?.click()); // whose session it is, asked: not answered yet
+  await settle();
+  await page.type('https://e.org/last');
+  await page.enter();
+  await page.wait(0);
+  holding = false;
+  await act(async () => release());
+  await settle();
+  assert.equal(page.refreshes.length, 1, 'the fetch asked for is asked');
+  assert.equal(receiptsKept(), RECEIPTS_KEPT + 1, 'its receipt kept while it is asked');
+  await page.wait(0);
+  assert.equal(receiptsKept(), RECEIPTS_KEPT, 'read since: its receipt goes, the latest twelve left');
+});
+
+test('a save of more items than rows: its item whose page was not to be had is among the twelve, with its remedies', async (t) => {
+  const stored = Array.from({ length: RECEIPTS_KEPT }, (_, n) =>
+    item({ id: `i${n}`, title: `https://e.org/${n}`, status: 'succeeded' }),
+  );
+  const page = await home(t, { statuses: [status('partial', [...stored, stuck('b')])] });
+  await page.type([...stored.map((i) => i.title), 'https://e.org/b'].join(' '));
+  await page.enter();
+  await page.wait(0);
+  assert.equal(page.rows().length, RECEIPTS_KEPT);
+  assert.equal(page.rows().at(-1)?.meta, NEEDS + KEEP + AGAIN, 'shown, in its place after the items made');
+  assert.equal(page.rows().at(-2)?.title, 'https://e.org/10', 'the last item made gives it its place');
+});
+
+test('a receipt kept while in progress goes once it is read with only pages not to be had, past the latest twelve', async (t) => {
+  const page = await home(t, {
+    post: (_, n) =>
+      json(202, n === 1 ? RECEIPT : { ...RECEIPT, ingestion_id: save(n), status_url: `/api/v1/ingestions/${save(n)}` }),
+    statuses: [
+      status('processing', [article('b', { status: 'processing' })]),
+      ...Array.from({ length: RECEIPTS_KEPT }, (_, n) => ({
+        ...status('completed', [item({ status: 'succeeded' })]),
+        id: save(n + 2),
+      })),
+      status('partial', [stuck('b')]),
+    ],
+  });
+  await page.type(ARTICLE);
+  await page.enter();
+  await page.wait(0);
+  for (let n = 0; n < RECEIPTS_KEPT; n += 1) {
+    await page.type(`https://e.org/${n}`);
+    await page.enter();
+    await page.wait(0);
+  }
+  assert.equal(receiptsKept(), RECEIPTS_KEPT + 1, 'in progress: kept');
+  await page.wait(SECOND);
+  assert.equal(page.gets.length, RECEIPTS_KEPT + 2);
+  assert.equal(receiptsKept(), RECEIPTS_KEPT, 'read with only pages not to be had: it goes');
 });
