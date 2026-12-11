@@ -754,8 +754,17 @@ def _captured(
         raise ValueError("the item's file is no longer there to be saved")
     known = as_captured(w, ws, item.input_url)
     if known is not None and known != identity(item.input_url):
+        # found by its IRI's: that resource held as a merge holds it, then both looked for again (R5-01). One whose
+        # own identity has a resource by then is merged into that, the first let go before (a row's lock taken after
+        # a savepoint goes when it is rolled back to): this save holds one resource, not one and then another out of
+        # their ids' order, which a batch's merges keep (_make; save review R6-01)
+        w.execute(text("SAVEPOINT held"))
         w.execute(HOLD_ALIASED, {"ws": ws, "hash": hashlib.sha256(known.encode()).hexdigest()})
-        known = as_captured(w, ws, item.input_url)
+        again = as_captured(w, ws, item.input_url)
+        if again != known:
+            w.execute(text("ROLLBACK TO SAVEPOINT held"))
+        w.execute(text("RELEASE SAVEPOINT held"))
+        known = again
     digest = None if known is None else hashlib.sha256(known.encode()).hexdigest()
     return _claim(w, ws, ingestion, raw, capture, item, note, known, digest, file)
 

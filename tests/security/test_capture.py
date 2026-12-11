@@ -788,34 +788,30 @@ def test_a_request_shaped_like_a_capture_reading_its_file_s_lines_as_links_is_re
 
 
 def test_a_capture_found_by_its_iri_s_article_looks_again_once_it_holds_it(
-    saver: Saver, run: Callable[[], None], engine: Engine, monkeypatch: pytest.MonkeyPatch
+    saver: Saver, run: Callable[[], None], engine: Engine
 ) -> None:
-    """ADR-084 point 3 (save review R5-01): the page saved with its path in Chinese characters (an article), then
-    captured with the browser's address: the capture's first job finds that article by the IRI's identity. Right
-    after, the browser's address is saved (an article of its own) and the first article is made a website (its short
-    body, ADR-060). The job holds the article it found, then looks for both identities again: the browser's address
-    has its own article now, which the capture is merged into and read for (processing, its extract job, the file
-    used), not the website it found first."""
+    """ADR-084 point 3 (save review R5-01, R6-03): the page saved with its path in Chinese characters (an article), then
+    captured with the browser's address: the capture's first job finds that article by the IRI's identity and waits
+    for its row, which another transaction holds. Meanwhile the browser's address is saved (an article of its own),
+    and the transaction makes the first article a website (its short body, ADR-060), then commits. The job looks for
+    both identities again once it holds the article: the browser's address has its own article now, which the capture
+    is merged into and read for (processing, its extract job, the file used), not the website it found first. A job
+    that looked again before it held the article would have found the first one only."""
     first = saver.save(IN_CHINESE)["ingestion_id"]
     run()
     (item,) = saver.status(first)["items"]
     found = item["resource_id"]
     file = page_file(saver)
     capture = saver.post(capture_of([file], AS_SENT)).json()["ingestion_id"]
-    real = pipeline.as_captured
-    meanwhile: list[str] = []
-
-    def looking(db: Any, ws: Any, url: str) -> str | None:
-        known = real(db, ws, url)
-        if not meanwhile:  # once, the page found: the browser's address saved, the article it found a website
-            meanwhile.append(saver.save(AS_SENT)["ingestion_id"])
-            assert worker.cycle(engine, pipeline.HANDLERS, timedelta(seconds=30))
-            saver.rows("UPDATE resources SET type = 'website' WHERE id = %s RETURNING id", uuid.UUID(found))
-        return known
-
-    monkeypatch.setattr(pipeline, "as_captured", looking)
-    assert worker.cycle(engine, pipeline.HANDLERS, timedelta(seconds=30))
-    (made_by,) = meanwhile
+    with saver.db.admin() as holder:
+        holder.autocommit = False
+        holder.execute("SELECT 1 FROM resources WHERE id = %s FOR UPDATE", (uuid.UUID(found),))
+        capturing = behind(saver, holder, lambda: worker.cycle(engine, pipeline.HANDLERS, timedelta(seconds=30)))
+        made_by = saver.save(AS_SENT)["ingestion_id"]
+        assert worker.cycle(engine, pipeline.HANDLERS, timedelta(seconds=30))
+        holder.execute("UPDATE resources SET type = 'website' WHERE id = %s", (uuid.UUID(found),))
+        holder.commit()
+    capturing.finish()
     (item,) = saver.status(made_by)["items"]
     made = item["resource_id"]
     assert made != found
@@ -824,3 +820,72 @@ def test_a_capture_found_by_its_iri_s_article_looks_again_once_it_holds_it(
         (made, file)
     ]
     assert file_state(saver, file) == "available"
+
+
+LAST = uuid.UUID(int=(1 << 128) - 1)  # an id after any other: the article a batch's merges take last
+
+
+def test_a_capture_that_looks_again_and_a_save_of_both_addresses_do_not_wait_on_each_other_in_turn(
+    saver: Saver, engine: Engine
+) -> None:
+    """ADR-084 point 3 (save review R6-01): an article A with the page's address in Chinese characters (its id after
+    any other, so a batch merging into it takes it last); a capture of the browser's address finds it by the IRI's
+    identity and waits for its row, which another transaction holds. Meanwhile the browser's address is saved (an
+    article B of its own), and a save of both addresses (a batch: B's row first, by the ids' order) waits for A's row
+    too. The transaction commits: the capture holds A, looks again and finds B, and lets A go before it takes B, so
+    the batch, holding B and waiting for A, goes on. All three first jobs end at their first attempt."""
+    ws = saver.account.workspace_id
+    iri = pipeline.identity(IN_CHINESE)
+    assert iri is not None
+    saver.rows(
+        """WITH made AS (INSERT INTO resources(id, workspace_id, type, title, source_kind, original_url)
+                         VALUES (%s, %s, 'article', '中文手册', 'manual', %s) RETURNING id)
+           INSERT INTO resource_aliases(workspace_id, resource_id, normalized_url, url_hash, kind)
+           SELECT %s, id, %s, %s, 'canonical' FROM made RETURNING resource_id""",
+        LAST, ws, IN_CHINESE, ws, iri, hashlib.sha256(iri.encode()).hexdigest(),
+    )  # fmt: skip
+    file = page_file(saver)
+    capture = saver.post(capture_of([file], AS_SENT)).json()["ingestion_id"]
+    with saver.db.admin() as holder:
+        holder.autocommit = False
+        holder.execute("SELECT 1 FROM resources WHERE id = %s FOR UPDATE", (LAST,))
+        capturing = behind(saver, holder, lambda: worker.cycle(engine, pipeline.HANDLERS, timedelta(seconds=30)))
+        made_by = saver.save(AS_SENT)["ingestion_id"]
+        assert worker.cycle(engine, pipeline.HANDLERS, timedelta(seconds=30))
+        both = saver.save(f"{IN_CHINESE} {AS_SENT}")["ingestion_id"]
+        batching = Background(lambda: worker.cycle(engine, pipeline.HANDLERS, timedelta(seconds=30)))
+        deadline = time.monotonic() + 10
+        while len(waiting(saver)) < 2:  # the capture's and the batch's first jobs, behind A's row (the batch behind
+            assert time.monotonic() < deadline, "the batch never waited"  # the capture, which waited first)
+            time.sleep(0.05)
+        holder.commit()
+    capturing.finish()
+    batching.finish()
+    assert saver.rows(
+        "SELECT state, attempt FROM jobs WHERE workspace_id = %s AND type = %s ORDER BY created_at",
+        ws, pipeline.INGEST,
+    ) == [("succeeded", 1)] * 3  # fmt: skip
+    (item,) = saver.status(made_by)["items"]
+    made = item["resource_id"]
+    assert uuid.UUID(made) < LAST
+    assert [(item["resource_id"], item["status"]) for item in saver.status(capture)["items"]] == [(made, "processing")]
+    assert {item["resource_id"] for item in saver.status(both)["items"]} == {made, str(LAST)}
+
+
+@pytest.mark.parametrize("name", ["page.html", "notes.txt"])
+def test_a_key_used_before_does_not_take_a_capture_reading_its_file_s_lines_as_links_past_its_422(
+    saver: Saver, name: str
+) -> None:
+    """ADR-084 point 2, ADR-083 point 2 (save review R6-02): a request with source_url and one file whose command reads
+    the file's lines as links breaks the request's schema (IngestionRequest's allOf), refused whatever its key named
+    before: the key of a capture (or a note) accepted, sent again with the command web, is 422 naming body.asset_ids,
+    not idempotency_conflict."""
+    file = page_file(saver) if name == "page.html" else uploaded(saver, b"plain notes, no markup", name)
+    body = {"source_kind": "manual", "client": "web", "asset_ids": [file], "source_url": URL}
+    key = str(uuid.uuid4())
+    assert saver.post(body, key).status_code == 202
+    answered = saver.post({**body, "command": "web"}, key)
+    assert answered.status_code == 422, answered.text
+    assert (answered.json()["error"]["code"], answered.json()["error"]["details"]) == (
+        "invalid_request", {"fields": ["body.asset_ids"]},
+    )  # fmt: skip
