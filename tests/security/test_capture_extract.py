@@ -260,6 +260,29 @@ def test_an_earlier_capture_s_extract_job_coming_late_writes_nothing(
     ]  # fmt: skip
 
 
+def test_a_merged_capture_s_extract_job_coming_late_writes_nothing_and_ends_its_item_duplicate(
+    saver: Saver, site: Site, run: Callable[..., None]
+) -> None:
+    """ADR-084 points 3 and 4 (R1-05): the link saved first (its fetch blocked), then captured twice, each merged into
+    its article; the first capture's job, run after the second made the page another file, writes nothing and ends its
+    item duplicate all the same: one version, the second's; the first save's item its own receipt."""
+    site.routes["/members/a"] = reply(403)
+    url = link(site, "/members/a")
+    first = saver.save(url)["ingestion_id"]
+    run()
+    one, _ = captured(saver, page_of("第一次的"), url)
+    run(extracts=0)
+    two, file = captured(saver, page_of("第二次的"), url)
+    run()
+    ((_, document, _, raw),) = versions(saver)
+    assert (str(raw), "第二次的" in text_of(document), "第一次的" in text_of(document)) == (file, True, False)
+    assert [item["status"] for item in saver.status(one)["items"] + saver.status(two)["items"]] == [
+        "duplicate", "duplicate",
+    ]  # fmt: skip
+    (blocked,) = saver.status(first)["items"]
+    assert (blocked["status"], blocked["warnings"]) == ("needs_action", ["FETCH_BLOCKED"])
+
+
 def jobs_held(saver: Saver) -> list[tuple[Any, ...]]:
     """The workspace's extract jobs in the order queued: id, whether marked merged."""
     return saver.rows(
