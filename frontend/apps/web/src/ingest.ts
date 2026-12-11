@@ -148,6 +148,9 @@ const store = {
   confirm: null as ((go: () => void, not: (unanswered: boolean) => void) => void) | null,
   visits: 0, // the home page's visits, numbered: a receipt made in this visit shows before the check
   verified: null as number | null, // the session the server last said these receipts belong to
+  // in the browser's back-forward cache, or back from it and its session not checked since (ADR-053 point 6): nothing
+  // is read, a late answer included (R8-02); the check, once answered, resumes what is followed
+  held: false,
   current: null as (() => number) | null, // the page's session, to tie each status read to the one it was made in
   timers: new Map<number, { timer: ReturnType<typeof setTimeout>; session: number }>(),
   reads: new Map<number, { read: AbortController; session: number }>(),
@@ -272,6 +275,7 @@ function pollWait(receipt: Receipt, first = POLL_FIRST_MS): number {
 }
 
 function follow(id: number, ingestion: string, wait: number, session = store.current?.() ?? -1) {
+  if (store.held) return; // the home page's check resumes it (R8-02)
   clearTimeout(store.timers.get(id)?.timer); // one timer for a receipt at a time
   const timer = setTimeout(() => {
     store.timers.delete(id);
@@ -391,7 +395,7 @@ const jobRead = (r: Receipt | undefined) =>
  */
 function readJob(id: number, session: number) {
   const job = find(id)?.job;
-  if (!job || !store.call || store.current?.() !== session) return;
+  if (!job || !store.call || store.held || store.current?.() !== session) return; // held: resumed after the check
   const read = new AbortController();
   const mine = () => store.reads.get(id)?.read === read;
   store.reads.set(id, { read, session });
@@ -504,6 +508,8 @@ function receiptOf(answer: unknown): { ingestion: string; job: string } | null {
 
 export interface Receipts {
   receipts: Receipt[];
+  /** Back from the browser's back-forward cache (or in it), whose session it is not answered yet: Enter waits. */
+  held: boolean;
   save: (draft: Draft, sent: Sent) => void;
   retry: (id: number) => void;
   retryable: (receipt: Receipt) => boolean;
@@ -541,8 +547,9 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
   const [checked, setChecked] = useState(() => store.receipts.length === 0);
   const checkedNow = useRef(checked);
   // in the browser's back-forward cache, or back from it and not checked yet: nothing of this account shows (R7-01)
-  const [away, setAway] = useState(false);
-  const awayNow = useRef(false);
+  // (a page back from the cache whose check was not answered before the home page went is checked anew, R8-03)
+  const [away, setAway] = useState(() => store.held);
+  const awayNow = useRef(store.held);
   const receipts = store.receipts;
   const putBackRef = useRef(putBack);
   putBackRef.current = putBack;
@@ -560,6 +567,7 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
       checkedNow.current = true;
       setChecked(true);
       awayNow.current = false;
+      store.held = false;
       setAway(false);
       store.verified = current();
       // the latest draft from before that was not saved goes into the bar if it is empty (an unknown one stays in its
@@ -568,9 +576,11 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
       if (waiting && putBackRef.current(waiting)) update(waiting.id, () => ({ back: true }));
       resume();
     };
-    let checking = false; // a check asked, not answered nor given up yet
+    // the page's checks, counted as the page goes into the back-forward cache: one asked before it went is given up
+    // (its answer of before), and not asked again till the page is back (R8-01)
+    let round = 0;
     const check = () => {
-      checking = true;
+      const mine = round;
       const from = current();
       asking = new AbortController();
       const given = asking;
@@ -586,7 +596,7 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
         } catch (failure) {
           // not answered (offline, a server error, no answer in time): asked again, what was kept staying out of sight
           // till then; a 401 ends the session
-          if (live && !(failure instanceof ApiFailure && failure.status === 401))
+          if (live && mine === round && !(failure instanceof ApiFailure && failure.status === 401))
             again = setTimeout(check, given.signal.aborted ? 0 : CHECK_AGAIN_MS);
           return;
         } finally {
@@ -603,27 +613,28 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
           change(store.receipts.map((r) => (r.session === from ? { ...r, session: -1 } : r)));
           void recheck(from);
         } else show();
-      }).finally(() => {
-        checking = false;
       });
     };
-    if (store.receipts.length === 0) show();
+    if (store.receipts.length === 0 && !store.held) show();
     else check();
     // Back from the browser's back-forward cache (the page kept as it was, its timers stopped meanwhile, not shown again
-    // by the router): its session checked again and what it kept resumed, as on another visit (ADR-053 point 6). A
-    // check already on its way does that when answered.
+    // by the router): its session checked again and what it kept resumed, as on another visit (ADR-053 point 6); with
+    // no receipts too, Enter waiting till then (R8-03).
     const restored = (event: PageTransitionEvent) => {
-      if (!event.persisted || !live || checking) return;
+      if (!event.persisted || !live) return;
       clearTimeout(again);
-      if (store.receipts.length === 0) show();
-      else check();
+      check();
     };
     // Into the cache: the page may come back under another account (signed in elsewhere meanwhile), so what it shows
     // of this one goes out of sight at once, before the page is kept, and its reads stop; back, it shows again once
     // its session is checked (restored). The bar empties as when the page goes (App).
     const hidden = (event: PageTransitionEvent) => {
       if (!event.persisted || !live) return;
+      round += 1; // a check on its way is of before: given up, and asked again when the page is back (R8-01)
+      asking?.abort();
+      clearTimeout(again);
       awayNow.current = true;
+      store.held = true;
       for (const receipt of store.receipts) stop(receipt.id);
       flushSync(() => setAway(true));
     };
@@ -1057,6 +1068,7 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
 
   return {
     receipts: away ? [] : checked ? receipts : receipts.filter((r) => r.visit === visit),
+    held: away,
     save,
     retry,
     retryable,

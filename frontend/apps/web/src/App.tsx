@@ -260,6 +260,12 @@ export function App() {
     receipts.save(draft, sent);
   };
   const submit = (value: string) => {
+    if (receipts.held) {
+      // back from the back-forward cache, whose session it is not answered yet: done once it is, the text the same
+      // (ADR-053 point 6, R8-03); another account's, the page goes to its home page, nothing sent
+      setWaiting({ value, mode });
+      return;
+    }
     if (!preferences) {
       // A save whatever the preferences say (a link, a save command, long text) is saved now: the bar is free at once
       // and nothing is lost to what is typed next. Anything else is done once the preferences come, if it is still
@@ -282,13 +288,15 @@ export function App() {
     const asked = searchOf(value, run.found.command);
     if (run.mode === 'search' && asked.query !== '' && !tooLong(asked.query)) search.run(asked.query, asked.scope);
   };
-  // Enter pressed before the preferences came searches, or saves, once they have, when the text is still the same and
-  // Enter does it both by what the label said then and by the preferences now; anything else, and it is dropped.
+  // Enter pressed before the preferences came, or before the session is checked after the back-forward cache, searches,
+  // or saves, once they have, when the text is still the same and Enter does it both by what the label said then and by
+  // the preferences now; anything else, and it is dropped.
   const { run: searchNow } = search;
   const saveLater = useRef(saveNow);
   saveLater.current = saveNow;
+  const held = receipts.held;
   useEffect(() => {
-    if (!preferences || !waiting || composing) return; // text being composed: decided on what it becomes
+    if (!preferences || !waiting || composing || held) return; // text being composed: decided on what it becomes
     setWaiting(null);
     if (waiting.value !== typed || waiting.mode !== mode) return;
     if (mode === 'save') {
@@ -297,7 +305,7 @@ export function App() {
     }
     const asked = searchOf(typed, found.command);
     if (mode === 'search' && asked.query !== '' && !tooLong(asked.query)) searchNow(asked.query, asked.scope);
-  }, [preferences, waiting, composing, typed, mode, found.command, forced, searchNow]);
+  }, [preferences, waiting, composing, held, typed, mode, found.command, forced, searchNow]);
   // Results show under the text they answer: while other text waits for its own, the earlier ones do not; Escape
   // closes this answer (or failure).
   const current = searchOf(typed, found.command);
