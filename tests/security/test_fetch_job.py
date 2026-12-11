@@ -5,6 +5,7 @@ and leave the item and the resource needing action (FETCH_BLOCKED); a cancel whi
 rolls back its late write, and takes back what only this save made when the caller may delete."""
 
 import hashlib
+import http.client
 import ipaddress
 import socket
 import threading
@@ -542,17 +543,38 @@ def test_any_other_failure_blocks_the_job_at_once_and_the_link_stays(
     assert saver.rows("SELECT raw_input FROM resource_sources WHERE resource_id = %s", resource) == [(url,)]
 
 
+def unlisted(sites: Callable[..., Site], dns: dict[str, list[list[str]]], site: Site) -> Site:
+    """A site the fetcher must refuse for its address: at 127.0.0.2 (loopback, not on its test list) on the listed
+    site's port (so the port is not what refuses it), named elsewhere.test, its page there; its own listener shows any
+    request that reached it."""
+    other = sites("127.0.0.2", site.port)
+    dns["elsewhere.test"] = [["127.0.0.2"]]
+    other.routes["/a"] = reply(200, PAGE, HTML)
+    return other
+
+
+def reached(other: Site) -> bool:
+    """Whether a request sent to the site directly, not through the fetcher, is the one its listener records: the
+    check that its `requests` staying empty means something."""
+    connection = http.client.HTTPConnection(other.address, other.port, timeout=10)
+    try:
+        connection.request("GET", "/probe")
+        connection.getresponse().read()
+    finally:
+        connection.close()
+    return [path for _, path, _ in other.requests] == ["/probe"]
+
+
 def test_an_address_the_fetcher_refuses_is_blocked_without_a_request(
-    saver: Saver, site: Site, run: Callable[..., None], dns: dict[str, list[list[str]]]
+    saver: Saver, site: Site, run: Callable[..., None], sites: Callable[..., Site], dns: dict[str, list[list[str]]]
 ) -> None:
-    dns["elsewhere.test"] = [["127.0.0.2"]]  # loopback, not listed
-    site.routes["/a"] = reply(200, PAGE, HTML)
-    url = f"http://elsewhere.test:{site.port}/a"
-    receipt = saver.save(url)
+    other = unlisted(sites, dns, site)
+    receipt = saver.save(other.url("/a", host="elsewhere.test"))
     run()
     assert fetch_jobs(saver)[0][:3] == ("blocked", 1, "address_not_allowed")
     assert saver.status(receipt["ingestion_id"])["items"][0]["status"] == "needs_action"
-    assert site.requests == []
+    assert other.requests == [] and site.requests == []
+    assert reached(other)  # its listener would have shown a request
 
 
 def test_one_item_kept_and_one_blocked_leave_the_save_partial(

@@ -495,9 +495,12 @@ ENDS = {
 
 
 def end(saver: Saver, who: str) -> None:
-    """The caller's credential revoked, or its user or workspace disabled, as an administrator does."""
+    """The caller's credential revoked, or its user or workspace disabled, as an administrator does. Its wait for a
+    row's lock is bounded (LockNotAvailable past it): a request that holds that row while it waits for a lock the test
+    holds fails the test, not hangs it."""
     statement, whose = ENDS[who]
     with saver.db.admin() as su:
+        su.execute("SET lock_timeout = '10s'")
         su.execute(statement, (getattr(saver.account, whose),))
 
 
