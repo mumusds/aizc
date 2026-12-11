@@ -4424,6 +4424,49 @@ for (const [whose, other] of [
   });
 }
 
+for (const [whose, other] of [
+  ['another account', { id: 'u-other', workspace_id: 'w-other', username: 'other', csrf_token: 'elsewhere' }],
+  ['the same user in another session', { csrf_token: 'signed-in-again' }],
+] as const) {
+  test(`back under ${whose}, the settings opened as the second ask gets a 401 whose body is still coming, then into the cache: no sign-in page (RC3-01)`, async (t) => {
+    const first = lin();
+    const now = { ...first, ...other };
+    let changed = false;
+    const page = await home(t, { users: [first], me: () => (changed ? now : first) });
+    const harness = globalThis.fetch;
+    let asked = 0; // GET /auth/me from here on: the second answers a 401's head at once, its body coming till given up
+    globalThis.fetch = (async (url: string, init?: RequestInit) => {
+      if (!url.endsWith('/auth/me') || (asked += 1) !== 2) return harness(url, init);
+      const body = new ReadableStream({
+        start(controller) {
+          init?.signal?.addEventListener('abort', () => controller.error(new DOMException('given up', 'AbortError')));
+        },
+      });
+      return new Response(body, { status: 401, headers: { 'Content-Type': 'application/json' } });
+    }) as typeof fetch;
+    await cached('pagehide');
+    changed = true;
+    await cached('pageshow'); // another session: who is signed in asked again, a 401's head, its body not come
+    await settle();
+    assert.equal(asked, 2);
+    await act(async () => navigate('/settings')); // the home page goes; the ask goes on
+    await settle();
+    await cached('pagehide'); // the settings page into the cache: that ask given up
+    await page.wait(AUTH_TURN_MS); // past the limit of the turn it is asked in
+    const onSettings = () =>
+      [...page.container.querySelectorAll('.panel__head')].some((head) => head.textContent === zh['settings.account']);
+    assert.ok(onSettings(), 'no sign-in page: the 401 is of an ask given up');
+    await cached('pageshow');
+    await act(async () => navigate('/')); // the home page checks again: that session's, taken
+    await settle();
+    await settle();
+    assert.equal(page.bar()?.value, '', "that session's home page");
+    await page.type(ARTICLE);
+    await page.enter();
+    assert.deepEqual(page.tokens, [now.csrf_token], "the next save is that session's");
+  });
+}
+
 test('Enter pressed while the check after the cache waits, the page back in the cache before it is answered: that Enter goes (C-04)', async (t) => {
   const held = heldChecks();
   const page = await home(t, { meWait: held.meWait });

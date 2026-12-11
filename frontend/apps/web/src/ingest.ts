@@ -563,9 +563,6 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
     let live = true;
     let again: ReturnType<typeof setTimeout> | undefined;
     let asking: AbortController | undefined;
-    // the page catching up with a session found changed (recheck): given up as the page goes into the cache (RC1-01),
-    // not as the home page goes (another page of the app shown): the session is the whole app's (RC2-01)
-    let catching: AbortController | undefined;
     const show = () => {
       checkedNow.current = true;
       setChecked(true);
@@ -611,11 +608,18 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
           signal.removeEventListener('abort', giveUp);
         }
         if (!live || current() !== from) return;
-        // the page catching up (catching: a 401 whose body is still coming as the page goes into the cache ends no
-        // session, RC1-01); if that ask is not answered either (the session not taken), checked again (C-03)
-        catching = new AbortController();
+        // the page catching up with the session found: given up as the document goes into the cache, whichever page of
+        // the app shows then (a 401 whose body is still coming ends no session, RC1-01, RC3-01), by a listener of its
+        // own kept till the ask ends; not as the home page goes, the session the whole app's (RC2-01). If that ask is
+        // not answered either (the session not taken), checked again (C-03)
+        const catching = new AbortController();
+        const intoCache = (event: PageTransitionEvent) => {
+          if (event.persisted) catching.abort();
+        };
+        window.addEventListener('pagehide', intoCache);
         const caught = catching.signal;
         const caughtUp = () => {
+          window.removeEventListener('pagehide', intoCache);
           if (live && mine === round && current() === from) again = setTimeout(check, CHECK_AGAIN_MS);
         };
         if (`${String(me.id)}:${String(me.workspace_id)}` !== owner) {
@@ -646,7 +650,6 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
       if (!event.persisted || !live) return;
       round += 1; // a check on its way is of before: given up, and asked again when the page is back (R8-01)
       asking?.abort();
-      catching?.abort();
       clearTimeout(again);
       awayNow.current = true;
       store.held = true;
