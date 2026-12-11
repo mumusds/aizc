@@ -404,9 +404,18 @@ RECONVERTED = text(
 ORIGINAL_UNAVAILABLE, ORIGINAL_CORRUPT = "original_unavailable", "original_corrupt"
 STORAGE_UNAVAILABLE = "storage_unavailable"
 ORIGINAL_LOST = frozenset({ORIGINAL_UNAVAILABLE, ORIGINAL_CORRUPT, STORAGE_UNAVAILABLE})
+# A merged capture's item a run of its job ended duplicate, its article in the trash (`ended`: the job failed for
+# good with resource_deleted, tried again by an administrator), fails too (extract review R7-02).
 FAIL_FILE = text(
     """UPDATE ingestion_items SET state = 'failed', error_code = :failed
-       WHERE workspace_id = :ws AND id = :item AND state = 'processing' RETURNING ingestion_id"""
+       WHERE workspace_id = :ws AND id = :item AND (state = 'processing' OR (:ended AND state = 'duplicate'))
+       RETURNING ingestion_id"""
+)
+# Its save, ended as that item did (completed, or partial with the others), worked out again (SETTLE works out only a
+# save not ended), as REOPEN_SAVE does for an item failed before and converted since (extract review R7-02).
+REOPEN_ENDED = text(
+    """UPDATE ingestions SET state = 'processing', updated_at = now()
+       WHERE workspace_id = :ws AND id = :id AND state IN ('completed', 'partial')"""
 )
 # A file's item failed for its original (FAIL_FILE), its file converted since by the job run again, while its save is
 # not cancelled: succeeded (duplicate, merged), with what that run found.
@@ -452,12 +461,15 @@ def _convert_failed(w: jobs.Writes, ws: UUID, payload: Mapping[str, Any], code: 
     fail_file(w, ws, item)
 
 
-def fail_file(w: jobs.Writes, ws: UUID, item: UUID) -> None:
+def fail_file(w: jobs.Writes, ws: UUID, item: UUID, ended: bool = False) -> None:
     """A file's item failed for its original, no longer to be had (ITEM_FAILED): the save's row first (lock_save); only
-    an item still processing; its ingestion's state follows."""
+    an item still processing, or one ended duplicate when `ended` (FAIL_FILE's), its save, ended with it, reopened
+    first (REOPEN_ENDED); its ingestion's state follows."""
     lock_save(w, ws, item)
-    failed = w.execute(FAIL_FILE, {"ws": ws, "item": item, "failed": ITEM_FAILED}).one_or_none()
+    failed = w.execute(FAIL_FILE, {"ws": ws, "item": item, "failed": ITEM_FAILED, "ended": ended}).one_or_none()
     if failed is not None:
+        if ended:
+            w.execute(REOPEN_ENDED, {"ws": ws, "id": failed.ingestion_id})
         settle(w, ws, failed.ingestion_id)
 
 

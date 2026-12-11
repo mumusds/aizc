@@ -231,6 +231,22 @@ def _is_block(tag: Tag) -> bool:
     return tag.name in BLOCKS or (tag.name == "math" and str(tag.get("display", "")).strip().lower() == "block")
 
 
+def _holds_block(tag: Tag) -> bool:
+    """Whether a block of the page's (_is_block) is within `tag`, not looking into a formula: what an inline <math>
+    holds (HTML in mtext, or in annotation-xml: an image, a table) is the formula's, which stays in its paragraph's
+    marks (ADR-057; extract review R7-03), and a <math> holds none; a <math> that is a block is one."""
+    stack = [tag]
+    while stack:
+        here = stack.pop()
+        if here.name == "math":
+            continue
+        for child in here.find_all(True, recursive=False):
+            if _is_block(child):
+                return True
+            stack.append(child)
+    return False
+
+
 def _tex(math: Tag) -> str | None:
     """The TeX a <math> carries (an annotation in application/x-tex), if any."""
     for note in math.find_all("annotation"):
@@ -627,7 +643,7 @@ class _Cleaner:
         for node in list(nodes):
             if isinstance(node, Tag) and id(node) in self.skip:
                 continue
-            if isinstance(node, Tag) and (_is_block(node) or node.find(_is_block) is not None):
+            if isinstance(node, Tag) and (_is_block(node) or _holds_block(node)):
                 if run is not own:
                     out.extend(self.paragraph(run, where))
                 run = self.inline()

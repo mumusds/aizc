@@ -225,6 +225,21 @@ def test_mathml_past_a_block_s_bound_is_refused_not_cut_short() -> None:
         assert caught.value.code == "AST_LIMIT_EXCEEDED"
 
 
+def mathml_written(page: str, where: str) -> str:
+    """The MathML written for the one formula on `page`: its block's (a block), or that of the math mark over it in
+    the one paragraph it is in (a paragraph: a formula in a sentence stays in it, ADR-057, though HTML in it holds an
+    image or a table; extract review R7-03)."""
+    found = cleaned(page)
+    if where == "a block":
+        assert [b["type"] for b in found] == ["math"]
+        return str(found[0]["attrs"]["mathml"])
+    (paragraph,) = found
+    [mark] = paragraph["attrs"]["marks"]
+    assert (paragraph["type"], mark["type"], mark["start"]) == ("paragraph", "math", 2)
+    assert (paragraph["text"][:2], paragraph["text"][mark["end"] :]) == ("设 ", " 为正")
+    return str(mark["mathml"])
+
+
 ADDRESSED_MATH = (
     '<math display="block"><semantics><mrow><mi mathvariant="bold">x</mi><mo>+</mo>'
     '<mtext><img srcset="https://e.org/a.png 1x" lowsrc="https://e.org/b.png" alt="a"></mtext></mrow>'
@@ -240,14 +255,10 @@ def test_the_page_s_mathml_keeps_only_what_mathml_shows_a_formula_with(where: st
     (MATH_KEPT): HTML in it (an image in mtext or annotation-xml, a link) keeps no address under any name, srcset
     among them; the rest as written."""
     page = ADDRESSED_MATH if where == "a block" else f"<p>设 {INLINE_MATH} 为正</p>"
-    blocks = list(canonical.walk(cleaned(page)))
-    written = [b["attrs"]["mathml"] for b in blocks if b["type"] == "math"]
-    written += [m["mathml"] for b in blocks for m in b["attrs"].get("marks", []) if "mathml" in m]
-    assert written
-    for mathml in written:
-        assert "e.org" not in mathml
-        assert '<mi mathvariant="bold">x</mi>' in mathml
-        assert '<annotation-xml encoding="text/html">' in mathml
+    mathml = mathml_written(page, where)
+    assert "e.org" not in mathml
+    assert '<mi mathvariant="bold">x</mi>' in mathml
+    assert '<annotation-xml encoding="text/html">' in mathml
 
 
 def test_the_page_s_mathml_keeps_what_picks_and_lays_out_the_expression_shown() -> None:
@@ -284,15 +295,11 @@ def test_html_in_a_page_s_mathml_keeps_no_attribute_though_mathml_has_one_so_nam
         '<mstyle background="https://e.org/s.png" mathcolor="red">z</mstyle></annotation-xml></semantics></math>'
     )
     page = math if where == "a block" else f"<p>设 {math.replace(' display="block"', '')} 为正</p>"
-    blocks = list(canonical.walk(cleaned(page)))
-    written = [b["attrs"]["mathml"] for b in blocks if b["type"] == "math"]
-    written += [m["mathml"] for b in blocks for m in b["attrs"].get("marks", []) if "mathml" in m]
-    assert written
-    for mathml in written:
-        assert "e.org" not in mathml
-        assert '<mstyle background="#eeeeee">' in mathml
-        assert "<table><tr><td><mstyle>y</mstyle></td></tr></table>" in mathml
-        assert ("<mtext><mstyle>w</mstyle></mtext>" in mathml, "<mstyle>z</mstyle>" in mathml) == (True, True)
+    mathml = mathml_written(page, where)
+    assert "e.org" not in mathml
+    assert '<mstyle background="#eeeeee">' in mathml
+    assert "<table><tr><td><mstyle>y</mstyle></td></tr></table>" in mathml
+    assert ("<mtext><mstyle>w</mstyle></mtext>" in mathml, "<mstyle>z</mstyle>" in mathml) == (True, True)
 
 
 def test_a_formula_in_html_in_a_formula_keeps_mathml_s_attributes() -> None:

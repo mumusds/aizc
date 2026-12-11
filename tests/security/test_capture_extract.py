@@ -2743,6 +2743,42 @@ def test_a_capture_accepted_later_and_not_read_into_its_article_in_the_trash_lea
     assert [item["status"] for item in saver.status(late)["items"]] == ["duplicate"]
 
 
+def test_a_capture_not_read_into_its_article_in_the_trash_and_tried_again_fails_its_item_when_it_fails_for_good(
+    saver: Saver, site: Site, run: Callable[..., None]
+) -> None:
+    """ADR-084 point 4 (extract review R7-02): a capture merged into an article in the trash fails for good
+    (resource_deleted), its item duplicate, its save completed. The article back in the library, an administrator
+    retries the job, which fails for good this time for its original (quarantined meanwhile): its item fails
+    (ITEM_FAILED), and its save with it, as a merged capture's failed for good does (R5-02)."""
+    url = link(site, "/members/a")
+    captured(saver, page_of("第一次的"), url)
+    run()
+    ((resource, *_),) = resources(saver)
+    again, file = captured(saver, page_of("第二次的"), url)
+    run(extracts=0)
+    with saver.db.admin() as su:
+        su.execute("UPDATE resources SET deleted_at = now(), library_state = 'deleted' WHERE id = %s", (resource,))
+    run(fetch=False)
+    shown = saver.status(again)
+    ((item, status),) = [(uuid.UUID(i["id"]), i["status"]) for i in shown["items"]]
+    ((job, state, code),) = saver.rows(
+        "SELECT id, state, error_code FROM jobs WHERE item_id = %s AND type = %s", item, extracting.EXTRACT
+    )
+    assert (shown["status"], status, state, code) == ("completed", "duplicate", "failed", "resource_deleted")
+    with saver.db.admin() as su:
+        su.execute("UPDATE resources SET deleted_at = NULL, library_state = 'saved' WHERE id = %s", (resource,))
+        su.execute("UPDATE artifacts SET state = 'quarantined' WHERE id = %s", (uuid.UUID(file),))
+    admin_job(saver, job, "retry")
+    run(fetch=False)
+    assert saver.rows("SELECT state, error_code FROM jobs WHERE id = %s", job) == [
+        ("failed", extracting.ORIGINAL_UNAVAILABLE)
+    ]
+    shown = saver.status(again)
+    assert (shown["status"], [(i["status"], i["warnings"]) for i in shown["items"]]) == (
+        "failed", [("failed", [pipeline.ITEM_FAILED])],
+    )  # fmt: skip
+
+
 def test_a_version_made_current_again_and_its_page_uploaded_again_in_one_session_both_end(
     saver: Saver, site: Site, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
 ) -> None:

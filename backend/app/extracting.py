@@ -236,14 +236,15 @@ def _failed(w: jobs.Writes, ws: UUID, payload: Mapping[str, Any], code: str) -> 
     succeeded, its link and original there. An article a captured page was merged into keeps its versions, state and
     original (ADR-084 point 4, R3-02), and the page, not kept, fails its item (ITEM_FAILED, as a file's lost original
     does: pipeline.fail_file; R5-02); one not read as the article is in the trash (RESOURCE_DELETED) ends its item
-    duplicate, as a merged one writing nothing does (R3-03, R6-01)."""
+    duplicate, as a merged one writing nothing does (R3-03, R6-01), and that job, tried again by an administrator and
+    failed for good for another cause, fails its item, ended duplicate, all the same (R7-02)."""
     item, resource = UUID(str(payload["item_id"])), UUID(str(payload["resource_id"]))
     pipeline.lock_save(w, ws, item)
     if payload.get("merged") == pipeline.MERGED:
         if code == RESOURCE_DELETED:
             pipeline.end_fetch(w, ws, item, resource, blocked=False, merged=True)
         else:
-            pipeline.fail_file(w, ws, item)
+            pipeline.fail_file(w, ws, item, ended=True)
         return
     w.execute(FAIL_RESOURCE, {"ws": ws, "id": resource})
     pipeline.end_fetch(w, ws, item, resource, blocked=False)
