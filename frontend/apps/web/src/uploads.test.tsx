@@ -511,11 +511,18 @@ test('the session taken over by the same account, an upload refused for its toke
   assert.deepEqual([page.saves.length, page.uploads.length], [0, 2], 'nothing sent by itself');
 });
 
-/** A page whose upload is refused for its token, the session check then unanswered (503), the bar as `then` makes it. */
-async function refusedUnchecked(t: TestContext, then: (page: Awaited<ReturnType<typeof home>>) => Promise<void>) {
+/**
+ * A page whose upload is refused (403 `code`: for its token by default), a session check then unanswered (503), the bar
+ * as `then` makes it; then another request ends the session, and the same user signs in again.
+ */
+async function refusedUnchecked(
+  t: TestContext,
+  then: (page: Awaited<ReturnType<typeof home>>) => Promise<void>,
+  code = 'csrf_failed',
+) {
   const said = { ending: false };
   const page = await home(t, {
-    uploaded: () => json(403, { error: { code: 'csrf_failed' } }),
+    uploaded: () => json(403, { error: { code } }),
     status: () =>
       said.ending ? json(401, { error: { code: 'not_authenticated' } }) : json(503, { error: { code: 'unavailable' } }),
   });
@@ -548,6 +555,12 @@ test('an upload refused for its token, unchecked, the session ending later: the 
 
 test('an upload refused for its token, unchecked, then the bar changed: its draft is the bar no more, not kept', async (t) => {
   const page = await refusedUnchecked(t, (bar) => bar.type('另写的'));
+  assert.equal(page.bar()?.value, '');
+  assert.deepEqual([page.held(), page.receipts()], [[], [link(1)]]);
+});
+
+test('an upload refused for anything else (403), the session ending later: as one not answered, its draft not kept', async (t) => {
+  const page = await refusedUnchecked(t, async () => {}, 'forbidden');
   assert.equal(page.bar()?.value, '');
   assert.deepEqual([page.held(), page.receipts()], [[], [link(1)]]);
 });
