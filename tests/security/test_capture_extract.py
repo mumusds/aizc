@@ -370,6 +370,66 @@ def test_the_same_bytes_captured_again_and_written_while_the_first_capture_reads
     ]  # fmt: skip
 
 
+def edited(saver: Saver, resource: Any) -> Any:
+    """A user's version of the resource (an edit, docs/06) made its current one, its revision one more: its id."""
+    with saver.db.admin() as su:
+        row = su.execute(
+            """INSERT INTO content_versions(workspace_id, resource_id, canonical_ast, content_hash, source_hash,
+                                           parser_version, pipeline_version, status, author_kind)
+               SELECT workspace_id, id, '{"blocks": []}'::jsonb, repeat('d', 64), repeat('d', 64), 'edit/1', 'user/1',
+                      'validated', 'user'
+               FROM resources WHERE id = %s RETURNING id""",
+            (resource,),
+        ).fetchone()
+        assert row is not None
+        su.execute(
+            "UPDATE resources SET current_version_id = %s, revision = revision + 1 WHERE id = %s", (row[0], resource)
+        )
+    return row[0]
+
+
+def test_a_new_article_s_capture_read_again_once_it_was_edited_writes_nothing(
+    saver: Saver, site: Site, run: Callable[..., None]
+) -> None:
+    """ADR-084 point 4 (R1-03): a new article's capture writes only while the article has no version, as a fetched
+    page's does (ADR-058): its job run again once a user's edit is the current version changes nothing (the same
+    content's version there is not made current over the edit), its revision as it was."""
+    url = link(site, "/members/a")
+    captured(saver, page_of(SIGNED_IN), url)
+    run()
+    ((resource, *_),) = resources(saver)
+    mine = edited(saver, resource)
+    ((*_, revision, _, _, _, current),) = resources(saver)
+    assert current == mine
+    ((job, _),) = jobs_held(saver)
+    saver.rows("UPDATE jobs SET state = 'queued', next_run_at = now() WHERE id = %s RETURNING id", job)
+    run(fetch=False)
+    assert saver.rows("SELECT state FROM jobs WHERE id = %s", job) == [("succeeded",)]
+    assert [(row[4], row[8]) for row in resources(saver)] == [(revision, mine)]
+
+
+def test_a_new_article_s_capture_edited_while_its_page_was_read_writes_nothing(
+    saver: Saver, site: Site, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ADR-084 point 4 (R1-03): the article is looked at again under its lock as the version is written: one with a
+    version by then (an edit made current while the page was read) gets none from this capture; the item ends."""
+    url = link(site, "/members/a")
+    ingestion, _ = captured(saver, page_of(SIGNED_IN), url)
+    run(extracts=0)
+    ((resource, *_),) = resources(saver)
+    real, made = sandbox.run, []
+
+    def meanwhile(entry: str, data: bytes, wall_s: float) -> Any:
+        found = real(entry, data, wall_s)
+        made.append(edited(saver, resource))
+        return found
+
+    monkeypatch.setattr(sandbox, "run", meanwhile)
+    run(fetch=False)
+    assert ([row[8] for row in resources(saver)], versions(saver)) == (made, [])
+    assert [item["status"] for item in saver.status(ingestion)["items"]] == ["succeeded"]
+
+
 def test_the_same_bytes_captured_again_and_the_new_article_read_first_keep_an_article_with_its_version(
     saver: Saver, site: Site, run: Callable[..., None]
 ) -> None:

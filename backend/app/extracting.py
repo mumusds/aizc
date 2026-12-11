@@ -382,8 +382,9 @@ def run(engine: Engine, config: AppConfig, job: jobs.Claimed, lost: threading.Ev
     # page, the link of the item that made the article it may have been merged into
     made_by = row.made_by if captured else written
     saved = None if made_by is None else pipeline.title_of({}, "", made_by)
-    # /网页 is kept as an article (ADR-060 point 3), and so is an article a captured page was merged into (ADR-084)
-    as_link = body_length(made) < SHORT_CHARS and named != "article" and not merged
+    # /网页 is kept as an article (ADR-060 point 3); so is an article a captured page was merged into, this one or
+    # another whose job is not cancelled (_kept: MERGED_IN, ADR-084 point 4, R2-01)
+    as_link = body_length(made) < SHORT_CHARS and named != "article"
     cleaned = Cleaned(
         made, report, saved, as_link, found["description"], None if saver is None else UUID(str(saver)),
         CAPTURE_PARSER if captured else PARSER_VERSION,
