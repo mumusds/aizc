@@ -3976,7 +3976,11 @@ test('into the back-forward cache: receipts and bar out of sight; back under ano
   await moved('pageshow');
   await settle();
   await page.wait(SECOND);
-  assert.deepEqual([page.rows().length, page.bar()?.value], [0, ''], 'whose session it is, not answered: nothing shown');
+  assert.deepEqual(
+    [page.rows().length, page.bar()?.value],
+    [0, ''],
+    'whose session it is, not answered: nothing shown',
+  );
   assert.equal(page.gets.length, reads, 'nor read');
   holding = false;
   await act(async () => release());
