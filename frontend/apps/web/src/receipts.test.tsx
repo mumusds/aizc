@@ -166,6 +166,7 @@ async function home(
   const refreshes: { resource: string; body: unknown }[] = [];
   const searches: unknown[] = []; // POST /search, the live search's included
   const tokens: (string | null)[] = []; // the CSRF token each save carried: whose session sent it
+  const preferenceTokens: (string | null)[] = []; // the CSRF token each preferences write carried (the settings page)
   globalThis.fetch = (async (url: string, init?: RequestInit) => {
     const path = url.replace('/api/v1', '');
     const method = init?.method ?? 'GET';
@@ -190,6 +191,7 @@ async function home(
       return json(200, { ...users[0], locale });
     }
     if (path === '/settings/preferences') {
+      if (method !== 'GET') preferenceTokens.push(new Headers(init?.headers).get('X-CSRF-Token'));
       await preferences;
       return json(200, { ...SAVED, locale });
     }
@@ -354,6 +356,7 @@ async function home(
     refreshes,
     searches,
     tokens,
+    preferenceTokens,
     checksOut: () => checksOut,
     checks: () => checks,
     requests: () => requests,
@@ -4378,6 +4381,46 @@ for (const [whose, other] of [
     await page.type(ARTICLE);
     await page.enter();
     assert.deepEqual(page.tokens, [other.csrf_token], "the next save is that session's");
+  });
+}
+
+for (const [whose, other] of [
+  ['another account', { id: 'u-other', workspace_id: 'w-other', username: 'other', csrf_token: 'elsewhere' }],
+  ['the same user in another session', { csrf_token: 'signed-in-again' }],
+] as const) {
+  test(`back under ${whose}, the settings opened while the page catches up: the session is that one there too (RC2-01)`, async (t) => {
+    const first = lin();
+    const now = { ...first, ...other };
+    let changed = false;
+    const held = heldChecks();
+    const page = await home(t, { users: [first], me: () => (changed ? now : first), meWait: held.meWait });
+    await cached('pagehide');
+    changed = true;
+    held.state.holding = true;
+    await cached('pageshow');
+    await settle();
+    held.releases[0]?.(); // the check: another session than the page's
+    await settle();
+    assert.equal(held.releases.length, 2, 'who is signed in asked again (the page catching up), not answered yet');
+    await act(async () => navigate('/settings')); // the home page goes, the session the whole app's
+    await settle();
+    held.state.holding = false;
+    held.releases[1]?.();
+    await settle();
+    const account = [...page.container.querySelectorAll('section.panel')]
+      .find((panel) => panel.querySelector('.panel__head')?.textContent === zh['settings.account'])
+      ?.querySelector('.setrow div')?.childNodes[0]?.textContent;
+    assert.equal(account, now.username, "the settings are that session's");
+    await act(async () =>
+      page.container.querySelector<HTMLButtonElement>('.language-switcher button[lang="en"]')?.click(),
+    );
+    await settle();
+    assert.deepEqual(page.preferenceTokens, [now.csrf_token], "a write there is that session's");
+    await act(async () => navigate('/'));
+    await settle();
+    await page.type(ARTICLE);
+    await page.enter();
+    assert.deepEqual(page.tokens, [now.csrf_token], "the next save is that session's");
   });
 }
 

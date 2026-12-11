@@ -563,6 +563,9 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
     let live = true;
     let again: ReturnType<typeof setTimeout> | undefined;
     let asking: AbortController | undefined;
+    // the page catching up with a session found changed (recheck): given up as the page goes into the cache (RC1-01),
+    // not as the home page goes (another page of the app shown): the session is the whole app's (RC2-01)
+    let catching: AbortController | undefined;
     const show = () => {
       checkedNow.current = true;
       setChecked(true);
@@ -608,20 +611,21 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
           signal.removeEventListener('abort', giveUp);
         }
         if (!live || current() !== from) return;
-        // the page catching up, given up with this check as the page goes into the cache (a 401 whose body is still
-        // coming ends no session then, RC1-01); if that ask is not answered either (the session not taken), checked
-        // again (C-03)
+        // the page catching up (catching: a 401 whose body is still coming as the page goes into the cache ends no
+        // session, RC1-01); if that ask is not answered either (the session not taken), checked again (C-03)
+        catching = new AbortController();
+        const caught = catching.signal;
         const caughtUp = () => {
           if (live && mine === round && current() === from) again = setTimeout(check, CHECK_AGAIN_MS);
         };
         if (`${String(me.id)}:${String(me.workspace_id)}` !== owner) {
           forget(); // someone else's browser now: this account's receipts go, unseen
-          void recheck(from, given.signal).then(caughtUp);
+          void recheck(from, caught).then(caughtUp);
         } else if (me.csrf_token !== token) {
           // the same user, another session: its receipts are retried no more (their drafts can come back) once the
           // page has caught up
           change(store.receipts.map((r) => (r.session === from ? { ...r, session: -1 } : r)));
-          void recheck(from, given.signal).then(caughtUp);
+          void recheck(from, caught).then(caughtUp);
         } else show();
       });
     };
@@ -642,6 +646,7 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
       if (!event.persisted || !live) return;
       round += 1; // a check on its way is of before: given up, and asked again when the page is back (R8-01)
       asking?.abort();
+      catching?.abort();
       clearTimeout(again);
       awayNow.current = true;
       store.held = true;
