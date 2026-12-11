@@ -214,7 +214,8 @@ def _kept(
         if made:
             _version(w, ws, resource, original, converted)
         done = made or bodied(document, original.id)  # its body made here, or by another job meanwhile
-        pipeline.end_file(w, ws, item, converted.warnings, converted=done, merged=merged)
+        # this run's warnings go with the body it made; one another job made, or none wanted, ends it with none (C-05)
+        pipeline.end_file(w, ws, item, converted.warnings if made else (), converted=done, merged=merged)
 
     return write
 

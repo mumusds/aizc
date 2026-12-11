@@ -25,7 +25,7 @@ from test_save_files import app, documents, engine, save, saver, uploaded
 
 from app import converting, fetching, jobs, pipeline, structuring, worker
 from app.config import AppConfig
-from app.content import canonical, sandbox
+from app.content import canonical, sandbox, structure
 
 __all__ = ["app", "engine", "saver"]  # fixtures
 MARKDOWN = "# 标题\n\n正文第一段。\n\n- 一\n- 二\n\n[相对](notes/a.md) 与 [绝对](https://example.org/x)\n"
@@ -435,7 +435,8 @@ def test_an_item_failed_for_its_original_ends_succeeded_when_another_job_writes_
 ) -> None:
     """ADR-083 point 3 (round 8's follow-up): as above, but the other save's job writes the body while the retried job
     converts the file. The retried job's write-back finds the body there: no version of its own, and its item ends as
-    converted (succeeded, no warning, its save completed)."""
+    converted (succeeded, no warning, its save completed). Each conversion here warns, as a text PDF's does: the
+    warning is the item's whose job wrote the body only (closing check C-05)."""
     file = uploaded(saver, b"words", "a.txt")
     first = str(save(saver, [file]).json()["ingestion_id"])
     run(converts_run=0)
@@ -451,9 +452,13 @@ def test_an_item_failed_for_its_original_ends_succeeded_when_another_job_writes_
     real = sandbox.run
     seen: list[Any] = []
 
+    def warned(entry: str, data: bytes, wall_s: float) -> Any:
+        return {**real(entry, data, wall_s), "warnings": [structure.REVIEW]}
+
     def meanwhile(entry: str, data: bytes, wall_s: float) -> Any:
-        found = real(entry, data, wall_s)
+        found = warned(entry, data, wall_s)
         if not seen:  # the retried job's conversion (queued first, taken first): the other job runs to its end now
+            monkeypatch.setattr(sandbox, "run", warned)
             seen.append(saver.rows("SELECT id, state FROM jobs WHERE id IN (%s, %s) ORDER BY state", job, other))
             seen.append(worker.cycle(engine, converts, timedelta(seconds=30)))
             seen.append(len(versions(saver)))
@@ -463,7 +468,7 @@ def test_an_item_failed_for_its_original_ends_succeeded_when_another_job_writes_
     run()
     assert seen == [[(other, "queued"), (job, "running")], True, 1]  # the body written while the retried job ran
     assert saver.rows("SELECT state FROM jobs WHERE id IN (%s, %s)", job, other) == [("succeeded",)] * 2
-    assert item_of(saver, second) == ("completed", "duplicate", [])
+    assert item_of(saver, second) == ("completed", "duplicate", [structure.REVIEW])  # its job wrote the body
     assert item_of(saver, first) == ("completed", "succeeded", [])
     assert len(versions(saver)) == 1
 
