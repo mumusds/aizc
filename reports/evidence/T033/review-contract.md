@@ -129,3 +129,122 @@
 各片修改以后的检查与变异测试见 `reports/evidence/T033/README.md` 的“合同审核第 7 轮以后的修改”各节：第 3 片 3/3，第 4a 片 6/6，第 5a 片 4/4（脚本 `reports/runtime/t033-mutants/mutants-t033-r7.py`，不写字节码）。写变异体时发现有三处规则没有用例覆盖，先补了用例再跑：一次存入把另一次存入建的文档写两次，两次合并各加一（第 3 片 `27d466a`）；版本加一以后再排的转换任务，回执与撤销读最后排的那个（第 4a 片 `2806847`）；撤销了的存入的任务开始时就结束，转换器不跑（第 4a 片 `b706219`）。第 2a、2b 片只合并了合同片，第 4b 片、第 5b 片与端到端片只合并了下面各片，都没有代码的修改。端到端片第一次合并以后（`1d35f26`）的回归：`tests/security` 3 个失败，是第 4a 片的 R7-04 修改漏了自己读状态行的用例（`READ_STATUS` 多了参数 `convert_versions`，那三个用例按 `KEY_ENDS` 给参数）；第 4a 片改为 `key_ends()`（`127a879`，见“第 4a 片，补”一节），别的几项都通过（日志在 `reports/runtime/t033-review/regress-r7-1d35f26/`）。改了以后再合并（`44ffad5`，工作区干净）：`npm test --workspace frontend/apps/web` 905 个通过；`tests/e2e/uploads.spec.ts` 在三个浏览器里通过；`tests/unit` 与 `tests/contract` 1624 个、`tests/security` 2474 个、`tests/integration` 394 个通过（分开的 pytest 进程，都带 `-W error`，真实 PostgreSQL 17）。日志在 `reports/runtime/t033-review/regress-r7-44ffad5/`，SHA-256：`summary.txt` `96bcd1849a4ded3f65af1bcef2512a4d19bb630a0c2004619a3e950b583bae3f`、`web.out` `737adb209cb6beeed15b01e5f63607766c006c65ffca42c0b419120d1424b7cd`、`e2e.out` `f81a47da1627d5fac54a7a8a4fa125d6bc9c1c2750c1c52f17e3d97588e094d6`、`unit-contract.out` `4e4f8fa57c9d4473b6898b07bf5d3f615d9dfbc4f665920ccb227e33717e20c2`、`security.out` `f21a3de5005ea78763886852992f4a1d906991c0e26d957d377d25e50d9589da`、`integration.out` `69885fd8438a25331ec842649d981343e661914d054be71cb04e904ec3c0a91d`。
 
 第 7 轮：高、中级 4 条，误报 0。
+
+## 第 8 轮
+
+审核 `9e8b183...59f8b94`（xhigh，重点是第 7 轮以后的修复提交 `bd112a3..59f8b94`）。`reports/runtime/t033-review/contract-r8-review.json`（审核目录里的 `review.json` 的副本，SHA-256 `83fb06b40bf7d2bf5d29d52ff41c231ea5a2d843691d6c2b9259cd25204c40ae`）：要修改，2 高 2 中 0 低，另有 2 条后续事项。R8-01、R8-02、R8-04 与两条后续事项核实成立，照改；R8-03 核实成立，但它说的是整个任务系统的回滚规则，不只是转换任务的，这一轮写进合同、交给 T036（理由在下面）。规则的改写在 ADR-083（`d476b35`），实现的修改落在各条所在的片上：
+
+- **R8-01（高）别的请求先回 401 时，正在上传的草稿丢了。** 第 7 轮只在上传自己回 401 时把草稿留进回执；第二个附件上传期间回执的轮询先回 401 的，`useApi` 结束会话，首页卸下，上传被中止，草稿就丢了。第 5 条改为：会话在上传期间因别的原因结束的（别的请求先回 401；在本页或别的标签页退出），首页卸下、还在传的放弃，草稿同样留在回执里；会话没有变、只是离开首页的，照旧什么都不留。实现：第 5a 片（`307087b`：上传开始时记下当时的会话，首页卸下时会话已经变了的调用同一个 `keep`）。用例（真的登录页）：第二个附件上传挂起时回执的轮询回 401，同一用户登录以后输入与两个附件回到命令栏、回执说没存成，换了用户登录的没有；会话没变、离开首页再回来的没有回执。
+- **R8-02（高）单元格里套着表格的 Word 数据表丢了行列。** 第 4 轮把单元格里套着表格的 Word 表格照 ADR-057 按容器读，报价单的品名、数量、金额因此拆散，项也没有提示。第 3 条改为：单元格里套着表格的（不止一个单元格）仍是一个表格块，外层的行、列与合并照原文，套着的表格成为那个单元格的文字（它的每个单元格一行，表格块的单元格只有文字），项的警告加 `CONTENT_REVIEW_REQUIRED`（“已保留原文件，排版需检查”）；只有一个单元格的照旧按容器读。代价里写明里面的行列不留。实现：第 4b 片（`78bd10b`）。用例：三列的报价表、一个单元格套着两行两列的表、合计一行跨两列，仍是一个表格块，单元格与 `colspan` 照原文，警告是 `CONTENT_REVIEW_REQUIRED`。
+- **R8-03（中）转换的版本写进了去重键，领取任务的工作进程却不看它。** 核实成立：`jobs.CLAIM` 按任务的种类领取，回滚到旧版本的工作进程会领取新版本排的转换任务、按旧的规则写出正文，以后再按新版本排是同一个已完成的任务。但这不是转换任务独有的：抓取、抽取任务的键同样带版本（ADR-050、ADR-058，已接受），领取时同样不看版本；只给转换任务加领取时的版本检查，要改 `jobs` 的领取（所有任务共用）或给载荷加合同里没有的字段，而回滚时各种任务怎样处理是部署与回滚的规则（T036，docs/21 第 8 节）。这样的结果与升级以前转的文档相同：已有内容版本的文档不再转换，转不出来的照失败处理、由管理员重试。第 3 条与代价写明这一点，交给 T036：领取时按版本挑任务是整个任务系统的回滚规则。这一读法在本轮报告里指出，由人在检查点确认。
+- **R8-04（中）回执按文件现在的哈希拼键，会漏掉已取消的转换任务。** 文件的行的哈希在排队以后变了的（产品里没有改它的地方，只有直接改库才会），回执读不到管理员取消了的任务、显示 `processing`，撤销却按存入的全部任务读到它、回 409，两者不一致。第 3 条改为撤销按同一条规则选每一项的转换任务（同一段查询），并写明键按现在的哈希与版本拼、读不到时两者都照库里的 `processing`。实现：第 4a 片（`398cf82`：`CONVERT_JOB` 是回执与撤销共用的一段查询，撤销用 `SHOWN_CONVERTS` 读出每一项回执上的任务）。用例：管理员取消排队中的转换任务以后改掉文件的行的哈希，回执是 `processing`，撤销回 200。审核建议回执按 `jobs` 的 `ingestion_id`、`item_id` 与种类查；这两列在 `database/001_initial.sql` 里没有索引（只有 `jobs_claim`、`jobs_lease` 与两个唯一约束），回执被轮询，这样查要扫这个工作区的全部任务，加索引是改表的合同修改；按键查走 `(workspace_id, dedupe_key)` 的唯一索引，所以这一轮让撤销照回执的查法，不改表。哈希被直接改、服务回滚时两者都读不到的情形写进第 3 条与代价。
+- **后续事项：另一次存入转出正文以后，管理员重试先前失败的项，项仍显示失败。** 第 3 条改为：已有内容版本时，这一项已经因原件失败或读不出结束的照“转出来了”结束（回到 `succeeded`，没有警告）；写回时发现别的任务刚写了正文的也是这样。实现：第 4a 片（`398cf82`：`converting.bodied`；`6645f52`：撤销了的存入除外；`a39ff1a`：写回时的用例）。用例：项因原件被隔离失败，放回以后另一次存入转出正文，重试前一个任务，任务与项 `succeeded`、存入 `completed`；重试的任务转换期间另一次存入的任务先写了正文的，同样 `succeeded`、只有一个版本；撤销了的存入里读不出的项照撤销时的样子。
+- **后续事项：上传的 HTML 文件的 `<base>` 给了相对地址一个地址。** 第 3 条写明 `<base>` 也不给它地址。实现：第 4a 片（`398cf82`：`extract.extract` 只在有页面地址时用 `<base>`）。用例：带绝对地址的 `<base>` 的与不带的，相对的链接都没有地址。
+
+各片修改以后的检查与变异测试见 `reports/evidence/T033/README.md` 的“合同审核第 8 轮以后的修改”各节：第 4a 片 8/8，第 4b 片 4/4，第 5a 片 3/3（脚本 `reports/runtime/t033-mutants/mutants-t033-r8.py`，不写字节码）。第 4a 片第一次跑是 7/8：写回时发现别的任务刚写了正文、照“转出来了”结束这一条没有用例，先补了用例（`a39ff1a`，在原代码上通过、在变异体上失败）再跑，8/8。第 2a、2b、3 片只合并了合同片，第 4b 片以后的各片与端到端片只合并了下面各片（第 4b、5a 片另有自己的修改），别的没有代码的修改。端到端片合并以后（`4d67ac2`，工作区干净）的回归：`npm test --workspace frontend/apps/web` 908 个通过；`tests/e2e/uploads.spec.ts` 在三个浏览器里通过；`tests/unit` 与 `tests/contract` 1624 个、`tests/security` 2480 个、`tests/integration` 394 个通过（分开的 pytest 进程，都带 `-W error`，真实 PostgreSQL 17）。日志在 `reports/runtime/t033-review/regress-r8-4d67ac2/`，SHA-256：`summary.txt` `96bcd1849a4ded3f65af1bcef2512a4d19bb630a0c2004619a3e950b583bae3f`、`head.txt` `173a9db2f7e61688e0ede4cdcffad9c5478855d8de6f7b5c5c4d010ee0073290`、`web.out` `8bf99ee5cedcac70472ba5e2cba8c6374209e2c4e5585d0fa7d06993c5ac0335`、`e2e.out` `6c111c0e7b56a6014e9c0a8a099f726d42d7ffd6753d510929b56a26cd35a103`、`unit-contract.out` `6cb3d6ab057dac7ef4fdb8f51ca0a929013c7d4fe12f8f7010fe94047586a2bf`、`security.out` `d8759e1a3752adafb74bfcf21ec7bc3ded5d5801406baeaa53780ac2cad29ff0`、`integration.out` `6182b4503fc9d2a69da11d761f840c7ec98ead4535e179963b7708c6c95ca5ae`。
+
+第 8 轮是最后一轮（上限 8 轮），高、中级意见各轮是 12、9、7、6、6、4、4、4：按 codex-review 第 4、6 条，接着对第 8 轮以后的修复（`59f8b94` 以后）做一次收口复核，不再加轮。
+
+第 8 轮：高、中级 4 条，误报 0。
+
+## 收口复核
+
+第 8 轮是最后一轮，按 codex-review 第 4、6 条对第 8 轮以后的修复做收口复核：审核 `59f8b94..39f94f8`（ADR-083 的改写 `d476b35` 与第 8 轮的记录；第 8 轮各条的实现提交 `307087b`、`78bd10b`、`398cf82`、`6645f52`、`a39ff1a` 在提示里写明，审核者在同一仓库里读）。`reports/runtime/t033-review/contract-closing-review.json`（审核目录里的 `review.json` 的副本，SHA-256 `a4d323156115871eca0a4aea11de9ccec41468d8047a991808b78bb8dcdf37c7`）：要修改，2 高 3 中 0 低，另有 1 条后续事项，都是第 8 轮修复里的问题或它们引起的，5 条与后续事项都核实成立：
+
+- **C-01（高）会话不经登录页直接换成别的账号时，旧首页把草稿写进新账号的回执。** 核实：`Root` 按 `session.since` 换首页（`<App key={session.since} />`）；`recheck`（请求因 CSRF 令牌被拒以后重查谁在登录）可以从账号 A 直接 `start(B)`。新的首页先渲染，`useReceipts` 发现所有者变了，清空回执、把 `store.owner` 改成 B；旧首页随后卸下，R8-01 加的清理发现会话变了，调用 `keep`，`add` 把草稿追加进共享的回执，不看所有者。B 的命令栏是空的，`putBack` 就把 A 的文字与附件放进去。R8-01 的用例都经过登录页，碰不到这个次序。修改：第 5a 片（`d19351c`）：`receipts.keep` 只在回执的所有者仍是上传开始时的那个时写入（`store.owner === owner`），否则丢弃、什么都不发。ADR-083 第 5 条写明（`0fc85e5`）。用例（去掉这一查就是原来的代码，它在那上面失败，见下面的变异测试）：第二个附件上传挂起时回执的轮询被拒（403 `csrf_failed`），本页重查：是别的账号的，换到那个账号的首页，命令栏空、没有附件、没有回执；是同一个账号的，草稿回到命令栏。
+- **C-02（高）Word 表格单元格里的代码丢了首行的缩进。** 核实：`_Inline.done` 去掉整格首尾的空格与换行，`code` 标记里的也去；R8-02 以后套着表格的外层表格逐格走 `cell()`，以四个空格缩进开头的代码段落成了 `indented()`。普通的 Word 表格本来就这样（第 4 轮 R4-01 以后 Word 表格都按数据读），R8-02 把套着表格的那种也带进来。修改：第 4b 片（`8ddd784`，`8ca1d2a` 收窄）：去首尾空白时不越过单元格（或标题）里 `pre` 的文字，它的 `code` 标记也不去空格（D11）；行内的 `code`、`kbd` 照旧去掉两头的空格。`8ddd784` 起初对所有 `code` 标记都不去，`tests/unit/test_content_extract.py` 有 2 个失败（段落末尾的行内代码留了空格），`8ca1d2a` 改为只记下 `pre` 的范围。网页表格单元格里的 `pre` 同样受益。ADR-083 第 3 条写明。用例：套着表格的表格与普通表格里，首行缩进四个空格的两行代码，单元格的文字照原文，`code` 标记从 0 到 21。
+- **C-03（中）回滚以后回执读到旧版本的已取消任务，撤销回 409，新版本的任务照样排着。** 核实：`CONVERT_JOB` 只查到现在的服务认识的版本；回滚到 1 时，同一项有 1 版被管理员取消、2 版排着的，回执读到 1 版的 `cancelled`，只有这一项的存入是 `partial`，撤销回 409。第 8 轮的代价写的“读不到、显示 `processing`、撤销照常收下”只对没有旧版本任务的项成立。审核建议按 `jobs` 的 `ingestion_id`、`item_id` 与种类查最后排的任务：这两列没有索引，回执被轮询，这样查要扫这个工作区的全部任务，加索引是改表的合同修改；回滚是 T036 的事（R8-03）。处理：ADR-083 第 3 条与代价按代码写准回滚期间的两种情形（有旧版本的任务时读其中最后排的、撤销可能 409 而新版本的任务照样排着；没有时照库里的 `processing`、撤销照常收下，存入的全部任务一起取消），交给 T036 的回滚规则与回滚演练（`0fc85e5`）。不改代码。
+- **C-04（中）回滚说明里的“由管理员重试”对按“不支持”结束的任务不适用。** 核实：`converting.run` 对 `PDF_NO_TEXT`、`PDF_ENCRYPTED` 结束为 `worker.Done`，任务 `succeeded`；`admin_job_action('retry')` 只重试 `failed` 的任务（`database/001_initial.sql`）；升级回来以后以同一个版本再排是那个已完成的任务。处理：ADR-083 第 3 条把“失败到底”与“按旧的规则成了不支持”分开写，后者这一版没有让它重转的办法，列为 T036 回滚规则与回滚演练要处理的情形；代价同样（`0fc85e5`）。不改代码。
+- **C-05（中）写回时复用别的任务的正文，项仍带这次转换的警告。** 核实：`_kept` 在 `made` 为假、`bodied` 为真时仍把 `converted.warnings` 交给 `end_file`；第 3 条与代价写的是复用的项没有警告（开始时就看到正文的那条路也是这样）。修改：第 4a 片（`bf74c8e`）：这次转换的警告只跟着它写的正文，没写正文的（别的任务写了、或不再要正文）没有警告。用例：`a39ff1a` 的并发用例让每次转换都带 `CONTENT_REVIEW_REQUIRED`（像有文字的 PDF）：写了正文的那一项带警告，重试的那一项没有。
+- **后续事项：代价里一句旧的说法。** “套着表格的表格按容器读，成为段落”与 R8-02 以后的规则相反，已删去（`0fc85e5`）。
+
+修复以后的检查，各片在自己的提交上、工作区干净，一次只跑一样（`reports/runtime/t033-review/checks-closing/`）：
+
+- 第一次（`checks.sh` SHA-256 `fb4a6482effd1dfd1cb2e4c3e56e431bb59204e420f0d5d66e5720218fa1434b`，`summary.txt` `d31434470c2dc36c08249642eac30127727e26106f80c60eeb801f713a42fff4`）：
+  - 合同片 `0fc85e5`：docs、reference、design、manifest 四档通过，`gen_docs.py --check` 一致。
+  - 第 4a 片 `bf74c8e`：转换、存入文件、存入、撤销与重试四个文件的 pytest 258 个通过；ruff、`ruff format --check`、mypy 通过。
+  - 第 5a 片 `d19351c`：`npm test --workspace frontend/apps/web`、lint、prettier、typecheck 通过。
+  - 第 4b 片 `8ddd784`：`tests/unit` 有 2 个失败（段落末尾的行内代码留了空格，见 C-02），由 `8ca1d2a` 收窄。
+  - 抽取网页的那组 pytest 挂在 `tests/security/test_extract_job.py` 管理员重试的用例上，用 SIGABRT 结束，faulthandler 打出的栈在 `convert-docs.pytest.out`（exit 134）。原因不在这次修改：这台机器的系统解析器现在对外部名字不回答（`getent hosts pages.test` 超时）；那个用例为了把 `WALL_S` 改回来调用 `monkeypatch.undo()`，连 DNS 桩一起撤了，重试的抓取就去真的查名字。这是 T007 第 5 片的测试的错：在它自己的分支上改为只把 `WALL_S` 设回原值（`agent/T007-extract-job` 的 `ff31f40`，`test_extract_job.py` 29 个通过，`reports/runtime/t007-mutants/s5-dns-fix-ff31f40.out` SHA-256 `0b2502071c1d8d668ca3dfcb748740735a776790dd57ddae4a08f835fd9aaead`），合并进合同片（`a872fef`），再逐片合并上来。
+- 第二次（`checks-b.sh` `8a111a5eda37cca92892a1ccb0cbe92c1bd4e081ef0ad57ab583538efe998e06`，`summary-b.txt` `b30e4fb4cc22b254b4b49071bf866fec7863858cc65ee4d6157ac71aa5618432`）：
+  - 第 4b 片 `8ca1d2a`：`tests/unit` 与 `tests/contract` 1624 个通过；ruff、format、mypy 通过；抽取网页的那组仍挂在同一个用例上，被结束（exit 143），那时还没有合并 `ff31f40`。
+  - 第 5a 片 `b2a0cac`：网页的测试、lint、prettier、typecheck 通过。
+- 第三次（`checks-c.sh` `55fb92b4b368435804ec995735037abcbdc3390bfc558a003d677adc3c6808d9`，`summary-c.txt` `47edd9a45730a83cbfdf26b9b116889cb3dcc8f24f3a2e8cc157ed58646bc5f1`），`ff31f40` 合并上来以后：
+  - 第 4b 片 `eee0455`：抽取网页的那组（转换、存入文件、抽取、抓取、图片、元数据、结构七个文件）315 个通过（3 分 05 秒，原来挂住的那个用例照常跑完）；ruff、`ruff format --check`、mypy 通过。
+  - 端到端片 `b7385a7` 的回归：`npm test --workspace frontend/apps/web` 910 个通过；`tests/e2e/uploads.spec.ts` 在三个浏览器里通过；`tests/unit` 与 `tests/contract` 1624 个、`tests/security` 2481 个通过（分开的 pytest 进程，都带 `-W error`，真实 PostgreSQL 17）；`tests/integration` 第一次 393 个通过、1 个失败，另有它收尾时的错误（没关的套接字）：`tests/integration/test_worker.py::test_a_database_that_stops_answering_an_open_connection_ends_the_worker` 最多等约 20 秒让 worker 被自己的看门狗杀掉，这次没等到。这是 M1 的用例，与本任务的修改无关；2026-12-09 的门禁里它也这样失败过一次，那次另有检查同时在跑，这次没有别的测试在跑。单独跑 3 次都通过，整个 `tests/integration` 再跑一次 394 个通过。日志在 `reports/runtime/t033-review/regress-closing-b7385a73/`，SHA-256：`summary.txt` `56e05e911fa17a110b4e85c51f45728b4ff9bf159603300a74e53dc5d9be45c8`、`head.txt` `48b295e6e9b1917184a79d3a73e86a75dd9c60954918b8935ed6d4c8f7cdc47e`、`web.out` `559eb6426e51487e5f5b375eb88ed1d457d25f9d445a68b3b8155c0ec0031d90`、`e2e.out` `36137f48548dd111e2c1393d38563c9073296f73106735894aee3cc57137a0f5`、`unit-contract.out` `fd2ef5caf167ae99c46034e2536d889c8368222770fcafafa130324edd969e8a`、`security.out` `8cb59813467ad8874f3121e1c28d59dd4cfc4d98500a219665d6a5f5dc81e259`、`integration.out` `efadb12ef00622e3162e3e9d8b6a070d3448fd34615009172c24881adb607623`（第一次）、`worker-rerun-1.out` `ff22bc889a0f6ba01db54910c49b0ee943a0888f7de35071d27d618d5cee2e47`、`worker-rerun-2.out` `ed053e5ebcefc9cc54500e67a6637f901125b66325a527171263308fb12d74aa`、`worker-rerun-3.out` `2748c2f69dc32783cefda8046a63fa63cadb974fbe6f4bca5595e5c2d5170e4e`、`integration-2.out` `b8ec9b9e793f08dbf381cb331fe8c7d36fdc3203418feba8ff1e7a0d93c7f09f`（再跑）。
+
+变异测试（脚本 `reports/runtime/t033-mutants/mutants-t033-closing.py`，SHA-256 `a7a41b6e02914d1be99c02d0164659caaf58bcf44ab4fa1b8e785c15f255551a`，不写字节码；每个变异体都是去掉修复、回到原来的代码）：
+
+- 第 4a 片（C-05）1/1：写回时复用别的任务的正文，仍带这次的警告（`mutants-t033-closing-convert.log` `a69d369483a5e707335776beb954ee7dee99bc74346a398d8226e5f6b5a85624`）。
+- 第 4b 片（C-02）：在 `8ddd784` 上 2/2（`mutants-t033-closing-convert-docs.log` `ad656370c0e97925c74b950c5e6fa50d7f7592d569e2baa8c2f4d8b628371dd9`）；在 `8ca1d2a` 上 3/3，其中“行内代码也不去空格”由 `tests/unit/test_content_extract.py` 杀死（`mutants-t033-closing-convert-docs-b.log` `e5138f37dd91132f1209919fc36cb947fe6236a2b668800d585bd06fd5d37505`）。
+- 第 5a 片（C-01）：在 `d19351c` 与 `b2a0cac` 上都是 1/1，草稿写进别的账号的回执（`mutants-t033-closing-upload.log` `c7e8e14589062ff75c69e93c7b327a0b493f02c387d8ddd2f6c34799eb84ef7c`、`mutants-t033-closing-upload-b.log` `ec73b5078e91f42c1e1cdead2ff2031988181bc82478cba6644135110c7f62e7`）。
+
+收口复核：高、中级 5 条，误报 0，都是第 8 轮修复带进来的或没写准的（C-01、C-02、C-05 是代码，C-03、C-04 是合同的说法）。按项目的做法（2026-12-01 人授权代理处理收口复核，`reports/evidence/T018/review.md` 的“收口再复核”）：修好以后只对这些修复再做一次收口复核，不加轮。
+
+## 收口再复核（第 1 次）
+
+只审收口复核以后的修复：合同片 `39f94f8..667961b`（ADR-083 的改写 `0fc85e5` 与收口复核的记录），实现片的 `d19351c`、`b2a0cac`（第 5a 片，C-01）、`8ddd784`、`8ca1d2a`（第 4b 片，C-02）、`bf74c8e`（第 4a 片，C-05），与经 `a872fef` 合并进来的 `ff31f40`。`reports/runtime/codex-review-20261211T040107Z-rclosing.9qV8Ns/review.json`（SHA-256 `d94803ca4a0379d6cc1ae151da973b61cf6bf6da329f40335e73efbcd055b4f7`）：要修改，0 高 3 中 0 低，2 条跟进。3 条都核实成立。
+
+- **RC-01（中）C-02 保住了代码的缩进，包着代码的链接却可能丢了。** 核实：`_Inline.done()` 对 `<pre>` 自己的 `code` 标记不去空白，包着它的链接、删除线照旧去两端的空白；`<a href><pre>    x</pre>note</a>` 成了 `code` 0–5 与链接 4–9，两个标记交叉，阅读器（ADR-074：跨过另一个标记边界的去掉）里链接没了。表格里有别的正文时才复现（单独一张表时页面选了别的正文，第一次写的用例因此没有失败）。另查出一处同源的：范围相同的几个标记按类型的名字排，`code` 在 `link` 前，阅读器与 Markdown 导出都不在代码里放别的标记，`<a href><code>f()</code></a>`（网页与 Markdown 的段落里也是）的链接同样没了。修改（第 4b 片 `e8e27eb`、`1790e9f`）：去两端的空白时只去 `<pre>` 的文字以外的空格与换行，外面的标记仍包住整段代码；范围相同的标记里代码排在最里层。用例：表格单元格里被链接、删除线包着的缩进代码，与只有链接包着的代码（`tests/unit/test_content_tables_math.py`）；段落里范围相同的链接与代码、删除线与代码、上标与代码（`tests/unit/test_content_extract.py`）；阅读器的表格单元格里链接包着代码、代码保留缩进（`frontend/apps/web/src/reader.test.tsx`；把用例的标记手工换成原来交叉的、代码在外的，这个用例都失败，没有存日志）。ADR-083 第 3 条与验收写明（`10a5a15`）。
+- **RC-02（中）C-01 的换号用例走的不是真实的路径。** 核实：两个用例都让回执的轮询（`GET`）回 403 `csrf_failed`；读取不带 CSRF 令牌，真实的服务器不这样回。别的账号的会话下，旧回执的读取是 404（找不到那次存入），由 `store.confirm` 核对、换过去；同一个账号的新会话下读取照常回 200，只有写请求因令牌被拒才看得出，而上传自己正是写请求：上传回 403 `csrf_failed` 时 `upload()` 当作没能上传，`uploadThen` 清掉了上传中的记号，`useApi()` 的重查随即换首页，旧首页卸下时草稿就丢了（审核的第 2 条跟进）。修改（第 5a 片 `e99b8bd`、`eb52480`）：上传因令牌被拒是单独的一种结果（`refused`），提示照旧是没能上传，页面记下这份草稿，首页卸下时会话已变的照会话结束留在回执里；命令栏改了、再按回车就不再记；别的 403 照旧是没能上传。用例改成真实的路径：别的账号——回执的读取 404、`/auth/me` 是新账号，命令栏空、没有附件、没有回执；同一个账号——第二个附件的上传回 403 `csrf_failed`，换到新会话的首页，输入与附件回到命令栏、回执说没存成、什么都没有发。另加三个：令牌被拒、重查回 503（会话没变），以后回执的读取回 401、同一用户登录回来，命令栏没改的草稿放回、改过的不放回；别的 403 以后会话结束，什么都不留。ADR-083 第 5 条与验收写明（`10a5a15`）。
+- **RC-03（中）C-04 把“原来的任务不能重试”写成了“文件不能再转”。** 核实：`pipeline._join` 对还没有正文的文档（`current_version_id` 为空）给新的项排一个转换任务（键是新项的 id），按当时的规则转换；原来的任务、项与回执不动。修改（只改合同的说法，`10a5a15`）：ADR-083 第 3 条与代价写明原来的结果不变、升级以后再存一次同一个文件按新的规则转，T036 的回滚演练分清这两种操作。
+
+跟进：阅读器的表格单元格用行内的 `<code>`，`reader.css` 的 `white-space: pre` 只给代码块与公式，单元格里代码的四个空格在浏览器里会并成一个（转出的文字里缩进在，显示时看不出）：留给阅读器的任务（T008）在浏览器里核对；上传自己因令牌被拒的那一条已在 RC-02 里修好。
+
+修复以后的检查（`reports/runtime/t033-review/checks-recheck1/`，`checks-d.sh` SHA-256 `7fb76f7fee4e90ad860a0f01619366d896b5c40c448966881084c6239b6a4ce3`，`summary-d.txt` `f69062bdd4fdd1319696c4b2a10fbc11462917bd0b2e7ee49df6e58d2e8c6f4f`），ADR-083 的改写逐片合并上来以后，各片在自己的提交上、工作区干净，一次只跑一样：
+
+- 新用例在修改以前的代码上失败：RC-01 两个（`reports/runtime/t033-mutants/rc01-before-fix.out`，SHA-256 `2616535cefdb4484a84b9604fffeb6cc35ac515dc02cb95c7e916b4174b57cb3`），RC-02 同一个账号的那个（`rc02-before-fix.out`，`de8fbbec4a3281249efb8fea25a6e995b8bb41c17198cea8aa9c989ede988503`；改写成 404 的别的账号的用例在原来的代码上本来就通过）。
+- 合同片 `10a5a15`：docs、reference、design、manifest 四档通过，`gen_docs.py --check` 一致。
+- 第 4b 片 `c1b1fd4`：`tests/unit` 与 `tests/contract` 1629 个通过；抽取网页的那组（转换、存入文件、抽取、抓取、图片、元数据、结构七个文件）315 个通过；ruff、`ruff format --check`、mypy 通过。
+- 第 5a 片 `771d1bf`：`npm test --workspace frontend/apps/web` 912 个通过，lint、prettier、typecheck 通过。
+- 端到端片 `0f7d59c`：ruff、format、mypy、lint、prettier、typecheck 通过；回归（`regress-recheck1-0f7d59c7/`，`summary.txt` `0cfee936595ff33dd69f51f7e70d1c3aa50ba10360314aa324d15885218eee74`）：网页 915 个通过；`tests/e2e/uploads.spec.ts` 三个浏览器通过；`tests/unit` 与 `tests/contract` 1629 个、`tests/security` 2481 个通过（分开的 pytest 进程，都带 `-W error`，真实 PostgreSQL 17）；`tests/integration` 第一次 1 个失败 1 个错误（`integration.out`，`9f1480a72cdbea2f348be632c0c9a0cca486fd29858283c00aa058e1be0061c0`）：失败的是已知不稳的 `test_worker.py::test_a_database_that_stops_answering_an_open_connection_ends_the_worker`（等子进程超过 20 秒），错误是它被杀的子进程留下的未关闭管道在 `-W error` 下算到下一个用例的准备阶段；单独再跑一次全部 394 个通过（`integration-2.out`，`d73427ea75801ab67215420f1639228cbb03d890ffb45c4710b45fddd6357386`），与收口复核那次相同，不是这次的修改。
+
+变异测试（脚本 `reports/runtime/t033-mutants/mutants-t033-recheck.py`，SHA-256 `48a90be763f64974a2d1b65ea0a62efb10837e72f648c69f7b7acad11d4ac485`，不写字节码；每个变异体都是去掉修复）：
+
+- 第 4b 片（RC-01）在合并以后的 `c1b1fd4` 上 3/3（`mutants-t033-recheck-convert-docs-c1b1fd41.log` `fcbe9f8e19611e5a9332bed40890073588544ed2867c437c42861ed496fbdfbf`）：包着 `<pre>` 的标记照旧去开头的空格；所有标记都去空白（`<pre>` 自己的代码标记也去）；范围相同的标记按类型的名字排（代码在外）。第一次在 `e8e27eb` 上跑时还有一个“照旧去末尾的空格”，它存活（`mutants-t033-recheck-convert-docs-first.log` `7167652b2ff582b3e3783eefb8a61d35408a4fd49be2929b51532b4a0170584b`）：`<pre>` 的文字结尾的空白已经去掉（T046 的规则），标记的末尾落不到代码里的空格上，这个变异体与原来的代码等价，从脚本里去掉了。
+- 第 5a 片（RC-02）在合并以后的 `771d1bf` 上 4/4（`mutants-t033-recheck-upload-771d1bfd.log` `32ea6cfe12ec9017e100bb36964d86a82ec972bdf16df47d666d6758eada8038`）：令牌被拒照旧当作没能上传；任何 403 都当作令牌被拒（第一次在 `e99b8bd` 上它存活，`mutants-t033-recheck-upload-first.log` `29d8edcfa3016d2cfb093ce414b5d70f87f103ccb2b753707679746e01c102ad`，补了“别的 403 以后会话结束什么都不留”的用例 `eb52480`）；首页卸下时不看被拒的那份草稿；命令栏改了仍留着。收口复核的 C-01 变异体（草稿写进别的账号的回执）在改写以后的用例上仍被杀死（`mutants-t033-closing-upload-c.log` `71598a3afaa924b76b274c2a2a0b0c1aac4218a8c2236d0e008ab5aa3f0050f2`）。
+
+收口再复核第 1 次：高、中级 3 条（收口复核 5 条），误报 0，比收口复核少。修好以后对这些修复做第 2 次收口再复核。
+
+## 收口再复核（第 2 次）
+
+只审第 1 次再复核以后的修复：合同片 `667961b..0db96db`（ADR-083 的改写 `10a5a15` 与第 1 次的记录），实现片的 `e8e27eb`、`1790e9f`（第 4b 片，RC-01）、`e99b8bd`、`eb52480`（第 5a 片，RC-02）。`reports/runtime/codex-review-20261211T054938Z-rclosing.TdsBUn/review.json`（SHA-256 `bc68cfd15062586cc489df8f768813f412ff27e80bc6ace46ecb467bf0b68734`）：要修改，0 高 2 中 0 低，1 条跟进。2 条都核实成立。
+
+- **RC2-01（中）上传被拒以后，只按 Tab 换了模式，旧草稿没有作废。** 核实：`App.tsx` 记下被拒的那份草稿以后，只在输入或附件变了时丢掉它，Tab 只改 `forced`；草稿带着当时的模式（`draftOf`），以后会话结束、同一用户登录回来，放回命令栏的是存入模式与附件，再按回车就又上传，与 ADR-083 第 5 条“命令栏改了就不再留”不符。修改（第 5a 片 `b1c44f5`）：上传记下当时 Tab 的选择，命令栏的输入、附件、Tab 的选择任一样变了，被拒的草稿就不再留；上传还没回答时按了 Tab 的，被拒时就不记。用例：被拒以后只按 Tab 换到搜索，再 401、同一用户登录回来，命令栏空、没有附件，只有原来的回执；上传还没回答时按 Tab、随后被拒，同样不放回（给 `refusedUnchecked` 加了上传等着回答时做的事）。前一个用例在修改以前的代码上失败（`reports/runtime/t033-mutants/rc2-01-before-fix.out`，SHA-256 `6e1b60d70cb8b13c767437310e3c7add0315e7f1cab15a37128bf466c88967ec`）；后一个是修改以后加的，由变异体证明（见下）。ADR-083 第 5 条与验收写明（`c20da8a`）。
+- **RC2-02（中）404 换号的用例在旧首页只被清空时也通过。** 核实：回执的读取回 404、`/auth/me` 是别的账号时，`inThisSession` 先 `forget()`、`dropBar()` 再 `recheck(from)`；清空命令栏的同时上传也放弃了，原来的断言（上传放弃、有输入框、没有附件与回执）不看换没换首页，漏掉 `recheck(from)` 也全部满足。修改（只改用例，`b1c44f5`）：断言原来的输入框已经卸下（换成那个账号的首页），并且下一次存入带的是那个账号的会话的 CSRF 令牌（`t-someone-else-elsewhere`，测试的服务器给 `someone-else` 的令牌）；为此测试的 `type`、`attach`、`enter` 改成对页面上现在的输入框操作，记下每次存入带的令牌。去掉 `recheck(from)` 时这个用例失败（变异体，见下）。ADR-083 的验收写明（`c20da8a`）。
+
+跟进：阅读器的表格单元格里代码的缩进在浏览器里核对（与第 1 次相同，留给 T008）。
+
+修复以后的检查（`reports/runtime/t033-review/checks-recheck2/`，`checks-e.sh` SHA-256 `05c6f658a203bd2d85ef74e8743a491f30afe806f5e1c7ae1f388f05df0422e9`，`summary-e.txt` `5e40f849926b6d831438696122a180c9ca795e301e9eef1e61bc791689e23dc4`），ADR-083 的改写逐片合并上来以后，各片在自己的提交上、工作区干净，一次只跑一样：
+
+- 合同片 `63a52c0`：docs、reference、design、manifest 四档通过，`gen_docs.py --check` 一致。
+- 第 5a 片 `baadfd8`：`npm test --workspace frontend/apps/web` 914 个通过，lint、prettier、typecheck 通过。
+- 端到端片 `782c48a`：ruff、format、mypy、lint、prettier、typecheck 通过；回归（`regress-recheck2-782c48af/`，`summary.txt` `96bcd1849a4ded3f65af1bcef2512a4d19bb630a0c2004619a3e950b583bae3f`）：网页 917 个通过；`tests/e2e/uploads.spec.ts` 三个浏览器通过；`tests/unit` 与 `tests/contract` 1629 个、`tests/security` 2481 个、`tests/integration` 394 个通过（分开的 pytest 进程，都带 `-W error`，真实 PostgreSQL 17；这次 `tests/integration` 一次通过）。
+
+变异测试（脚本 `reports/runtime/t033-mutants/mutants-t033-recheck2.py`，SHA-256 `9c20828d2d39eb951ff0894ee87c72dc636d15e06a109b63ed92a4a789fee96d`，不写字节码；每个变异体都是去掉修复），第 5a 片在 `b1c44f5` 上与合并以后的 `baadfd8` 上都是 8/8（`mutants-t033-recheck2-upload-first.log` `86d4c4dc74897286d390068656ef12a6c24a3932a03ae28f1dce24d22655c52e`、`mutants-t033-recheck2-upload-baadfd83.log` `b53d9ef0cf52009664ff1590ff90d2ce6d1a102224381a49abe8d347c09f35a5`）：第 1 次的四个（令牌被拒照旧当作没能上传；任何 403 都当作令牌被拒；首页卸下时不看被拒的草稿；命令栏改了仍留着）与这次的四个：不比较 Tab 的选择；只有 Tab 的选择变了时不检查；上传还没回答时按的 Tab 不算；404 找到别的账号以后不 `recheck(from)`（只清空命令栏）。
+
+收口再复核第 2 次：高、中级 2 条（第 1 次 3 条），误报 0，比上一次少。修好以后对这些修复做第 3 次收口再复核。
+
+## 收口再复核（第 3 次）
+
+只审第 2 次再复核以后的修复：合同片 `0db96db..3f9b2f5`（ADR-083 的改写 `c20da8a` 与第 2 次的记录），实现片的 `b1c44f5`（第 5a 片，RC2-01、RC2-02）。`reports/runtime/codex-review-20261211T065036Z-rclosing.6vwCIY/review.json`（SHA-256 `c3f43d82994768176f99090b93bf8e964e4c930c71eceb6fca6eff115805cb21`）：要修改，0 高 1 中 0 低，1 条跟进。审核认为 RC2-02 的新断言能分辨旧首页只是被清空的情况；那 1 条核实成立。
+
+- **RC3-01（中）上传还没回答时按两次 Tab，切到搜索又切回存入，被拒的草稿仍会放回。** 核实：`b1c44f5` 只在收到拒绝时比较当时的 `forced` 与上传开始时的；切过去又切回来，两头都是 `null`，403 `csrf_failed` 照旧记下草稿，以后会话结束、同一用户登录回来，旧输入与附件回到命令栏，与第 2 次修改的说法“上传还没回答时按的也算”不符。修改（第 5a 片 `a3ec65d`）：每次上传记下 Tab 是否换过模式（`switched`），只要命令栏的 Tab 选择与上传开始时不同就记上，切回原来的模式也不取消；拒绝时只有没换过的才记下草稿。原来在渲染时记的 `forcedNow` 不再需要，去掉了。用例：上传还没回答时按两次 Tab（标签回到存入），随后被拒、401、同一用户登录回来，命令栏空、没有附件，只有原来的回执；它在修改以前的代码上失败（`reports/runtime/t033-mutants/rc3-01-before-fix.out`，SHA-256 `580b89d86f88c0791e4dae7c2b1e7e5da3afcf3f60a4d3c371f46f1ca015bef5`）。ADR-083 第 5 条与验收写明（`d5d2d86`）。
+
+跟进：阅读器的表格单元格里代码的缩进在浏览器里核对（与前两次相同，留给 T008）。
+
+修复以后的检查（`reports/runtime/t033-review/checks-recheck3/`，`checks-f.sh` SHA-256 `90456856e202929a438795459b2e90ac03c683ce8d6ba4f3c547dfac2d817e17`，`summary-f.txt` `c96b568b410ee4f64171e53449bd90db73ba43de7e67902b7ae10ebf15fc868e`），ADR-083 的改写逐片合并上来以后，各片在自己的提交上、工作区干净，一次只跑一样：
+
+- 合同片 `3254573`：docs、reference、design、manifest 四档通过，`gen_docs.py --check` 一致。
+- 第 5a 片 `d3d0bcf`：`npm test --workspace frontend/apps/web` 915 个通过，lint、prettier、typecheck 通过。
+- 端到端片 `ae316bb`：ruff、format、mypy、lint、prettier、typecheck 通过；回归（`regress-recheck3-ae316bbf/`，`summary.txt` `96bcd1849a4ded3f65af1bcef2512a4d19bb630a0c2004619a3e950b583bae3f`）：网页 918 个通过；`tests/e2e/uploads.spec.ts` 三个浏览器通过；`tests/unit` 与 `tests/contract` 1629 个、`tests/security` 2481 个、`tests/integration` 394 个通过（分开的 pytest 进程，都带 `-W error`，真实 PostgreSQL 17）。
+
+变异测试（脚本 `reports/runtime/t033-mutants/mutants-t033-recheck3.py`，SHA-256 `817c455e5d2db6d7a91cda68afdb4a3c0afef199f6ecd1cad31c55af34dcd718`，不写字节码；每个变异体都是去掉修复），第 5a 片在 `a3ec65d` 上与合并以后的 `d3d0bcf` 上都是 10/10（`mutants-t033-recheck3-upload-a3ec65da.log` `f0f24006bd5dde185d2df6e478073a88d7626e9a5e31144ddcf7deb83de2cb5e`、`mutants-t033-recheck3-upload-d3d0bcfa.log` `e7882f1bf3875a00653fc762a802e17e4b7c4e18e033b2835bc26e21eff36e32`）：第 1、2 次的八个（其中“上传还没回答时按的 Tab 不算”改成去掉 `switched` 的判断）与这次的两个：Tab 在上传期间不记；切回原来的模式就取消记号。
+
+收口再复核第 3 次：高、中级 1 条（第 2 次 2 条），误报 0，比上一次少。修好以后对这个修复做第 4 次收口再复核。
+
+## 收口再复核（第 4 次）
+
+只审第 3 次再复核以后的修复：合同片 `3f9b2f5..b29fe28`（ADR-083 的改写 `d5d2d86` 与第 3 次的记录），实现片的 `a3ec65d`（第 5a 片，RC3-01）。`reports/runtime/codex-review-20261211T073409Z-rclosing.2S6aMe/review.json`（SHA-256 `e40740b1c38e181cbe1e8b1e9c366af8d9d434c18907128adcf7d8faf41fe334`）：通过，0 高 0 中 0 低，1 条跟进（阅读器的表格单元格里代码的缩进在浏览器里核对，留给 T008，同前三次）。审核认为每次上传单独记下 Tab 是否换过模式、切回存入也不清除，新用例在两次切换以后才回 403 `csrf_failed`、断言同一用户登录回来以后不放回旧输入与附件、也不重发，与 ADR-083 第 5 条及验收一致。
+
+收口复核以后的高、中级条数：收口复核 5，再复核 3、2、1、0，逐次减少，第 4 次通过。T033 的审核到此结束；合并照里程碑的规则，等 M1 批准以后按 `merge-pr` 逐片开 PR。
