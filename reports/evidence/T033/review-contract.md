@@ -146,3 +146,37 @@
 第 8 轮是最后一轮（上限 8 轮），高、中级意见各轮是 12、9、7、6、6、4、4、4：按 codex-review 第 4、6 条，接着对第 8 轮以后的修复（`59f8b94` 以后）做一次收口复核，不再加轮。
 
 第 8 轮：高、中级 4 条，误报 0。
+
+## 收口复核
+
+第 8 轮是最后一轮，按 codex-review 第 4、6 条对第 8 轮以后的修复做收口复核：审核 `59f8b94..39f94f8`（ADR-083 的改写 `d476b35` 与第 8 轮的记录；第 8 轮各条的实现提交 `307087b`、`78bd10b`、`398cf82`、`6645f52`、`a39ff1a` 在提示里写明，审核者在同一仓库里读）。`reports/runtime/t033-review/contract-closing-review.json`（审核目录里的 `review.json` 的副本，SHA-256 `a4d323156115871eca0a4aea11de9ccec41468d8047a991808b78bb8dcdf37c7`）：要修改，2 高 3 中 0 低，另有 1 条后续事项，都是第 8 轮修复里的问题或它们引起的，5 条与后续事项都核实成立：
+
+- **C-01（高）会话不经登录页直接换成别的账号时，旧首页把草稿写进新账号的回执。** 核实：`Root` 按 `session.since` 换首页（`<App key={session.since} />`）；`recheck`（请求因 CSRF 令牌被拒以后重查谁在登录）可以从账号 A 直接 `start(B)`。新的首页先渲染，`useReceipts` 发现所有者变了，清空回执、把 `store.owner` 改成 B；旧首页随后卸下，R8-01 加的清理发现会话变了，调用 `keep`，`add` 把草稿追加进共享的回执，不看所有者。B 的命令栏是空的，`putBack` 就把 A 的文字与附件放进去。R8-01 的用例都经过登录页，碰不到这个次序。修改：第 5a 片（`d19351c`）：`receipts.keep` 只在回执的所有者仍是上传开始时的那个时写入（`store.owner === owner`），否则丢弃、什么都不发。ADR-083 第 5 条写明（`0fc85e5`）。用例（去掉这一查就是原来的代码，它在那上面失败，见下面的变异测试）：第二个附件上传挂起时回执的轮询被拒（403 `csrf_failed`），本页重查：是别的账号的，换到那个账号的首页，命令栏空、没有附件、没有回执；是同一个账号的，草稿回到命令栏。
+- **C-02（高）Word 表格单元格里的代码丢了首行的缩进。** 核实：`_Inline.done` 去掉整格首尾的空格与换行，`code` 标记里的也去；R8-02 以后套着表格的外层表格逐格走 `cell()`，以四个空格缩进开头的代码段落成了 `indented()`。普通的 Word 表格本来就这样（第 4 轮 R4-01 以后 Word 表格都按数据读），R8-02 把套着表格的那种也带进来。修改：第 4b 片（`8ddd784`，`8ca1d2a` 收窄）：去首尾空白时不越过单元格（或标题）里 `pre` 的文字，它的 `code` 标记也不去空格（D11）；行内的 `code`、`kbd` 照旧去掉两头的空格。`8ddd784` 起初对所有 `code` 标记都不去，`tests/unit/test_content_extract.py` 有 2 个失败（段落末尾的行内代码留了空格），`8ca1d2a` 改为只记下 `pre` 的范围。网页表格单元格里的 `pre` 同样受益。ADR-083 第 3 条写明。用例：套着表格的表格与普通表格里，首行缩进四个空格的两行代码，单元格的文字照原文，`code` 标记从 0 到 21。
+- **C-03（中）回滚以后回执读到旧版本的已取消任务，撤销回 409，新版本的任务照样排着。** 核实：`CONVERT_JOB` 只查到现在的服务认识的版本；回滚到 1 时，同一项有 1 版被管理员取消、2 版排着的，回执读到 1 版的 `cancelled`，只有这一项的存入是 `partial`，撤销回 409。第 8 轮的代价写的“读不到、显示 `processing`、撤销照常收下”只对没有旧版本任务的项成立。审核建议按 `jobs` 的 `ingestion_id`、`item_id` 与种类查最后排的任务：这两列没有索引，回执被轮询，这样查要扫这个工作区的全部任务，加索引是改表的合同修改；回滚是 T036 的事（R8-03）。处理：ADR-083 第 3 条与代价按代码写准回滚期间的两种情形（有旧版本的任务时读其中最后排的、撤销可能 409 而新版本的任务照样排着；没有时照库里的 `processing`、撤销照常收下，存入的全部任务一起取消），交给 T036 的回滚规则与回滚演练（`0fc85e5`）。不改代码。
+- **C-04（中）回滚说明里的“由管理员重试”对按“不支持”结束的任务不适用。** 核实：`converting.run` 对 `PDF_NO_TEXT`、`PDF_ENCRYPTED` 结束为 `worker.Done`，任务 `succeeded`；`admin_job_action('retry')` 只重试 `failed` 的任务（`database/001_initial.sql`）；升级回来以后以同一个版本再排是那个已完成的任务。处理：ADR-083 第 3 条把“失败到底”与“按旧的规则成了不支持”分开写，后者这一版没有让它重转的办法，列为 T036 回滚规则与回滚演练要处理的情形；代价同样（`0fc85e5`）。不改代码。
+- **C-05（中）写回时复用别的任务的正文，项仍带这次转换的警告。** 核实：`_kept` 在 `made` 为假、`bodied` 为真时仍把 `converted.warnings` 交给 `end_file`；第 3 条与代价写的是复用的项没有警告（开始时就看到正文的那条路也是这样）。修改：第 4a 片（`bf74c8e`）：这次转换的警告只跟着它写的正文，没写正文的（别的任务写了、或不再要正文）没有警告。用例：`a39ff1a` 的并发用例让每次转换都带 `CONTENT_REVIEW_REQUIRED`（像有文字的 PDF）：写了正文的那一项带警告，重试的那一项没有。
+- **后续事项：代价里一句旧的说法。** “套着表格的表格按容器读，成为段落”与 R8-02 以后的规则相反，已删去（`0fc85e5`）。
+
+修复以后的检查，各片在自己的提交上、工作区干净，一次只跑一样（`reports/runtime/t033-review/checks-closing/`）：
+
+- 第一次（`checks.sh` SHA-256 `fb4a6482effd1dfd1cb2e4c3e56e431bb59204e420f0d5d66e5720218fa1434b`，`summary.txt` `d31434470c2dc36c08249642eac30127727e26106f80c60eeb801f713a42fff4`）：
+  - 合同片 `0fc85e5`：docs、reference、design、manifest 四档通过，`gen_docs.py --check` 一致。
+  - 第 4a 片 `bf74c8e`：转换、存入文件、存入、撤销与重试四个文件的 pytest 258 个通过；ruff、`ruff format --check`、mypy 通过。
+  - 第 5a 片 `d19351c`：`npm test --workspace frontend/apps/web`、lint、prettier、typecheck 通过。
+  - 第 4b 片 `8ddd784`：`tests/unit` 有 2 个失败（段落末尾的行内代码留了空格，见 C-02），由 `8ca1d2a` 收窄。
+  - 抽取网页的那组 pytest 挂在 `tests/security/test_extract_job.py` 管理员重试的用例上，用 SIGABRT 结束，faulthandler 打出的栈在 `convert-docs.pytest.out`（exit 134）。原因不在这次修改：这台机器的系统解析器现在对外部名字不回答（`getent hosts pages.test` 超时）；那个用例为了把 `WALL_S` 改回来调用 `monkeypatch.undo()`，连 DNS 桩一起撤了，重试的抓取就去真的查名字。这是 T007 第 5 片的测试的错：在它自己的分支上改为只把 `WALL_S` 设回原值（`agent/T007-extract-job` 的 `ff31f40`，`test_extract_job.py` 29 个通过，`reports/runtime/t007-mutants/s5-dns-fix-ff31f40.out` SHA-256 `0b2502071c1d8d668ca3dfcb748740735a776790dd57ddae4a08f835fd9aaead`），合并进合同片（`a872fef`），再逐片合并上来。
+- 第二次（`checks-b.sh` `8a111a5eda37cca92892a1ccb0cbe92c1bd4e081ef0ad57ab583538efe998e06`，`summary-b.txt` `b30e4fb4cc22b254b4b49071bf866fec7863858cc65ee4d6157ac71aa5618432`）：
+  - 第 4b 片 `8ca1d2a`：`tests/unit` 与 `tests/contract` 1624 个通过；ruff、format、mypy 通过；抽取网页的那组仍挂在同一个用例上，被结束（exit 143），那时还没有合并 `ff31f40`。
+  - 第 5a 片 `b2a0cac`：网页的测试、lint、prettier、typecheck 通过。
+- 第三次（`checks-c.sh` `55fb92b4b368435804ec995735037abcbdc3390bfc558a003d677adc3c6808d9`，`summary-c.txt` `47edd9a45730a83cbfdf26b9b116889cb3dcc8f24f3a2e8cc157ed58646bc5f1`），`ff31f40` 合并上来以后：
+  - 第 4b 片 `eee0455`：抽取网页的那组（转换、存入文件、抽取、抓取、图片、元数据、结构七个文件）315 个通过（3 分 05 秒，原来挂住的那个用例照常跑完）；ruff、`ruff format --check`、mypy 通过。
+  - 端到端片 `b7385a7` 的回归：`npm test --workspace frontend/apps/web` 910 个通过；`tests/e2e/uploads.spec.ts` 在三个浏览器里通过；`tests/unit` 与 `tests/contract` 1624 个、`tests/security` 2481 个通过（分开的 pytest 进程，都带 `-W error`，真实 PostgreSQL 17）；`tests/integration` 第一次 393 个通过、1 个失败，另有它收尾时的错误（没关的套接字）：`tests/integration/test_worker.py::test_a_database_that_stops_answering_an_open_connection_ends_the_worker` 最多等约 20 秒让 worker 被自己的看门狗杀掉，这次没等到。这是 M1 的用例，与本任务的修改无关；2026-12-09 的门禁里它也这样失败过一次，那次另有检查同时在跑，这次没有别的测试在跑。单独跑 3 次都通过，整个 `tests/integration` 再跑一次 394 个通过。日志在 `reports/runtime/t033-review/regress-closing-b7385a73/`，SHA-256：`summary.txt` `56e05e911fa17a110b4e85c51f45728b4ff9bf159603300a74e53dc5d9be45c8`、`head.txt` `48b295e6e9b1917184a79d3a73e86a75dd9c60954918b8935ed6d4c8f7cdc47e`、`web.out` `559eb6426e51487e5f5b375eb88ed1d457d25f9d445a68b3b8155c0ec0031d90`、`e2e.out` `36137f48548dd111e2c1393d38563c9073296f73106735894aee3cc57137a0f5`、`unit-contract.out` `fd2ef5caf167ae99c46034e2536d889c8368222770fcafafa130324edd969e8a`、`security.out` `8cb59813467ad8874f3121e1c28d59dd4cfc4d98500a219665d6a5f5dc81e259`、`integration.out` `efadb12ef00622e3162e3e9d8b6a070d3448fd34615009172c24881adb607623`（第一次）、`worker-rerun-1.out` `ff22bc889a0f6ba01db54910c49b0ee943a0888f7de35071d27d618d5cee2e47`、`worker-rerun-2.out` `ed053e5ebcefc9cc54500e67a6637f901125b66325a527171263308fb12d74aa`、`worker-rerun-3.out` `2748c2f69dc32783cefda8046a63fa63cadb974fbe6f4bca5595e5c2d5170e4e`、`integration-2.out` `b8ec9b9e793f08dbf381cb331fe8c7d36fdc3203418feba8ff1e7a0d93c7f09f`（再跑）。
+
+变异测试（脚本 `reports/runtime/t033-mutants/mutants-t033-closing.py`，SHA-256 `a7a41b6e02914d1be99c02d0164659caaf58bcf44ab4fa1b8e785c15f255551a`，不写字节码；每个变异体都是去掉修复、回到原来的代码）：
+
+- 第 4a 片（C-05）1/1：写回时复用别的任务的正文，仍带这次的警告（`mutants-t033-closing-convert.log` `a69d369483a5e707335776beb954ee7dee99bc74346a398d8226e5f6b5a85624`）。
+- 第 4b 片（C-02）：在 `8ddd784` 上 2/2（`mutants-t033-closing-convert-docs.log` `ad656370c0e97925c74b950c5e6fa50d7f7592d569e2baa8c2f4d8b628371dd9`）；在 `8ca1d2a` 上 3/3，其中“行内代码也不去空格”由 `tests/unit/test_content_extract.py` 杀死（`mutants-t033-closing-convert-docs-b.log` `e5138f37dd91132f1209919fc36cb947fe6236a2b668800d585bd06fd5d37505`）。
+- 第 5a 片（C-01）：在 `d19351c` 与 `b2a0cac` 上都是 1/1，草稿写进别的账号的回执（`mutants-t033-closing-upload.log` `c7e8e14589062ff75c69e93c7b327a0b493f02c387d8ddd2f6c34799eb84ef7c`、`mutants-t033-closing-upload-b.log` `ec73b5078e91f42c1e1cdead2ff2031988181bc82478cba6644135110c7f62e7`）。
+
+收口复核：高、中级 5 条，误报 0，都是第 8 轮修复带进来的或没写准的（C-01、C-02、C-05 是代码，C-03、C-04 是合同的说法）。按项目的做法（2026-12-01 人授权代理处理收口复核，`reports/evidence/T018/review.md` 的“收口再复核”）：修好以后只对这些修复再做一次收口复核，不加轮。
