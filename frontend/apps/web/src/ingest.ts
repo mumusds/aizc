@@ -512,6 +512,7 @@ function receiptOf(answer: unknown): { ingestion: string; job: string } | null {
 export interface Receipts {
   receipts: Receipt[];
   save: (draft: Draft, sent: Sent) => void;
+  keep: (draft: Draft, sent: Sent) => void; // a draft the session ended under: refused, nothing sent (ADR-083 point 5)
   retry: (id: number) => void;
   retryable: (receipt: Receipt) => boolean;
   retryJob: (id: number) => void;
@@ -673,8 +674,9 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
     [call],
   );
 
-  const save = useCallback(
-    (draft: Draft, sent: Sent) => {
+  /** A receipt of the draft, added to the page's (the latest twelve, and every one not settled however far back). */
+  const add = useCallback(
+    (draft: Draft, sent: Sent, phase: 'sending' | 'refused'): Receipt => {
       numbered += 1;
       const receipt: Receipt = {
         id: numbered,
@@ -684,7 +686,7 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
         sent,
         key: newKey(),
         first: Date.now(),
-        phase: 'sending',
+        phase,
         unsure: false,
         back: false,
         session: current(),
@@ -704,10 +706,17 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
       const kept = next.filter((r, i) => i < RECEIPTS_KEPT || unsettled(r));
       for (const gone of next) if (!kept.includes(gone)) stop(gone.id);
       change(kept);
-      send(receipt);
+      return receipt;
     },
-    [send, current],
+    [current],
   );
+  const save = useCallback((draft: Draft, sent: Sent) => send(add(draft, sent, 'sending')), [send, add]);
+  /**
+   * A draft not sent because the session ended while its files were uploaded (a 401, ADR-083 point 5, R7-01): kept
+   * as a save refused for its session is, not saved, its draft put back into the bar once the same user signs in to
+   * the same workspace again (the bar empty; else by its receipt); another user or workspace drops it.
+   */
+  const keep = useCallback((draft: Draft, sent: Sent) => void add(draft, sent, 'refused'), [add]);
 
   const retryable = useCallback(
     (receipt: Receipt) =>
@@ -1024,6 +1033,7 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
   return {
     receipts: checked ? receipts : receipts.filter((r) => r.visit === visit),
     save,
+    keep,
     retry,
     retryable,
     retryJob,
