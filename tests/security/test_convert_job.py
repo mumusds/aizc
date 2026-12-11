@@ -430,6 +430,44 @@ def test_an_item_failed_for_its_original_ends_succeeded_once_another_save_conver
     assert len(versions(saver)) == 1
 
 
+def test_an_item_failed_for_its_original_ends_succeeded_when_another_job_writes_the_body_while_its_retry_converts(
+    saver: Saver, run: Callable[..., None], engine: Engine, config: AppConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ADR-083 point 3 (round 8's follow-up): as above, but the other save's job writes the body while the retried job
+    converts the file. The retried job's write-back finds the body there: no version of its own, and its item ends as
+    converted (succeeded, no warning, its save completed)."""
+    file = uploaded(saver, b"words", "a.txt")
+    first = str(save(saver, [file]).json()["ingestion_id"])
+    run(converts_run=0)
+    admin(saver, "UPDATE artifacts SET state = 'quarantined' WHERE id = %s", uuid.UUID(file))
+    run()
+    assert item_of(saver, first)[1:] == ("failed", [pipeline.ITEM_FAILED])
+    admin(saver, "UPDATE artifacts SET state = 'available' WHERE id = %s", uuid.UUID(file))
+    second = str(save(saver, [file]).json()["ingestion_id"])
+    run(converts_run=0)  # the second save's item merged into the document, its convert job queued
+    job, other = convert_job_of(saver, file, first), convert_job_of(saver, file, second)
+    admin_job(saver, job, "retry")
+    converts = {converting.CONVERT: converting.handler(config, engine)}
+    real = sandbox.run
+    seen: list[Any] = []
+
+    def meanwhile(entry: str, data: bytes, wall_s: float) -> Any:
+        found = real(entry, data, wall_s)
+        if not seen:  # the retried job's conversion (queued first, taken first): the other job runs to its end now
+            seen.append(saver.rows("SELECT id, state FROM jobs WHERE id IN (%s, %s) ORDER BY state", job, other))
+            seen.append(worker.cycle(engine, converts, timedelta(seconds=30)))
+            seen.append(len(versions(saver)))
+        return found
+
+    monkeypatch.setattr(sandbox, "run", meanwhile)
+    run()
+    assert seen == [[(other, "queued"), (job, "running")], True, 1]  # the body written while the retried job ran
+    assert saver.rows("SELECT state FROM jobs WHERE id IN (%s, %s)", job, other) == [("succeeded",)] * 2
+    assert item_of(saver, second) == ("completed", "duplicate", [])
+    assert item_of(saver, first) == ("completed", "succeeded", [])
+    assert len(versions(saver)) == 1
+
+
 def test_a_cancelled_save_s_unreadable_item_keeps_its_warning_once_another_save_converted_its_file(
     saver: Saver, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
 ) -> None:
