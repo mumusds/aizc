@@ -154,6 +154,12 @@ MAKE_CURRENT = text(
     f"""UPDATE resources SET current_version_id = :version, source_artifact_id = :artifact, {READ_PAGE}
         WHERE workspace_id = :ws AND id = :id"""  # noqa: S608  # only the constant above is put in
 )
+# The same content current already, another file the original (a version made current again by activateContentVersion,
+# which leaves the original as it is): this one the original, the revision one more (ADR-084 point 4, R4-02).
+REPOINT = text(
+    """UPDATE resources SET source_artifact_id = :artifact, revision = revision + 1, updated_at = now()
+       WHERE workspace_id = :ws AND id = :id"""
+)
 # A page with too little body: a link, no version (docs/09 2.0, ADR-060).
 AS_LINK = text(
     f"""UPDATE resources SET type = 'website', subtype = 'bookmark', page_description = :description, {READ_PAGE}
@@ -316,7 +322,7 @@ def _kept(
             if cleaned.as_link and not w.execute(MERGED_IN, joined).scalar_one():
                 w.execute(AS_LINK, page | {"description": cleaned.description})
             else:
-                _version(w, ws, resource, original, cleaned, page, row.current_version_id)
+                _version(w, ws, resource, original, cleaned, page, row)
         pipeline.end_fetch(w, ws, item, resource, blocked=False, merged=merged)
 
     return write
@@ -329,14 +335,14 @@ def _version(
     original: storage.Stored,
     cleaned: Cleaned,
     page: dict[str, Any],
-    current: UUID | None,
+    row: Any,
 ) -> None:
     """A version of the checked document, the original its source, made the resource's current one and the original
     the resource's (docs/06; MAKE_CURRENT), with what the page gives the resource (`page`: READ_PAGE's), and its
     structure job queued (ADR-062). The same content read again, its version there, queues none (its job was queued
-    when it was first made current): while it, or one made of it step by step, is the resource's current version
-    (`current`, read under its lock) nothing changes; else the newest of them is made current (NEWEST; ADR-084 point 4,
-    R2-03, R3-03)."""
+    when it was first made current): while it, or one made of it step by step, is the resource's current version (`row`,
+    LOCK_RESOURCE's) it stays so, the original made this file if another is (REPOINT, R4-02); else the newest of them is
+    made current (NEWEST; ADR-084 point 4, R2-03, R3-03)."""
     made, report = cleaned.made, cleaned.report
     params = {"ws": ws, "resource": resource, "artifact": original.id, "source": cleaned.source,
               "parser": cleaned.parser, "pipeline": PIPELINE_VERSION}  # fmt: skip
@@ -348,9 +354,11 @@ def _version(
         there = w.execute(SAME_VERSION, params).scalar_one()
         found = {"ws": ws, "resource": resource, "version": there, "parser": cleaned.parser}
         ours = w.execute(NEWEST, found).scalars().all()
-        if current not in ours:
+        if row.current_version_id not in ours:
             w.execute(MAKE_CURRENT, page | {"version": ours[0], "artifact": original.id})
             annotating.relocate(w, ws, resource, ours[0])
+        elif row.source_artifact_id != original.id:
+            w.execute(REPOINT, {"ws": ws, "id": resource, "artifact": original.id})
         return
     w.execute(ADD_SOURCE, {"ws": ws, "version": made_id, "artifact": original.id})
     w.execute(MAKE_CURRENT, page | {"version": made_id, "artifact": original.id})

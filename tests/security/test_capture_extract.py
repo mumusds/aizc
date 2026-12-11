@@ -24,7 +24,9 @@ from test_capture import capture_of, page_file
 from test_fetch import Site, reply, sites
 from test_fetch_job import HTML, admin_job, alone, dns, link, site
 from test_ingestions_api import Saver
+from test_refresh_api import refresh
 from test_save_files import app, engine, saver
+from test_versions_api import activate, revision_of
 
 from app import extracting, fetching, imaging, pipeline, structuring, worker
 from app.config import AppConfig, RecordingEndpoint
@@ -350,6 +352,87 @@ def test_a_capture_merged_into_another_article_and_read_first_supersedes_nothing
     run(fetch=False)
     assert [(str(row[7]), row[8] is not None) for row in resources(saver)] == [(file, True) for file in files]
     assert sorted(str(raw) for *_, raw in versions(saver)) == sorted(files)
+
+
+def test_a_short_page_fetched_before_a_capture_merged_in_is_read_keeps_the_article(
+    saver: Saver, site: Site, run: Callable[..., None]
+) -> None:
+    """ADR-084 point 3 (R4-01): the server fetched the sign-in page, too short for an article (ADR-060), and a page was
+    captured and merged in before it was read: the fetched page's extraction, run first, keeps an article, its short
+    body a version (a capture merged in, its job not cancelled); the capture's then writes its own, current, its file
+    the original; the first save's item succeeded, the capture's duplicate."""
+    site.routes["/a"] = reply(200, page_of("请先登录", more=""), HTML)
+    url = link(site, "/a")
+    first = saver.save(url)["ingestion_id"]
+    run(extracts=0)
+    second, file = captured(saver, page_of(SIGNED_IN), url)
+    run(extracts=0)
+    _, (merged, _) = jobs_held(saver)
+    held(saver, merged)
+    run(fetch=False)
+    ((_, kind, subtype, *_, fetched),) = resources(saver)
+    assert (kind, subtype, fetched is not None) == ("article", None, True)
+    held(saver, merged, False)
+    run(fetch=False)
+    ((_, kind, _, state, *_, original, current),) = resources(saver)
+    (_, (version, document, _, raw)) = versions(saver)
+    assert (kind, state, str(original), str(raw), current) == ("article", "ready", file, file, version)
+    assert SIGNED_IN in text_of(document)
+    assert [item["status"] for item in saver.status(first)["items"] + saver.status(second)["items"]] == [
+        "succeeded", "duplicate",
+    ]  # fmt: skip
+
+
+def test_the_same_bytes_captured_again_once_their_version_was_restored_make_their_file_the_original(
+    saver: Saver, site: Site, run: Callable[..., None]
+) -> None:
+    """ADR-084 point 4 (R4-02): a page captured (A), then another (B), B's version current and its file the original;
+    A's version made current again (activateContentVersion, which leaves the original as it is); A captured again: its
+    version current already, so none is written nor made current, but its file is made the original again, the revision
+    one more: the original downloads as A's bytes."""
+    url = link(site, "/members/a")
+    data = page_of("第一次的")
+    _, file = captured(saver, data, url)
+    run()
+    ((resource, *_, first),) = resources(saver)
+    captured(saver, page_of("第二次的"), url)
+    run()
+    assert activate(saver, resource, first, revision_of(saver, resource)).status_code == 200
+    ((*_, original, current),) = resources(saver)
+    assert (current, str(original) == file) == (first, False)
+    captured(saver, data, url)
+    run(extracts=0)
+    revision = revision_of(saver, resource)  # the capture merged in (its sources, its policy)
+    run()
+    ((*_, after, _, _, original, current),) = resources(saver)
+    assert (str(original), current, after, len(versions(saver))) == (file, first, revision + 1, 2)
+    shown = saver.contract.check("getResource", saver.page.get(f"/api/v1/resources/{resource}"))
+    downloaded = saver.page.get(f"/api/v1/assets/{shown['original_asset_id']}")
+    assert (downloaded.status_code, downloaded.content) == (200, data)
+
+
+@pytest.mark.parametrize("merged_job", ["queued", "failed"])
+def test_an_article_whose_page_could_not_be_read_has_its_own_original_read_again(
+    saver: Saver, site: Site, run: Callable[..., None], merged_job: str
+) -> None:
+    """ADR-084 costs, ADR-063 (R4-04): the page the server fetched could not be read (the resource failed); a page
+    captured and merged in is the article's original only once its version is written: while its job is queued, or once
+    it failed for good too, refreshResource queues again the fetched page's extract job."""
+    site.routes["/a"] = reply(200, UNREADABLE, HTML)
+    url = link(site, "/a")
+    saver.save(url)
+    run()
+    ((fetched, _),) = jobs_held(saver)
+    assert saver.rows("SELECT state FROM jobs WHERE id = %s", fetched) == [("failed",)]
+    captured(saver, page_of(SIGNED_IN) if merged_job == "queued" else UNREADABLE, url)
+    run(extracts=0 if merged_job == "queued" else 10, fetch=False)
+    _, (merged, _) = jobs_held(saver)
+    assert saver.rows("SELECT state FROM jobs WHERE id = %s", merged) == [(merged_job,)]
+    ((resource, _, _, state, *_),) = resources(saver)
+    assert state == "failed"
+    response = refresh(saver, resource)
+    assert (response.status_code, response.json().get("job_id")) == (202, str(fetched))
+    assert saver.rows("SELECT state FROM jobs WHERE id = %s", merged) == [(merged_job,)]
 
 
 def test_a_page_fetched_after_a_capture_merged_in_is_read_and_the_capture_written_over_it(

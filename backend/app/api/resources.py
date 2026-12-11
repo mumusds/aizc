@@ -6,11 +6,13 @@ action, FETCH_BLOCKED) has its latest fetch job queued again, within the bound o
 the attempts it made are kept, a round more is added, at most ATTEMPTS_MAX in all. getIngestion shows the item
 processing at once, and the worker takes the item, its resource and its save back when it runs the job
 (pipeline.reopen_fetch). An article whose page was kept but could not be read into a version (its extract job failed
-for good: ADR-058, the resource failed) has its latest extract job queued again, within the same bound (ADR-063); the
-resource stays failed until the job ends, ready with its version, or failed again. A resource whose current version
-has images still missing, with their addresses (ADR-071), has an images job queued (app.imaging), when none of its own
-is under way: one after the latest it had, so that two retries at once queue one. Every other target, and a resource
-with nothing to fetch, read or archive again, is 409 invalid_state until the task that serves it (T017 and others).
+for good: ADR-058, the resource failed) has its latest extract job queued again, within the same bound (ADR-063): the
+latest of its original's, not one of a page captured and merged in, which is the original only once its version is
+written (ADR-084, R4-04); the resource stays failed until the job ends, ready with its version, or failed again. A
+resource whose current version has images still missing, with their addresses (ADR-071), has an images job queued
+(app.imaging), when none of its own is under way: one after the latest it had, so that two retries at once queue one.
+Every other target, and a resource with nothing to fetch, read or archive again, is 409 invalid_state until the task
+that serves it (T017 and others).
 """
 
 from typing import Annotated, Any
@@ -37,10 +39,12 @@ RESOURCE = text(
     """SELECT type, source_artifact_id, current_version_id, deleted_at, library_state FROM resources
        WHERE workspace_id = :ws AND id = :id"""
 )
-# The resource's latest job of a type, its row locked: none when it never had one, or when the row was cleared after
-# its retention (docs/16). A wait for the lock ends with the row as it is then (its state and attempt read afresh).
+# The resource's latest job of a type (of this original, when one is named: an extract job's), its row locked: none
+# when it never had one, or when the row was cleared after its retention (docs/16). A wait for the lock ends with the
+# row as it is then (its state and attempt read afresh).
 LATEST = text(
     """SELECT id, state, attempt FROM jobs WHERE workspace_id = :ws AND type = :type AND payload->>'resource_id' = :id
+         AND (CAST(:artifact AS text) IS NULL OR payload->>'artifact_id' = :artifact)
        ORDER BY created_at DESC, id DESC LIMIT 1 FOR UPDATE"""
 )
 DOCUMENT = text("SELECT canonical_ast FROM content_versions WHERE workspace_id = :ws AND id = :id")
@@ -70,7 +74,9 @@ def images_left(conn: Connection, ws: Any, row: Any) -> bool:
 
 def _images(conn: Connection, p: Any, resource_id: Any, version: Any) -> schemas.JobReceipt:
     """An images job queued after the resource's latest, none of its own under way (ADR-071 point 2)."""
-    job = conn.execute(LATEST, {"ws": p.workspace_id, "type": imaging.IMAGES, "id": str(resource_id)}).one_or_none()
+    job = conn.execute(
+        LATEST, {"ws": p.workspace_id, "type": imaging.IMAGES, "id": str(resource_id), "artifact": None}
+    ).one_or_none()
     still_signed_in(conn, p)
     if job is not None and job.state in UNDER_WAY:
         raise ApiError("invalid_state")
@@ -105,7 +111,10 @@ def refresh_resource(
         return _images(conn, p, resource_id, resource.current_version_id)
     else:
         raise ApiError("invalid_state")
-    job = conn.execute(LATEST, {"ws": p.workspace_id, "type": stage, "id": str(resource_id)}).one_or_none()
+    original = str(resource.source_artifact_id) if stage == EXTRACT else None  # its own original's (R4-04)
+    job = conn.execute(
+        LATEST, {"ws": p.workspace_id, "type": stage, "id": str(resource_id), "artifact": original}
+    ).one_or_none()
     still_signed_in(conn, p)  # after the lock it may have waited for, before anything found under it is answered
     if job is None or job.state not in ended or job.attempt >= ATTEMPTS_MAX:
         raise ApiError("invalid_state")
