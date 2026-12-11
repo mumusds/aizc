@@ -3357,19 +3357,24 @@ test('a save is followed an hour: each second for ten seconds, every three for t
   assert.equal(page.gets.length, 11, 'each second for ten seconds');
   await page.wait(3 * SECOND);
   assert.equal(page.gets.length, 12, 'then every three');
-  await page.later(10 * MINUTE); // ten minutes on: the read due now, the next thirty seconds after it
+  await page.later(saved + 10 * MINUTE - 5 * SECOND - Date.now()); // five seconds short of ten minutes: the read due
   await page.wait(0);
   assert.equal(page.gets.length, 13);
+  await page.wait(3 * SECOND);
+  assert.equal(page.gets.length, 14, 'every three till ten minutes');
+  await page.later(saved + 10 * MINUTE + SECOND - Date.now()); // past ten minutes: the read due, the next thirty on
+  await page.wait(0);
+  assert.equal(page.gets.length, 15);
   await page.wait(30 * SECOND - 1);
-  assert.equal(page.gets.length, 13);
+  assert.equal(page.gets.length, 15);
   await page.wait(1);
-  assert.equal(page.gets.length, 14, 'every thirty');
+  assert.equal(page.gets.length, 16, 'every thirty');
   await page.later(saved + HOUR - MINUTE - Date.now()); // a minute of its hour left: the read due now
   await page.wait(0);
-  assert.equal(page.gets.length, 15, 'still followed in its last minute');
+  assert.equal(page.gets.length, 17, 'still followed in its last minute');
   await page.later(saved + HOUR + SECOND - Date.now()); // its hour over
   await page.wait(30 * SECOND);
-  assert.equal(page.gets.length, 15, 'its hour over: read no more');
+  assert.equal(page.gets.length, 17, 'its hour over: read no more');
 });
 
 test('fetched again, the save read after the answer met an ended session: the same user back, it is followed', async (t) => {
@@ -3591,4 +3596,84 @@ test('fetched again and refused (403), the check of the session unanswered: the 
   assert.equal(asked, 2);
   assert.equal(page.gets.length, 2, 'still this session: the save read at once');
   assert.deepEqual(metas(page), [NEEDS + KEEP + AGAIN], 'read since: its remedies back');
+});
+
+test('a draft put back from a receipt past the latest twelve is offered again after another page, other saves read', async (t) => {
+  const page = await home(t, {
+    statuses: [status('failed', failed()), status('processing', [item({ status: 'processing' })])],
+    jobs: [job({ attempt: SPENT })],
+  });
+  await page.type(LINKS);
+  await page.enter();
+  await page.wait(0);
+  for (let n = 0; n < RECEIPTS_KEPT; n += 1) {
+    await page.type(`https://e.org/${n}`);
+    await page.enter();
+    await page.wait(0);
+  }
+  await act(async () => page.button(zh['receipt.restore'])?.click());
+  await settle();
+  assert.equal(page.bar()?.value, LINKS);
+  await page.wait(SECOND); // the later saves read again, still in progress
+  await act(async () => navigate('/settings'));
+  await settle();
+  await act(async () => navigate('/'));
+  await settle();
+  await act(async () => page.button(zh['receipt.restore'])?.click());
+  await settle();
+  assert.equal(page.bar()?.value, LINKS, 'its receipt offers its draft again (ADR-037)');
+});
+
+test('fetched again, its answer (401) coming once the same user is back: the save is read then', async (t) => {
+  const me = lin();
+  let answer: (response: Response) => void = () => {};
+  const page = await home(t, {
+    users: [me, me],
+    post: (_, n) => (n === 2 ? json(401, { error: { code: 'not_authenticated' } }) : json(202, RECEIPT)),
+    statuses: [status('partial', [stuck('b')]), status('completed', [article('b')])],
+    refreshed: () =>
+      new Promise<Response>((resolve) => {
+        answer = resolve;
+      }),
+  });
+  await page.type(ARTICLE);
+  await page.enter();
+  await page.wait(0);
+  await act(async () => page.button(AGAIN)?.click());
+  await settle();
+  assert.equal(page.refreshes.length, 1, 'asked, not answered yet');
+  await page.type('https://e.org/other');
+  await page.enter(); // its answer ends the session
+  assert.equal(page.bar(), null, 'signed out');
+  await page.signIn();
+  await page.wait(0);
+  assert.equal(page.gets.length, 1, 'the fetch not answered: not read yet');
+  await act(async () => answer(json(401, { error: { code: 'not_authenticated' } })));
+  await settle();
+  await page.wait(0);
+  assert.equal(page.gets.length, 2, 'answered once the same user is back: read then');
+  assert.equal(metas(page).at(-1), zh['receipt.done']);
+});
+
+test('fetched again past its hour and refused (403), the check of the session unanswered: the save is read at once', async (t) => {
+  const page = await home(t, {
+    statuses: [status('partial', [stuck('b')])],
+    refreshed: () => new Response('<html>', { status: 403, headers: { 'Content-Type': 'text/html' } }),
+  });
+  await page.type(ARTICLE);
+  await page.enter();
+  await page.wait(0);
+  await page.later(HOUR + MINUTE); // its hour over
+  const original = globalThis.fetch;
+  let asked = 0;
+  globalThis.fetch = (async (url: string, init?: RequestInit) =>
+    url.endsWith('/auth/me') && (asked += 1) === 2
+      ? json(503, { error: { code: 'unavailable' } })
+      : original(url, init)) as typeof fetch;
+  await act(async () => page.button(AGAIN)?.click());
+  await settle();
+  await page.wait(0);
+  assert.equal(page.refreshes.length, 1);
+  assert.equal(page.gets.length, 2, 'read at once, an hour from the answer');
+  assert.deepEqual(metas(page), [NEEDS + KEEP + AGAIN]);
 });
