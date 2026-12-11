@@ -467,13 +467,16 @@ jobs.register(
         frozenset({"resource_id", "item_id"}), when_failed=_convert_failed,
     )
 )  # fmt: skip
+# A file's row is held FOR NO KEY UPDATE: two saves still take it one at a time, but a row naming the file (a version
+# made of it, written back under its resource's lock while a save holding the file waits for that resource) only
+# takes it KEY SHARE for its foreign key, and goes on (ADR-084 point 3, save review R2-01).
 FILE = text(
     """SELECT id, state, media_type, original_filename, sha256 FROM artifacts
-       WHERE workspace_id = :ws AND id = :id FOR UPDATE"""
+       WHERE workspace_id = :ws AND id = :id FOR NO KEY UPDATE"""
 )  # an item's file, held: one save at a time looks for, or makes, its document
 # A save's files, all of them, in their ids' order, before any of its aliases is claimed (_make): each item's file is
 # taken again (FILE) when its item is made.
-FILES = text("SELECT id FROM artifacts WHERE workspace_id = :ws AND id = ANY(:ids) ORDER BY id FOR UPDATE")
+FILES = text("SELECT id FROM artifacts WHERE workspace_id = :ws AND id = ANY(:ids) ORDER BY id FOR NO KEY UPDATE")
 DOCUMENT_OF = text(
     """SELECT id FROM resources WHERE workspace_id = :ws AND type = 'document' AND source_artifact_id = :file
        ORDER BY created_at, id LIMIT 1"""

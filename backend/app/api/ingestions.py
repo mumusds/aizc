@@ -122,12 +122,18 @@ def _check(body: schemas.IngestionRequest) -> list[str]:
         raise ApiError("invalid_request", "子类型要与它的类型一起给出。", details={"fields": ["body.hints.subtype"]})
     files = len(body.asset_ids) if "asset_ids" in given else 0
     links = links_in(text_in, LINKS_MAX - files)  # stops looking at the first one past the batch (R4-04)
-    if not _capturing(body):  # a capture's text makes no item: counted once its file is known (_page)
+    if not _capturing(body):  # one that may be a capture is checked once its file's type is known (_page)
         _counted(links, files)
-    listed = body.options.link_extract != "none" or ("command" in given and body.command in LINK_LISTS)
-    if files and listed:  # a text file's lines as links are T049's (ADR-082)
-        raise ApiError("invalid_request", "按行拆链接的命令还不能带文件。", details={"fields": ["body.asset_ids"]})
+        _not_listed(body, files)
     return links
+
+
+def _not_listed(body: schemas.IngestionRequest, files: int) -> None:
+    """Files with a command or an option that reads a file's lines as links: T049's (ADR-082), 422 naming
+    body.asset_ids until then."""
+    listed = body.options.link_extract != "none" or ("command" in body.model_fields_set and body.command in LINK_LISTS)
+    if files and listed:
+        raise ApiError("invalid_request", "按行拆链接的命令还不能带文件。", details={"fields": ["body.asset_ids"]})
 
 
 def _counted(links: list[str], files: int) -> None:
@@ -156,18 +162,27 @@ def _capturing(body: schemas.IngestionRequest) -> bool:
     )
 
 
-def _page(body: schemas.IngestionRequest, files: list[Any], links: list[str]) -> str | None:
-    """The page a capture is of, once its file is read (`files`, _files' rows): source_url, one http(s) link (ADR-084
+def _page(
+    conn: Connection, ws: UUID, body: schemas.IngestionRequest, files: list[UUID], links: list[str]
+) -> str | None:
+    """The request's files checked (_files), and the page a capture is of: source_url, one http(s) link (ADR-084
     point 2), else 422 naming body.source_url. It is read whole, not split as a text's links are (a last `!` or `.` is
     its own, as a Markdown link's target's is: R2-07): the schema has it an absolute URI (no space, no control
     character, its brackets closed), and it must have the identity a merge finds it by (pipeline.identity, R1-07),
     which only an http(s) address with a host has (links.canonical_url: no credentials, a port up to 65535; git's SCP
-    form, the one other it takes, is no absolute URI). None for a request that is no capture, its items counted then
-    (_counted)."""
+    form, the one other it takes, is no absolute URI). None for a request that is no capture.
+
+    A request that may be a capture (_capturing) is checked in ADR-083 point 2's order once its file's type is read
+    (save review R2-02): one whose file is no page saves a note, its items (the text's links and the file) counted
+    before anything else is checked, then the command, then the file; a page's text makes no item."""
     if not _capturing(body):
+        _files(conn, ws, files)
         return None
-    if files[0].media_type != uploads.HTML:  # one file, not a page: a note, as any (ADR-083)
+    if conn.execute(MEDIA, {"ws": ws, "id": files[0]}).scalar() != uploads.HTML:  # a note, as any (ADR-083)
         _counted(links, 1)
+    _not_listed(body, 1)
+    (file,) = _files(conn, ws, files)
+    if file.media_type != uploads.HTML:
         return None
     url = str(body.source_url)
     if identity(url) is None:
@@ -212,6 +227,7 @@ def _cited(conn: Connection, ws: UUID, sources: list[UUID]) -> None:
 
 
 FILES = text("SELECT id, state, media_type, size_bytes FROM artifacts WHERE workspace_id = :ws AND id = ANY(:ids)")
+MEDIA = text("SELECT media_type FROM artifacts WHERE workspace_id = :ws AND id = :id")  # what it is, checked or not
 SAVED_FILES = text(
     "UPDATE artifacts SET state = 'available' WHERE workspace_id = :ws AND id = ANY(:ids) AND state = 'staged'"
 )
@@ -249,7 +265,7 @@ def _create(conn: Connection, ctx: AuthContext, key: str, body: schemas.Ingestio
     files = body.asset_ids if "asset_ids" in body.model_fields_set else []
 
     def create(payload_hash: str) -> UUID:
-        page = _page(body, _files(conn, ws, files), links)  # only now, with the key held, as for cited resources
+        page = _page(conn, ws, body, files, links)  # only now, with the key held, as for cited resources
         ingestion: UUID = conn.execute(
             text(
                 """INSERT INTO ingestions(workspace_id, idempotency_key, payload_hash, raw_payload, created_by)
@@ -402,7 +418,7 @@ def preview_ingestion(
     if "generated_content" in body.model_fields_set:
         _cited(ctx.conn, ws, body.generated_content.source_resource_ids)
     files = body.asset_ids if "asset_ids" in body.model_fields_set else []
-    page = _page(body, _files(ctx.conn, ws, files), links)
+    page = _page(ctx.conn, ws, body, files, links)
     if page is not None:  # a capture: one item, the page's, previewed as a link's (ADR-084 point 3)
         links, files = [page], []
     raw = body.model_dump(mode="json", exclude_unset=True)
