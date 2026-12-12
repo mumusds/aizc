@@ -180,6 +180,9 @@ class AppConfig(BaseModel):
     # The server's encryption key for the model keys users enter (ADR-036 point 1; docs/21 section 4): 32 random
     # bytes in standard Base64. Without it no model key can be saved. Kept apart from database backups.
     secret_key: SecretStr | None = None
+    # The directory that holds stored originals, pages and images (ADR-048 point 1): absolute, owned by the program's
+    # user, 0700, on a volume of its own. Without it nothing can be stored.
+    object_store_path: Path | None = None
 
     _database_url = field_validator("database_url")(_check_database_url)
 
@@ -190,6 +193,13 @@ class AppConfig(BaseModel):
         # found when the program starts, not when the first key cannot be saved.
         if value is None or secret_key_bytes(value.get_secret_value()) is None:
             raise ValueError("secret_key must be 32 bytes in standard Base64")  # never the value
+        return value
+
+    @field_validator("object_store_path")
+    @classmethod
+    def _object_store_path(cls, value: Path | None) -> Path | None:
+        if value is not None and not value.is_absolute():
+            raise ValueError("object_store_path must be an absolute path")
         return value
 
     @property
