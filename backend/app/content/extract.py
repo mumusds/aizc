@@ -636,6 +636,22 @@ class _Inline:
         if self.parts and not self.parts[-1].endswith("\n"):
             self.newline()
 
+    def holds_mark(self) -> bool:
+        """Whether done() keeps a mark: one around the text, or one of its own over a character that is not whitespace
+        (trimmed, it still holds it). Told by one count of the text's whitespace: no index of where marks' ends stop,
+        no bound (the text is no block's)."""
+        text, lead = self.text()
+        if not NOT_SPACE.search(text):
+            return False
+        if self.around:
+            return True
+        spaces = array("i", accumulate(map(str.isspace, text), initial=0)) if self.marks else array("i")
+        for mark in self.marks:
+            start, end = max(mark["start"] - lead, 0), min(mark["end"] - lead, len(text))
+            if end > start and end - start > spaces[end] - spaces[start]:
+                return True
+        return False
+
     def text(self) -> tuple[str, int]:
         """The text, leading and trailing spaces and line breaks left out (not code's in a cell: as written), and how
         many characters were left out before it."""
@@ -644,13 +660,15 @@ class _Inline:
         lead = min(len(whole) - len(whole.lstrip(" \n")), first)
         return whole[lead : max(len(whole.rstrip(" \n")), last)], lead
 
-    def done(self, most: int | None = TEXT_MAX) -> tuple[str, list[dict[str, Any]]]:
+    def done(self) -> tuple[str, list[dict[str, Any]]]:
         """The text (text), and its marks, each without the spaces and line breaks at its ends (not a cell's code),
         outer before inner; a mark over no text, or whitespace alone (U+00A0, U+3000 too), is none. Where a mark's ends
-        may stop is found in one pass over the text, for all of its marks. Text past `most` characters (a block's) is
-        refused before then (AST_LIMIT_EXCEEDED: no index of it is made)."""
+        may stop is found in one pass over the text, for all of its marks. Text (not whitespace alone, which holds no
+        mark and makes no block) past a block's bound is refused before then (AST_LIMIT_EXCEEDED: no index of it)."""
         text, lead = self.text()
-        if most is not None and len(text) > most:
+        if not NOT_SPACE.search(text):
+            return text, []
+        if len(text) > TEXT_MAX:
             raise Invalid(LIMIT)
         marks = _spanning(self.around, text)
         stops: list[int] = []  # where a mark's ends may stop: a character not a space or a line break, or code's
@@ -793,8 +811,9 @@ class _Cleaner:
                     self.spend(0, (why, self.removed[-1]["locator"]))
                 else:
                     self.more += 1
-            if tag.name in PLACES and tag.find_parent("table") is not None:
-                # its place kept, empty: a row span over it, the group it ends, its cell's column (ADR-057 point 3)
+            if tag.name in PLACES and tag.find_parent("table") is not None and tag.find_parent("math") is None:
+                # its place kept, empty: a row span over it, the group it ends, its cell's column (ADR-057 point 3);
+                # not in a formula, whose MathML is the page's (nothing put in it)
                 self.replace(
                     tag, self.soup.new_tag(tag.name, attrs={k: str(v) for k, v in tag.attrs.items() if k in SPANS})
                 )
@@ -869,7 +888,7 @@ class _Cleaner:
         nearest element in `where` that holds what it is read from (what a table shows before it), a comment nowhere."""
         out: list[dict[str, Any]] = []
         run = own if own is not None else self.inline()
-        read: list[PageElement] = []  # what the run is read from
+        read: list[PageElement] = []  # what the run's text is read from (held): what shows some
         # in a heading, only a block that is no container is one of its own (a table, when it holds data: one that
         # lays out the page is containers): the rest is the heading's text
         kinds = OWN_BLOCKS if self.level is not None else BLOCKS
@@ -878,8 +897,7 @@ class _Cleaner:
             return _is_block(tag, kinds) and (tag.name != "table" or self.level is None or id(tag) in self.data)
 
         def settle() -> None:
-            shown = [node for node in read if not isinstance(node, PreformattedString)]
-            out.extend(self.paragraph(run, _holding(shown, where) if held and shown else where))
+            out.extend(self.paragraph(run, _holding(read, where) if read else where))
 
         stack = list(reversed(list(nodes)))
         while stack:
@@ -899,8 +917,10 @@ class _Cleaner:
                 read.clear()
                 out.extend(self.of(node))
             else:
+                before = len(run.parts)
                 run.gather(node)
-                read.append(node)
+                if held and NOT_SPACE.search("".join(run.parts[before:])):  # it shows text (not whitespace alone)
+                    read.append(node)
         if run is not own:
             settle()
         return out
@@ -1020,13 +1040,13 @@ class _Cleaner:
         own = [tag for tag in figure.find_all(["img", "figcaption"])
                if tag.find_parent("figure") is figure and self.reached(tag, figure)]  # fmt: skip
         images = [tag for tag in own if tag.name == "img"]
+        if not images:  # no caption is told: each is read where it is
+            return self.blocks_of(figure.children, figure)
         captions = [
             tag for tag in own
             if tag.name == "figcaption" and tag.find_parent(["figure", "figcaption", *HEADINGS]) is figure
             and not _holds(tag, _is_block) and not self.marked(tag, figure)
         ]  # fmt: skip
-        if not images:
-            return self.blocks_of(figure.children, figure)
         self.skip.update(id(caption) for caption in captions)
         out = self.blocks_of(figure.children, figure)
         inline = _Inline(self.base)
@@ -1059,8 +1079,7 @@ class _Cleaner:
                 between.insert(0, kind)  # the outer first
         probe = _Inline(self.base, (*self.around, *between))
         probe.gather(caption)
-        _text, marks = probe.done(None)  # a caption is no block's text: none of its bound
-        return bool(marks)
+        return probe.holds_mark()
 
     def table_of(self, table: Tag) -> list[dict[str, Any]]:
         """A table of data as one block: its cells row by row (`cells`), its caption; its text the cells' text, a tab
@@ -1073,16 +1092,15 @@ class _Cleaner:
         if not rows:
             return before
         cells: list[list[dict[str, Any]]] = []
-        length = -1  # the table's text so far: its cells', a tab or a line before each but the first
+        length = 0  # the table's text so far: its cells', a tab or a line before each but the first
         for row in rows:
             cells.append([])
             for cell in row:
-                if length >= 0:
+                if len(cells) > 1 or cells[0]:
                     self.spend(0, ("\t",))  # the tab or line before it, in the table's text (as many bytes)
-                cells[-1].append(self.cell(cell, downs.get(id(cell), 1)))
-                length += 1 + len(cells[-1][-1]["text"])
-                if length > TEXT_MAX:  # past a block's text: refused now, no cell after it made
-                    raise Invalid(LIMIT)
+                    length += 1
+                cells[-1].append(self.cell(cell, downs.get(id(cell), 1), TEXT_MAX - length))
+                length += len(cells[-1][-1]["text"])
         attrs: dict[str, Any] = {"cells": cells}
         # its captions, each read on its own as a figure's are (math its TeX or text, its MathML bounded with the
         # body's; no mark), those with text a space apart
@@ -1098,12 +1116,15 @@ class _Cleaner:
         text = "\n".join("\t".join(cell["text"] for cell in row) for row in cells)
         return [*before, self.block("table", table, text, attrs, counted=True)]
 
-    def cell(self, cell: Tag, down: int) -> dict[str, Any]:
+    def cell(self, cell: Tag, down: int, room: int) -> dict[str, Any]:
         """A cell's text (a block in it a line of its own), its marks (an inline element's around the table too),
-        whether a header, its spans (`down`: the rows it spans, _downs); counted as it is made, as a block is."""
+        whether a header, its spans (`down`: the rows it spans, _downs); counted as it is made, as a block is. Its text
+        past `room` (what the table's text may still hold: a block's) is refused before its addresses are resolved."""
         inline = self.inline(cell=True)
         inline.gather(cell)
         text, marks = inline.done()
+        if len(text) > room:
+            raise Invalid(LIMIT)
         entry: dict[str, Any] = {"text": text, "header": cell.name == "th"}
         if (across := _span(cell, "colspan") or 1) > 1:
             entry["colspan"] = across

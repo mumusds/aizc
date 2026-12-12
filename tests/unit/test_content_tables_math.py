@@ -2,6 +2,7 @@
 of cells, a table that lays out the page is read as containers, math keeps its TeX and the page's MathML. Every page
 cleaned here is checked as a Canonical AST (canonical.checked)."""
 
+import bisect
 import itertools
 import sys
 from types import CodeType
@@ -119,14 +120,20 @@ def test_what_is_in_a_table_but_in_no_cell_comes_before_it() -> None:
      ("<table><tr>甲<td>1</tr><tr><img src=/i.png>乙<td>2</tr></table>",
       [("甲", "table > tr:nth-of-type(1)"), ("", "table > tr:nth-of-type(2) > img"),
        ("乙", "table > tr:nth-of-type(2)")]),
-     ("<table><tr>甲<td>1</tr><tr><!-- 注 --><td>2</tr></table>", [("甲", "table > tr:nth-of-type(1)")])],
+     ("<table><tr>甲<td>1</tr><tr><!-- 注 --><td>2</tr></table>", [("甲", "table > tr:nth-of-type(1)")]),
+     ("<table><tr>甲<td>1</td></tr><tr><span><!-- 注 --></span><td>2</td></tr></table>",
+      [("甲", "table > tr:nth-of-type(1)")]),
+     ("<table><tr>甲<td>1</tr><tr><a href=/x></a><td>2</tr></table>", [("甲", "table > tr:nth-of-type(1)")]),
+     ("<table><tr>甲<td>1</tr><tr><math></math><td>2</tr></table>", [("甲", "table > tr:nth-of-type(1)")]),
+     ("<table><tr>甲<td>1</tr><tr>\u00a0<td>2</tr></table>", [("甲\u00a0", "table > tr:nth-of-type(1)")])],
     ids=["in a row", "in a group", "in the table", "in two rows: one run, as a browser shows it", "in one of rows",
-         "parted by a rule", "parted by an image", "a comment in another row"],
+         "parted by a rule", "parted by an image", "a comment in another row", "a comment in an element",
+         "an empty link", "an empty formula", "whitespace alone in another row"],
 )  # fmt: skip
 def test_what_is_in_no_cell_is_where_it_was(html: str, before: list[tuple[str, str]]) -> None:
     """ADR-057 point 3 (ADR-056 point 6): what a browser shows before the table is read as it shows it (a run across
-    rows is one); each paragraph of it is where all of its text was: the nearest element that holds it (a comment,
-    not shown, is nowhere)."""
+    rows is one); each paragraph of it is where all of its text was: the nearest element that holds what shows text
+    in it (not whitespace alone: a comment, an empty element, U+00A0 alone are nowhere)."""
     found = cleaned(html)
     assert [(b["text"], b["origin"]["locator"]) for b in found if b["type"] != "table"] == before
 
@@ -314,10 +321,16 @@ def test_a_table_that_lays_out_the_page_is_read_as_containers(html: str, expecte
     assert [(b["type"], b["text"]) for b in cleaned(html)] == expected
 
 
-def test_a_cell_is_the_body_only_in_a_table_that_lays_out_the_page() -> None:
-    data = cleaned("<h1>T</h1><table><tr><td><p>one</p><p>two</p></td><td><pre>a</pre></td></tr></table>")
+@pytest.mark.parametrize("group", ["", "thead", "tbody", "tfoot"], ids=["rows", "in thead", "in tbody", "in tfoot"])
+def test_a_cell_is_the_body_only_in_a_table_that_lays_out_the_page(group: str) -> None:
+    """ADR-057 point 2 (ADR-056 point 5): a table of data, its cells, rows and groups are no body (it climbs out of
+    them); in a table that lays out the page they are containers: a cell is the body, and neither its row nor its group
+    makes the body climb out to the table (the navigation beside it is not read)."""
+    start, end = (f"<{group}>", f"</{group}>") if group else ("", "")
+    data = cleaned(f"<h1>T</h1><table>{start}<tr><td><p>one</p><p>two</p></td><td><pre>a</pre></td></tr>{end}</table>")
     assert [(b["type"], b["text"]) for b in data] == [("heading", "T"), ("table", "one\ntwo\ta")]
-    layout = cleaned("<table><tr><td><a href=/>nav</a></td><td><p>" + "text " * 300 + "</p><p>more</p></td></table>")
+    cell = "<td><p>" + "text " * 300 + "</p><p>more</p></td>"
+    layout = cleaned(f"<table>{start}<tr><td><a href=/>nav</a></td>{cell}</tr>{end}</table>")
     assert [b["text"] for b in layout] == [("text " * 300).strip(), "more"]
 
 
@@ -516,6 +529,33 @@ def test_katex_in_a_formula_is_the_formula_s_mathml_as_written(inner: str) -> No
     [math] = cleaned(html)
     assert math["attrs"]["mathml"] == html
     assert len(math["attrs"]["mathml"]) == 200_000
+
+
+@pytest.mark.parametrize("size", [200_000, 200_001])
+@pytest.mark.parametrize(
+    ("before", "dropped", "after", "rule"),
+    [("</tr>", "<tr aria-hidden=true><td>隐</td></tr>", "</table>", "hidden"),
+     ("</td>", "<td class=ad colspan=2>广告</td>", "</tr></table>", "advertising")],
+    ids=["a hidden row", "an advert's cell"],
+)  # fmt: skip
+def test_a_table_s_part_dropped_in_a_formula_leaves_no_place(
+    before: str, dropped: str, after: str, rule: str, size: int
+) -> None:
+    """ADR-057 points 3, 4 and 7: a table in a formula's annotation is its MathML, read whole: a part of it dropped
+    (and recorded) leaves no place there (nothing is put in a formula), so the MathML is the page's but for it, and
+    so is its length (200,000 characters kept, 200,001 refused)."""
+    frame = ('<math display="block"><mi>x</mi><annotation-xml encoding="text/html"><table><tr><td>y</td></tr></table>'
+             "<mtext></mtext></annotation-xml></math>")  # fmt: skip
+    kept = frame.replace("<mtext></mtext>", "<mtext>" + "z" * (size - len(frame)) + "</mtext>")
+    page = kept.replace(before + after, before + dropped + after)
+    if size > 200_000:
+        with pytest.raises(Invalid) as caught:
+            extracting.extract(page, URL)
+        assert caught.value.code == "AST_LIMIT_EXCEEDED"
+    else:
+        found = extracted(page)
+        assert [b["attrs"]["mathml"] for b in found["blocks"]] == [kept]
+        assert [entry["rule"] for entry in found["report"]["removed"]] == [rule]
 
 
 @pytest.mark.parametrize("size", [200_000, 200_001])
@@ -822,12 +862,19 @@ def test_a_cell_counts_its_keys_its_text_twice_and_the_tab_before_it(monkeypatch
     assert least(11) - least(10) == extracting.CELL_SKELETON + 2 * len("xy") + len("\\t")  # a tab, as JSON writes it
 
 
-@pytest.mark.parametrize("last", [801, 802])
+@pytest.mark.parametrize(
+    ("after", "kept"),
+    [("<td><a href='/late'>" + "y" * 801 + "</a>", True), ("<td>" + "x" * 802 + "<td><a href='/late'>y</a>", False),
+     ("<td>" + "x" * 801 + "<td><a href='/late'>y</a>", False),
+     ("<td>" + "x" * 801 + "<tr><td><a href='/late'>y</a>", False)],
+    ids=["at the bound", "past it", "at it, a cell after", "at it, a row after"],
+)  # fmt: skip
 def test_a_table_past_a_block_s_text_is_refused_as_its_cells_are_made(
-    monkeypatch: pytest.MonkeyPatch, last: int
+    monkeypatch: pytest.MonkeyPatch, after: str, kept: bool
 ) -> None:
     """ADR-057 point 7: a table's text (its cells', a tab or a line between them) is bounded as a block's, as its
-    cells are made: past 200,000 characters no cell after is made (its address not resolved); 200,000 are kept."""
+    cells are made: once past 200,000 characters (a cell's text or the tab or line before one) no address is resolved;
+    200,000 are kept."""
     made: list[str] = []
     resolve = extracting._url
 
@@ -836,13 +883,13 @@ def test_a_table_past_a_block_s_text_is_refused_as_its_cells_are_made(
         return resolve(base, value, schemes)
 
     monkeypatch.setattr(extracting, "_url", counted)
-    full = "".join("<td>" + "x" * 1_000 for _ in range(199))  # 199,000 characters, 198 tabs
-    if last == 801:  # 199,000 + 199 tabs + 801: the table's text is 200,000 characters
-        block = table(f"<table><tr>{full}<td><a href='/late'>{'y' * 801}</a></table>")
+    full = "".join("<td>" + "x" * 1_000 for _ in range(199))  # 199,000 characters, 198 tabs, and one before the next
+    if kept:
+        block = table(f"<table><tr>{full}{after}</table>")
         assert (len(block["text"]), made) == (200_000, ["/late"])
-    else:  # 200,001 characters before the last cell
+    else:
         with pytest.raises(Invalid) as caught:
-            extracting.extract(f"<table><tr>{full}<td>{'x' * 802}<td><a href='/late'>y</a></table>", URL)
+            extracting.extract(f"<table><tr>{full}{after}</table>", URL)
         assert (caught.value.code, made) == ("AST_LIMIT_EXCEEDED", [])
 
 
@@ -896,6 +943,54 @@ def test_a_paragraph_past_its_bound_is_refused_before_its_marks_are_trimmed(
     else:
         [paragraph] = cleaned(page)
         assert (paragraph["attrs"]["marks"], counts) == ([{"type": "del", "start": 0, "end": 1}], [size])
+
+
+@pytest.mark.parametrize(
+    "html",
+    [
+        "<figure><img src=/i.png><figcaption>{t}</figcaption></figure>",
+        "<table><caption>{t}</caption><tr><td>1<td>2</table>",
+    ],
+    ids=["a figure's", "a table's"],
+)
+def test_a_caption_is_no_block_s_text(html: str) -> None:
+    """ADR-057 point 7 (ADR-056 points 9 and 12): a caption is an attribute, not a block's text: past a block's bound
+    (200,000 characters) it is kept (the answer's size bounds it)."""
+    found = [b for b in cleaned(html.format(t="x" * 200_001)) if b["type"] in ("image", "table")]
+    assert [len(b["attrs"]["caption"]) for b in found] == [200_001]
+
+
+@pytest.mark.parametrize("space", ["\u3000", "\u00a0"])
+def test_a_paragraph_of_whitespace_alone_past_the_bound_is_none(space: str) -> None:
+    """ADR-056 points 5 and 12: whitespace alone (of any kind) makes no paragraph, however long, a mark around it or
+    not: the bound is a block's text's, and no block is made of it."""
+    for paragraph in (space * 200_001, f"<del>{space * 200_001}</del>"):
+        assert _kinds(f"<p>正文</p><p>{paragraph}</p>") == [("paragraph", "正文")]
+
+
+@pytest.mark.parametrize("image", ["", "<img src=/i.png>"], ids=["no image", "an image"])
+def test_a_marked_caption_past_the_bound_is_refused_before_its_marks_are_trimmed(
+    monkeypatch: pytest.MonkeyPatch, image: str
+) -> None:
+    """ADR-057 point 7 (ADR-056 points 9 and 12): a caption with a mark is read where it is, a paragraph: past a
+    block's bound it is refused before any mark is trimmed (no index of where their ends stop); whether it has a mark
+    is told, when an image could take it, by one count of its whitespace."""
+    counts: list[str] = []
+    accumulated, trimmed = itertools.accumulate, bisect.bisect_left
+
+    def counted(*args: Any, **kwargs: Any) -> Any:
+        counts.append("accumulate")
+        return accumulated(*args, **kwargs)
+
+    def bisected(*args: Any, **kwargs: Any) -> Any:
+        counts.append("bisect")
+        return trimmed(*args, **kwargs)
+
+    monkeypatch.setattr(extracting, "accumulate", counted)
+    monkeypatch.setattr(extracting, "bisect_left", bisected)
+    with pytest.raises(Invalid) as caught:
+        extracting.extract(f"<figure>{image}<figcaption><del>a</del>{'x' * 200_000}</figcaption></figure>", URL)
+    assert (caught.value.code, counts) == ("AST_LIMIT_EXCEEDED", ["accumulate"] if image else [])
 
 
 class _Spent(Exception):
