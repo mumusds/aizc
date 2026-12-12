@@ -695,7 +695,7 @@ class _Cleaner:
         """`tag`'s blocks: a heading's text is a heading of its level, around any block in it that is no container (an
         image, code…), which is read as a block of its own, outside the heading."""
         level = self.level
-        self.level = HEADINGS.get(tag.name, None if _is_block(tag, OWN_BLOCKS) else level)
+        self.level = HEADINGS.get(tag.name, None if tag.name in OWN_BLOCKS else level)
         try:
             return self.blocks(tag)
         finally:
@@ -960,7 +960,7 @@ def extract(html: str, url: str, xhtml: bool = False) -> dict[str, Any]:
     cleaner.drop()
     root = _root(soup)
     for node in reversed([root, *root.parents]):  # the body in a link, or a link itself: its mark is on its blocks
-        kind = _written_mark(node) if not _is_block(node) else None
+        kind = _written_mark(node) if node.name not in BLOCKS else None
         if kind is not None:
             cleaner.around.append(kind)
     blocks = cleaner.blocks_of(root.children, root)
