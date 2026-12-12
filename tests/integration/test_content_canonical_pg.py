@@ -35,15 +35,20 @@ def engine(live_db: LiveDatabase) -> Iterator[Engine]:
     made.dispose()
 
 
-def test_a_version_read_back_from_jsonb_is_checked_and_hashed_alike(engine: Engine) -> None:
+@pytest.mark.parametrize("optional", ["left out", "null"])
+def test_a_version_read_back_from_jsonb_is_checked_and_hashed_alike(engine: Engine, optional: str) -> None:
     doc = copy.deepcopy(FIXTURE)
+    if optional == "null":  # the source's author and publication time, a page: left out, or null (review R3-01)
+        doc["source"] |= {"author": None, "published_at": None}
+        doc["blocks"][0]["origin"]["page"] = None
     numbers = {"id": "b_numbers", "type": "table", "text": "n", "attrs": {"numbers": NUMBERS, "cells": [[1.0, -0.0]]},
                "children": [], "origin": {"locator": "table"}}  # fmt: skip
     numbers["content_hash"] = canonical.block_hash(numbers)
     doc["blocks"].append(numbers)
-    canonical.checked(doc)
-    with engine.connect() as conn:
-        back = conn.execute(text("SELECT CAST(:ast AS jsonb)"), {"ast": json.dumps(doc)}).scalar_one()
+    with engine.connect() as conn:  # what checked gives back, as the versions are written
+        back = conn.execute(
+            text("SELECT CAST(:ast AS jsonb)"), {"ast": json.dumps(canonical.checked(doc))}
+        ).scalar_one()
     read = back["blocks"][-1]["attrs"]["numbers"]
     # jsonb gives these back in another notation: integers, and a zero with no sign
     assert all(isinstance(read[key], int) for key in ("big", "huge", "largest"))

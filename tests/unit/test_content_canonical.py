@@ -2,7 +2,9 @@
 tree's bounds, ids once a version, each block's payload hash, a version's hash; and what keeps a body faithful from one
 version to the next (fidelity, as validation/reference.py's validate_preservation)."""
 
+import collections
 import copy
+import enum
 import hashlib
 import json
 import tracemalloc
@@ -53,8 +55,22 @@ def code(raised: Callable[[], Any]) -> str:
 
 def test_the_fixture_is_a_canonical_ast_and_its_hashes_are_its_blocks() -> None:
     SCHEMA.validate(FIXTURE)
-    parsed = canonical.checked(FIXTURE)
-    assert [b.id for b in parsed.blocks] == ["b_intro", "b_code", "b_image"]
+    assert canonical.checked(FIXTURE) is FIXTURE
+    assert [b["id"] for b in canonical.walk(FIXTURE["blocks"])] == ["b_intro", "b_code", "b_image"]
+
+
+@pytest.mark.parametrize("optional", ["left out", "null"])
+def test_checked_gives_back_the_document_it_was_given_as_given(optional: str) -> None:
+    # nothing filled in (an author, a publication time, a page left out stay left out): what is hashed is what is
+    # stored (review R3-01)
+    doc = copy.deepcopy(FIXTURE)
+    if optional == "null":
+        doc["source"] |= {"author": None, "published_at": None}
+        doc["blocks"][0]["origin"]["page"] = None
+    given = copy.deepcopy(doc)
+    assert canonical.checked(doc) is doc
+    assert doc == given
+    assert canonical.document_hash(canonical.checked(doc)) == canonical.document_hash(given)
 
 
 def _set(path: tuple[Any, ...], value: Any) -> Callable[[dict[str, Any]], None]:
@@ -250,7 +266,20 @@ UNWRITABLE: list[tuple[str, Callable[[], Any]]] = [
     ("bytes", lambda: b"x"),
     ("a set", lambda: {"x"}),
     ("an object whose key is not text", lambda: {1: "x"}),
+    ("a mapping that is not a JSON object", lambda: collections.UserDict({"x": 1})),
+    ("a whole number of a float's own kind", lambda: Whole.ONE),
+    ("a number with a fraction of a float's own kind", lambda: Whole.HALF),
+    ("text of its own kind", lambda: Text.WORD),
 ]
+
+
+class Whole(float, enum.Enum):
+    ONE = 1.0
+    HALF = 0.5
+
+
+class Text(enum.StrEnum):
+    WORD = "词"
 
 
 @pytest.mark.parametrize(("name", "value"), UNWRITABLE, ids=[name for name, _ in UNWRITABLE])
@@ -311,6 +340,24 @@ def test_the_one_serialization_writes_no_number_json_has_not() -> None:
 
 
 # ---------------------------------------------------------------- the tree
+
+
+def test_the_codes_are_the_ones_adr_054_writes() -> None:
+    loop = block("quote", "", id="b_loop")
+    loop["children"].append(loop)
+    changed = block("paragraph", "原文")
+    changed["text"] += "改"
+    cases = [
+        ("AST_LIMIT_EXCEEDED", document(nested(33))),
+        ("AST_CYCLE", document(loop)),
+        ("AST_INVALID", {"blocks": "x"}),
+        ("AST_DUPLICATE_ID", document(block("paragraph", "一", id="b_a"), block("paragraph", "二", id="b_a"))),
+        ("AST_HASH_MISMATCH", document(changed)),
+    ]
+    for written, doc in cases:
+        with pytest.raises(Invalid) as caught:
+            canonical.checked(doc)
+        assert (caught.value.code, str(caught.value)) == (written, written)  # the code, and nothing of the document
 
 
 def nested(depth: int) -> dict[str, Any]:
@@ -580,6 +627,21 @@ def test_a_nested_block_s_text_changed_alone_is_a_change(container: str) -> None
 
     assert fidelity.preserved(tree("A"), tree("A"))
     assert not fidelity.preserved(tree("A"), tree("B"))
+
+
+@pytest.mark.parametrize("change", ["dropped", "added"])
+def test_a_frozen_block_with_no_text_dropped_or_added_is_a_change(change: str) -> None:
+    # its content all in its attributes: the text alone would not tell (review R3-03)
+    empty = block("table", "", {"cells": [["a", "b"]]}, id="b_empty")
+    with_it = [*body(), empty]
+    before, after = (with_it, body()) if change == "dropped" else (body(), with_it)
+    assert not fidelity.preserved(before, after)
+
+
+def test_paragraphs_merged_with_their_text_in_order_are_no_change() -> None:
+    two = [block("paragraph", "第一句。", id="b_1"), block("paragraph", "第二句。", id="b_2")]
+    assert fidelity.preserved(two, [block("paragraph", "第一句。第二句。", id="b_1")])
+    assert not fidelity.preserved(two, [block("paragraph", "第二句。第一句。", id="b_1")])
 
 
 def test_a_container_s_text_is_its_own() -> None:

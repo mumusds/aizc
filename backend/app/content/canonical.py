@@ -1,6 +1,7 @@
 """The Canonical AST (contracts/content.schema.json; docs/10 sections 2 and 8; ADR-054).
 
-`checked` takes a document as JSON gives it and returns it as the contract has it, or raises Invalid with a fixed code:
+`checked` takes a document as JSON gives it and gives back that same document, as it was given (what is hashed is what
+is stored, nothing filled in; review R3-01), or raises Invalid with a fixed code:
 the tree walked within its bounds first, one block at a time (depth at most 32 below the top, 20,000 blocks in all;
 AST_LIMIT_EXCEEDED, never cut short, the rest not laid out first); the document one that can be written as JSON (no NaN
 or infinity, no lone surrogate, nothing JSON has not, not nested past what can be written); the schema, as strict (no
@@ -8,8 +9,8 @@ other field, no value of another type), with the patterns matched whole (`re.ful
 through) and the formats as their RFCs have them (the repo's one reading of each: `app.links.absolute_uri`,
 `app.api.schemas.moment_bound`); every block's id once in the version; and every block's `content_hash` its payload's
 hash (`block_hash`). A version's own hash (`content_versions.content_hash`) is the hash of the whole document as checked
-(`document_hash`). Every hash is of `canonical_json`, which writes a number as PostgreSQL's jsonb gives it back: a
-version read back from the table hashes as it did when written.
+(`document_hash`). Every hash is of `canonical_json`, which writes each number by its decimal value, whatever notation
+PostgreSQL's jsonb gives it back in: a version read back from the table hashes as it did when written.
 """
 
 import hashlib
@@ -162,19 +163,25 @@ class Document(_Strict):
 
 
 def _as_stored(value: Any) -> Any:
-    """A JSON value as PostgreSQL's jsonb gives it back (review R2-01): jsonb keeps a number's decimal value and reads
-    one with no fraction back as an integer, so a number with no fraction is written as that integer (`1e20`, `100.0`,
-    `-0.0` as `100000000000000000000`, `100`, `0`; the decimal the float is written as, not its binary value); any
-    other number, text, truth and null as they are. TypeError for what JSON has not (a key not text, bytes, a set)."""
-    if isinstance(value, Mapping):
-        if not all(isinstance(key, str) for key in value):
+    """A JSON value by its decimal values (review R2-01, R3-05): jsonb keeps a number's decimal value, and the notation
+    it gives it back in may change (`1e+20` back as the integer `100000000000000000000`, `-0.0` as `0.0`; the driver
+    may give an int or a float), so a number whose decimal value has no fraction is written as that integer (`1e20`,
+    `100.0`, `-0.0` as `100000000000000000000`, `100`, `0`; the decimal the float is written as, not its binary value);
+    any other number, text, truth and null as they are. Only JSON's own kinds, as JSON gives them (a dict with text
+    keys, a list, text, an int, a float, a truth, null; review R3-02): TypeError for anything else, a mapping or a
+    number of another kind included, which `json.dumps` would write otherwise or not at all."""
+    kind = type(value)
+    if kind is dict:
+        if not all(type(key) is str for key in value):
             raise TypeError("an object's keys are text")
         return {key: _as_stored(item) for key, item in value.items()}
-    if isinstance(value, list | tuple):
+    if kind is list or kind is tuple:
         return [_as_stored(item) for item in value]
-    if isinstance(value, float) and value.is_integer():  # finite: NaN and infinity are left for json to refuse
-        return int(Decimal(repr(value)))
-    return value  # json.dumps refuses what JSON has not (TypeError)
+    if kind is float:  # finite or not: NaN and infinity are left for json to refuse
+        return int(Decimal(repr(value))) if value.is_integer() else value
+    if value is None or kind is str or kind is int or kind is bool:
+        return value
+    raise TypeError(f"JSON has no {kind.__name__}")
 
 
 def canonical_json(value: Any) -> bytes:
@@ -217,15 +224,15 @@ def walk(blocks: Sequence[Any]) -> Iterator[Mapping[str, Any]]:
         levels.append((iter(block["children"]), ancestors | {id(block)}))
 
 
-def checked(document: Mapping[str, Any]) -> Document:
-    """The document as the contract has it (see the module's docstring), or Invalid."""
+def checked(document: Mapping[str, Any]) -> Mapping[str, Any]:
+    """The document it was given, once it is one the contract has (see the module's docstring), or Invalid."""
     blocks = document.get("blocks") if isinstance(document, Mapping) else None
     if not isinstance(blocks, list):
         raise Invalid(INVALID)
     every = list(walk(blocks))  # bounded before anything recurses into it
     try:
         canonical_json(document)  # what every hash is of; nothing JSON cannot write (R1-02)
-        parsed = Document.model_validate(document)
+        Document.model_validate(document)
     except (ValueError, TypeError, RecursionError):  # a ValidationError is a ValueError
         raise Invalid(INVALID) from None
     ids = [block["id"] for block in every]
@@ -233,7 +240,7 @@ def checked(document: Mapping[str, Any]) -> Document:
         raise Invalid(DUPLICATE_ID)
     if any(block["content_hash"] != block_hash(block) for block in every):
         raise Invalid(HASH_MISMATCH)
-    return parsed
+    return document
 
 
 def document_hash(document: Mapping[str, Any]) -> str:
