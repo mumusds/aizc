@@ -537,10 +537,8 @@ class _Inline:
             self.add(text, as_is=lined)
             math = {"type": "math", "start": start, "end": self.length, "notation": notation}
             mathml = self.page.mathml(node) if self.page is not None else None
-            # no MathML (a TeX script): its TeX as written, as the text is collapsed
-            self.marks.append(
-                {**math, "mathml": mathml} if mathml else {**math, "tex": text} if notation == "tex" else math
-            )
+            # no MathML (a TeX script; a blank one marks no text): its TeX as written, as the text is collapsed
+            self.marks.append({**math, "mathml": mathml} if mathml else {**math, "tex": text})
         elif lined and node.name == "pre":  # code, as written
             self.add(_pre_text(node), as_is=True)
             self.kept.append({"type": "code", "start": start, "end": self.length})
@@ -648,10 +646,11 @@ class _Cleaner:
 
     def formulas(self) -> None:
         """KaTeX's display math, once what it hides is dropped (its rendering): the <math> in it is display math,
-        where it is (nothing else in the wrapper is lost); not in code (as written)."""
+        where it is (nothing else in the wrapper is lost). In code it is code, read as written: a block in a <pre> is
+        none."""
         for wrapper in self.soup.find_all(class_="katex-display"):
             shown = wrapper.find("math")
-            if isinstance(shown, Tag) and shown.find_parent("pre") is None:
+            if isinstance(shown, Tag):
                 shown["display"] = "block"
 
     def tables(self) -> None:
@@ -996,12 +995,12 @@ class _Cleaner:
 
     def formula(self, math: Tag) -> list[dict[str, Any]]:
         """A math block (_formula): its TeX (`notation` tex), else its text as shown (`notation` text); the page's
-        MathML in `mathml`, within its bound whether or not the formula is shown; an inline element's mark around it on
-        all of its text."""
+        MathML in `mathml` (within its bound: bounded, whether or not the formula is shown); an inline element's mark
+        around it on all of its text."""
         text, notation = _formula(math)
-        mathml = self.mathml(math)
         if not text:
             return []
+        mathml = self.mathml(math)
         attrs: dict[str, Any] = {"notation": notation, "marks": _spanning(self.around, text)}
         if mathml:
             attrs["mathml"] = mathml

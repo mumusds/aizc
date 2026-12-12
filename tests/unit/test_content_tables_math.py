@@ -5,6 +5,7 @@ cleaned here is checked as a Canonical AST (canonical.checked)."""
 from typing import Any
 
 import pytest
+from bs4 import BeautifulSoup, Tag
 
 from app.content import canonical
 from app.content import extract as extracting
@@ -353,6 +354,9 @@ def test_what_is_beside_katex_s_math_is_read() -> None:
     assert [(b["type"], b["text"]) for b in found] == [("paragraph", "t"), ("paragraph", "说明"), ("math", "x"),
                                                        ("paragraph", "后")]  # fmt: skip
     assert found[2]["origin"]["locator"] == "div > math"
+    hidden = "<span aria-hidden=true><math><mi>r</mi></math></span>"  # its rendering first: dropped before it is read
+    assert _kinds(f"<p>t</p><div class=katex-display>{hidden}<math><mi>x</mi></math></div>") == [
+        ("paragraph", "t"), ("math", "x")]  # fmt: skip
 
 
 @pytest.mark.parametrize(
@@ -524,6 +528,8 @@ def test_mathml_is_bounded_in_the_body_only() -> None:
     read, nor one a page writes as a TeX script (it has no MathML: its TeX is a block's text, or a mark's)."""
     aside = "<aside><math><annotation-xml>" + "y" * 200_001 + "</annotation-xml></math></aside>"
     assert _kinds("<article><p>" + "正文" * 10 + "</p></article>" + aside) == [("paragraph", "正文" * 10)]
+    code = "<pre>a<math>" + "<mi>x</mi>" * 20_000 + "</math></pre>"  # code: its text as written, no MathML
+    assert _kinds(code) == [("code", "a" + "x" * 20_000)]
     tex = "x" * 199_990
     [paragraph] = cleaned(f"<p>a <script type='math/tex'>{tex}</script></p>")
     assert paragraph["attrs"]["marks"] == [{"type": "math", "start": 2, "end": 199_992, "notation": "tex", "tex": tex}]
@@ -538,6 +544,11 @@ def test_a_formula_s_tex_is_its_own() -> None:
     [math] = cleaned(f"<math display=block><mi>x</mi>{inner}</math>")
     assert (math["text"], math["attrs"]["notation"]) == ("x", "text")
     assert "bad" in math["attrs"]["mathml"]
+    nested = "<mrow><math><annotation encoding='application/x-tex'>bad</annotation></math></mrow>"  # first in it
+    [math] = cleaned(f"<math display=block>{nested}<annotation encoding='application/x-tex'>good</annotation></math>")
+    assert (math["text"], math["attrs"]["notation"]) == ("good", "tex")
+    [math] = cleaned(f"<math display=block><mi>x</mi><!-- not shown -->{nested}</math>")
+    assert (math["text"], math["attrs"]["notation"]) == ("x", "text")
 
 
 def test_an_inline_tex_script_keeps_its_tex_as_written() -> None:
@@ -550,15 +561,19 @@ def test_an_inline_tex_script_keeps_its_tex_as_written() -> None:
 
 
 def test_code_scores_as_written() -> None:
-    """ADR-056 point 5: math in code is code (its text as written) when the body is scored, not a formula."""
+    """ADR-056 point 5: math in code is code (its text as written) when the body is scored, not a formula; so in a
+    candidate in code."""
     code = "<article><pre><math><mi>123456</mi><annotation encoding='application/x-tex'>x</annotation></math></pre>"
     assert _kinds(code + "</article><main>ab</main>") == [("code", "123456x")]
+    soup = BeautifulSoup(code.replace("<math>", "<p>a<math>").replace("</pre>", "</p></pre>"), "html.parser")
+    assert isinstance(soup.p, Tag)
+    assert extracting._score(soup.p, {}) == len("a123456x")
 
 
 @pytest.mark.parametrize(
     ("tex", "expected"),
-    [("abcde", [("math", "abcde")]), ("abc", [("paragraph", "四个字符")])],
-    ids=["five against four", "three against four"],
+    [("abcde", [("math", "abcde")]), ("abc", [("paragraph", "四个字符")]), ("a b c", [("paragraph", "四个字符")])],
+    ids=["five against four", "three against four", "three and two spaces against four"],
 )
 def test_a_formula_scores_its_text_once(tex: str, expected: list[Any]) -> None:
     """ADR-057 point 4: a formula scores the text it is read as (its TeX, not what it shows: x), once; an article of
