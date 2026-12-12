@@ -397,11 +397,20 @@ def fetching_now(state: str, error_code: str | None, fetch_job: str | None, job_
 AGAIN = ("queued", "retry_wait", "running")  # the first job queued again after a failure, as getIngestion shows it
 LOCK_SAVE = text("SELECT state FROM ingestions WHERE workspace_id = :ws AND id = :id FOR UPDATE")
 LOCK_JOBS = text(
-    """SELECT id, state, type, item_id, error_code FROM jobs WHERE workspace_id = :ws AND ingestion_id = :id
+    """SELECT id, state, type, item_id, error_code, dedupe_key FROM jobs WHERE workspace_id = :ws AND ingestion_id = :id
        ORDER BY id FOR UPDATE"""
 )  # every job of the save, whatever its state: one a retry is queuing is waited for, then seen queued
 # Its items as they stand, read under the save's row, which every writer of them takes first.
 ITEMS = text("SELECT id, state, error_code FROM ingestion_items WHERE workspace_id = :ws AND ingestion_id = :id")
+# The key of each item's extract job, as READ_STATUS works it out: the hash in it is the original's its resource points
+# at now (ADR-058 point 3); an item whose resource is gone or points at none has no extract job shown, or found here.
+EXTRACT_KEYS = text(
+    """SELECT :extract_head || i.id::text || ':' || a.sha256 || :extract_tail
+       FROM ingestion_items i
+       JOIN resources r ON r.workspace_id = i.workspace_id AND r.id = i.resource_id
+       JOIN artifacts a ON a.workspace_id = r.workspace_id AND a.id = r.source_artifact_id
+       WHERE i.workspace_id = :ws AND i.ingestion_id = :id"""
+)
 # Their times on the clock, after the locks: a worker that changed a job while this waited wrote its own time then,
 # after this transaction's start (now()), and a job's time does not go back.
 CANCEL_SAVE = text(
@@ -472,7 +481,11 @@ def cancel_ingestion(
         return schemas.OK(ok=True)  # cancelled already (a repeat whose answer was lost)
     states = {row.id: row.state for row in held}
     fetches = {row.item_id: (row.state, row.error_code) for row in held if row.type == FETCH}
-    fetches |= {row.item_id: (row.state, row.error_code) for row in held if row.type == EXTRACT}  # the latest stage's
+    ends = {"extract_head": EXTRACT_KEY_HEAD, "extract_tail": EXTRACT_KEY_TAIL}
+    shown_keys = set(conn.execute(EXTRACT_KEYS, params | ends).scalars())  # the receipt's (READ_STATUS)
+    fetches |= {
+        row.item_id: (row.state, row.error_code) for row in held if row.type == EXTRACT and row.dedupe_key in shown_keys
+    }  # the latest stage's
     items = conn.execute(ITEMS, params).all()
     now = [fetching_now(item.state, item.error_code, *fetches.get(item.id, (None, None))) for item in items]
     shown = save.state

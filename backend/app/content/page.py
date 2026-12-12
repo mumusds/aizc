@@ -137,10 +137,17 @@ def read_record(record: bytes) -> Captured:
 
 def _target(uri: str) -> bool:
     """Whether `uri` is one fetch.request_uri writes (TARGET): an absolute URI by RFC 3986 once each % in its path or
-    query that starts no escape is taken as "%25" (fetch.PATH_SAFE keeps such a % as the address had it, the server
-    took it, and warc_record wrote it so; ADR-050 point 3). Its host is checked as it is."""
+    query that starts no escape is taken as "%25" (source_uri: fetch.PATH_SAFE keeps such a % as the address had it,
+    the server took it, and warc_record wrote it so; ADR-050 point 3). Its host is checked as it is."""
+    return TARGET.fullmatch(uri) is not None and absolute_uri(source_uri(uri))
+
+
+def source_uri(uri: str) -> str:
+    """A record's target URI (one _target takes) as a document's source has it: each % in its path or query that
+    starts no escape written "%25" (canonical.checked takes every % as one), its escapes and an empty query as they
+    are (ADR-058 point 4)."""
     found = TARGET.fullmatch(uri)
-    return found is not None and absolute_uri(found["origin"] + _LONE_PERCENT.sub("%25", found["rest"]))
+    return uri if found is None else found["origin"] + _LONE_PERCENT.sub("%25", found["rest"])
 
 
 def _moment(value: str) -> bool:

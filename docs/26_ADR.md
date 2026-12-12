@@ -1851,30 +1851,31 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
 **决定。**
 
 1. **何时排抽取任务。** 抓取任务把原件存下、资源指向它的那个写回里（`fetching._kept`），在同一事务里排一个 `extract` 任务：载荷 `resource_id`、`item_id`、`artifact_id`（只放引用），任务行带 `ingestion_id` 与 `item_id`，去重键 `extract:<item_id>:<原件的 SHA-256>:<抽取版本>`，至多 3 次。资源已不要原件（ADR-050 第 2 条）时不存原件，也不排，项照旧结束。`refreshResource` 重新抓到的（ADR-052）走同一个写回，同样排。
-2. **项等抽取。** 存下原件时这一项留在 `processing`，由抽取任务结束它：抽取以后、不必抽取、失败到底，都是 `succeeded`（链接与原件都在），存入随各项计算。理由：回执跟进一次存入直到它结束；项若在抓取时就结束，回执在取到网页标题以前就停了，标题换不过来（第六片）。这一条改 ADR-050 第 1 条（项由抓取任务结束）与第 4 条（取到时项 `succeeded`）。
+2. **项等抽取。** 存下原件时这一项留在 `processing`，由抽取任务结束它：抽取以后、不必抽取、失败到底，都是 `succeeded`（链接与原件都在），存入随各项计算。理由：回执跟进一次存入直到它结束；项若在抓取时就结束，回执在取到网页标题以前就停了，标题换不过来（第六片）。这一条改 ADR-050 第 1 条（项由抓取任务结束）与第 4 条（取到时项 `succeeded`），以及 ADR-052 第 4 条（重新抓到时项 `succeeded`）。
 3. **管理员的操作与撤销**（照 ADR-050 第 4、5 条对抓取任务的做法）。
    - 管理员取消一个还没有结束的抽取任务以后，没有处理器再结束这一项：`getIngestion` 把它显示为 `cancelled`，存入按各项显示的状态计算；撤销照这样判断。
-   - 一项有抽取任务时，显示跟随抽取任务，不再看抓取任务（那时它已成功）。抽取任务按去重键读：项、资源的原件的哈希、抽取版本。
+   - 一项有抽取任务时，显示跟随抽取任务，不再看抓取任务（那时它已成功）。抽取任务按去重键读：项、资源现在指向的原件的哈希、抽取版本。回执与撤销用这同一个规则找它（撤销也不按项找）：资源不在了、不再指向原件或指向了别的原件时，两者都找不到它，这一项照抓取任务显示与判断（`processing`），可以撤销。
    - 管理员重试失败的抽取任务时项已经结束（`succeeded`），不改回；成功时照第 6 条写版本。
    - 存入还有项在等抽取时可以撤销（`getIngestion` 是 `processing`）：它没有结束的任务（含抽取任务）一起取消，运行中的抽取的写回整个回滚，项 `cancelled`，资源照 ADR-050 第 5 条处理。
 4. **一次尝试。**
    - 先读资源。下列情形不抽取，任务成功，这一项结束为 `succeeded`：资源不在了、不再是文章、指向的原件不是载荷里的那一个、已有正文版本（`current_version_id` 不空）。回收站里的资源照样抽取：它可以恢复，恢复以后就有正文。
+   - 再找同一原件（按它的哈希）、解析版本与管线版本的版本（docs/09 第 4 节：先找有效的产物）。已核对的（`validated`）不读原件、不起子进程，照第 6 条用它；不是已核对的（`candidate`、`rejected`）占着新版本要用的键，不激活，任务失败（`version_not_validated`），失败到底照第 7 条。
    - 再读原件（`storage.read`，核对大小与哈希）。存储读不了时照任务的退避重试（`storage_unavailable`）；原件不可用、损坏时任务失败（`original_unavailable`、`original_corrupt`）。
    - 原件交给子进程的 `extract` 入口。`PARSER_TIMEOUT` 照退避重试。子进程的别的错误代码（`WARC_INVALID`、`NOT_HTML`、`AST_LIMIT_EXCEEDED`、`PARSER_CRASHED`、`PARSER_OUTPUT`）对同一个原件再试也一样，任务直接失败，错误码就是它。回答嵌套得深到父进程读不了的，也是 `PARSER_OUTPUT`。
    - 清洗时去掉网页里的 U+0000：浏览器在正文里忽略它，版本的 `jsonb` 也存不下它。这一条补全 ADR-056。
-   - 父进程把回答拼成文档：`schema_version` 1.0；标题与语言是子进程给的；`source` 是 `{kind: 资源的 source_kind, url: 记录的 WARC-Target-URI, author, published_at, captured_at: 记录的 WARC-Date}`；块是子进程给的。整份用 `canonical.checked` 核对，不信子进程的输出；回答缺键、多键、清洗记录不是对象时是 `PARSER_OUTPUT`，核对不过时是它的代码（`AST_INVALID` 等），任务都失败。没有块的网页照样成为一个版本（正文过短的处理在第七片）。
-   - 租约在子进程运行期间丢了，就什么也不写。
+   - 父进程把回答拼成文档：`schema_version` 1.0；标题与语言是子进程给的；`source` 是 `{kind: 资源的 source_kind, url: 记录的 WARC-Target-URI, author, published_at, captured_at: 记录的 WARC-Date}`；块是子进程给的。地址与时刻由父进程自己从核对过大小与哈希的原件读出（`page.read_record`：只读记录头与正文的长度，不解析网页），子进程回答的必须与它们相同；地址的路径与查询里不构成转义的 `%`（抓取照地址原样发送它，记录照样写下，ADR-050 第 3 条）写成 `%25`，已有的转义与空查询照旧（`canonical.checked` 要求每个 `%` 都是转义）。整份用 `canonical.checked` 核对，不信子进程的输出。回答缺键、多键、地址或时刻不是记录的、编码不是 Encoding 标准的名字、清洗记录不是 ADR-056 第 4 条的样子（每条删除只有规则、定位与字符数，规则是清洗会记的，字符数是非负整数；至多 1000 条，`removed_more` 是非负整数，记满时才大于 0；`folded` 正是文档里折叠的块的 id，按文档顺序），或文档、清洗记录的字符串里有 U+0000（`jsonb` 存不下）时是 `PARSER_OUTPUT`；核对不过时是它的代码（`AST_INVALID` 等），任务都失败。没有块的网页照样成为一个版本（正文过短的处理在第七片）。
+   - 租约在子进程运行期间丢了，就什么也不写：子进程失败或超时也一样（心跳报告丢了的时候，数据库也许还认这份租约，围栏挡不住失败的写回）。
 5. **记录的时刻。** 读原件时 `WARC-Date` 必须有，并且是 ADR-050 第 3 条写的样子（`YYYY-MM-DDThh:mm:ssZ`，真实的时刻），否则是 `WARC_INVALID`（WARC 1.1 要求每条记录都有它）。子进程把它作为 `captured_at` 回答。这一条补全 ADR-055 第 2 条。
 6. **写回**（与任务成功同一事务）。先锁存入记录（`pipeline.lock_save`，与抓取、撤销同一顺序），再锁资源行，重新判断第 4 条的条件；等锁期间变了的，不写版本，只结束这一项。然后：
    - `content_versions` 加一行：
      - `canonical_ast` 是核对过的文档，`content_hash` 是 `canonical.document_hash`；
      - `source_hash` 是原件的 SHA-256，`raw_artifact_id` 是原件；
      - `parser_version` 是 `extract/<抽取版本> bs4/<beautifulsoup4 的版本>`，`pipeline_version` 是 `rules/1`（只有规则清洗，没有模型的结构操作）；
-     - `cleaning_report` 是子进程的清洗记录加读入时用的编码；`fidelity_report` 是 `{}`：还没有结构操作，没有前后两版可核对；
+     - `cleaning_report` 是子进程的清洗记录加读入时用的编码（编码由父进程最后写入，清洗记录里没有这个键）；`fidelity_report` 是 `{}`：还没有结构操作，没有前后两版可核对；
      - `status` 为 `validated`，`author_kind` 为 `parser`。
-     同一资源、原件与两个版本号已有一行时用那一行，不多建。
+     同一资源、原件与两个版本号已有一行时用那一行，不多建；只用已核对的（另一次运行抢先写下的），别的状态的照第 4 条，这次尝试出错，下一次失败。
    - `version_artifacts` 登记原件（`source`）。
-   - 资源：`current_version_id` 指向这个版本，`processing_state` 为 `ready`，`revision` 加一，`content_language` 是网页的语言（为空时不改）。
+   - 资源：`current_version_id` 指向这个版本，`processing_state` 为 `ready`，`revision` 加一，`content_language` 是这个版本（网页）的语言（为空时不改）。
    - 这一项结束为 `succeeded`，存入随之。
    标题仍是链接，换成网页标题在第六片。任务被取消或租约丢了，写回整个回滚（worker 的围栏），迟到的结果不激活任何版本。
 7. **失败到底**（任务的 `when_failed`：直接失败、重试用完、处理出错 3 次）。资源还没有正文版本、仍是 `partial` 时改为 `failed`（docs/09 第 2 节：这一类型要求的正文不可用）；链接与原件都留着（`getAsset` 可以下载原件）；这一项结束为 `succeeded`。管理员重试失败的抽取任务（`admin_job_action`）成功时照第 6 条写，资源成为 `ready`。
@@ -1896,16 +1897,16 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
 
 **验收。** `tests/security/test_extract_job.py` 用真实 PostgreSQL 与本机受控站点验收：
 - **排任务。** 存入一篇文章链接，抓取写回的同一事务里排了抽取任务（载荷、任务行的存入与项、去重键按上面的写法独立算出、至多 3 次），项与存入在抽取以前仍是 `processing`，资源 `partial`。
-- **写版本。** 抽取以后有一个正文版本：`canonical_ast` 通过 `canonical.checked`，各列按第 6 条；来源是重定向以后的地址、记录的时刻、网页的作者与发布时间；原件登记在 `version_artifacts`；资源 `ready`、`current_version_id` 指向它、`revision` 加一、`content_language` 是网页的语言（网页没有语言时不改）、标题不变；项 `succeeded`、存入 `completed`。
-- **不抽取。** 同一个任务再跑一次不多建版本；版本在而资源没有指向它时用它。资源已删除（永久）、不再是文章、指向别的原件、已有版本时不建版本，项照样 `succeeded`；在回收站里照样建。子进程运行期间资源变了，不写版本，项照样结束；租约丢了什么也不写。
+- **写版本。** 抽取以后有一个正文版本：`canonical_ast` 通过 `canonical.checked`，各列按第 6 条；来源是重定向以后的地址、记录的时刻、网页的作者与发布时间；地址里有孤立的 `%` 的网页（四种写法）照样建版本，来源的地址里它写成 `%25`；原件登记在 `version_artifacts`；资源 `ready`、`current_version_id` 指向它、`revision` 加一、`content_language` 是网页的语言（网页没有语言时不改：资源原来的语言留着）、标题不变；项 `succeeded`、存入 `completed`。
+- **不抽取。** 同一个任务再跑一次不多建版本；版本在而资源没有指向它时用它，不起子进程（子进程起不来也用），资源的语言是那个版本的；同一键的版本不是已核对的，不激活，任务失败（`version_not_validated`）、资源 `failed`。资源已删除（永久）、不再是文章、指向别的原件、已有版本时不建版本，项照样 `succeeded`；在回收站里照样建。子进程运行期间资源变了，不写版本，项照样结束；写回在资源的行锁下判断：另一个事务锁着资源、让它不再指向原件，写回等它提交，读到提交后的资源，不写版本。租约丢了什么也不写，子进程失败（`NOT_HTML`）或超时时也是。
 - **失败。**
   - 不是 HTML 的网页：任务 `failed`、错误码 `NOT_HTML`，资源 `failed`，项 `succeeded`、存入 `completed`。
   - 超出界限是 `AST_LIMIT_EXCEEDED`。
   - 子进程超时重试，3 次以后失败。
   - 存储读不了时重试，3 次以后失败；原件损坏、不可用时失败。
-  - 子进程的回答缺键、多键、清洗记录不是对象、编码不是字符串、块的哈希不对、id 重复、时刻不合格式，都失败、不写版本。
+  - 子进程的回答缺键、多键、清洗记录不是对象、编码不是字符串、块的哈希不对、id 重复、发布时间不合格式，都失败、不写版本；清洗记录里有 `encoding` 或多余的键、缺 `folded`、`removed` 不是列表、规则不是清洗会记的、定位里有 U+0000、字符数不是整数或小于 0、删除多一个键、没记满时 `removed_more` 大于 0 或它是布尔值、`folded` 不是折叠的块，标题里有 U+0000，地址是别的、为空，时刻是别的或换了写法，都是 `PARSER_OUTPUT`。
   - 失败到底只把还是 `partial`、没有版本的资源改为 `failed`。
-- **取消与重试。** 撤销存入取消它的抽取任务、项 `cancelled`；运行中被取消的抽取不写版本。管理员取消排队的抽取任务以后回执显示这一项 `cancelled`、存入结束，撤销回 409。管理员重试失败的抽取任务成功以后资源 `ready`。
+- **取消与重试。** 撤销存入取消它的抽取任务、项 `cancelled`；运行中被取消的抽取不写版本。管理员取消排队的抽取任务以后回执显示这一项 `cancelled`、存入结束，撤销回 409；资源先不再指向原件或不在了，再取消，回执与撤销都找不到它：这一项显示 `processing`，撤销成功。管理员重试失败的抽取任务成功以后资源 `ready`。
 - **单元测试。**
   - `tests/unit/test_content_page.py`：缺少、格式不对、日期不存在的 `WARC-Date` 都是 `WARC_INVALID`。
   - `tests/security/test_content_sandbox.py`：子进程回答 `captured_at`；嵌套过深的回答是 `PARSER_OUTPUT`。
