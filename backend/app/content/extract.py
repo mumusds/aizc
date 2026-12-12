@@ -47,6 +47,7 @@ import ipaddress
 import json
 import re
 import sys
+from array import array
 from bisect import bisect_left
 from collections import Counter
 from collections.abc import Callable, Container, Iterable, Iterator
@@ -369,14 +370,14 @@ def _rows(table: Tag) -> tuple[list[list[Tag]], list[PageElement], dict[int, int
     return [row for group in groups for row in group if row], stray, _downs(groups)
 
 
-def _holding(nodes: list[PageElement], table: Tag) -> Tag:
-    """The nearest element in `table` that holds all of `nodes` (it, if none other does)."""
-    where = nodes[0].parent
+def _holding(nodes: list[PageElement], within: Tag) -> Tag:
+    """The nearest element that holds all of `nodes` (they are in `within`): `within` at most."""
+    where = cast(Tag, nodes[0].parent)
     for node in nodes[1:]:
-        above = {id(tag) for tag in takewhile(lambda tag: tag is not table, node.parents)}  # a group, a row: no more
-        while isinstance(where, Tag) and where is not table and id(where) not in above:
-            where = where.parent
-    return where if isinstance(where, Tag) else table
+        above = {id(tag) for tag in takewhile(lambda tag: tag is not within, node.parents)}  # what holds it, below
+        while where is not within and id(where) not in above:
+            where = cast(Tag, where.parent)
+    return where
 
 
 def _stray(node: PageElement) -> bool:
@@ -643,20 +644,23 @@ class _Inline:
         lead = min(len(whole) - len(whole.lstrip(" \n")), first)
         return whole[lead : max(len(whole.rstrip(" \n")), last)], lead
 
-    def done(self) -> tuple[str, list[dict[str, Any]]]:
+    def done(self, most: int | None = TEXT_MAX) -> tuple[str, list[dict[str, Any]]]:
         """The text (text), and its marks, each without the spaces and line breaks at its ends (not a cell's code),
         outer before inner; a mark over no text, or whitespace alone (U+00A0, U+3000 too), is none. Where a mark's ends
-        may stop is found in one pass over the text, for all of its marks."""
+        may stop is found in one pass over the text, for all of its marks. Text past `most` characters (a block's) is
+        refused before then (AST_LIMIT_EXCEEDED: no index of it is made)."""
         text, lead = self.text()
+        if most is not None and len(text) > most:
+            raise Invalid(LIMIT)
         marks = _spanning(self.around, text)
         stops: list[int] = []  # where a mark's ends may stop: a character not a space or a line break, or code's
-        spaces: list[int] = []  # spaces[i]: the whitespace of any kind before i (U+00A0, U+3000 too, as NOT_SPACE's)
+        spaces = array("i")  # spaces[i]: the whitespace of any kind before i (U+00A0, U+3000 too, as NOT_SPACE's)
         if self.marks:
             kept = bytearray(len(text))  # code's characters: no mark's end is trimmed into them
             for code in self.kept:
                 kept[code["start"] - lead : code["end"] - lead] = b"\x01" * (code["end"] - code["start"])
             stops = [at for at, char in enumerate(text) if char not in " \n" or kept[at]]
-            spaces = list(accumulate(map(str.isspace, text), initial=0))
+            spaces = array("i", accumulate(map(str.isspace, text), initial=0))
         for mark in self.marks:
             start, end = max(mark["start"] - lead, 0), min(mark["end"] - lead, len(text))
             first, after = bisect_left(stops, start), bisect_left(stops, end)  # the first stop in it, the first past
@@ -770,8 +774,8 @@ class _Cleaner:
             if tag.decomposed:
                 continue
             display = _tex_script(tag)
-            if display is not None and tag.find_parent("pre") is None:  # math, unless hidden or an advert (in code,
-                # a script, which holds none of the code's text)
+            if display is not None and tag.find_parent(["pre", "math"]) is None:  # math, unless hidden or an advert
+                # (in code, or in a formula's MathML, a script, which holds none of their text: nothing made for it)
                 why = _why_hidden(tag)
                 if why is None:
                     self.tex(tag, display)
@@ -856,35 +860,49 @@ class _Cleaner:
             attrs["folded"] = True
         return [self.block("paragraph", where, text, attrs)]
 
-    def blocks_of(self, nodes: Iterable[PageElement], where: Tag, own: _Inline | None = None) -> list[dict[str, Any]]:
+    def blocks_of(self, nodes: Iterable[PageElement], where: Tag, own: _Inline | None = None,
+                  held: bool = False) -> list[dict[str, Any]]:  # fmt: skip
         """`nodes` as blocks; inline content before the first block goes to `own` when one is given (a container's
         own text), else to a paragraph. An inline element that holds a block is read as a container if it has a mark
         (its mark on each block in it), else its content is read with what is around it (so are a container and a
-        custom element in a heading: its text)."""
+        custom element in a heading: its text). A paragraph is where `where` is; `held`: where its text was, the
+        nearest element in `where` that holds what it is read from (what a table shows before it), a comment nowhere."""
         out: list[dict[str, Any]] = []
         run = own if own is not None else self.inline()
-        # in a heading, only a block that is no container is one of its own: the rest is the heading's text
+        read: list[PageElement] = []  # what the run is read from
+        # in a heading, only a block that is no container is one of its own (a table, when it holds data: one that
+        # lays out the page is containers): the rest is the heading's text
         kinds = OWN_BLOCKS if self.level is not None else BLOCKS
+
+        def is_block(tag: Tag) -> bool:
+            return _is_block(tag, kinds) and (tag.name != "table" or self.level is None or id(tag) in self.data)
+
+        def settle() -> None:
+            shown = [node for node in read if not isinstance(node, PreformattedString)]
+            out.extend(self.paragraph(run, _holding(shown, where) if held and shown else where))
+
         stack = list(reversed(list(nodes)))
         while stack:
             node = stack.pop()
             if isinstance(node, Tag) and id(node) in self.skip:
                 continue
-            if isinstance(node, Tag) and (_is_block(node, kinds) or _holds(node, lambda t: _is_block(t, kinds))):
-                flows = _flows(node) if self.level is None else not _is_block(node, kinds)
+            if isinstance(node, Tag) and (is_block(node) or _holds(node, is_block)):
+                flows = _flows(node) if self.level is None else not is_block(node)
                 if flows and _written_mark(node) is None:
                     # an inline element with no mark (a container, in a heading): the text before and after the
                     # block in it runs on with the text around it
                     stack.extend(reversed(list(node.children)))
                     continue
                 if run is not own:
-                    out.extend(self.paragraph(run, where))
+                    settle()
                 run = self.inline()
+                read.clear()
                 out.extend(self.of(node))
             else:
                 run.gather(node)
+                read.append(node)
         if run is not own:
-            out.extend(self.paragraph(run, where))
+            settle()
         return out
 
     def of(self, tag: Tag) -> list[dict[str, Any]]:
@@ -1015,7 +1033,7 @@ class _Cleaner:
         for caption in captions:
             inline.add(" ")
             inline.gather(caption)
-        text, _marks = inline.done()
+        text = inline.text()[0]
         if text:
             self.spend(0, (text,))
             self.images[id(images[0])]["attrs"]["caption"] = text
@@ -1041,7 +1059,7 @@ class _Cleaner:
                 between.insert(0, kind)  # the outer first
         probe = _Inline(self.base, (*self.around, *between))
         probe.gather(caption)
-        _text, marks = probe.done()
+        _text, marks = probe.done(None)  # a caption is no block's text: none of its bound
         return bool(marks)
 
     def table_of(self, table: Tag) -> list[dict[str, Any]]:
@@ -1051,26 +1069,32 @@ class _Cleaner:
         if id(table) not in self.data:
             return self.blocks_of(table.children, table)
         rows, stray, downs = self.data[id(table)]
-        before = self.blocks_of(stray, _holding(stray, table)) if stray else []  # one run, as a browser shows it
+        before = self.blocks_of(stray, table, held=True)  # as a browser shows it, each paragraph where it was
         if not rows:
             return before
         cells: list[list[dict[str, Any]]] = []
+        length = -1  # the table's text so far: its cells', a tab or a line before each but the first
         for row in rows:
             cells.append([])
             for cell in row:
-                if len(cells) > 1 or cells[0]:
-                    self.spend(0, ("\t",))  # the table's text: a tab or a line between cells (as many bytes)
+                if length >= 0:
+                    self.spend(0, ("\t",))  # the tab or line before it, in the table's text (as many bytes)
                 cells[-1].append(self.cell(cell, downs.get(id(cell), 1)))
+                length += 1 + len(cells[-1][-1]["text"])
+                if length > TEXT_MAX:  # past a block's text: refused now, no cell after it made
+                    raise Invalid(LIMIT)
         attrs: dict[str, Any] = {"cells": cells}
-        # its captions, one after another, read as a figure's are (math its TeX or text, its MathML bounded with the
-        # body's), no mark
-        inline = _Inline(self.base)
+        # its captions, each read on its own as a figure's are (math its TeX or text, its MathML bounded with the
+        # body's; no mark), those with text a space apart
+        captions: list[str] = []
         for caption in table.children:
             if isinstance(caption, Tag) and caption.name == "caption":
-                inline.add(" ")
+                inline = _Inline(self.base)
                 inline.gather(caption)
-        if text := inline.done()[0]:
-            attrs["caption"] = text
+                if text := inline.text()[0]:
+                    captions.append(text)
+        if captions:
+            attrs["caption"] = " ".join(captions)
         text = "\n".join("\t".join(cell["text"] for cell in row) for row in cells)
         return [*before, self.block("table", table, text, attrs, counted=True)]
 
