@@ -234,6 +234,9 @@ def test_the_blog_s_marks_code_and_metadata() -> None:
         ("<main>甲<a href='/x'>X</a> <a href='/y'>Y</a>乙</main><main>正文页</main>", [("paragraph", "正文页")]),
         ("<div><p>甲<a href='/x'>X</a> <a href='/y'>Y</a>乙</p></div><div><p>正文页</p></div>",
          [("paragraph", "正文页")]),
+        # text between two links is the part's, as text before and after them is
+        ("<article><p><a href='/a'>甲</a>这里是正文的文字<a href='/b'>乙</a></p></article><main><p>短</p></main>",
+         [("paragraph", "甲这里是正文的文字乙")]),
         # no text outside links in the whole page: the whole page is its body, not a part with none (R4-F04)
         ("<article></article><main><p><a href='/a'>正文</a></p><img src='/x'></main>",
          [("paragraph", "正文"), ("image", "")]),
@@ -706,6 +709,12 @@ def test_a_caption_with_marks_is_read_where_it_is_not_flattened() -> None:
     ]  # fmt: skip
     alone = first("<figure><figcaption>10<sup>9</sup> 次</figcaption></figure>")
     assert (alone["text"], alone["attrs"]["marks"]) == ("109 次", [{"type": "sup", "start": 2, "end": 3}])
+    # a link around the figure is a mark on its caption's text too
+    linked = cleaned("<a href='/p'><figure><img src='/i'><figcaption>标题</figcaption></figure></a>")["blocks"]
+    assert [(b["type"], b["text"], b["attrs"].get("caption")) for b in linked] == [
+        ("image", "", None), ("paragraph", "标题", None),
+    ]  # fmt: skip
+    assert linked[1]["attrs"]["marks"] == [{"type": "link", "href": "https://e.org/p", "start": 0, "end": 2}]
     # what is no mark (an element of no kind, a link to no address) leaves the caption the image's
     plain = "<figure><img src='/i'><figcaption>图 <b>1</b> <a href='javascript:x'>见</a></figcaption></figure>"
     assert first(plain)["attrs"]["caption"] == "图 1 见"
