@@ -49,7 +49,7 @@ from bs4.element import CData, NavigableString, PageElement, PreformattedString,
 from app.api.schemas import moment_bound
 from app.content.canonical import LIMIT, MAX_BLOCKS, Invalid, block_hash, walk
 from app.content.child import OUTPUT_MAX, SKELETON_MAX, outside
-from app.links import REFERENCE, resolve
+from app.links import FORBIDDEN_HOST, REFERENCE, resolve
 
 DOM_DEPTH = 1024  # elements nested in the page
 CHILDREN_MAX = 10_000  # a block's children (contracts/content.schema.json)
@@ -128,7 +128,8 @@ def _url(base: str, value: Any, schemes: tuple[str, ...]) -> str | None:
     """`value` read as a browser reads an address (its tabs and newlines removed, the C0 controls and spaces at its
     ends stripped: WHATWG URL) and resolved against `base` as RFC 3986 says (links.resolve: one with a scheme is taken
     as it is, empty path segments kept), if it is an address of one of `schemes`, not too long; an http or https one
-    with a host (no space of any kind, control character or % in it) and a port that is one. Its authority is the one
+    with a host (an IPv6 address in brackets, or a name with no space of any kind, control character, % or other
+    character no host holds) and a port that is one. Its authority is the one
     it names, or the base's: none that its path alone makes (https:/.//x)."""
     if not isinstance(value, str):
         return None
@@ -146,9 +147,18 @@ def _url(base: str, value: Any, schemes: tuple[str, ...]) -> str | None:
     if parts.scheme not in schemes or len(found) > URL_MAX:
         return None
     host = parts.hostname
-    if parts.scheme in ("http", "https") and (not host or not host.isprintable() or " " in host or "%" in host):
+    if parts.scheme in ("http", "https") and (not host or not _a_host(host, parts.netloc)):
         return None
     return found
+
+
+def _a_host(host: str, netloc: str) -> bool:
+    """An IPv6 address in brackets (urlsplit checks it), or a name with none of the characters no host holds: WHATWG's
+    forbidden host code points (links.FORBIDDEN_HOST: a space, |, ^, \\, < and the rest), a control character, %, or
+    any other space (U+00A0, U+3000…)."""
+    if netloc.rpartition("@")[2].startswith("["):
+        return True
+    return host.isprintable() and not any(c in FORBIDDEN_HOST for c in host)
 
 
 def _bounded(soup: BeautifulSoup) -> None:
@@ -227,7 +237,8 @@ def _is_link(tag: PageElement) -> bool:
 def _score(tag: Tag) -> int:
     """Characters of text outside links (an <a> with an href; an anchor with none is no link), as shown (whitespace
     collapsed): the spaces inside links, and the spaces alone between two links, amid text too, are link text; none
-    for a `tag` in a link."""
+    for a `tag` in a link, or one with spaces alone (any: U+00A0, U+3000 are not collapsed, but no paragraph is made
+    of them either)."""
     if any(_is_link(node) for node in (tag, *tag.parents)):
         return 0
     runs: list[list[str]] = [[]]  # the text between links, in order: a new run after each link
@@ -242,8 +253,9 @@ def _score(tag: Tag) -> int:
         elif isinstance(node, NavigableString) and not isinstance(node, PreformattedString):
             runs[-1].append(str(node))
     texts = ["".join(run) for run in runs]
-    between = (text for text in texts[1:-1] if _collapsed(text))  # spaces alone between two links: none of it
-    return len(_collapsed("".join((texts[0], *between, texts[-1]) if len(texts) > 1 else texts)))
+    between = (text for text in texts[1:-1] if text.strip())  # spaces alone between two links (any): none of it
+    shown = _collapsed("".join((texts[0], *between, texts[-1]) if len(texts) > 1 else texts))
+    return len(shown) if shown.strip() else 0  # spaces alone, U+00A0 and U+3000 too, are no text (a paragraph's)
 
 
 def _root(soup: BeautifulSoup) -> Tag:
@@ -358,15 +370,6 @@ def _written_mark(tag: Tag) -> dict[str, Any] | None:
     return {"type": MARKS[tag.name]} if tag.name in MARKS else None
 
 
-def _mark_of(tag: Tag, base: str) -> dict[str, Any] | None:
-    """The mark an inline element puts on its text, without its range: a link (an http, https or mailto address),
-    code, a superscript, a subscript, a deletion."""
-    if tag.name == "a":
-        href = _url(base, tag.get("href"), LINK_SCHEMES)
-        return {"type": "link", "href": href} if href else None
-    return {"type": MARKS[tag.name]} if tag.name in MARKS else None
-
-
 class _Cleaner:
     def __init__(self, soup: BeautifulSoup, base: str) -> None:
         self.soup, self.base = soup, base
@@ -384,7 +387,10 @@ class _Cleaner:
         return _Inline(self.base, tuple(self.around))
 
     def locator(self, tag: Tag) -> str:
-        """Where `tag` was in the page: its path from the top, as a CSS selector; its last 2048 characters."""
+        """Where `tag` was in the page: its path from the top, as a CSS selector; its last 2048 characters. The page
+        itself (with no <body>, what is at its top is in it) is :root."""
+        if tag is self.soup:
+            return ":root"
         path: list[str] = []
         node: PageElement | None = tag
         while isinstance(node, Tag) and node is not self.soup:
@@ -517,7 +523,7 @@ class _Cleaner:
             return self.figure(tag)
         if tag.name == "img":
             return [self.image(tag)]
-        kind = None if tag.name in BLOCKS else _mark_of(tag, self.base)  # a heading: a container of its level
+        kind = None if tag.name in BLOCKS else _written_mark(tag)  # a heading: a container of its level
         if kind is None:
             return self.blocks_of(tag.children, tag)  # a container, or an inline element that holds a block
         self.around.append(kind)  # an inline element around blocks: its mark is on each one's text
@@ -590,7 +596,7 @@ class _Cleaner:
         captions = [
             tag for tag in own
             if tag.name == "figcaption" and tag.find_parent(["figure", "figcaption", "pre"]) is figure
-            and tag.find(BLOCK_NAMES) is None and not self.marked(tag)
+            and tag.find(BLOCK_NAMES) is None and not self.marked(tag, figure)
         ]  # fmt: skip
         if not images:
             return self.blocks_of(figure.children, figure)
@@ -606,13 +612,19 @@ class _Cleaner:
             self.images[id(images[0])]["attrs"]["caption"] = text
         return out
 
-    def marked(self, caption: Tag) -> bool:
-        """Whether `caption`, read as text, has a mark (a link to an address, code, a superscript…, one around the
-        figure too): what it says would be lost as a plain caption."""
+    def marked(self, caption: Tag, figure: Tag) -> bool:
+        """Whether `caption`'s text has a mark, as the page writes it (a link is one whatever its address: none is
+        resolved to tell), of its own, of an inline element between it and `figure`, or around the figure: what it
+        says would be lost as a plain caption."""
+        for node in caption.parents:
+            if node is figure:
+                break
+            if _written_mark(node) is not None:
+                return True
         probe = self.inline()
         probe.gather(caption)
         _text, marks = probe.done()
-        return any("as_written" not in mark or _url(self.base, mark["as_written"], LINK_SCHEMES) for mark in marks)
+        return bool(marks)
 
     def image(self, img: Tag) -> dict[str, Any]:
         attrs: dict[str, Any] = {
@@ -681,7 +693,7 @@ def extract(html: str, url: str, xhtml: bool = False) -> dict[str, Any]:
     cleaner.drop()
     root = _root(soup)
     for node in reversed([root, *root.parents]):  # the body in a link, or a link itself: its mark is on its blocks
-        kind = _mark_of(node, base) if node.name not in BLOCKS else None
+        kind = _written_mark(node) if node.name not in BLOCKS else None
         if kind is not None:
             cleaner.around.append(kind)
     blocks = cleaner.blocks_of(root.children, root)

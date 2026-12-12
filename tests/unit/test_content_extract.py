@@ -238,6 +238,14 @@ def test_the_blog_s_marks_code_and_metadata() -> None:
         # already makes one newline)
         ("<article><p>甲" + " " * 40 + "乙</p></article><main><p>正文内容很长</p></main>",
          [("paragraph", "正文内容很长")]),
+        # a part of whitespace alone (U+00A0, U+3000 too, which are not collapsed) holds no text; nor do such spaces
+        # alone between two links (R5-F01)
+        ("<article><p>\u00a0</p></article><main><a href='/r'>正文</a><img src='/i'></main>",
+         [("paragraph", "正文"), ("image", "")]),
+        ("<article>甲<a href='/x'>X</a>\u3000<a href='/y'>Y</a>乙</article><main>正文页</main>",
+         [("paragraph", "正文页")]),
+        ("<article>甲<a href='/x'>X</a>\u00a0<a href='/y'>Y</a>乙</article><main>正文页</main>",
+         [("paragraph", "正文页")]),
         # text between two links is the part's, as text before and after them is
         ("<article><p><a href='/a'>甲</a>这里是正文的文字<a href='/b'>乙</a></p></article><main><p>短</p></main>",
          [("paragraph", "甲这里是正文的文字乙")]),
@@ -463,6 +471,23 @@ def test_an_address_whose_path_alone_would_make_a_host_is_none(href: str) -> Non
     assert first(f"<img data-src='{href}.png' src='/a.png'>")["attrs"]["src"] == "https://e.org/a.png"
     assert (
         first(f"<base href='{href}/'><p><a href='y'>t</a></p>")["attrs"]["marks"][0]["href"] == "https://e.org/post/y"
+    )
+
+
+@pytest.mark.parametrize("host", ["bad|host", "a^b", "a<b", "a>b", "a\\b", "a[b", "a]b"])
+def test_a_host_with_a_character_no_host_has_is_none(host: str) -> None:
+    """The characters no host may hold (WHATWG's forbidden host code points, links.FORBIDDEN_HOST): no link, the next
+    address of an image, no base (R5-F04)."""
+    href = f"https://{host}/x"
+    assert "marks" not in first(f'<p><a href="{href}">t</a></p>')["attrs"]
+    assert first(f"<img data-src=\"{href}.png\" src='/a.png'>")["attrs"]["src"] == "https://e.org/a.png"
+    found = first(f"<base href=\"{href}/\"><p><a href='y'>t</a></p>")
+    assert found["attrs"]["marks"][0]["href"] == "https://e.org/post/y"
+
+
+def test_an_ipv6_host_in_brackets_is_one() -> None:
+    assert first("<p><a href='https://[2001:db8::1]:8080/x'>t</a></p>")["attrs"]["marks"][0]["href"] == (
+        "https://[2001:db8::1]:8080/x"
     )
 
 
@@ -719,9 +744,34 @@ def test_a_caption_with_marks_is_read_where_it_is_not_flattened() -> None:
         ("image", "", None), ("paragraph", "标题", None),
     ]  # fmt: skip
     assert linked[1]["attrs"]["marks"] == [{"type": "link", "href": "https://e.org/p", "start": 0, "end": 2}]
-    # what is no mark (an element of no kind, a link to no address) leaves the caption the image's
-    plain = "<figure><img src='/i'><figcaption>图 <b>1</b> <a href='javascript:x'>见</a></figcaption></figure>"
-    assert first(plain)["attrs"]["caption"] == "图 1 见"
+    # what is no mark (an element of no kind) leaves the caption the image's
+    assert first("<figure><img src='/i'><figcaption>图 <b>1</b></figcaption></figure>")["attrs"]["caption"] == "图 1"
+    # a link is one as the page writes it, its address not resolved to tell (R5-F03): one to no address is no mark
+    # once its block is made
+    found = cleaned("<figure><img src='/i'><figcaption>图 <a href='javascript:x'>见</a></figcaption></figure>")
+    assert [(b["type"], b["text"], b["attrs"]) for b in found["blocks"]][1] == ("paragraph", "图 见", {})
+
+
+@pytest.mark.parametrize(
+    ("html", "marks"),
+    [
+        ("<figure><a href='/more'><img src='/photo'><figcaption>标题</figcaption></a></figure>",
+         [{"type": "link", "href": "https://e.org/more", "start": 0, "end": 2}]),
+        ("<figure><del><img src='/photo'><figcaption>标题</figcaption></del></figure>",
+         [{"type": "del", "start": 0, "end": 2}]),
+        ("<figure><del><div><a href='/m'><img src='/p'><figcaption>标题</figcaption></a></div></del></figure>",
+         [{"type": "del", "start": 0, "end": 2}, {"type": "link", "href": "https://e.org/m", "start": 0, "end": 2}]),
+    ],
+    ids=["link", "del", "both, through a container"],
+)  # fmt: skip
+def test_a_caption_inside_a_mark_in_its_figure_is_read_where_it_is(html: str, marks: list[dict[str, Any]]) -> None:
+    """A link or a deletion between the figure and its caption is a mark on the caption's text: read where it is, as a
+    paragraph with those marks, the outer first; not the image's plain caption (R5-F02)."""
+    found = cleaned(html)["blocks"]
+    assert [(b["type"], b["text"], b["attrs"].get("caption")) for b in found] == [
+        ("image", "", None), ("paragraph", "标题", None),
+    ]  # fmt: skip
+    assert found[1]["attrs"]["marks"] == marks
 
 
 def test_a_caption_is_read_once_not_again_from_a_caption_or_code_around_it() -> None:
@@ -963,6 +1013,12 @@ def test_a_paragraph_s_addresses_are_resolved_one_by_one_as_its_block_is_made(mo
     empty = "".join(f"<a href='/{'x' * 100}{n}'></a>" for n in range(1000))
     assert blocks(f"<p>正文{empty}</p>") == [("paragraph", "正文")]
     assert calls == []
+    # nor a link around blocks with no text, nor one in a caption only told apart from a plain one (R5-F03)
+    assert blocks("<a href='/unused'><p></p></a><p>正文</p>") == [("paragraph", "正文")]
+    assert calls == []
+    captions = "".join(f"<figcaption><a href='/{'x' * 100}{n}'>t</a></figcaption>" for n in range(1000))
+    limited(f"<figure><img src='/i'>{captions}</figure>")
+    assert 0 < len(calls) < 200
 
 
 @pytest.mark.parametrize(
@@ -1011,3 +1067,11 @@ def test_a_page_at_the_ast_s_bounds_is_cleaned_whole() -> None:
     assert len(cleaned("<p>x</p>" * MAX_BLOCKS)["blocks"]) == MAX_BLOCKS
     assert len(first("<p>" + "x" * TEXT_MAX + "</p>")["text"]) == TEXT_MAX
     assert len(first("<ul>" + "<li>x</li>" * CHILDREN_MAX + "</ul>")["children"]) == CHILDREN_MAX
+
+
+def test_text_at_the_top_of_a_page_with_no_body_is_where_the_page_is() -> None:
+    """With no <body>, a paragraph of what is at the top of the page is where the page's root is (:root), not an empty
+    locator (R5-F06)."""
+    assert first("<span>正文</span>")["origin"]["locator"] == ":root"
+    found = cleaned("<p>普通段落</p><span>尾注</span>")["blocks"]
+    assert [(b["text"], b["origin"]["locator"]) for b in found] == [("普通段落", "p"), ("尾注", ":root")]
