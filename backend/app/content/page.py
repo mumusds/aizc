@@ -3,8 +3,8 @@
 
 `read_record` takes a record as warc_record writes it, and only that: its seven lines in their order, each field's
 value as it writes them, the body exactly Content-Length long and then the record's end. It gives the URI the page came
-from (a % that starts no escape taken as the fetch sent it), its media type and charset as the reply named them, and
-the body; anything else is NotAPage, with a fixed code.
+from (as fetch.request_uri writes it: a % that starts no escape in its path or query taken as the fetch sent it), its
+media type and charset as the reply named them, and the body; anything else is NotAPage, with a fixed code.
 
 `encoding` takes the steps of the WHATWG encoding sniffing algorithm a server can take: a byte order mark, then the
 reply's charset, then the HTML standard's prescan of the first 1024 bytes (a <meta>, failing that an XML declaration),
@@ -27,6 +27,9 @@ PRESCAN = 1024
 _LOWER = r"[!#$%&'*+\-.^_`|~0-9a-z]+"  # an RFC 9110 token as fetch.MEDIA_TYPE has it, lowercased
 _CHARSET = r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+"  # a token, as warc_record writes a charset
 _LONE_PERCENT = re.compile(r"%(?![0-9A-Fa-f]{2})")
+# The URI fetch.request_uri writes: http or https, a host (a name or address, an IPv6 address in brackets) with a port
+# or none and no user information, a path, a query or none, no fragment.
+TARGET = re.compile(r"(?P<origin>https?://(?:\[[^/?#@\]]+\]|[^/?#@:\[\]]+)(?::[0-9]+)?)(?P<rest>/[^?#]*(?:\?[^#]*)?)")
 # The head warc_record writes, line by line (ASCII; the body's length is checked against the body).
 HEAD = re.compile(
     r"WARC/1\.1\r\n"
@@ -125,15 +128,17 @@ def read_record(record: bytes) -> Captured:
     if found is None or not rest.endswith(b"\r\n\r\n") or found["length"] != str(len(rest) - 4):
         raise NotAPage("WARC_INVALID")  # the length compared as text: no int of any number of digits
     uri = found["uri"]
-    if not _moment(found["date"]) or not uri.startswith(("http://", "https://")) or not absolute_uri(_escaped(uri)):
+    if not _moment(found["date"]) or not _target(uri):
         raise NotAPage("WARC_INVALID")
     return Captured(uri, found["media"], found["charset"], rest[:-4])
 
 
-def _escaped(uri: str) -> str:
-    """The URI with each % that starts no escape escaped ("%25"): fetch.request_uri keeps a % as the address had it
-    (fetch.PATH_SAFE), and the server took it, so warc_record wrote it so (ADR-050 point 3)."""
-    return _LONE_PERCENT.sub("%25", uri)
+def _target(uri: str) -> bool:
+    """Whether `uri` is one fetch.request_uri writes (TARGET): an absolute URI by RFC 3986 once each % in its path or
+    query that starts no escape is taken as "%25" (fetch.PATH_SAFE keeps such a % as the address had it, the server
+    took it, and warc_record wrote it so; ADR-050 point 3). Its host is checked as it is."""
+    found = TARGET.fullmatch(uri)
+    return found is not None and absolute_uri(found["origin"] + _LONE_PERCENT.sub("%25", found["rest"]))
 
 
 def _moment(value: str) -> bool:

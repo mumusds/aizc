@@ -75,6 +75,13 @@ def _broken() -> list[tuple[str, bytes]]:
         ("a target with a space", good.replace(b"https://e.org/a?b=1", b"https://e.org/a b", 1)),
         ("a target with a host no URI has", good.replace(b"https://e.org/a?b=1", b"https://[zz]/a", 1)),
         ("a target with a % and a space", good.replace(b"https://e.org/a?b=1", b"https://e.org/a%zz b", 1)),
+        # only a URI fetch.request_uri writes (R3-F06)
+        ("a target with a lone % in its host", good.replace(b"https://e.org/a?b=1", b"https://e%zz.org/a", 1)),
+        ("a target with user information", good.replace(b"https://e.org/a?b=1", b"https://u@e.org/a", 1)),
+        ("a target with a fragment", good.replace(b"https://e.org/a?b=1", b"https://e.org/a#f", 1)),
+        ("a target with no host", good.replace(b"https://e.org/a?b=1", b"https://:443/a", 1)),
+        ("a target with no path", good.replace(b"https://e.org/a?b=1", b"https://e.org", 1)),
+        ("a target with a port not a number", good.replace(b"https://e.org/a?b=1", b"https://e.org:x/a", 1)),
         ("an end of other bytes", good[:-4] + b"\r\n\r\r"),
     ]
 

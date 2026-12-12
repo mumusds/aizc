@@ -1,12 +1,15 @@
-"""The parsing child (sandbox.py): `python -I -B -m app.content.child <entry> <the id of the process starting it>`.
+"""The parsing child (sandbox.py): `python -I -B -m app.content.child <entry> <the id of the process starting it> <the
+descriptor it is told to go on by>`.
 
-It reads its input from stdin (bytes: nothing of them runs or is parsed yet) and loads all its entry runs, then bounds
-itself (guard), then parses and writes one JSON answer to stdout: {"ok": …}, or {"error": CODE} for an input it cannot
-take (one of its entry's ERRORS: fixed, no content). Bounds: MEMORY bytes of address space, CPU_S seconds of CPU,
-OUTPUT_MAX bytes written to any file (its answer included: past it the kernel ends the child, SIGXFSZ), no bytecode
-written; the kernel's (confine.py: it dies with its starter, opens or looks up no file at all, no socket, no process, no
-signal but to itself); then an audit hook that refuses any socket, any process started or signalled, any file opened to
-write, ctypes. What a bound refuses raises, and the child exits non-zero; a bound it cannot set, and it parses nothing.
+In this order: it bounds itself (bound: MEMORY bytes of address space, CPU_S seconds of CPU, OUTPUT_MAX bytes written
+to any file, its answer included (past it the kernel ends the child, SIGXFSZ), no core file, no bytecode written; it
+dies with its starter and cannot be dumped, confine.tie); it waits to be told to go on (GO on its last descriptor: its
+starter holds it; anything else, and it ends, 2, reading nothing); it reads its input from stdin (bytes: nothing of
+them runs or is parsed yet) and loads all its entry runs; it seals itself (seal: the kernel's bounds, confine.seal: it
+opens or looks up no file at all, no socket, no process, no signal but to itself; then an audit hook that refuses any
+socket, any process started or signalled, any file opened to write, ctypes); then it parses and writes one JSON answer
+to stdout: {"ok": …}, or {"error": CODE} for an input it cannot take (one of its entry's ERRORS: fixed, no content).
+What a bound refuses raises, and the child exits non-zero; a bound it cannot set, and it parses nothing.
 """
 
 import codecs
@@ -25,6 +28,7 @@ from app.content import confine
 MEMORY = 1024 * 1024 * 1024
 CPU_S = 60
 OUTPUT_MAX = 64 * 1024 * 1024
+GO = b"\x01"  # what its starter writes once it holds the child
 # Audit events the child never raises: a socket, a process (started, replaced or signalled).
 REFUSED = ("socket.", "subprocess.", "os.system", "os.exec", "os.posix_spawn", "os.spawn", "os.fork", "os.forkpty",
            "os.kill", "os.killpg", "pty.spawn", "ctypes.")  # fmt: skip
@@ -44,15 +48,28 @@ def _audit(event: str, args: tuple[Any, ...]) -> None:
         raise Refused(event)
 
 
-def guard(parent: int) -> None:
-    """The child's bounds, before it parses anything; `parent` started it (see the module's docstring)."""
+def bound(parent: int) -> None:
+    """The bounds set before the child reads anything: its resources and the kernel's tie to `parent`, which started
+    it (see the module's docstring)."""
     resource.setrlimit(resource.RLIMIT_AS, (MEMORY, MEMORY))
     resource.setrlimit(resource.RLIMIT_CPU, (CPU_S, CPU_S))
     resource.setrlimit(resource.RLIMIT_FSIZE, (OUTPUT_MAX, OUTPUT_MAX))
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     signal.signal(signal.SIGXFSZ, signal.SIG_DFL)  # Python ignores it: past the bound the kernel ends the child
     sys.dont_write_bytecode = True
-    confine.confine(parent)
+    confine.tie(parent)
+
+
+def seal() -> None:
+    """The bounds set once the child has read its input and loaded all it runs: the kernel's, then the audit hook."""
+    confine.seal()
     sys.addaudithook(_audit)
+
+
+def guard(parent: int) -> None:
+    """All of the child's bounds at once (bound, then seal): for a child with nothing to read or load first."""
+    bound(parent)
+    seal()
 
 
 def _page() -> Callable[[bytes], dict[str, Any]]:
@@ -84,15 +101,22 @@ ERRORS: dict[str, frozenset[str]] = {"page": frozenset({"WARC_INVALID", "NOT_HTM
 
 
 def main(argv: list[str]) -> int:
-    load = ENTRIES.get(argv[1]) if len(argv) == 3 and argv[2].isascii() and argv[2].isdigit() else None
+    numbers = argv[2:]
+    ruled = len(argv) == 4 and all(n.isascii() and n.isdigit() and len(n) < 10 for n in numbers)
+    load = ENTRIES.get(argv[1]) if ruled else None
     if load is None:
         return 2
     from app.content.page import NotAPage
 
+    bound(int(argv[2]))
+    told = os.read(int(argv[3]), len(GO))
+    os.close(int(argv[3]))
+    if told != GO:  # its starter does not hold it: it goes no further
+        return 2
     data = sys.stdin.buffer.read()
     parse = load()
     warnings.simplefilter("ignore")  # stderr is /dev/null: a warning shown would only look for its source line's file
-    guard(int(argv[2]))
+    seal()
     try:
         answer = parse(data)
     except NotAPage as wrong:

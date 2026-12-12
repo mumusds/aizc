@@ -27,6 +27,7 @@ REFUSED = {
     "fcntl": 72, "ioctl": 16,
 }  # fmt: skip
 OWN_ONLY = {"kill": 62, "rt_sigqueueinfo": 129, "tkill": 200, "tgkill": 234, "rt_tgsigqueueinfo": 297}
+CLOCKS = {"clock_gettime": 228, "clock_getres": 229, "clock_nanosleep": 230}
 PRLIMIT64 = 302
 ALLOW = 0x7FFF0000
 DENY = 0x00050000 | errno.EPERM  # SECCOMP_RET_ERRNO with EPERM
@@ -84,3 +85,15 @@ def test_a_resource_limit_is_its_own_only() -> None:
     assert verdict(PRLIMIT64, 0) == ALLOW  # 0 is itself
     assert verdict(PRLIMIT64, OWN) == ALLOW
     assert verdict(PRLIMIT64, OTHER) == DENY
+
+
+@pytest.mark.parametrize(("name", "number"), sorted(CLOCKS.items()))
+def test_a_clock_is_one_of_the_fixed_ones(name: str, number: int) -> None:
+    """CLOCK_REALTIME to CLOCK_BOOTTIME (its own CPU clocks among them); no other, and no process's CPU clock, which
+    is named by the process's id (R3-F03)."""
+    assert name not in confine.ALLOWED
+    assert {verdict(number, clock) for clock in range(8)} == {ALLOW}
+    assert verdict(number, 8) == DENY  # CLOCK_REALTIME_ALARM
+    assert verdict(number, 11) == DENY  # CLOCK_TAI
+    assert verdict(number, ((~OTHER) << 3 | 2) & 0xFFFFFFFF) == DENY  # another process's CPU clock
+    assert verdict(number, ((~OWN) << 3 | 2) & 0xFFFFFFFF) == DENY  # its own, by its id: CLOCK_PROCESS_CPUTIME_ID
