@@ -1358,3 +1358,13 @@ def test_a_block_s_text_past_its_bound_is_refused_where_the_block_is_made(html: 
         with pytest.raises(Invalid) as caught:
             extracting.extract(page, URL)
         assert caught.value.code == "AST_LIMIT_EXCEEDED"
+
+
+def test_a_container_in_a_heading_is_its_text_in_a_link_around_blocks() -> None:
+    """ADR-056 point 6: in a heading a container is the heading's text, its marks kept, though the link around the
+    heading (a card) is read as a container of blocks: whether an element holds a block is told for where it is read
+    (in a heading, only a block that is no container is one), not as it was told outside the heading."""
+    found = cleaned("<a href=/p><h2>标<del>题<div>副</div></del></h2><p>摘要</p></a>")
+    assert [(b["type"], b["text"], [(m["type"], m["start"], m["end"]) for m in b["attrs"].get("marks", [])])
+            for b in found] == [("heading", "标题副", [("link", 0, 3), ("del", 1, 3)]),
+                                ("paragraph", "摘要", [("link", 0, 2)])]  # fmt: skip
