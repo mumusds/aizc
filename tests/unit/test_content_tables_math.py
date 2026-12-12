@@ -59,6 +59,9 @@ def test_a_table_of_data_is_one_block_of_its_cells() -> None:
         ("<table><td>a</td> <td>b</td><tr><td>c</td></tr><td>d</table>", [["a", "b"], ["c"], ["d"]]),
         ("<table><tbody><td>a<td>b</tbody><tfoot><tr><td>f<td>g</tfoot></table>", [["a", "b"], ["f", "g"]]),
         ("<table><tr></tr><tr><td>a<td>b</table>", [["a", "b"]]),
+        ("<table><thead><th>A<th>B</thead><tbody><td>1<td>2</tbody></table>", [["A", "B"], ["1", "2"]]),
+        ("<table><tbody><td>a</tbody><tbody><td>b</tbody></table>", [["a"], ["b"]]),
+        ("<table><td>a</td><tbody><td>b</tbody><td>c</table>", [["a"], ["b"], ["c"]]),  # a group ends a row
     ],
 )
 def test_rows_and_cells_are_as_a_browser_builds_them(html: str, expected: list[list[str]]) -> None:
@@ -76,7 +79,10 @@ def test_what_is_in_a_table_but_in_no_cell_comes_before_it() -> None:
     ("name", "value", "span"),
     [("colspan", "2", 2), ("colspan", " 3 ", 3), ("colspan", "1", None), ("colspan", "0", None),
      ("colspan", "x", None), ("colspan", "2px", None), ("colspan", "٢", None), ("colspan", "5000", 1000),
-     ("rowspan", "2", 2), ("rowspan", "70000", 65_534), ("rowspan", "0", None)],
+     ("rowspan", "2", 2), ("rowspan", "70000", 65_534), ("rowspan", "0", None), ("colspan", "0002", 2),
+     ("colspan", "0" * 4300 + "2", 2), ("rowspan", "0" * 5000, None), ("colspan", "9" * 5000, 1000),
+     ("rowspan", "1" + "0" * 5000, 65_534), ("colspan", "1000", 1000), ("colspan", "1001", 1000),
+     ("rowspan", "65534", 65_534), ("rowspan", "65535", 65_534)],
 )  # fmt: skip
 def test_a_span_is_kept_when_it_is_one_a_browser_reads(name: str, value: str, span: int | None) -> None:
     entry = table(f"<table><tr><td {name}='{value}'>a<td>b</table>")["attrs"]["cells"][0][0]
@@ -92,6 +98,15 @@ def test_a_span_is_kept_when_it_is_one_a_browser_reads(name: str, value: str, sp
         ("<pre>x\n  y</pre>", "x\n  y", [{"type": "code", "start": 0, "end": 5}]),
         ("<img src=/yes.png alt=' ✓ \n  yes '>", "✓ yes", []),
         ("<p> 10<sup>3</sup> </p>", "103", [{"type": "sup", "start": 2, "end": 3}]),
+        ("说明 <pre>x</pre>结尾", "说明\nx\n结尾", [{"type": "code", "start": 3, "end": 4}]),  # code a line of its own
+        ("<pre>  f()\n</pre>", "  f()\n", [{"type": "code", "start": 0, "end": 6}]),  # as written, ends too
+        ("<pre>a </pre>b", "a \nb", [{"type": "code", "start": 0, "end": 2}]),
+        (
+            "<pre>a</pre><pre>b</pre>",
+            "a\nb",
+            [{"type": "code", "start": 0, "end": 1}, {"type": "code", "start": 2, "end": 3}],
+        ),
+        ("a<img alt=✓>b", "a✓b", []),  # an image's alt is text in its line
     ],
 )
 def test_a_cell_s_text_keeps_its_lines_code_and_images_as_text(cell: str, text: str, marks: list[Any]) -> None:
@@ -108,10 +123,8 @@ def test_a_cell_s_text_keeps_its_lines_code_and_images_as_text(cell: str, text: 
         ("<table><tr><td><table><tr><td>x<td>y</table><td>b</table>",
          [("table", "x\ty"), ("paragraph", "b")]),
         ("<table><tr><td><h3>T</h3>body<td>b</table>", [("heading", "T"), ("paragraph", "body"), ("paragraph", "b")]),
-        ("<table><tr><td>" + "w" * (extracting.LAYOUT_TEXT + 1) + "<td>b</table>",
-         [("paragraph", "w" * (extracting.LAYOUT_TEXT + 1)), ("paragraph", "b")]),
-        ("<table><tr><td>" + "w" * extracting.LAYOUT_TEXT + "<td>b</table>",
-         [("table", "w" * extracting.LAYOUT_TEXT + "\tb")]),
+        ("<table><tr><td>" + "w" * 1001 + "<td>b</table>", [("paragraph", "w" * 1001), ("paragraph", "b")]),
+        ("<table><tr><td>" + "w" * 1000 + "<td>b</table>", [("table", "w" * 1000 + "\tb")]),
     ],
 )  # fmt: skip
 def test_a_table_that_lays_out_the_page_is_read_as_containers(html: str, expected: list[Any]) -> None:
@@ -177,7 +190,7 @@ def test_math_a_page_writes_as_a_tex_script_keeps_its_tex_only() -> None:
 
 
 def test_mathml_past_a_block_s_bound_is_refused_not_cut_short() -> None:
-    huge = "<mi>x</mi>" * (extracting.TEXT_MAX // 10)
+    huge = "<mi>x</mi>" * 20_000
     for html in (f"<math display=block>{huge}</math>", f"<p>a <math>{huge}</math></p>"):
         with pytest.raises(Invalid) as caught:
             extracting.extract(html, URL)
@@ -229,8 +242,10 @@ def test_inline_math_s_mathml_counts_in_the_answer(monkeypatch: pytest.MonkeyPat
     ("html", "expected"),
     [("<h2>欧拉公式<math display=block><mi>e</mi></math></h2>", [("heading", "欧拉公式"), ("math", "e")]),
      ("<figure><img src=/i.png><figcaption>如图<math display=block><mi>x</mi></math></figcaption></figure>",
-      [("image", ""), ("paragraph", "如图"), ("math", "x")])],
-    ids=["in a heading", "in a figure's caption"],
+      [("image", ""), ("paragraph", "如图"), ("math", "x")]),
+     ("<figure><img src=/i.png><figcaption>如图<math display=block></math></figcaption></figure>",
+      [("image", ""), ("paragraph", "如图")])],
+    ids=["in a heading", "in a figure's caption", "empty, in a figure's caption"],
 )  # fmt: skip
 def test_display_math_is_a_block_where_slice_3_asks_for_one(html: str, expected: list[Any]) -> None:
     """Display math is a block as an image is (ADR-057 point 4): in a heading, a block of its own outside the heading's
@@ -238,3 +253,222 @@ def test_display_math_is_a_block_where_slice_3_asks_for_one(html: str, expected:
     found = cleaned(html)
     assert [(b["type"], b["text"]) for b in found] == expected
     assert "caption" not in found[0]["attrs"]
+
+
+def _kinds(html: str) -> list[tuple[str, str]]:
+    return [(b["type"], b["text"]) for b in cleaned(html)]
+
+
+@pytest.mark.parametrize(
+    ("html", "expected"),
+    [("<figure><table><tr><td><img src=/y.png alt=是><td>否</table><figcaption>结果</figcaption></figure>",
+      [("table", "是\t否"), ("paragraph", "结果")]),
+     ("<figure><table><caption><img src=/c.png>说明</caption><tr><td>a<td>b</table><figcaption>结果</figcaption>"
+      "</figure>", [("table", "a\tb"), ("paragraph", "结果")]),
+     ("<figure><table><tr><td>a<td>b</tr><colgroup><img src=/c.png></colgroup></table><figcaption>结果</figcaption>"
+      "</figure>", [("table", "a\tb"), ("paragraph", "结果")]),
+     ("<figure><p>x<math><mi>y</mi><annotation-xml><img src=/m.png></annotation-xml></math></p>"
+      "<figcaption>结果</figcaption></figure>", [("paragraph", "xy"), ("paragraph", "结果")])],
+    ids=["in a cell", "in a table's caption", "in its columns", "in math"],
+)  # fmt: skip
+def test_a_figure_s_caption_is_no_image_s_that_is_not_read_as_one(html: str, expected: list[Any]) -> None:
+    """ADR-056 point 9: a figure's caption is its first image's that is read as one; an image a table of data reads
+    as text or leaves out, or one in math, is none: the caption is read where it is."""
+    assert _kinds(html) == expected
+
+
+def test_a_figure_s_caption_goes_to_its_first_image_read_as_one() -> None:
+    found = cleaned("<figure><table><tr><td><img src=/y.png alt=是><td>否</table><img src=/a.png>"
+                    "<figcaption>结果</figcaption></figure>")  # fmt: skip
+    assert [(b["type"], b["text"], b["attrs"].get("caption")) for b in found] == [
+        ("table", "是\t否", None), ("image", "", "结果")]  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    ("html", "expected"),
+    [("<figure><img src=/a.png><table><tr><td><figcaption>格</figcaption><td>b</table></figure>",
+      [("image", "", None), ("table", "格\tb", None)]),
+     ("<figure><img src=/a.png><p>x<math><mi>y</mi><annotation-xml><figcaption>注</figcaption></annotation-xml>"
+      "</math></p></figure>", [("image", "", None), ("paragraph", "xy", None)])],
+    ids=["in a cell", "in math"],
+)  # fmt: skip
+def test_a_caption_read_as_text_elsewhere_is_no_image_s(html: str, expected: list[Any]) -> None:
+    """A caption a table of data reads as a cell's text, or one in math, is read there alone (each once)."""
+    assert [(b["type"], b["text"], b["attrs"].get("caption")) for b in cleaned(html)] == expected
+
+
+def test_display_math_in_a_cell_is_a_line_of_its_tex_as_written() -> None:
+    cell = ("前<math display=block><mi>x</mi><annotation encoding='application/x-tex'> a  +\n b </annotation></math>"
+            "后")  # fmt: skip
+    entry = table(f"<table><tr><td>{cell}<td>b</table>")["attrs"]["cells"][0][0]
+    assert entry["text"] == "前\na  +\n b\n后"
+    [mark] = entry["marks"]
+    assert ({k: v for k, v in mark.items() if k != "mathml"}, "mathml" in mark) == (
+        {"type": "math", "start": 2, "end": 9, "notation": "tex"}, True)  # fmt: skip
+
+
+def test_math_in_code_is_code_as_written() -> None:
+    """ADR-056 points 3 and 8: in a <pre> a script goes (it holds none of the code's text) and the rest is as written;
+    neither way a page writes math is read as a formula there."""
+    assert _kinds("<pre>a<script type='math/tex'>x</script>b</pre>") == [("code", "ab")]
+    assert _kinds("<pre>a<span class=katex-display><math><mi>x</mi></math>r</span>b</pre>") == [("code", "axrb")]
+
+
+@pytest.mark.parametrize(
+    ("html", "removed"),
+    [("<p>t</p><div class=katex-display aria-hidden=true><math><mi>x</mi></math></div>",
+      [{"rule": "hidden", "locator": "div", "chars": 1}]),
+     ("<p>t</p><div class='katex-display ad'><math><mi>x</mi></math></div>",
+      [{"rule": "advertising", "locator": "div", "chars": 1}]),
+     ("<p>t</p><div><script type=math/tex aria-hidden=true>x</script></div>",
+      [{"rule": "hidden", "locator": "div > script", "chars": 1}])],
+    ids=["hidden", "an advert", "a hidden script"],
+)  # fmt: skip
+def test_math_the_cleaning_rules_drop_is_dropped_and_recorded(html: str, removed: list[Any]) -> None:
+    found = extracting.extract(html, URL)
+    assert ([(b["type"], b["text"]) for b in found["blocks"]], found["report"]["removed"]) == (
+        [("paragraph", "t")], removed)  # fmt: skip
+
+
+def test_katex_s_hidden_rendering_is_dropped_and_recorded() -> None:
+    found = extracting.extract(f'<div><span class="katex-display">{KATEX.format(tex="x")}</span></div>', URL)
+    assert [(b["type"], b["text"]) for b in found["blocks"]] == [("math", "x")]
+    assert found["report"]["removed"] == [
+        {"rule": "hidden", "locator": "div > span > span > span:nth-of-type(2)", "chars": 8}]  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    "html",
+    ["<p>前<math><mi>x</mi><annotation-xml><div>备用说明</div></annotation-xml></math>后</p>",
+     "<p>前<span><math><mi>x</mi><annotation-xml><div>备用说明</div></annotation-xml></math></span>后</p>"],
+    ids=["in a paragraph", "in an inline element"],
+)  # fmt: skip
+def test_what_is_in_math_is_no_block(html: str) -> None:
+    """A formula is read whole (ADR-057 point 5): a block in its annotations is none of the page's."""
+    [paragraph] = cleaned(html)
+    assert (paragraph["text"], [m["type"] for m in paragraph["attrs"]["marks"]]) == ("前x后", ["math"])
+    assert "备用说明" in paragraph["attrs"]["marks"][0]["mathml"]
+    listed = cleaned("<ul><li>a</li><math><mi>x</mi><annotation-xml><li>b</li></annotation-xml></math></ul>")
+    assert [[c["text"] for c in item["children"]] for item in listed[0]["children"]] == [["x"]]
+    with pytest.raises(Invalid) as caught:
+        extracting.extract(f"<p>a<math><mi>x</mi><annotation-xml><div>{'y' * 200_000}</div></annotation-xml></math>",
+                           URL)  # fmt: skip
+    assert caught.value.code == "AST_LIMIT_EXCEEDED"
+
+
+def test_the_body_is_never_in_math_nor_scored_by_what_math_does_not_show() -> None:
+    assert _kinds("<math display=block role=main><mi>x</mi><annotation encoding='application/x-tex'>y</annotation>"
+                  "</math>") == [("math", "y")]  # fmt: skip
+    article = (
+        "<article><p>短</p><p>a<math><mi>x</mi><annotation-xml>" + "z" * 500 + "</annotation-xml></math></p></article>"
+    )
+    assert _kinds(article + "<main><p>" + "正文" * 30 + "</p></main>") == [("paragraph", "正文" * 30)]
+    inside = "<p>前<math><mi>x</mi><annotation-xml><article>" + "长" * 100 + "</article></annotation-xml></math></p>"
+    assert _kinds(inside + "<main><p>" + "正文" * 10 + "</p></main>") == [("paragraph", "正文" * 10)]
+    main = "<p>前<math><mi>x</mi><annotation-xml><main>" + "长" * 100 + "</main></annotation-xml></math></p>"
+    assert _kinds(main + "<div><main><p>" + "正文" * 10 + "</p></main></div>") == [("paragraph", "正文" * 10)]
+    paragraph = "<div><p>前<math><mi>x</mi><annotation-xml><p>" + "长" * 100 + "</p></annotation-xml></math></p></div>"
+    assert _kinds(paragraph + "<div><p>" + "正文" * 10 + "</p></div>") == [("paragraph", "正文" * 10)]
+
+
+@pytest.mark.parametrize(
+    ("cell", "laid_out"),
+    [("<p><math><mi>x</mi><annotation-xml>" + "q" * 1001 + "</annotation-xml></math></p>", False),
+     ("<img src=/i.png alt='" + "a" * 1001 + "'>", True), ("<img src=/i.png alt='" + "a" * 1000 + "'>", False),
+     ("<p>" + "w" * 500 + "</p><p>" + "w" * 500 + "</p>", True), ("<p>" + "w" * 500 + "</p>" + "w" * 499, False),
+     ("<pre>  " + "w" * 999 + "</pre>", True), ("<pre> " + "w" * 999 + "</pre>", False),
+     ("<math><mi>x</mi><annotation-xml><h2>h</h2><table><tr><td>1<td>2</table></annotation-xml></math>", False)],
+    ids=["an annotation", "an alt past", "an alt at", "lines past", "lines at", "code past", "code at", "in math"],
+)  # fmt: skip
+def test_a_cell_lays_out_the_page_by_its_text_as_read(cell: str, laid_out: bool) -> None:
+    """ADR-057 point 2: a cell's text (as point 3 reads it) of more than 1000 characters, or a heading or a table in it
+    (none in math: read whole), lays out the page."""
+    tables = [b["text"] for b in cleaned(f"<table><tr><td>{cell}<td>b</table>") if b["type"] == "table"]
+    assert [text.endswith("\tb") for text in tables] == ([] if laid_out else [True])
+
+
+def test_display_math_in_an_inline_element_has_its_marks() -> None:
+    """ADR-056 point 6: an inline element's mark is on each block's text in it, a formula's too."""
+    [math] = cleaned("<a href='/manual'><del><math display='block'><mi>100</mi></math></del></a>")
+    assert math["attrs"]["marks"] == [{"type": "link", "start": 0, "end": 3, "href": "https://e.org/manual"},
+                                      {"type": "del", "start": 0, "end": 3}]  # fmt: skip
+    [script] = cleaned("<p><del><script type='math/tex; mode=display'>E</script></del></p>")
+    assert (script["type"], script["attrs"]["marks"]) == ("math", [{"type": "del", "start": 0, "end": 1}])
+
+
+@pytest.mark.parametrize(
+    "html",
+    ["<p>x</p><math display=block><annotation-xml>" + "y" * 200_001 + "</annotation-xml></math>",
+     "<table><caption>c<math><mi>x</mi><annotation-xml>" + "y" * 200_001 + "</annotation-xml></math></caption>"
+     "<tr><td>a<td>b</table>"],
+    ids=["shown as nothing", "in a table's caption"],
+)  # fmt: skip
+def test_mathml_past_its_bound_is_refused_wherever_it_is(html: str) -> None:
+    with pytest.raises(Invalid) as caught:
+        extracting.extract(html, URL)
+    assert caught.value.code == "AST_LIMIT_EXCEEDED"
+
+
+def test_mathml_of_200_000_characters_is_kept_one_more_is_not() -> None:
+    def page(size: int) -> str:
+        frame = '<math display="block"><mi>x</mi><annotation-xml></annotation-xml></math>'
+        return frame.replace("</annotation-xml>", "y" * (size - len(frame)) + "</annotation-xml>")
+
+    assert len(cleaned(page(200_000))[0]["attrs"]["mathml"]) == 200_000
+    with pytest.raises(Invalid):
+        extracting.extract(page(200_001), URL)
+
+
+def test_a_table_s_caption_is_read_as_text_is() -> None:
+    caption = "c <math><mi>x</mi><annotation encoding='application/x-tex'>\\xi</annotation></math><br>d"
+    assert table(f"<table><caption>{caption}</caption><tr><td>a<td>b</table>")["attrs"]["caption"] == "c \\xi\nd"
+    assert "caption" not in table("<table><caption> <br> </caption><tr><td>a<td>b</table>")["attrs"]
+
+
+@pytest.mark.parametrize(
+    ("html", "expected"),
+    [("<math display='block'><mi>x</mi><annotation encoding='application/x-tex'> </annotation></math>",
+      [("math", "x", "text")]),
+     ("<math display='block'><mi>x</mi><annotation encoding='application/x-tex'> </annotation>"
+      "<annotation encoding='application/x-tex'>\\xi</annotation></math>", [("math", "\\xi", "tex")]),
+     ("<p>a <math><mi>x</mi><annotation encoding='application/x-tex'>\u00a0</annotation></math> b</p>",
+      [("paragraph", "a x b", "text")])],
+    ids=["display", "a later one", "inline"],
+)  # fmt: skip
+def test_blank_tex_is_none(html: str, expected: list[Any]) -> None:
+    """ADR-057 point 4: a formula is left out only when it has neither TeX nor text; blank TeX is none."""
+    found = cleaned(html)
+    notation = [b["attrs"].get("notation") or b["attrs"]["marks"][0]["notation"] for b in found]
+    assert [(b["type"], b["text"], n) for b, n in zip(found, notation, strict=True)] == expected
+
+
+@pytest.mark.parametrize(
+    ("kind", "expected"),
+    [("math/text", [("paragraph", "a b")]), ("math/texx", [("paragraph", "a b")]),
+     ("math/tex; x-mode=display", [("paragraph", "a x b")]), ("math/tex; mode=displayed", [("paragraph", "a x b")]),
+     ("Math/TeX ; Mode=Display", [("paragraph", "a"), ("math", "x"), ("paragraph", "b")])],
+)  # fmt: skip
+def test_a_tex_script_is_one_by_its_type_and_mode(kind: str, expected: list[Any]) -> None:
+    assert _kinds(f"<p>a <script type='{kind}'>x</script> b</p>") == expected
+
+
+def test_cells_and_their_addresses_are_counted_one_by_one(monkeypatch: pytest.MonkeyPatch) -> None:
+    """ADR-056 point 12, ADR-057 point 7: past the bound the page is refused as a cell is made, before the cells and
+    addresses after it; an address over whitespace alone is not resolved, one around the table is resolved once."""
+    made: list[str] = []
+    resolve = extracting._url
+
+    def counted(base: str, value: Any, schemes: tuple[str, ...]) -> str | None:
+        made.append(str(value))
+        return resolve(base, value, schemes)
+
+    monkeypatch.setattr(extracting, "_url", counted)
+    monkeypatch.setattr(extracting, "OUTPUT_MAX", 6_000)
+    row = "".join(f"<td><a href='/{n:03}'>{'x' * 40}</a>" for n in range(100))
+    with pytest.raises(Invalid) as caught:
+        extracting.extract(f"<table><tr>{row}<tr>{row}</table>", URL)
+    assert caught.value.code == "AST_LIMIT_EXCEEDED"
+    assert 0 < len(made) < 100  # the cells after, and their addresses, not made
+    made.clear()
+    cleaned("<a href='/t'><table><tr><td><a href='/blank'> </a>甲<td>乙<td>丙</table></a>")
+    assert made == ["/t"]

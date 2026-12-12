@@ -5,18 +5,22 @@ Deterministic, no model; run in the parsing child (child.py). In order:
 1. The tree as a browser builds it where html.parser does not: an element a browser closes when the next of its kind
    starts (`<p>a<p>b`, `<li>a<li>b`, a <dt> or <dd> in another, a cell in a cell, a row in a row or a cell) is moved out
    of the one it was parsed into, with what follows it. A tree, so repaired, nested deeper than DOM_DEPTH is refused
-   (AST_LIMIT_EXCEEDED). Math a page writes as a `math/tex` script, and KaTeX's display math, become <math> elements.
+   (AST_LIMIT_EXCEEDED).
 2. What is dropped: scripts, styles, frames, embedded objects, media, form controls, navigation, dialogs, elements
    marked aria-hidden, tracking pixels (an image 0 or 1 pixel wide or high), and advertising the page marks as such
    (`data-ad`, a class or id that is an advertising token). Each drop is recorded (rule, where, characters of text; no
    text), except tags that hold none of the page's content (SILENT). Content hidden by a style or the `hidden`
    attribute is kept: a page fetched without running its scripts holds its body that way (a WeChat article's, the rest
    of a "read more"). A form, a header, a footer or an aside is content when it is in the body. In a <pre> nothing is
-   dropped but what holds none of the page's content (SILENT): code is kept as written (D11).
+   dropped but what holds none of the page's content (SILENT): code is kept as written (D11). Math a page writes as a
+   `math/tex` script is a <math> element in its place, not dropped (unless it is hidden or an advert, or in code); then
+   KaTeX's display math is the <math> in it (none in code). A formula is read whole: what is in it is no block, no part
+   of the body, no text but what it shows.
 3. The body: the page's <article> with the most text (text outside links only: an <a> with an href; all of the text of
    one in a link; no whitespace of any kind counts) if it holds at least half of the page's, else each <main> or
    role=main the same way, else the element whose paragraphs hold the most text, else (and with no text outside links in
-   the page) the whole page; read from outside the outermost list, table, paragraph, quote, code or heading it is in,
+   the page) the whole page; read from outside the outermost list, table, paragraph, quote, code, formula or heading it
+   is in,
    and from the nearest block, container or custom element around an inline element (unless the page names it its main).
 4. Its content as blocks, in document order: headings, paragraphs, lists and their items, code (a <pre>, its text as
    written), tables (each cell's text, whether a header, its spans; a table that lays out the page, not data, is read as
@@ -43,7 +47,8 @@ import json
 import re
 import sys
 from collections import Counter
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Container, Iterable, Iterator
+from itertools import takewhile
 from typing import Any, cast
 from urllib.parse import urlsplit
 
@@ -78,12 +83,13 @@ BLOCKS = CONTAINERS | HEADINGS.keys() | {"ul", "ol", "li", "pre", "blockquote", 
 # Blocks that are no container: one in a heading or a figure's caption is a block of its own, not their text.
 OWN_BLOCKS = frozenset({"ul", "ol", "li", "pre", "blockquote", "hr", "figure", "img", "table"})
 # Read whole, never the body; a table only when it holds data (_part): its rows and cells are in it.
-PARTS = frozenset({"p", "ul", "ol", "li", "dl", "dt", "dd", "blockquote", "pre", "figure", "figcaption"})
+PARTS = frozenset({"p", "ul", "ol", "li", "dl", "dt", "dd", "blockquote", "pre", "figure", "figcaption", "math"})
 # The parent kinds an element closes (as a browser does).
 CLOSED_BY = {"p": {"p"}, "li": {"li"}, "dt": {"dt", "dd"}, "dd": {"dt", "dd"}, "td": {"td", "th"}, "th": {"td", "th"},
              "tr": {"tr", "td", "th"}}  # fmt: skip
 CELLS = frozenset({"td", "th"})
 SECTIONS = frozenset({"thead", "tbody", "tfoot"})
+ASIDE = ("caption", "colgroup", "col")  # in a table, none of its rows: its caption, its columns (nothing in them shown)
 LAYOUT_TEXT = 1_000  # a cell with more text than this lays out a page: it holds no datum
 SPANS = (("colspan", 1_000), ("rowspan", 65_534))  # as HTML clamps them
 TEX = "application/x-tex"
@@ -245,12 +251,45 @@ def _is_block(tag: Tag, kinds: frozenset[str] = BLOCKS) -> bool:
     return tag.name in kinds or (tag.name == "math" and str(tag.get("display", "")).strip().lower() == "block")
 
 
+def _holds(tag: Tag, wanted: Callable[[Tag], bool]) -> bool:
+    """Whether an element in `tag` is `wanted`, what is in math not searched: a formula is read whole (an HTML element
+    in an annotation is its MathML, none of the page's blocks)."""
+    stack = [] if tag.name == "math" else list(tag.contents)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, Tag):
+            if wanted(node):
+                return True
+            if node.name != "math":
+                stack.extend(node.contents)
+    return False
+
+
 def _tex(math: Tag) -> str | None:
-    """The TeX a <math> carries (an annotation in application/x-tex), if any."""
+    """The TeX a <math> carries (its first annotation in application/x-tex that is not blank), if any."""
     for note in math.find_all("annotation"):
-        if str(note.get("encoding", "")).strip().lower() == TEX:
-            return note.get_text().strip()
+        tex = note.get_text().strip()
+        if tex and str(note.get("encoding", "")).strip().lower() == TEX:
+            return tex
     return None
+
+
+def _formula(math: Tag) -> tuple[str, str]:
+    """A formula's text and its notation: its TeX when the page gives it (`tex`), else its text as shown (`text`)."""
+    tex = _tex(math)
+    return (_math_text(math), "text") if tex is None else (tex, "tex")
+
+
+def _tex_script(tag: Tag) -> bool | None:
+    """For math a page writes as a TeX script (type math/tex, as MathJax 2 does), whether it is display math (a
+    parameter mode=display); None for any other element."""
+    if tag.name != "script":
+        return None
+    kind, *parameters = str(tag.get("type", "")).split(";")
+    if kind.strip().lower() != "math/tex":
+        return None
+    return any([part.strip().lower() for part in parameter.split("=", 1)] == ["mode", "display"]
+               for parameter in parameters)  # fmt: skip
 
 
 def _math_text(math: Tag) -> str:
@@ -278,9 +317,10 @@ def _rows(table: Tag) -> tuple[list[list[Tag]], list[PageElement]]:
     stray: list[PageElement] = []
     implied = False
     for section in table.children:
-        if isinstance(section, Tag) and section.name in ("caption", "colgroup", "col"):
+        if isinstance(section, Tag) and section.name in ASIDE:
             continue
         is_section = isinstance(section, Tag) and section.name in SECTIONS
+        implied = implied and not is_section  # a group of rows starts a row of its own, and ends one
         for node in section.children if is_section and isinstance(section, Tag) else [section]:
             if isinstance(node, Tag) and node.name == "tr":
                 rows.append([cell for cell in node.children if isinstance(cell, Tag) and cell.name in CELLS])
@@ -294,25 +334,34 @@ def _rows(table: Tag) -> tuple[list[list[Tag]], list[PageElement]]:
             elif not (isinstance(node, NavigableString) and not node.strip()):
                 stray.append(node)
                 implied = False
+        implied = implied and not is_section
     return [row for row in rows if row], stray
 
 
-def _laid_out(table: Tag, rows: list[list[Tag]]) -> bool:
+def _laid_out(table: Tag, rows: list[list[Tag]], base: str) -> bool:
     """Whether a table lays out the page rather than holding data: it says so (role), it has one cell, or a cell holds
-    a table, a heading or more text than a datum."""
+    a table, a heading or more text than a datum (its text read as a cell's; no address resolved, nothing counted)."""
     if str(table.get("role", "")).strip().lower() in ("presentation", "none"):
         return True
     cells = [cell for row in rows for cell in row]
     return len(cells) == 1 or any(
-        cell.find(["table", *HEADINGS]) is not None or len(_collapsed(cell.get_text())) > LAYOUT_TEXT for cell in cells
+        _holds(cell, lambda tag: tag.name == "table" or tag.name in HEADINGS)
+        or len(_cell_text(cell, base)) > LAYOUT_TEXT
+        for cell in cells
     )
 
 
-def _part(tag: Tag) -> bool:
-    """Whether `tag` is part of a block read whole: never the body. A table is when it holds data (what is found in
-    one, a cell or a row, is read from outside it); one that lays out the page is containers (_laid_out)."""
+def _cell_text(cell: Tag, base: str) -> str:
+    probe = _Inline(base, cell=True)
+    probe.gather(cell)
+    return probe.done()[0]
+
+
+def _part(tag: Tag, data: Container[int]) -> bool:
+    """Whether `tag` is part of a block read whole: never the body. A table is when it holds data (`data`: what is
+    found in one, a cell or a row, is read from outside it); one that lays out the page is containers (_laid_out)."""
     if tag.name == "table":
-        return not _laid_out(tag, _rows(tag)[0])
+        return id(tag) in data
     return tag.name in PARTS
 
 
@@ -326,8 +375,11 @@ def _tokens(tag: Tag) -> set[str]:
 
 
 def _why_dropped(tag: Tag) -> str | None:
-    if tag.name in DROPPED:
-        return f"tag:{tag.name}"
+    return f"tag:{tag.name}" if tag.name in DROPPED else _why_hidden(tag)
+
+
+def _why_hidden(tag: Tag) -> str | None:
+    """Why the page's content in `tag` is not read: hidden, an advert, a tracking pixel."""
     if str(tag.get("aria-hidden", "")).strip().lower() == "true":
         return "hidden"
     if tag.has_attr("data-ad") and str(tag.get("data-ad")).strip().lower() not in ("false", "0"):
@@ -352,7 +404,7 @@ def _flows(tag: Tag) -> bool:
 def _score(tag: Tag) -> int:
     """Characters of text outside links (an <a> with an href; an anchor with none is no link), whitespace of any kind
     not counted (U+00A0, U+3000 too: how much of it shows is the page's style, and whitespace alone makes no
-    paragraph); none for a `tag` in a link."""
+    paragraph); none for a `tag` in a link. A formula's is the text it is read as (_formula), once."""
     if any(_is_link(node) for node in (tag, *tag.parents)):
         return 0
     count = 0
@@ -360,14 +412,16 @@ def _score(tag: Tag) -> int:
     while stack:
         node = stack.pop()
         if isinstance(node, Tag):
-            if node is tag or not _is_link(node):
+            if node.name == "math":
+                count += len(ANY_SPACE.sub("", _formula(node)[0]))
+            elif node is tag or not _is_link(node):
                 stack.extend(node.contents)
         elif isinstance(node, NavigableString) and not isinstance(node, PreformattedString):
             count += len(ANY_SPACE.sub("", node))
     return count
 
 
-def _root(soup: BeautifulSoup) -> Tag:
+def _root(soup: BeautifulSoup, data: Container[int]) -> Tag:
     """Step 3 (see the module's docstring): the part found, read whole from outside the outermost list, table,
     paragraph, quote, code or heading it is in, through any wrapper (an article in a quote, a main that is a <pre>, a
     quote in a <div> in a heading); an inline element (a span around paragraphs) read whole from the block or container
@@ -378,7 +432,7 @@ def _root(soup: BeautifulSoup) -> Tag:
     outer: Tag | None = None
     node: PageElement | None = found
     while isinstance(node, Tag) and not isinstance(node, BeautifulSoup):
-        if _part(node) or node.name in HEADINGS:
+        if _part(node, data) or node.name in HEADINGS:
             outer = node
         node = node.parent
     root = found if outer is None else outer.parent  # it is read whole, as a block of the body
@@ -391,14 +445,22 @@ def _found(soup: BeautifulSoup, whole: Tag) -> Tag:
     half = _score(whole) / 2
     if not half:
         return whole  # no text outside links in the page: no part holds more of it than another
-    mains = soup.find_all(lambda tag: tag.name == "main" or tag.get("role") == "main")  # each, in document order
-    for candidates in (soup.find_all("article"), mains):
+    inside: set[int] = set()  # what is in a formula: no candidate
+    for math in soup.find_all("math"):
+        if id(math) not in inside:  # an inner one's are in the outer one's
+            inside.update(map(id, math.find_all(True)))
+
+    def found(wanted: Any) -> list[Tag]:
+        return [tag for tag in soup.find_all(wanted) if id(tag) not in inside]
+
+    mains = found(lambda tag: tag.name == "main" or tag.get("role") == "main")  # each, in document order
+    for candidates in (found("article"), mains):
         if candidates:
             best = max(candidates, key=_score)
             if _score(best) >= half:
                 return best
     scores: dict[int, tuple[float, Tag]] = {}
-    for paragraph in soup.find_all(["p", "pre", "li"]):
+    for paragraph in found(["p", "pre", "li"]):
         score = _score(paragraph)
         for parent, share in ((paragraph.parent, 1.0), (paragraph.parent.parent if paragraph.parent else None, 0.5)):
             if isinstance(parent, Tag):  # the page itself too: with no <body>, what is at its top is in it
@@ -426,6 +488,7 @@ class _Inline:
         self.cell = cell  # a table's cell: a block in it starts a line, a <pre> is code as written, an image its alt
         self.parts: list[str] = []
         self.marks: list[dict[str, Any]] = []
+        self.kept: list[dict[str, Any]] = []  # the code marks of <pre>s in a cell: their text as written, ends too
         self.length = 0
         self.spaced = True  # nothing yet, or a space last: a space is not doubled
 
@@ -440,8 +503,9 @@ class _Inline:
             self.spaced = text.endswith((" ", "\n"))
 
     def newline(self) -> None:
-        """A line break (<br>): a space before it is not shown, as one after it is not (the line ends there)."""
-        if self.parts and self.parts[-1].endswith(" "):
+        """A line break (<br>): a space before it is not shown, as one after it is not (the line ends there); one in
+        code is (as written)."""
+        if self.parts and self.parts[-1].endswith(" ") and self.length > (self.kept[-1]["end"] if self.kept else 0):
             self.parts[-1] = self.parts[-1][:-1]
             self.length -= 1
         self.add("\n", as_is=True)
@@ -456,56 +520,65 @@ class _Inline:
         if node.name == "br":
             self.newline()
             return
-        if node.name == "math":  # inline math: its TeX when the page gives it, else its text; a mark on it
-            tex, start = _tex(node), self.length
-            self.add(_math_text(node) if tex is None else tex)
-            math = {"type": "math", "start": start, "end": self.length, "notation": "text" if tex is None else "tex"}
-            mathml = self.page.mathml(node) if self.page is not None else None
-            self.marks.append({**math, "mathml": mathml} if mathml else math)
-            return
-        if self.cell and node.name == "pre":
-            start = self.length
-            self.add(_pre_text(node), as_is=True)
-            self.marks.append({"type": "code", "start": start, "end": self.length})
-            return
-        if self.cell and node.name == "img":  # its text equivalent (a ✓ in a comparison table)
+        if self.cell and node.name == "img":  # its text equivalent (a ✓ in a comparison table), in its line
             self.add(_collapsed(str(node.get("alt") or "")))
             return
-        lined = self.cell and _is_block(node)
+        lined = self.cell and _is_block(node)  # a block in a cell: a line of its own
         if lined:
             self.line()
-        kind = _written_mark(node)
-        mark = None if kind is None else {**kind, "start": self.length}
-        if mark is not None:
-            self.marks.append(mark)  # before what it holds: outer before inner
-        for child in node.children:
-            self.gather(child)
-        if mark is not None:
-            mark["end"] = self.length
+        start = self.length
+        if node.name == "math":  # its TeX when the page gives it, else its text (display math in a cell: as written)
+            text, notation = _formula(node)
+            self.add(text, as_is=lined)
+            math = {"type": "math", "start": start, "end": self.length, "notation": notation}
+            mathml = self.page.mathml(node) if self.page is not None else None
+            self.marks.append({**math, "mathml": mathml} if mathml else math)
+        elif lined and node.name == "pre":  # code, as written
+            self.add(_pre_text(node), as_is=True)
+            self.kept.append({"type": "code", "start": start, "end": self.length})
+            self.marks.append(self.kept[-1])
+        else:
+            kind = _written_mark(node)
+            mark = None if kind is None else {**kind, "start": start}
+            if mark is not None:
+                self.marks.append(mark)  # before what it holds: outer before inner
+            for child in node.children:
+                self.gather(child)
+            if mark is not None:
+                mark["end"] = self.length
         if lined:
             self.line()
 
     def line(self) -> None:
         """A block in a cell starts and ends a line."""
         if self.parts and not self.parts[-1].endswith("\n"):
-            self.add("\n", as_is=True)
+            self.newline()
 
     def done(self) -> tuple[str, list[dict[str, Any]]]:
-        """The text, leading and trailing spaces and line breaks left out, and its marks, each without the spaces at
-        its ends, outer before inner; a mark over no text, or whitespace alone (U+00A0, U+3000 too), is none."""
+        """The text, leading and trailing spaces and line breaks left out (not code's in a cell: as written), and its
+        marks, each without the spaces at its ends (not a cell's code), outer before inner; a mark over no text, or
+        whitespace alone (U+00A0, U+3000 too), is none."""
         whole = "".join(self.parts)
-        lead = len(whole) - len(whole.lstrip(" \n"))
-        text = whole.strip(" \n")
-        marks = [{**mark, "start": 0, "end": len(text)} for mark in self.around] if NOT_SPACE.search(text) else []
+        first, last = (self.kept[0]["start"], self.kept[-1]["end"]) if self.kept else (len(whole), 0)
+        lead = min(len(whole) - len(whole.lstrip(" \n")), first)
+        text = whole[lead : max(len(whole.rstrip(" \n")), last)]
+        marks = _spanning(self.around, text)
+        kept = {id(mark) for mark in self.kept}
         for mark in self.marks:
             start, end = max(mark["start"] - lead, 0), min(mark["end"] - lead, len(text))
-            while start < end and text[start] in " \n":
+            while start < end and text[start] in " \n" and id(mark) not in kept:
                 start += 1
-            while end > start and text[end - 1] in " \n":
+            while end > start and text[end - 1] in " \n" and id(mark) not in kept:
                 end -= 1
             if NOT_SPACE.search(text, start, end):
                 marks.append({**mark, "start": start, "end": end})
         return text, sorted(marks, key=lambda m: (m["start"], -m["end"]))  # stable: of one range, the outer first
+
+
+def _spanning(around: Iterable[dict[str, Any]], text: str) -> list[dict[str, Any]]:
+    """The marks of inline elements around a block, each on all of its `text`; none on whitespace alone (U+00A0, U+3000
+    too)."""
+    return [{**mark, "start": 0, "end": len(text)} for mark in around] if NOT_SPACE.search(text) else []
 
 
 def _written_mark(tag: Tag) -> dict[str, Any] | None:
@@ -531,6 +604,8 @@ class _Cleaner:
         self.images: dict[int, dict[str, Any]] = {}  # each <img> read, by id: its block
         self.made: set[int] = set()  # <math> made from a TeX script: no MathML of the page's
         self.kept: list[Tag] = []  # what they replaced, kept so that no id is reused
+        self.data: dict[int, tuple[list[list[Tag]], list[PageElement]]] = {}  # each table of data's rows, and strays
+        self.unread: set[int] = set()  # what a table of data reads as text (a cell, its caption) or leaves out
 
     def inline(self, *, cell: bool = False) -> _Inline:
         return _Inline(self.base, tuple(self.around), self, cell)
@@ -544,23 +619,33 @@ class _Cleaner:
             raise Invalid(LIMIT)
         return markup
 
+    def tex(self, script: Tag, display: bool) -> None:
+        """Math written as a `math/tex` script as a <math> element in its place, of its TeX alone."""
+        math = self.soup.new_tag("math", attrs={"display": "block"} if display else {})
+        note = self.soup.new_tag("annotation", attrs={"encoding": TEX})
+        note.string = script.get_text()
+        math.append(note)
+        self.replace(script, math)
+        self.made.add(id(math))
+
     def formulas(self) -> None:
-        """Math written as a `math/tex` script, or as KaTeX's display math, as <math> elements in their place."""
-        for script in self.soup.find_all("script"):
-            kind = SPACE.sub("", str(script.get("type", ""))).lower()
-            if not kind.startswith("math/tex"):
-                continue
-            math = self.soup.new_tag("math", attrs={"display": "block"} if "mode=display" in kind else {})
-            note = self.soup.new_tag("annotation", attrs={"encoding": TEX})
-            note.string = script.get_text()
-            math.append(note)
-            self.replace(script, math)
-            self.made.add(id(math))
+        """KaTeX's display math, once what it hides is dropped (its rendering), as the <math> in it, in its place; not
+        in code (as written)."""
         for wrapper in self.soup.find_all(class_="katex-display"):
             shown = wrapper.find("math")
-            if isinstance(shown, Tag) and not wrapper.decomposed:
+            if isinstance(shown, Tag) and wrapper.find_parent("pre") is None:
                 shown["display"] = "block"
                 self.replace(wrapper, shown.extract())
+
+    def tables(self) -> None:
+        """Which tables hold data (the rest lay out the page: _laid_out), each one's rows, and what it reads as text or
+        leaves out (no block is made of it)."""
+        for table in self.soup.find_all("table"):
+            rows, stray = _rows(table)
+            if not _laid_out(table, rows, self.base):
+                self.data[id(table)] = rows, stray
+                self.unread.update(id(cell) for row in rows for cell in row)
+                self.unread.update(id(tag) for tag in table.children if isinstance(tag, Tag) and tag.name in ASIDE)
 
     def replace(self, old: Tag, new: Tag) -> None:
         old.replace_with(new)
@@ -584,7 +669,15 @@ class _Cleaner:
         for tag in self.soup.find_all(True):
             if tag.decomposed:
                 continue
-            why = _why_dropped(tag)
+            display = _tex_script(tag)
+            if display is not None and tag.find_parent("pre") is None:  # math, unless hidden or an advert (in code,
+                # a script, which holds none of the code's text)
+                why = _why_hidden(tag)
+                if why is None:
+                    self.tex(tag, display)
+                    continue
+            else:
+                why = _why_dropped(tag)
             if why is None:
                 continue
             if tag.name not in SILENT and tag.find_parent("pre") is not None:
@@ -670,9 +763,7 @@ class _Cleaner:
             node = stack.pop()
             if isinstance(node, Tag) and id(node) in self.skip:
                 continue
-            if isinstance(node, Tag) and (
-                _is_block(node, kinds) or node.find(lambda t: _is_block(t, kinds)) is not None
-            ):
+            if isinstance(node, Tag) and (_is_block(node, kinds) or _holds(node, lambda t: _is_block(t, kinds))):
                 flows = _flows(node) if self.level is None else not _is_block(node, kinds)
                 if flows and _written_mark(node) is None:
                     # an inline element with no mark (a container, in a heading): the text before and after the
@@ -765,7 +856,7 @@ class _Cleaner:
             elif isinstance(child, Tag) and child.name == "li":
                 settle()
                 items.append(self.item(child))
-            elif isinstance(child, Tag) and _flows(child) and child.find("li") is not None:
+            elif isinstance(child, Tag) and _flows(child) and _holds(child, lambda tag: tag.name == "li"):
                 kind = _written_mark(child)
                 if kind is not None:
                     settle()
@@ -787,10 +878,7 @@ class _Cleaner:
         """A <pre>'s text as written (_pre_text); the language a class on it or its <code> names (`language-x`,
         `lang-x`)."""
         raw = _pre_text(pre)
-        attrs: dict[str, Any] = {"raw_code": raw}
-        if NOT_SPACE.search(raw) and self.around:  # an inline element around the code: its mark on all of it, as
-            # written; none on whitespace alone
-            attrs["marks"] = [{**mark, "start": 0, "end": len(raw)} for mark in self.around]
+        attrs: dict[str, Any] = {"raw_code": raw, "marks": _spanning(self.around, raw)}  # on all of it, as written
         inner = pre.find("code")
         for tag in (pre, inner) if isinstance(inner, Tag) else (pre,):
             for token in _classes(tag):
@@ -800,15 +888,16 @@ class _Cleaner:
         return self.block("code", pre, raw, attrs)
 
     def figure(self, figure: Tag) -> list[dict[str, Any]]:
-        """A figure's content. Its own captions (not an inner figure's, nor one in another caption, in code or in a
-        heading, whose text it is) that are text alone (no block, no mark) are its first own image's caption, read as
-        text is (a <br> a line break), when it has an image that is read as one (not one in code); else, and any other
-        caption, read where they are, each once."""
-        own = [tag for tag in figure.find_all(["img", "figcaption"]) if tag.find_parent("figure") is figure]
-        images = [tag for tag in own if tag.name == "img" and tag.find_parent("pre") is None]
+        """A figure's content. Its own captions (not an inner figure's, nor one in another caption or in a heading,
+        whose text it is) that are read where they are (reached) and are text alone (no block, no mark) are its first
+        own image's caption, read as text is (a <br> a line break), when it has an image that is read as one (reached);
+        else, and any other caption, read where they are, each once."""
+        own = [tag for tag in figure.find_all(["img", "figcaption"])
+               if tag.find_parent("figure") is figure and self.reached(tag, figure)]  # fmt: skip
+        images = [tag for tag in own if tag.name == "img"]
         captions = [
             tag for tag in own
-            if tag.name == "figcaption" and tag.find_parent(["figure", "figcaption", "pre", *HEADINGS]) is figure
+            if tag.name == "figcaption" and tag.find_parent(["figure", "figcaption", *HEADINGS]) is figure
             and tag.find(_is_block) is None and not self.marked(tag, figure)
         ]  # fmt: skip
         if not images:
@@ -824,6 +913,12 @@ class _Cleaner:
             self.spend(0, (text,))
             self.images[id(images[0])]["attrs"]["caption"] = text
         return out
+
+    def reached(self, tag: Tag, figure: Tag) -> bool:
+        """Whether `tag` in `figure` is read where it is, as its blocks are: not in code (text as written), in math
+        (read whole) or in what a table of data reads as text (a cell, its caption) or leaves out (its columns)."""
+        between = takewhile(lambda node: node is not figure, tag.parents)
+        return not any(node.name in ("pre", "math") or id(node) in self.unread for node in between)
 
     def marked(self, caption: Tag, figure: Tag) -> bool:
         """Whether `caption`'s text, read where it is, has a mark, as the page writes it (a link is one whatever its
@@ -846,17 +941,20 @@ class _Cleaner:
         """A table of data as one block: its cells row by row (`cells`), its caption; its text the cells' text, a tab
         between cells and a line between rows. What is in it but in no cell comes first, as a browser shows it. A table
         that lays out the page (_laid_out) is read as containers."""
-        rows, stray = _rows(table)
-        if _laid_out(table, rows):
+        if id(table) not in self.data:
             return self.blocks_of(table.children, table)
+        rows, stray = self.data[id(table)]
         before = self.blocks_of(stray, table)
         if not rows:
             return before
         cells = [[self.cell(cell) for cell in row] for row in rows]
         attrs: dict[str, Any] = {"cells": cells}
         caption = next((c for c in table.children if isinstance(c, Tag) and c.name == "caption"), None)
-        if caption is not None and _collapsed(caption.get_text()):
-            attrs["caption"] = _collapsed(caption.get_text())
+        if caption is not None:  # read as a figure's is (math its TeX or text, its MathML within its bound), no mark
+            inline = _Inline(self.base, page=self)
+            inline.gather(caption)
+            if text := inline.done()[0]:
+                attrs["caption"] = text
         text = "\n".join("\t".join(cell["text"] for cell in row) for row in cells)
         return [*before, self.block("table", table, text, attrs)]
 
@@ -869,8 +967,10 @@ class _Cleaner:
         entry: dict[str, Any] = {"text": text, "header": cell.name == "th"}
         for name, most in SPANS:
             value = str(cell.get(name, "")).strip()
-            if re.fullmatch(r"[0-9]+", value) and int(value) > 1:
-                entry[name] = min(int(value), most)
+            # past six digits (leading zeros aside) a span is past its bound: no more of them is read
+            span = min(int(value.lstrip("0")[:6] or "0"), most) if re.fullmatch(r"[0-9]+", value) else 0
+            if span > 1:
+                entry[name] = span
         self.spend(CELL_SKELETON, (text,))
         resolved = self.marks(marks)
         if resolved:
@@ -878,14 +978,14 @@ class _Cleaner:
         return entry
 
     def formula(self, math: Tag) -> list[dict[str, Any]]:
-        """A math block: its TeX when the page gives it (`notation` tex), else its text as shown (`notation` text);
-        the page's MathML in `mathml`."""
-        tex = _tex(math)
-        text = _math_text(math) if tex is None else tex
+        """A math block (_formula): its TeX (`notation` tex), else its text as shown (`notation` text); the page's
+        MathML in `mathml`, within its bound whether or not the formula is shown; an inline element's mark around it on
+        all of its text."""
+        text, notation = _formula(math)
+        mathml = self.mathml(math)
         if not text:
             return []
-        attrs: dict[str, Any] = {"notation": "text" if tex is None else "tex"}
-        mathml = self.mathml(math)
+        attrs: dict[str, Any] = {"notation": notation, "marks": _spanning(self.around, text)}
         if mathml:
             attrs["mathml"] = mathml
         return [self.block("math", math, text, attrs)]
@@ -954,9 +1054,10 @@ def extract(html: str, url: str, xhtml: bool = False) -> dict[str, Any]:
     _unnest(soup)
     _bounded(soup)  # as a browser builds the page: <p>x<p>y… are not nested
     cleaner = _Cleaner(soup, base)
-    cleaner.formulas()
     cleaner.drop()
-    root = _root(soup)
+    cleaner.formulas()
+    cleaner.tables()
+    root = _root(soup, cleaner.data)
     for node in reversed([root, *root.parents]):  # the body in a link, or a link itself: its mark is on its blocks
         kind = _written_mark(node) if node.name not in BLOCKS else None
         if kind is not None:
