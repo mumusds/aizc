@@ -843,6 +843,33 @@ def test_images_whose_addresses_take_a_long_base_are_refused_not_written_past_th
     assert caught.value.code == "AST_LIMIT_EXCEEDED"
 
 
+def test_one_paragraph_of_links_that_take_a_long_base_is_refused_not_held_past_the_child_s_memory() -> None:
+    """The same base and 70,000 links of short addresses of their own in one paragraph: refused as the paragraph's
+    addresses are resolved and counted (AST_LIMIT_EXCEEDED), not a child that runs out of memory holding them all;
+    70,000 links with no text are no marks, resolved never, and the page is read (T007 slice 3 R4-F02)."""
+    base = b"<base href='" + ("https://e.org/" + "\U0001f600" * 4000 + "/").encode() + b"'>"
+    links = b"".join(b"<a href=a%d>x</a>" % n for n in range(70_000))
+    with pytest.raises(Failed) as caught:
+        sandbox.run("extract", stored(base + b"<p>" + links + b"</p>", charset="utf-8"))
+    assert caught.value.code == "AST_LIMIT_EXCEEDED"
+    empty = b"".join(b"<a href=a%d></a>" % n for n in range(70_000))
+    found = sandbox.run("extract", stored(base + b"<p>x" + empty + b"</p>", charset="utf-8"))
+    assert [(block["type"], block["text"], block["attrs"]) for block in found["blocks"]] == [("paragraph", "x", {})]
+
+
+def test_an_xhtml_page_s_cdata_is_text_an_html_page_s_is_not() -> None:
+    """Through the entry, as stored: XHTML's CDATA is text (code as written), HTML's a comment (T007 slice 3 R4-F08)."""
+    body = b"<pre><![CDATA[if (a < b) f();]]></pre><p>\xe6\xad\xa3<![CDATA[\xe6\x96\x87]]></p>"
+    found = sandbox.run("extract", stored(body, media_type="application/xhtml+xml", charset="utf-8"))
+    assert [(block["type"], block["text"]) for block in found["blocks"]] == [
+        ("code", "if (a < b) f();"),
+        ("paragraph", "正文"),
+    ]
+    found = sandbox.run("extract", stored(body, charset="utf-8"))
+    assert [block["text"] for block in found["blocks"] if block["type"] == "paragraph"] == ["正"]
+    assert all("if (a" not in block["text"] for block in found["blocks"])
+
+
 def test_the_entry_checks_its_whole_answer_against_what_the_child_may_write(monkeypatch: pytest.MonkeyPatch) -> None:
     """Up to OUTPUT_MAX bytes, written; past it, AST_LIMIT_EXCEEDED before anything is written, not an answer the
     kernel cuts off (SIGXFSZ), whatever extract.extract counted as it went (T007 slice 3 R2-F06)."""
@@ -850,7 +877,7 @@ def test_the_entry_checks_its_whole_answer_against_what_the_child_may_write(monk
 
     parse = child.ENTRIES["extract"]()
     found: dict[str, object] = {"title": "", "blocks": []}
-    monkeypatch.setattr(extract, "extract", lambda html, url: found)
+    monkeypatch.setattr(extract, "extract", lambda html, url, xhtml=False: found)
     found["title"] = "x" * (child.OUTPUT_MAX - len(json.dumps(parse(stored(b"<p>x</p>")))))
     assert len(json.dumps(parse(stored(b"<p>x</p>")))) == child.OUTPUT_MAX
     found["title"] = str(found["title"]) + "x"

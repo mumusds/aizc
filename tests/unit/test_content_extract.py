@@ -2,11 +2,13 @@
 recorded, which part is the body, the blocks its content becomes, their marks, ids and bounds. Every page cleaned here
 is checked as a Canonical AST (canonical.checked)."""
 
+import json
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from app import links
 from app.content import canonical
 from app.content import extract as extracting
 from app.content.canonical import Invalid
@@ -227,6 +229,19 @@ def test_the_blog_s_marks_code_and_metadata() -> None:
          [("paragraph", "正文内容在这里")]),
         ("<body><p>这是整页里最长的正文段落</p><aside><p>侧栏</p></aside></body>",
          [("paragraph", "这是整页里最长的正文段落"), ("paragraph", "侧栏")]),
+        # the space between two links is link text, amid text too: for an article, a main, a paragraph's parent (R4-F01)
+        ("<article>甲<a href='/x'>X</a> <a href='/y'>Y</a>乙</article><main>正文页</main>", [("paragraph", "正文页")]),
+        ("<main>甲<a href='/x'>X</a> <a href='/y'>Y</a>乙</main><main>正文页</main>", [("paragraph", "正文页")]),
+        ("<div><p>甲<a href='/x'>X</a> <a href='/y'>Y</a>乙</p></div><div><p>正文页</p></div>",
+         [("paragraph", "正文页")]),
+        # no text outside links in the whole page: the whole page is its body, not a part with none (R4-F04)
+        ("<article></article><main><p><a href='/a'>正文</a></p><img src='/x'></main>",
+         [("paragraph", "正文"), ("image", "")]),
+        ("<article><p><a href='/a'>甲</a></p></article><p><a href='/b'>乙</a></p>",
+         [("paragraph", "甲"), ("paragraph", "乙")]),
+        ("<main><img src='/x'></main><img src='/y'>", [("image", ""), ("image", "")]),
+        ("<article></article><article><img src='/a'></article><p><a href='/b'>乙</a></p>",
+         [("image", ""), ("paragraph", "乙")]),
     ],
 )  # fmt: skip
 def test_the_body_is_the_part_of_the_page_that_holds_its_text(html: str, expected: list[Any]) -> None:
@@ -433,6 +448,39 @@ def test_an_address_resolves_as_rfc_3986_says_empty_segments_kept(base: str, hre
     assert first(f"{base}<img src='{href}.png'>")["attrs"]["src"] == f"{found}.png"
 
 
+@pytest.mark.parametrize("href", ["https:/.//cdn.example/x", "https:/a/..//cdn.example/x", "http:/.//cdn.example/x"])
+def test_an_address_whose_path_alone_would_make_a_host_is_none(href: str) -> None:
+    """An address with a scheme and no host of its own gets none from its path: with its dot segments removed, its
+    path would begin with //, read again as a host (R4-F05). Not a link, an image's next address, or the page's base."""
+    assert "marks" not in first(f"<p><a href='{href}'>t</a></p>")["attrs"]
+    assert first(f"<img data-src='{href}.png' src='/a.png'>")["attrs"]["src"] == "https://e.org/a.png"
+    assert (
+        first(f"<base href='{href}/'><p><a href='y'>t</a></p>")["attrs"]["marks"][0]["href"] == "https://e.org/post/y"
+    )
+
+
+@pytest.mark.parametrize("holder", ["template", "noscript", "svg", "math"])
+def test_a_base_that_is_not_the_page_s_is_none(holder: str) -> None:
+    """The page's base is its first <base> with an address that is in the page: not in a template (no part of the
+    document), a noscript (text, as a browser running scripts reads it), svg or math (no HTML element) (R4-F07)."""
+    fake = f"<{holder}><base href='https://unused.example/'></{holder}>"
+    found = first(f"{fake}<base href='https://cdn.example/'><p><a href='x'>t</a></p>")
+    assert found["attrs"]["marks"][0]["href"] == "https://cdn.example/x"
+    assert first(f"{fake}<p><a href='x'>t</a></p>")["attrs"]["marks"][0]["href"] == "https://e.org/post/x"
+
+
+def test_cdata_is_text_in_xhtml_only() -> None:
+    """In XHTML (XML), a CDATA section is text: code in one is read as written; in HTML it is a comment (R4-F08)."""
+    html = "<pre><![CDATA[if (a < b) f();]]></pre><p>正<![CDATA[文]]><!-- 注释 --></p>"
+    found = extracting.extract(html, URL, xhtml=True)["blocks"]
+    assert [(b["type"], b["text"]) for b in found] == [("code", "if (a < b) f();"), ("paragraph", "正文")]
+    assert found[0]["attrs"]["raw_code"] == "if (a < b) f();"
+    assert "if (a" not in json.dumps(extracting.extract(html, URL), ensure_ascii=False)
+    # nor does XML drop a <pre>'s first newline, which only the HTML parser does
+    assert extracting.extract("<pre>\nx</pre>", URL, xhtml=True)["blocks"][0]["attrs"]["raw_code"] == "\nx"
+    assert extracting.extract("<pre>\nx</pre>", URL)["blocks"][0]["attrs"]["raw_code"] == "x"
+
+
 @pytest.mark.parametrize("blank", ["", " ", "\t\n", "\x01 "])
 def test_a_blank_address_is_none_not_the_page(blank: str) -> None:
     """Nothing left once read (tabs and newlines removed, the ends stripped): no address, not the page itself; a lazy
@@ -632,14 +680,50 @@ def test_a_heading_s_marks_stay_on_its_text_beside_an_image() -> None:
 
 
 def test_a_caption_that_holds_code_is_read_where_it_is_not_as_a_caption() -> None:
-    """A figcaption with a block in it but text and containers (code, a list, a quote…) is no caption: its blocks are
-    read in place, the code as written, nothing twice (R2-F05)."""
+    """A figcaption with a block in it (code, a list, a quote, a paragraph…) is no caption: its blocks are read in
+    place, the code as written, nothing twice (R2-F05, R4-F06)."""
     found = cleaned("<figure><img src='/a'><figcaption>清单 1<pre>if x:\n    f()</pre></figcaption></figure>")
     assert shape(found["blocks"]) == [("image", ""), ("paragraph", "清单 1"), ("code", "if x:\n    f()")]
     assert "caption" not in found["blocks"][0]["attrs"]
     assert found["blocks"][2]["attrs"]["raw_code"] == "if x:\n    f()"
     plain = cleaned("<figure><img src='/a'><figcaption><p>图 <b>3</b></p></figcaption></figure>")
-    assert [(b["type"], b["attrs"].get("caption")) for b in plain["blocks"]] == [("image", "图 3")]
+    assert [(b["type"], b["text"], b["attrs"].get("caption")) for b in plain["blocks"]] == [
+        ("image", "", None), ("paragraph", "图 3", None),
+    ]  # fmt: skip
+
+
+def test_a_caption_with_marks_is_read_where_it_is_not_flattened() -> None:
+    """A superscript, a link… change what a caption says: one with a mark is no image's caption, but a paragraph where
+    it is, its marks kept; with no image, the same (R4-F03)."""
+    found = cleaned(
+        "<figure><img src='/i'><figcaption>10<sup>9</sup> 次，<a href='/doc'>来源</a></figcaption></figure>"
+    )
+    assert [(b["type"], b["text"], b["attrs"].get("caption")) for b in found["blocks"]] == [
+        ("image", "", None), ("paragraph", "109 次，来源", None),
+    ]  # fmt: skip
+    assert found["blocks"][1]["attrs"]["marks"] == [
+        {"type": "sup", "start": 2, "end": 3}, {"type": "link", "href": "https://e.org/doc", "start": 6, "end": 8},
+    ]  # fmt: skip
+    alone = first("<figure><figcaption>10<sup>9</sup> 次</figcaption></figure>")
+    assert (alone["text"], alone["attrs"]["marks"]) == ("109 次", [{"type": "sup", "start": 2, "end": 3}])
+    # what is no mark (an element of no kind, a link to no address) leaves the caption the image's
+    plain = "<figure><img src='/i'><figcaption>图 <b>1</b> <a href='javascript:x'>见</a></figcaption></figure>"
+    assert first(plain)["attrs"]["caption"] == "图 1 见"
+
+
+def test_a_caption_is_read_once_not_again_from_a_caption_or_code_around_it() -> None:
+    """A figcaption in another is read with it, once, in order; one in code is the code's, as written, not the image's
+    caption (R4-F06)."""
+    nested = cleaned("<figure><img src='/i'><figcaption>甲<figcaption>乙</figcaption>丙</figcaption></figure>")
+    assert [(b["type"], b["text"], b["attrs"].get("caption")) for b in nested["blocks"]] == [
+        ("image", "", None), ("paragraph", "甲", None), ("paragraph", "乙", None), ("paragraph", "丙", None),
+    ]  # fmt: skip
+    code = cleaned(
+        "<figure><img src='/i'><pre>f(<figcaption>arg</figcaption>)</pre><figcaption>示例</figcaption></figure>"
+    )
+    assert [(b["type"], b["text"], b["attrs"].get("caption")) for b in code["blocks"]] == [
+        ("image", "", "示例"), ("code", "f(arg)", None),
+    ]  # fmt: skip
 
 
 def test_an_image_s_alt_is_collapsed() -> None:
@@ -845,6 +929,27 @@ def test_images_whose_addresses_take_the_base_s_long_path_are_refused_as_they_ar
     monkeypatch.setattr(extracting, "walk", numbered)
     base = "https://e.org/" + "\U0001f600" * 4000 + "/"
     limited(f"<base href='{base}'>" + "".join(f"<img src=a{n}>" for n in range(MAX_BLOCKS)))
+
+
+def test_a_paragraph_s_addresses_are_resolved_one_by_one_as_its_block_is_made(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A link's address is resolved for a block being made, and counted as it is: 1,000 links of about 120 characters
+    in one paragraph, with 10,000 bytes for the answer, are refused some 70 addresses in, not once all are held; links
+    with no text, no mark, are never resolved (R4-F02)."""
+    calls: list[str] = []
+    real = links.resolve
+
+    def counted(base: str, reference: str) -> str:
+        calls.append(reference)
+        return real(base, reference)
+
+    monkeypatch.setattr(extracting, "resolve", counted)
+    monkeypatch.setattr(extracting, "OUTPUT_MAX", 10_000)
+    limited("<p>" + "".join(f"<a href='/{'x' * 100}{n}'>t</a>" for n in range(1000)) + "</p>")
+    assert 0 < len(calls) < 200
+    calls.clear()
+    empty = "".join(f"<a href='/{'x' * 100}{n}'></a>" for n in range(1000))
+    assert blocks(f"<p>正文{empty}</p>") == [("paragraph", "正文")]
+    assert calls == []
 
 
 @pytest.mark.parametrize(

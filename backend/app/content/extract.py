@@ -12,24 +12,25 @@ Deterministic, no model; run in the parsing child (child.py). In order:
    attribute is kept: a page fetched without running its scripts holds its body that way (a WeChat article's, the rest
    of a "read more"). A form, a header, a footer or an aside is content when it is in the body. In a <pre> nothing is
    dropped but what holds none of the page's content (SILENT): code is kept as written (D11).
-3. The body: the page's <article> with the most text (link text not counted: an <a> with an href, once; all of the
-   text of one in a link) if it holds at least half of the page's, else each <main> or role=main the same way, else
-   the element whose paragraphs hold the most text, else the whole page; read from outside the outermost list, table,
-   paragraph, quote or code it is in.
+3. The body: the page's <article> with the most text (text outside links only: an <a> with an href, the spaces
+   between two links its; all of the text of one in a link) if it holds at least half of the page's, else each <main>
+   or role=main the same way, else the element whose paragraphs hold the most text, else (and with no text outside
+   links in the page) the whole page; read from outside the outermost list, table, paragraph, quote, code or heading
+   it is in.
 4. Its content as blocks, in document order: headings, paragraphs, lists and their items, code (a <pre>, its text as
-   written), images (where the page says to load them from, with alt and caption; not fetched here), quotes, dividers.
-   A container's text is its own; what follows a nested block in it is a paragraph. A heading's text is headings of its
-   level around what in it is a block but no container (an image, code…); a figure's caption is text, or, holding such
-   a block, read where it is. An inline element that holds a block is read as a container, its mark on the text of
-   each block in it (a code block's too, as written). Whitespace is collapsed as a browser shows
-   it, a <br> is a line break, and links, code, superscripts, subscripts and deletions are marks on the text
-   (code-point offsets, the outer first). A short paragraph that asks the reader to follow or scan (PROMO) is kept,
-   folded. Ids are b_1, b_2, … in document order; each block's hash is
-   canonical.block_hash. Past the AST's bounds (a block's text, its children, its depth, the blocks in all) the page is
-   refused, AST_LIMIT_EXCEEDED, never cut short; so is a page whose answer is past what the worker reads
-   (child.SKELETON_MAX outside its strings) or the child may write (child.OUTPUT_MAX): counted from below as its
-   blocks are made, refused once past (a mark around many blocks is on each), and checked whole by the child's
-   entry.
+   written), images (where the page says to load them from, with alt and caption; not fetched here), quotes,
+   dividers. A container's text is its own; what follows a nested block in it is a paragraph. A heading's text is
+   headings of its level around what in it is a block but no container (an image, code…); a figure's own caption that
+   is text alone (no block, no mark) is its first own image's, else it is read where it is. An inline element that
+   holds a block is read as a container, its mark on the text of each block in it (a code block's too, as written).
+   Whitespace is collapsed as a browser shows it, a <br> is a line break, a CDATA section is text in XHTML only, and
+   links, code, superscripts, subscripts and deletions are marks on the text (code-point offsets, the outer first). A
+   short paragraph that asks the reader to follow or scan (PROMO) is kept, folded. Ids are b_1, b_2, … in document
+   order; each block's hash is canonical.block_hash. Past the AST's bounds (a block's text, its children, its depth,
+   the blocks in all) the page is refused, AST_LIMIT_EXCEEDED, never cut short; so is a page whose answer is past
+   what the worker reads (child.SKELETON_MAX outside its strings) or the child may write (child.OUTPUT_MAX): counted
+   from below as its blocks are made (a link's address resolved and counted only then, one by one; a mark around many
+   blocks is on each), refused once past, and checked whole by the child's entry.
 
 Tables and math are slice 4's: until then a table's parts are containers and math is text.
 """
@@ -43,12 +44,12 @@ from typing import Any, cast
 from urllib.parse import urlsplit
 
 from bs4 import BeautifulSoup
-from bs4.element import NavigableString, PageElement, PreformattedString, Tag
+from bs4.element import CData, NavigableString, PageElement, PreformattedString, Tag
 
 from app.api.schemas import moment_bound
 from app.content.canonical import LIMIT, MAX_BLOCKS, Invalid, block_hash, walk
 from app.content.child import OUTPUT_MAX, SKELETON_MAX, outside
-from app.links import resolve
+from app.links import REFERENCE, resolve
 
 DOM_DEPTH = 1024  # elements nested in the page
 CHILDREN_MAX = 10_000  # a block's children (contracts/content.schema.json)
@@ -89,6 +90,8 @@ LAZY = ("data-src", "data-original", "data-lazy-src", "data-actualsrc", "src")  
 SRCSET_FIRST = re.compile(r"[\t\n\f\r ,]*([^\t\n\f\r ]+)")
 START = re.compile(r"(-?)0*([0-9]{1,10})")  # a list's start: an integer, leading zeros or not
 NEWLINES = ("\r\n", "\n", "\r")  # a newline as written; HTML reads each as one
+LINK_SCHEMES = ("http", "https", "mailto")
+NOT_THE_PAGE = ["template", "noscript", "svg", "math"]  # a <base> in one is none of the page's
 TABS = re.compile(r"[\t\n\r]")  # in an address, none of it (WHATWG URL: a browser removes them)
 AROUND = "".join(map(chr, range(0x21)))  # C0 controls and the space: stripped from an address's ends (WHATWG URL)
 LANGUAGE = re.compile(r"[A-Za-z]{2,3}(-[A-Za-z0-9]{1,8})*")
@@ -110,11 +113,23 @@ def _written(value: str) -> int:
     return len(json.dumps(value)) - 2
 
 
+def _authority(address: str) -> str | None:
+    return cast(re.Match[str], REFERENCE.match(address)).group(2)  # every string matches: each part may be absent
+
+
+def _names_authority(reference: str) -> bool:
+    """Whether `reference` gives the authority it resolves to (one with a scheme is taken as it is, // names one)
+    rather than taking the base's."""
+    found = cast(re.Match[str], REFERENCE.match(reference))
+    return found.group(1) is not None or found.group(2) is not None
+
+
 def _url(base: str, value: Any, schemes: tuple[str, ...]) -> str | None:
     """`value` read as a browser reads an address (its tabs and newlines removed, the C0 controls and spaces at its
     ends stripped: WHATWG URL) and resolved against `base` as RFC 3986 says (links.resolve: one with a scheme is taken
     as it is, empty path segments kept), if it is an address of one of `schemes`, not too long; an http or https one
-    with a host (no space of any kind, control character or % in it) and a port that is one."""
+    with a host (no space of any kind, control character or % in it) and a port that is one. Its authority is the one
+    it names, or the base's: none that its path alone makes (https:/.//x)."""
     if not isinstance(value, str):
         return None
     written = TABS.sub("", value).strip(AROUND)
@@ -126,6 +141,8 @@ def _url(base: str, value: Any, schemes: tuple[str, ...]) -> str | None:
         _ = parts.port  # a port that is none (not digits, past 65535) raises
     except ValueError:
         return None
+    if _authority(found) != _authority(written if _names_authority(written) else base):
+        return None  # a host its path alone makes: https:/.//x, its dot segments removed, would read as one
     if parts.scheme not in schemes or len(found) > URL_MAX:
         return None
     host = parts.hostname
@@ -209,19 +226,24 @@ def _is_link(tag: PageElement) -> bool:
 
 def _score(tag: Tag) -> int:
     """Characters of text outside links (an <a> with an href; an anchor with none is no link), as shown (whitespace
-    collapsed): the spaces between and inside links are link text too; none for a `tag` in a link."""
+    collapsed): the spaces inside links, and the spaces alone between two links, amid text too, are link text; none
+    for a `tag` in a link."""
     if any(_is_link(node) for node in (tag, *tag.parents)):
         return 0
-    parts: list[str] = []
+    runs: list[list[str]] = [[]]  # the text between links, in order: a new run after each link
     stack: list[PageElement] = [tag]
     while stack:
         node = stack.pop()
         if isinstance(node, Tag):
             if node is tag or not _is_link(node):
                 stack.extend(reversed(node.contents))
+            else:
+                runs.append([])
         elif isinstance(node, NavigableString) and not isinstance(node, PreformattedString):
-            parts.append(str(node))
-    return len(_collapsed("".join(parts)))
+            runs[-1].append(str(node))
+    texts = ["".join(run) for run in runs]
+    between = (text for text in texts[1:-1] if _collapsed(text))  # spaces alone between two links: none of it
+    return len(_collapsed("".join((texts[0], *between, texts[-1]) if len(texts) > 1 else texts)))
 
 
 def _root(soup: BeautifulSoup) -> Tag:
@@ -244,6 +266,8 @@ def _root(soup: BeautifulSoup) -> Tag:
 
 def _found(soup: BeautifulSoup, whole: Tag) -> Tag:
     half = _score(whole) / 2
+    if not half:
+        return whole  # no text outside links in the page: no part holds more of it than another
     mains = soup.find_all(lambda tag: tag.name == "main" or tag.get("role") == "main")  # each, in document order
     for candidates in (soup.find_all("article"), mains):
         if candidates:
@@ -299,7 +323,7 @@ class _Inline:
         if node.name == "br":
             self.add("\n", as_is=True)
             return
-        kind = _mark_of(node, self.base)
+        kind = _written_mark(node)
         mark = None if kind is None else {**kind, "start": self.length}
         if mark is not None:
             self.marks.append(mark)  # before what it holds: outer before inner
@@ -326,11 +350,19 @@ class _Inline:
         return text, sorted(marks, key=lambda m: (m["start"], -m["end"]))  # stable: of one range, the outer first
 
 
+def _written_mark(tag: Tag) -> dict[str, Any] | None:
+    """The mark an inline element puts on its text, as the page writes it: a link's address as written (`as_written`),
+    resolved only once its block is made (_Cleaner.block), so a run of text holds no more addresses than the page."""
+    if tag.name == "a":
+        return {"type": "link", "as_written": tag.get("href")} if tag.has_attr("href") else None
+    return {"type": MARKS[tag.name]} if tag.name in MARKS else None
+
+
 def _mark_of(tag: Tag, base: str) -> dict[str, Any] | None:
     """The mark an inline element puts on its text, without its range: a link (an http, https or mailto address),
     code, a superscript, a subscript, a deletion."""
     if tag.name == "a":
-        href = _url(base, tag.get("href"), ("http", "https", "mailto"))
+        href = _url(base, tag.get("href"), LINK_SCHEMES)
         return {"type": "link", "href": href} if href else None
     return {"type": MARKS[tag.name]} if tag.name in MARKS else None
 
@@ -387,13 +419,31 @@ class _Cleaner:
             raise Invalid(LIMIT)
         locator = self.locator(tag)
         attrs = attrs or {}
-        marks = attrs.get("marks", ())
-        # what the block adds to the answer, from below: its keys and each mark's outside strings; its strings as
-        # written (its text, where it is, its attributes', its marks' addresses: a mark around many blocks is on each)
-        strings = [*(v for v in attrs.values() if isinstance(v, str)), *(mark.get("href", "") for mark in marks)]
-        self.spend(BLOCK_SKELETON + MARK_SKELETON * len(marks), [text, locator, *strings])
+        if "marks" in attrs:
+            attrs["marks"] = self.marks(attrs["marks"])
+            if not attrs["marks"]:
+                del attrs["marks"]
+        # what the block adds to the answer, from below: its keys, its strings as written (its text, where it is, its
+        # attributes'); its marks' are counted as they are resolved
+        strings = [v for v in attrs.values() if isinstance(v, str)]
+        self.spend(BLOCK_SKELETON, [text, locator, *strings])
         return {"type": kind, "text": text, "attrs": attrs, "children": children,
                 "origin": {"locator": locator}}  # fmt: skip
+
+    def marks(self, marks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """`marks` as written: each link's address resolved (one that is none, no mark) and each mark counted as it
+        is, one by one (a mark around many blocks is on each), so past the bound the page is refused before the next
+        address is made (ADR-056 point 12)."""
+        out: list[dict[str, Any]] = []
+        for mark in marks:
+            if "as_written" in mark:
+                href = _url(self.base, mark["as_written"], LINK_SCHEMES)
+                if href is None:
+                    continue
+                mark = {"type": "link", "href": href, "start": mark["start"], "end": mark["end"]}
+            self.spend(MARK_SKELETON, (mark.get("href", ""),))
+            out.append(mark)
+        return out
 
     def spend(self, skeleton: int, strings: Iterable[str]) -> None:
         """Counts what goes into the answer, from below: past what the worker reads (SKELETON_MAX outside its strings)
@@ -531,12 +581,17 @@ class _Cleaner:
         return self.block("code", pre, raw, attrs)
 
     def figure(self, figure: Tag) -> list[dict[str, Any]]:
-        """A figure's content. Its own captions (not an inner figure's) that hold only text are its first own image's
-        caption, read as text is (a <br> a line break), when it has an image that is read as one (not one in code);
-        else, and a caption that holds a block of its own (code, a list…), read where they are."""
+        """A figure's content. Its own captions (not an inner figure's, nor one in another caption or in code) that
+        are text alone (no block, no mark) are its first own image's caption, read as text is (a <br> a line break),
+        when it has an image that is read as one (not one in code); else, and any other caption, read where they are,
+        each once."""
         own = [tag for tag in figure.find_all(["img", "figcaption"]) if tag.find_parent("figure") is figure]
         images = [tag for tag in own if tag.name == "img" and tag.find_parent("pre") is None]
-        captions = [tag for tag in own if tag.name == "figcaption" and tag.find(OWN_BLOCK_NAMES) is None]
+        captions = [
+            tag for tag in own
+            if tag.name == "figcaption" and tag.find_parent(["figure", "figcaption", "pre"]) is figure
+            and tag.find(BLOCK_NAMES) is None and not self.marked(tag)
+        ]  # fmt: skip
         if not images:
             return self.blocks_of(figure.children, figure)
         self.skip.update(id(caption) for caption in captions)
@@ -550,6 +605,14 @@ class _Cleaner:
             self.spend(0, (text,))
             self.images[id(images[0])]["attrs"]["caption"] = text
         return out
+
+    def marked(self, caption: Tag) -> bool:
+        """Whether `caption`, read as text, has a mark (a link to an address, code, a superscript…, one around the
+        figure too): what it says would be lost as a plain caption."""
+        probe = self.inline()
+        probe.gather(caption)
+        _text, marks = probe.done()
+        return any("as_written" not in mark or _url(self.base, mark["as_written"], LINK_SCHEMES) for mark in marks)
 
     def image(self, img: Tag) -> dict[str, Any]:
         attrs: dict[str, Any] = {
@@ -591,20 +654,27 @@ def _published(value: str) -> str | None:
     return value
 
 
-def extract(html: str, url: str) -> dict[str, Any]:
+def extract(html: str, url: str, xhtml: bool = False) -> dict[str, Any]:
     """The page at `url` as blocks, with its title, language, author, publication time and what cleaning removed and
-    folded (see the module's docstring)."""
+    folded (see the module's docstring); `xhtml`: the page is XHTML (application/xhtml+xml), read as XML reads it: a
+    CDATA section is text, a <pre>'s first newline is kept."""
     sys.setrecursionlimit(max(sys.getrecursionlimit(), 4 * DOM_DEPTH + 1000))  # a block per element, nested
     soup = BeautifulSoup(html, "html.parser")
+    if xhtml:  # XML: a CDATA section is text, as written (in HTML it is a comment)
+        for section in [node for node in soup.descendants if isinstance(node, CData)]:
+            section.replace_with(NavigableString(str(section)))
     title_tag = next((t for t in soup.find_all("title") if t.find_parent("svg") is None), None)
     html_tag = soup.find("html")
     language = str(html_tag.get("lang") or "").strip() if isinstance(html_tag, Tag) else ""
-    base_tag = soup.find("base", href=True)
+    # the first <base> with an address that is the page's: not in a template (no part of the document), a noscript
+    # (text, as a browser running scripts reads it), svg or math (no HTML element there)
+    base_tag = next((tag for tag in soup.find_all("base", href=True) if tag.find_parent(NOT_THE_PAGE) is None), None)
     base = (_url(url, base_tag.get("href"), ("http", "https")) if isinstance(base_tag, Tag) else None) or url
     author = _meta(soup, "name", "author")
     published = _published(_meta(soup, "property", "article:published_time"))
     title = _collapsed(title_tag.get_text()) if title_tag else ""
-    _pre_newlines(soup)
+    if not xhtml:  # the HTML parser's rule; an XML parser keeps a <pre>'s first newline
+        _pre_newlines(soup)
     _unnest(soup)
     _bounded(soup)  # as a browser builds the page: <p>x<p>y… are not nested
     cleaner = _Cleaner(soup, base)

@@ -114,7 +114,7 @@ def _extract() -> Callable[[bytes], dict[str, Any]]:
         captured = page.read_record(data)
         if captured.media_type not in page.HTML:
             return {"error": "NOT_HTML"}
-        found = extract.extract(page.decoded(captured), captured.url)
+        found = extract.extract(page.decoded(captured), captured.url, captured.media_type == "application/xhtml+xml")
         answer = {"ok": {"url": captured.url, "encoding": page.encoding(captured), **found}}
         written = json.dumps(answer)
         # past what the worker reads, or what the child may write: refused whole, not cut short (ADR-056 point 12)
