@@ -186,6 +186,9 @@ def test_the_blog_s_marks_code_and_metadata() -> None:
         # an anchor with no href is no link: its text is the body's (R1-F02)
         ("<article><p><a id='section'>" + "完整的文章正文" * 5 + "</a></p></article><div><p>侧栏</p></div>",
          [("paragraph", "完整的文章正文" * 5)]),
+        # a link in a link is counted once: the article holds half the page's text (R1-F02)
+        ("<article><p>" + "正文" * 15 + "<a href=/o>外外外外<a href=/i>" + "内层链接" * 3 + "</a></a></p></article>"
+         "<div><p>" + "侧栏" * 15 + "</p></div>", [("paragraph", "正文" * 15 + "外外外外" + "内层链接" * 3)]),
         # every <main> and role=main is weighed, not the first only (R1-F06)
         ("<main hidden>旧</main><main><h1>标题</h1><section><p>实际正文内容</p></section></main>",
          [("heading", "标题"), ("paragraph", "实际正文内容")]),
@@ -352,6 +355,8 @@ def test_a_link_to_no_host_or_port_is_no_link(href: str) -> None:
 def test_links_resolve_against_the_page_s_base_and_a_long_address_is_not_kept() -> None:
     marks = first("<base href='https://cdn.e.org/b/'><p><a href=c>c</a></p>")["attrs"]["marks"]
     assert marks[0]["href"] == "https://cdn.e.org/b/c"
+    at_bound = "https://e.org/" + "x" * (URL_MAX - len("https://e.org/"))
+    assert first(f"<p><a href='{at_bound}'>c</a></p>")["attrs"]["marks"][0]["href"] == at_bound
     long = "https://e.org/" + "x" * URL_MAX
     assert "marks" not in first(f"<p><a href='{long}'>c</a></p>")["attrs"]
 
