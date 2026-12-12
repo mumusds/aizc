@@ -52,7 +52,7 @@
 
 修复以前的用例输出：`reports/runtime/t007-r2/before-r2-unit.out`（SHA-256 `7c7a651d98f53e9cb8051e0cc7344c9aac8879b91610ba650a68289686e8123c`；`a225c5a6` 上 9 个失败、129 个通过：R2-02 的 3 个、R2-01 的 6 个，都失败在要核对的那一句上；`-0`、`1.5e-7`、`0.1` 三对在修复以前就相同）；`reports/runtime/t007-r2/before-r2-pg.out`（SHA-256 `9aeae94540b431cb6f261f5c64f2fdc1bc1ccdda4de59194b7f5184fb28fa063`；新的往返用例放在 `a225c5a6` 的检出里跑：读回来的版本 `checked` 报 `AST_HASH_MISMATCH`）。R2-03、R2-04 的用例补的是用例的空白，在修复以前的实现上通过，由下面的变异体证明。补丁脚本 `tests-r2.py`、`fix-r2.py`、`adr-r2.py` 在 `reports/runtime/t007-r2/`。
 
-修复：`682a332d`（手写的产品代码 `canonical.py` +29 −8；用例：单元 +89，新的往返用例 55 行；ADR-054 7 行）。
+修复：`682a332d`（手写的产品代码 `canonical.py` +30 −9；用例：单元 +66 −1，新的往返用例 55 行；ADR-054 改 4 行）。
 
 修复以后的检查（`682a332d`，`TECHVAULT_TEST_DATABASE_URL` 指向本机 PostgreSQL 17，`-W error`）：`tests/integration/test_content_canonical_pg.py tests/unit/test_content_canonical.py` 139 个通过；`ruff check backend tests`、`ruff format --check backend tests`、`mypy` 通过；`verify.py` 的 manifest、reference、design 档通过，`gen_docs.py --check` 通过；docs 档 550 个通过、1 个失败：`validation/test_contracts.py::test_checkpoints_and_agent_state` 报“当前分支的授权内容与 origin/main 不同”。这一条不是本片带来的：main 上有人签名的 M1 批准提交（`04a1cdee`），本片的基 `agent/T006-blocked-receipt` 还没合并 main（T006 第 1–4 片已合并，第 5 片合并第 4 片时 ADR-050 冲突：第 4 片审核以后的修复还没合并进第 5–7 片，要在这一叠落地时依次合并），合并以后这一条就过。
 
