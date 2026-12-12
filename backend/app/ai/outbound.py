@@ -64,10 +64,12 @@ READ_CHUNK = 64 * 1024  # a chunked reply is read piece by piece, so memory stay
 GLOBAL_UNICAST = ipaddress.IPv6Network("2000::/3")
 # Lookups that outlive their caller's deadline keep a thread until the system resolver gives up; a pool bounds how
 # many such threads there can be, and a caller whose lookup waits in the queue still gets its answer by its deadline.
-# Host models get a pool of their own, so slow names of remote models never hold up the models on this machine.
+# Host models get a pool of their own, so slow names of remote models never hold up the models on this machine; so
+# does the fetcher (app.fetch, ADR-047 point 6), so slow names of saved links hold up no model call.
 _RESOLVERS = {
     "host": concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="resolve-host"),
     "remote": concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="resolve-remote"),
+    "fetch": concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="resolve-fetch"),
 }
 
 
