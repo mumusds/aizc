@@ -593,6 +593,10 @@ def test_a_figure_s_caption_is_its_first_image_s() -> None:
     assert blocks("<figure><h4><img src=/a.png></h4><figcaption>图 2</figcaption></figure>") == [
         ("image", ""),
     ]  # fmt: skip
+    # an image no image block takes (one in code, kept as written): the caption is a paragraph of its own
+    assert blocks("<figure><pre>x<img src=/a.png></pre><figcaption>清单 3</figcaption></figure>") == [
+        ("code", "x"), ("paragraph", "清单 3"),
+    ]  # fmt: skip
 
 
 @pytest.mark.parametrize(
@@ -731,6 +735,19 @@ def test_marks_repeated_on_many_blocks_are_refused_as_they_are_made(monkeypatch:
 
     monkeypatch.setattr(extracting, "walk", numbered)
     limited("<del>" * 64 + "<p>x</p>" * MAX_BLOCKS + "</del>" * 64)
+
+
+def test_an_address_repeated_on_many_blocks_is_refused_as_they_are_made(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A 4,096-character link around 20,000 paragraphs: its address on each is past the 64 MiB the child may write,
+    the marks well within 4 MiB outside strings: refused while the blocks are made, not once the whole answer is
+    written out (R2-F06)."""
+
+    def numbered(blocks: Any) -> Any:
+        raise AssertionError("every block was made")
+
+    monkeypatch.setattr(extracting, "walk", numbered)
+    href = "https://e.org/" + "x" * (URL_MAX - len("https://e.org/"))
+    limited(f"<a href='{href}'>" + "<p>x</p>" * MAX_BLOCKS + "</a>")
 
 
 def test_a_page_at_the_ast_s_bounds_is_cleaned_whole() -> None:
