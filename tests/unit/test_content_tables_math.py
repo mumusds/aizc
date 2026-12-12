@@ -1368,3 +1368,16 @@ def test_a_container_in_a_heading_is_its_text_in_a_link_around_blocks() -> None:
     assert [(b["type"], b["text"], [(m["type"], m["start"], m["end"]) for m in b["attrs"].get("marks", [])])
             for b in found] == [("heading", "标题副", [("link", 0, 3), ("del", 1, 3)]),
                                 ("paragraph", "摘要", [("link", 0, 2)])]  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    ("cell", "text"),
+    [("\u00a0", "\u00a0"), ("\u3000", "\u3000"), ("<pre>  </pre>", "  "), ("<del>\u00a0</del>", "\u00a0"), (" ", "")],
+    ids=["U+00A0", "U+3000", "code of spaces", "U+00A0 deleted", "an ASCII space"],
+)
+def test_a_cell_of_whitespace_alone_is_as_the_cell_has_it(cell: str, text: str) -> None:
+    """ADR-057 points 3 and 7: whitespace alone is no paragraph's text, but a cell's text is as the cell has it: U+00A0
+    and U+3000 are text as any other (an ASCII space is not shown), code keeps its spaces as written; no mark is over
+    whitespace alone."""
+    entry = table(f"<table><tr><td>{cell}<td>乙</table>")["attrs"]["cells"][0][0]
+    assert entry == {"text": text, "header": False}
