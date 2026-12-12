@@ -558,15 +558,15 @@ def test_an_answer_is_an_ok_or_an_error_code_its_entry_answers(written: bytes, c
     assert caught.value.code == code
 
 
-def values(count: int) -> bytes:
-    """An answer whose bytes outside its strings ({: […]}) are 2 * count + 7."""
-    return b'{"ok": [' + b"0," * count + b"0]}"
+def values(outside: int) -> bytes:
+    """An answer of zeros in a list whose bytes outside its strings ({: [0,…,0] }) are `outside` (at least 7)."""
+    return b'{"ok": [' + b"0," * ((outside - 7) // 2) + b"0]" + b" " * ((outside - 7) % 2) + b"}"
 
 
 @pytest.mark.parametrize(
     "written",
     [
-        values((sandbox.SKELETON_MAX - 7) // 2 + 1),  # more values than its bound
+        values(sandbox.SKELETON_MAX + 1),  # more values than its bound
         b'{"ok": ' + b"[" * 100_000 + b"]" * 100_000 + b"}",
         b'{"ok": ' + b"[" * 30_000 + b"]" * 30_000 + b"}",  # within it, nested deeper than the decoder goes
         b'{"ok": ' + b"1" * 5_000 + b"}",  # an integer of more digits than int takes
@@ -584,8 +584,7 @@ def test_an_answer_it_cannot_decode_within_bounds_is_refused(written: bytes) -> 
 
 
 def test_an_answer_up_to_its_bound_is_read_whatever_its_strings() -> None:
-    most = (sandbox.SKELETON_MAX - 7) // 2
-    assert len(sandbox.answer(values(most), frozenset())) == most + 1
+    assert len(sandbox.answer(values(sandbox.SKELETON_MAX), frozenset())) == (sandbox.SKELETON_MAX - 7) // 2 + 1
     text = "\\" + '"' + "x" * sandbox.SKELETON_MAX * 4
     assert sandbox.answer(json.dumps({"ok": {"title": text}}).encode(), frozenset()) == {"title": text}
 
