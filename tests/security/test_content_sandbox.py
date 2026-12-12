@@ -832,6 +832,17 @@ def test_an_answer_past_what_the_child_may_write_is_refused_whole() -> None:
     assert caught.value.code == "AST_LIMIT_EXCEEDED"
 
 
+def test_images_whose_addresses_take_a_long_base_are_refused_not_written_past_the_child_s_memory() -> None:
+    """A base of 4,000 non-BMP characters and 20,000 images of short addresses of their own: each address escaped is
+    about 48 KB, over 900 MB in all; refused as the images are made (AST_LIMIT_EXCEEDED), not a child that runs out of
+    memory writing them out (T007 slice 3 R3-F03)."""
+    base = ("https://e.org/" + "\U0001f600" * 4000 + "/").encode()
+    images = b"".join(b"<img src=a%d>" % n for n in range(20_000))
+    with pytest.raises(Failed) as caught:
+        sandbox.run("extract", stored(b"<base href='" + base + b"'>" + images, charset="utf-8"))
+    assert caught.value.code == "AST_LIMIT_EXCEEDED"
+
+
 def test_the_entry_checks_its_whole_answer_against_what_the_child_may_write(monkeypatch: pytest.MonkeyPatch) -> None:
     """Up to OUTPUT_MAX bytes, written; past it, AST_LIMIT_EXCEEDED before anything is written, not an answer the
     kernel cuts off (SIGXFSZ), whatever extract.extract counted as it went (T007 slice 3 R2-F06)."""

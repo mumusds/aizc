@@ -214,6 +214,16 @@ def test_the_blog_s_marks_code_and_metadata() -> None:
         ("<ul><li><main><p>" + "列表里的长文字" * 4 + "</p></main></li></ul><p>尾注</p>",
          [("list", "", [("list_item", "", [("paragraph", "列表里的长文字" * 4)])]), ("paragraph", "尾注")]),
         ("<pre role=main>a\n    b</pre>", [("code", "a\n    b")]),
+        # the spaces between and inside links are no body text either (R3-F01)
+        ("<article><a href='/a'>A </a><a href='/b'>B </a><a href='/c'>C </a><a href='/d'>D</a></article>"
+         "<main>正文</main>", [("paragraph", "正文")]),
+        ("<article><p>" + "<a href='/r'> 推荐 </a> " * 8 + "</p></article><main><p>正文内容</p></main>",
+         [("paragraph", "正文内容")]),
+        # with no <body>, the page itself holds what is at its top (R3-F02)
+        ("<p>这是整页里最长的正文段落</p><aside><p>侧栏</p></aside>",
+         [("paragraph", "这是整页里最长的正文段落"), ("paragraph", "侧栏")]),
+        ("<body><p>这是整页里最长的正文段落</p><aside><p>侧栏</p></aside></body>",
+         [("paragraph", "这是整页里最长的正文段落"), ("paragraph", "侧栏")]),
     ],
 )  # fmt: skip
 def test_the_body_is_the_part_of_the_page_that_holds_its_text(html: str, expected: list[Any]) -> None:
@@ -381,6 +391,42 @@ def test_marks_around_code_hold_across_its_text_as_written() -> None:
 def test_a_link_to_no_host_or_port_is_no_link(href: str) -> None:
     """An http or https address needs a host of its own and a port that is a port (R1-F08)."""
     assert "marks" not in first(f"<p><a href='{href}'>t</a></p>")["attrs"]
+
+
+@pytest.mark.parametrize(
+    "href", ["https://a\u3000b/x", "https://a\u00a0b/x", "https://e.org\u2028/x", "https://a\x7fb/x"]
+)
+def test_a_host_with_any_space_or_control_character_is_no_host(href: str) -> None:
+    """Whitespace of any kind, a control character: no host has one (R3-F04)."""
+    assert "marks" not in first(f"<p><a href='{href}'>t</a></p>")["attrs"]
+
+
+@pytest.mark.parametrize(
+    ("href", "found"),
+    [("https://a\tb/x", "https://ab/x"), ("https://e.org:8\n0/x", "https://e.org:80/x"),
+     ("https://e.org/a\r\n  b", "https://e.org/a  b"), ("\x01 https://e.org/x \x02", "https://e.org/x")],
+)  # fmt: skip
+def test_tabs_and_newlines_in_an_address_are_none_of_it(href: str, found: str) -> None:
+    """As a browser reads an address (WHATWG URL): its tabs and newlines removed, C0 controls and spaces around it
+    stripped; then it is checked, and kept as so read (R3-F04)."""
+    assert first(f"<p><a href='{href}'>t</a></p>")["attrs"]["marks"][0]["href"] == found
+
+
+@pytest.mark.parametrize(
+    ("base", "href", "found"),
+    [
+        ("", "images//cover.png", "https://e.org/post/images//cover.png"),
+        ("<base href='https://e.org/a//b/c'>", "d", "https://e.org/a//b/d"),
+        ("<base href='https://e.org/a//b/c'>", "../x", "https://e.org/a//x"),
+        ("<base href='HTTPS://CDN.e.org/B/'>", "c", "HTTPS://CDN.e.org/B/c"),
+        ("", "#part", "https://e.org/post/1#part"),
+        ("", "https://e.org/a/./b/../c", "https://e.org/a/c"),
+    ],
+)
+def test_an_address_resolves_as_rfc_3986_says_empty_segments_kept(base: str, href: str, found: str) -> None:
+    """RFC 3986 section 5.2: empty path segments are kept (urljoin drops them), dot segments removed (R3-F05)."""
+    assert first(f"{base}<p><a href='{href}'>t</a></p>")["attrs"]["marks"][0]["href"] == found
+    assert first(f"{base}<img src='{href}.png'>")["attrs"]["src"] == f"{found}.png"
 
 
 def test_an_image_address_with_no_host_of_its_own_gives_way_to_the_next() -> None:
@@ -559,6 +605,13 @@ def test_what_a_block_in_a_heading_holds_is_not_the_heading_s() -> None:
     assert blocks("<h2>清单<ul><li><p>一</p></li></ul></h2>") == [
         ("heading", "清单"), ("list", "", [("list_item", "", [("paragraph", "一")])]),
     ]  # fmt: skip
+    # the body found in a heading, through a wrapper: the heading is read whole (R3-F06)
+    assert blocks("<h2>引<div><blockquote><p>原话</p></blockquote></div>结</h2>") == [
+        ("heading", "引"), ("quote", "", [("paragraph", "原话")]), ("heading", "结"),
+    ]  # fmt: skip
+    assert blocks("<h3>前<span><ul><li><p>一项</p></li></ul></span>后</h3>") == [
+        ("heading", "前"), ("list", "", [("list_item", "", [("paragraph", "一项")])]), ("heading", "后"),
+    ]  # fmt: skip
 
 
 def test_a_heading_s_marks_stay_on_its_text_beside_an_image() -> None:
@@ -579,6 +632,35 @@ def test_a_caption_that_holds_code_is_read_where_it_is_not_as_a_caption() -> Non
 
 def test_an_image_s_alt_is_collapsed() -> None:
     assert first("<img src=/a.png alt=' an \n alt '>")["attrs"]["alt"] == "an alt"
+
+
+@pytest.mark.parametrize(
+    "html",
+    [
+        "<figure><img src='/a.png'><figure><img src='/b.png'><figcaption>B</figcaption></figure>"
+        "<figcaption>A</figcaption></figure>",
+        "<figure><figure><img src='/b.png'><figcaption>B</figcaption></figure><img src='/a.png'>"
+        "<figcaption>A</figcaption></figure>",
+    ],
+    ids=["outer image first", "inner figure first"],
+)
+def test_a_figure_s_caption_is_its_own_image_s_not_an_inner_figure_s(html: str) -> None:
+    """Each caption goes to the first image of the figure it is in, once (R3-F07)."""
+    found = cleaned(html)["blocks"]
+    assert sorted((b["attrs"]["src"], b["attrs"].get("caption")) for b in found) == [
+        ("https://e.org/a.png", "A"), ("https://e.org/b.png", "B"),
+    ]  # fmt: skip
+
+
+def test_a_caption_keeps_its_line_breaks_and_with_no_image_to_take_it_its_place() -> None:
+    """A caption is read as text is (a <br> a line break); one no image block takes is a paragraph where it is, its
+    marks kept (R3-F08)."""
+    assert first("<figure><img src='/a.png'><figcaption>10<br>20</figcaption></figure>")["attrs"]["caption"] == "10\n20"
+    assert blocks("<figure><figcaption>示例</figcaption><pre>命令<img src='/x.png'></pre></figure>") == [
+        ("paragraph", "示例"), ("code", "命令"),
+    ]  # fmt: skip
+    found = cleaned("<figure><pre>x<img src=/a.png></pre><figcaption>清单 <code>3</code></figcaption></figure>")
+    assert found["blocks"][1]["attrs"]["marks"] == [{"type": "code", "start": 3, "end": 4}]
 
 
 def test_a_figure_s_caption_is_its_first_image_s() -> None:
@@ -735,6 +817,20 @@ def test_marks_repeated_on_many_blocks_are_refused_as_they_are_made(monkeypatch:
 
     monkeypatch.setattr(extracting, "walk", numbered)
     limited("<del>" * 64 + "<p>x</p>" * MAX_BLOCKS + "</del>" * 64)
+
+
+def test_images_whose_addresses_take_the_base_s_long_path_are_refused_as_they_are_made(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A base of 4,000 non-BMP characters (12 bytes each, escaped as the child writes them) and 20,000 images of their
+    own short addresses: over 900 MB written out, refused while the images are made (R3-F03)."""
+
+    def numbered(blocks: Any) -> Any:
+        raise AssertionError("every block was made")
+
+    monkeypatch.setattr(extracting, "walk", numbered)
+    base = "https://e.org/" + "\U0001f600" * 4000 + "/"
+    limited(f"<base href='{base}'>" + "".join(f"<img src=a{n}>" for n in range(MAX_BLOCKS)))
 
 
 def test_an_address_repeated_on_many_blocks_is_refused_as_they_are_made(monkeypatch: pytest.MonkeyPatch) -> None:
