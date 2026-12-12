@@ -3,17 +3,20 @@
 `checked` takes a document as JSON gives it and returns it as the contract has it, or raises Invalid with a fixed code:
 the tree walked within its bounds first, one block at a time (depth at most 32 below the top, 20,000 blocks in all;
 AST_LIMIT_EXCEEDED, never cut short, the rest not laid out first); the document one that can be written as JSON (no NaN
-or infinity, no lone surrogate, not nested past what can be written); the schema, as strict (no other field, no value of
-another type), with the patterns matched whole (`re.fullmatch`: a `$` lets a trailing newline through) and the formats
-as their RFCs have them (the repo's one reading of each: `app.links.absolute_uri`, `app.api.schemas.moment_bound`);
-every block's id once in the version; and every block's `content_hash` its payload's hash (`block_hash`). A version's
-own hash (`content_versions.content_hash`) is the hash of the whole document as checked (`document_hash`).
+or infinity, no lone surrogate, nothing JSON has not, not nested past what can be written); the schema, as strict (no
+other field, no value of another type), with the patterns matched whole (`re.fullmatch`: a `$` lets a trailing newline
+through) and the formats as their RFCs have them (the repo's one reading of each: `app.links.absolute_uri`,
+`app.api.schemas.moment_bound`); every block's id once in the version; and every block's `content_hash` its payload's
+hash (`block_hash`). A version's own hash (`content_versions.content_hash`) is the hash of the whole document as checked
+(`document_hash`). Every hash is of `canonical_json`, which writes a number as PostgreSQL's jsonb gives it back: a
+version read back from the table hashes as it did when written.
 """
 
 import hashlib
 import json
 import re
 from collections.abc import Iterator, Mapping, Sequence
+from decimal import Decimal
 from typing import Annotated, Any, Literal
 from uuid import UUID
 
@@ -158,10 +161,28 @@ class Document(_Strict):
     blocks: Annotated[list[Block], Field(max_length=MAX_BLOCKS)]
 
 
+def _as_stored(value: Any) -> Any:
+    """A JSON value as PostgreSQL's jsonb gives it back (review R2-01): jsonb keeps a number's decimal value and reads
+    one with no fraction back as an integer, so a number with no fraction is written as that integer (`1e20`, `100.0`,
+    `-0.0` as `100000000000000000000`, `100`, `0`; the decimal the float is written as, not its binary value); any
+    other number, text, truth and null as they are. TypeError for what JSON has not (a key not text, bytes, a set)."""
+    if isinstance(value, Mapping):
+        if not all(isinstance(key, str) for key in value):
+            raise TypeError("an object's keys are text")
+        return {key: _as_stored(item) for key, item in value.items()}
+    if isinstance(value, list | tuple):
+        return [_as_stored(item) for item in value]
+    if isinstance(value, float) and value.is_integer():  # finite: NaN and infinity are left for json to refuse
+        return int(Decimal(repr(value)))
+    return value  # json.dumps refuses what JSON has not (TypeError)
+
+
 def canonical_json(value: Any) -> bytes:
-    """The one serialization every hash is of: sorted keys, no spaces, UTF-8 as written; JSON's numbers only (ValueError
-    for NaN or infinity, as for a lone surrogate, which UTF-8 cannot write)."""
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    """The one serialization every hash is of: sorted keys, no spaces, UTF-8 as written, each number as jsonb gives it
+    back (`_as_stored`); JSON's values only (ValueError for NaN or infinity, as for a lone surrogate, which UTF-8 cannot
+    write; TypeError for what JSON has not)."""
+    stored = _as_stored(value)
+    return json.dumps(stored, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
 
 
 def block_hash(block: Mapping[str, Any]) -> str:
@@ -205,7 +226,7 @@ def checked(document: Mapping[str, Any]) -> Document:
     try:
         canonical_json(document)  # what every hash is of; nothing JSON cannot write (R1-02)
         parsed = Document.model_validate(document)
-    except (ValueError, RecursionError):  # a ValidationError is a ValueError
+    except (ValueError, TypeError, RecursionError):  # a ValidationError is a ValueError
         raise Invalid(INVALID) from None
     ids = [block["id"] for block in every]
     if len(set(ids)) != len(ids):

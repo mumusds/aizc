@@ -6,7 +6,7 @@ import copy
 import hashlib
 import json
 import tracemalloc
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any
 
 import pytest
@@ -247,6 +247,9 @@ UNWRITABLE: list[tuple[str, Callable[[], Any]]] = [
     ("not a number", lambda: float("nan")),
     ("a lone surrogate", lambda: json.loads('"\\ud800"')),
     ("nesting too deep to write", _deep),
+    ("bytes", lambda: b"x"),
+    ("a set", lambda: {"x"}),
+    ("an object whose key is not text", lambda: {1: "x"}),
 ]
 
 
@@ -269,6 +272,36 @@ def test_a_lone_surrogate_in_text_is_refused(where: str) -> None:
         doc["blocks"][0]["text"] = "正" + lone
         doc["blocks"][0]["content_hash"] = "0" * 64  # none can be written
     assert code(lambda: canonical.checked(doc)) == canonical.INVALID
+
+
+# A number as written, and as PostgreSQL's jsonb gives it back (it keeps a number's decimal value and reads one with no
+# fraction back as an integer; review R2-01): each pair is one number, and hashes alike.
+SAME_NUMBER: list[tuple[str, str]] = [
+    ("1e20", "100000000000000000000"),
+    ("1e300", "1" + "0" * 300),
+    ("1.7976931348623157e308", "17976931348623157" + "0" * 292),
+    ("100.0", "100"),
+    ("1E2", "100"),
+    ("-0.0", "0"),
+    ("-0", "0"),
+    ("1.5e-7", "0.00000015"),
+    ("0.1", "0.10"),
+]
+
+
+@pytest.mark.parametrize(("written", "read_back"), SAME_NUMBER, ids=[written for written, _ in SAME_NUMBER])
+def test_a_number_hashes_as_its_value_whatever_its_notation(written: str, read_back: str) -> None:
+    one, other = json.loads(written), json.loads(read_back)
+    assert canonical.canonical_json({"n": [one]}) == canonical.canonical_json({"n": [other]})
+    made = [block("table", "n", {"n": value, "cells": []}) for value in (one, other)]
+    assert canonical.block_hash(made[0]) == canonical.block_hash(made[1])
+    assert fidelity.frozen(made[:1]) == fidelity.frozen(made[1:])
+
+
+def test_a_number_with_a_fraction_and_a_truth_stay_as_they_are() -> None:
+    assert (
+        canonical.canonical_json([1.5e-07, 0.1, -2.5, True, False, 1, None]) == b"[1.5e-07,0.1,-2.5,true,false,1,null]"
+    )
 
 
 def test_the_one_serialization_writes_no_number_json_has_not() -> None:
@@ -319,6 +352,28 @@ def test_a_block_has_ten_thousand_children_and_no_more() -> None:
     doc = wide(10_001)  # 10,002 blocks in all, within the tree's 20,000: the schema's maxItems refuses it
     assert list(SCHEMA.iter_errors(doc))
     assert code(lambda: canonical.checked(doc)) == canonical.INVALID
+
+
+class Counted(list[Any]):
+    """A list that counts how many of its items have been read through it."""
+
+    read = 0
+
+    def __iter__(self) -> Iterator[Any]:
+        for item in super().__iter__():
+            self.read += 1
+            yield item
+
+
+@pytest.mark.parametrize(("where", "read"), [("top", 20_001), ("nested", 20_000)])
+def test_the_walk_reads_no_block_past_the_limit(where: str, read: int) -> None:
+    # at the top, the 20,001st block is past the limit; under one block, its 20,000th child is (review R2-04)
+    leaf = block("paragraph", "叶")
+    siblings = Counted([leaf] * 30_000)
+    doc = copy.deepcopy(FIXTURE)
+    doc["blocks"] = siblings if where == "top" else [block("list", "", id="b_wide", children=siblings)]
+    assert code(lambda: canonical.checked(doc)) == canonical.LIMIT
+    assert siblings.read == read
 
 
 @pytest.mark.parametrize("where", ["top", "nested"])
@@ -515,6 +570,16 @@ def test_frozen_blocks_keep_their_order_and_number() -> None:
               block("table", "a|b", {"cells": [["a", "b"]], "spans": [[1, 2]]}, id="b_2")]  # fmt: skip
     assert not fidelity.preserved(tables, list(reversed(tables)))
     assert not fidelity.preserved(body(), [b for b in body() if b["type"] != "math"])
+
+
+@pytest.mark.parametrize("container", ["quote", "list"])
+def test_a_nested_block_s_text_changed_alone_is_a_change(container: str) -> None:
+    # validation/test_reference.py's test_nested_paragraph_text_preservation (review R2-03)
+    def tree(text: str) -> list[dict[str, Any]]:
+        return [block(container, "引", id="b_c", children=[block("paragraph", text, id="b_p")])]
+
+    assert fidelity.preserved(tree("A"), tree("A"))
+    assert not fidelity.preserved(tree("A"), tree("B"))
 
 
 def test_a_container_s_text_is_its_own() -> None:
