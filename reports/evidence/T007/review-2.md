@@ -93,3 +93,33 @@
 修复以前的用例输出：`reports/runtime/t007s2-r3/before-fix.out`（SHA-256 `7e7c0354c623075e45382dcff3a8b313d5f4535bde2954ebb622d0b64f000878`；新用例放在 `34927c7a` 的检出上跑：18 个失败、132 个通过）与 `before-fix-unit.out`（SHA-256 `e382614968900abecd1dac809d7f34ede6f69f86ef7487f9cb78c8ce0cb74c37`：8 个失败，目标的 5 个与时钟的 3 个）。会话的用例与放行描述符在文件结尾的用例在修复以前就通过（前者是变异测试补的缺口，后者旧的 `main` 对三个参数也返回 2）。
 
 修复：`079ddb18`（产品代码：`sandbox.py` +88 −46，`confine.py` +40 −17，`child.py` +38 −14，`page.py` +12 −7；用例 +200 −35；ADR-055 第 2、4 条、代价、验收，docs/29 第三十七批）。修复以后 `tests/unit/test_content_page.py`、`tests/unit/test_content_confine.py`、`tests/security/test_content_sandbox.py`、`tests/unit/test_links.py` 500 个通过，`tests/unit` 与 `tests/contract` 1104 个通过（`-W error`）；ruff、格式、mypy 通过；manifest、reference、design 三档通过，`gen_docs.py --check` 一致；docs 档仍是那 1 个已有的失败。输出 `reports/runtime/t007s2-r3/after-fix.out`（SHA-256 `074d9f4699bc06ddb3cf3363765e0f85fd01243bd19d9ae0f057913f220da48b`）。
+
+### 第 3 轮修复后的变异测试
+
+`1940e88d`（第 3 轮修复 `079ddb18` 与记录）的分离检出，三个测试文件各跑一次（`-x -W error`）。脚本 `reports/runtime/t007-mutants/mutants-t007s2-r3.py`（SHA-256 `02efcb8a82be75be09e9c75f10bf18de9e246c151aebad8d64c1101b71c8b6c0`）：第 2 轮还套得上的 115 个；代码挪了位置、改写或拆开后的 21 个；第 3 轮新规则的 28 个：读之前设限、核心转储、可否转储、参数的个数与长度；放行（不等、什么都当放行、文件结尾当放行、不关描述符、不放行、持有以前放行、没持有也放行、不等子进程结束、不归 `PARSER_CRASHED`、漏掉 pidfd、两端的描述符、`BrokenPipeError`、不传描述符）；时钟（全放行、多放一个、都不放）；`NaN`；目标（用户信息、片段、没有路径、主机里的孤立 `%`）。日志 `reports/runtime/t007-mutants/t007s2-mutants-r3-1940e88d.log`（SHA-256 `b014753c0e6f03a1f2e7b3b4216cf920fd9880f61b57995286499908f122fb81`）。未变异 341 个通过；164 个里 155 个被杀，9 个存活：
+- “头部不按 ASCII 解码”：等价，同第 1 轮。
+- “没闭合的字符串放过”（`_within` 遇到没闭合的字符串返回真）：等价。没闭合的字符串后面再没有引号，`json.loads` 读到它就报错（`PARSER_OUTPUT`）；它前面的部分已经计过数，在上限以内。
+- “不关放行描述符”（子进程读完 `GO` 不关它）：等价。父进程已经关了写端，再读只得到文件结尾。
+- “读完输入才设限”（`bound` 挪到读输入以后、加载以前）：真实的缺口，就是收口复核的 C-F03。
+- “任何协议”（`TARGET` 收任何小写字母的协议）：真实的缺口。协议的用例只有 `file:///etc/passwd`，它没有主机，本来就不合 `TARGET`；缺一条有主机的别的协议（`ftp://e.org/a`）。
+- “已回收的子进程按号等”（`pidfd_open` 报 `ESRCH` 时不 `_forget`，改为按号 `wait`）：结果一样（Popen 遇到 `ECHILD` 记返回码 0，再按 `OSError` 归 `PARSER_CRASHED`），差别是按号等了一次，而这个号可能已经是别的进程的。用例没有断言不按号等待，是真实的缺口。
+- “启动失败时不关写端”“放行以后不关写端”：真实的缺口。只有取不到 pidfd 的用例数描述符，启动失败与正常解析之后都没数；后一种情况每解析一次就漏一个描述符。
+- “写放行字节遇到 `EPIPE` 就抛出”：真实的缺口。没有用例让子进程在放行以前就结束（例如设限失败），与 C-F01 是同一处。
+
+合计：155 个被杀，3 个等价，6 个是用例缺口（其中 1 个就是 C-F03）。按停审规则，这些缺口连同收口复核的结论交人决定，没有补用例。
+
+## 收口复核：不通过，BLOCKED
+
+审核 `3ab86fbc..1940e88d` 的修复差异（`34927c7a`、`079ddb18`、`1940e88d`；xhigh，gpt-6.2-astra）。`reports/runtime/t007-review/t007s2-closing.json`（审核目录 `codex-review-20261212T044828Z-rclosing.funxy9` 里 `review.json` 的副本，SHA-256 `fd8115dd68b5a0e0f9747a89e87ee0b1ca9d18c84c42ee92ff7a619022a0d022`）：要修改，0 高 3 中 0 低，1 条跟进（docs 档 `test_checkpoints_and_agent_state` 的已有失败，同第 3 轮）。3 条都核实成立：
+
+- **C-F01（中）写放行字节时出了别的错，pidfd 与子进程都没人管。** 核实：`_held` 核对过 pidfd 以后写 `GO`，只接住 `BrokenPipeError`；别的 `OSError`，或者写的时候来的中断，关掉写端就抛出，这时 `spawn` 还没进管 `_end` 与关描述符的 `finally`：pidfd 漏掉，子进程没人杀、没人回收。`GO` 已经写进去时，子进程照常解析，墙钟管不到它（它仍受 60 秒 CPU 与死亡信号的限制）。
+- **C-F02（中）目标地址的方括号与端口比 `request_uri` 写得出的宽。** 核实：ADR-055 第 2 条写的是“`fetch.request_uri` 写出的那种”“方括号里的 IPv6 地址”；`TARGET` 把方括号里的内容与端口交给 `links.absolute_uri`，它收 IPvFuture（`https://[v1.example]/a`），也不查端口的范围（`https://e.org:65536/a`），两条记录 `read_record` 都收下；`links.reached_host` 两个都不收，抓取器写不出这样的记录。只有存储里坏掉或伪造的原件会走到这里，读出的 URI 不会被拿去请求。
+- **C-F03（中）真实入口的探针看不出“读完输入才设限”。** 核实：探针第一次看资源上限、死亡信号与可否转储是在 `load()` 里；把 `bound` 挪到读输入以后、加载以前，看到的都一样。上一节变异测试里的“读完输入才设限”存活，与它一致。
+
+按停审规则（`.claude/skills/codex-review/SKILL.md` 第 6 条；所有者 2026-12-11 的要求：收口复核不通过不追加复核）记 BLOCKED，`.ai/state.json` 的 `blockers` 记上第 1 片与本片。建议的修改（没有做，要人决定是否连同复核一起做；或者本片合并以后由代理开一个从第 1 轮审起的小修补 PR）：
+1. C-F01：核对过 pidfd 以后，写 `GO`、等待与回收放进同一个清理范围：写的时候出任何异常，都先经 pidfd 杀掉并回收子进程、关掉描述符，再抛出；用例让写 `GO` 报 `EIO` 与中断，子进程被回收、描述符数不变。
+2. C-F02：`_target` 里方括号中的要是 IPv6 地址（不带区域），端口是 `request_uri` 写得出的（1–65535，没有前导 0）；用例：IPvFuture、端口 65536 与 0 是 `WARC_INVALID`，正常的 IPv6 地址与端口照读（对照）。
+3. C-F03：探针包住 `sys.stdin.buffer.read`，第一次读以前记下资源上限、死亡信号与可否转储。
+4. 上一节的另外 5 个用例缺口：有主机的别的协议是 `WARC_INVALID`；`ESRCH` 时不按号等待（记下 `os.waitpid` 的调用）；启动失败与正常解析之后描述符数不变；子进程在放行以前结束时照常 `PARSER_CRASHED`、描述符不漏。
+
+本片的结论：BLOCKED（第 1–3 轮的 27 条高、中级意见都成立、都已修复，没有误报；收口复核的 3 条：1 条产品代码的异常路径，1 条读回原件的校验比合同宽，1 条用例；变异测试另有 5 个用例缺口）。
