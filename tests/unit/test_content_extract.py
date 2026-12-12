@@ -1016,6 +1016,14 @@ def test_a_paragraph_s_addresses_are_resolved_one_by_one_as_its_block_is_made(mo
     # nor a link around blocks with no text, nor one in a caption only told apart from a plain one (R5-F03)
     assert blocks("<a href='/unused'><p></p></a><p>正文</p>") == [("paragraph", "正文")]
     assert calls == []
+    # nor a link around the body, its mark on every block of it, when the body has none (round 5's mutants)
+    assert blocks("<a href='/unused'><body><p></p></body></a>") == []
+    assert calls == []
+    assert first("<a href='/x'><body><p>正文</p></body></a>")["attrs"]["marks"] == [
+        {"type": "link", "href": "https://e.org/x", "start": 0, "end": 2}
+    ]
+    assert calls == ["/x"]
+    calls.clear()
     captions = "".join(f"<figcaption><a href='/{'x' * 100}{n}'>t</a></figcaption>" for n in range(1000))
     limited(f"<figure><img src='/i'>{captions}</figure>")
     assert 0 < len(calls) < 200
