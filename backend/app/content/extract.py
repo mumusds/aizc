@@ -29,14 +29,14 @@ import re
 import sys
 from collections import Counter
 from collections.abc import Iterable, Iterator
-from datetime import datetime
 from typing import Any, cast
 from urllib.parse import urljoin, urlsplit
 
 from bs4 import BeautifulSoup
 from bs4.element import NavigableString, PageElement, PreformattedString, Tag
 
-from app.content.canonical import DATE_TIME, LIMIT, MAX_BLOCKS, Invalid, block_hash, walk
+from app.api.schemas import moment_bound
+from app.content.canonical import LIMIT, MAX_BLOCKS, Invalid, block_hash, walk
 
 DOM_DEPTH = 1024  # elements nested in the page
 CHILDREN_MAX = 10_000  # a block's children (contracts/content.schema.json)
@@ -442,10 +442,9 @@ def _meta(soup: BeautifulSoup, key: str, value: str) -> str:
 
 
 def _published(value: str) -> str | None:
-    if not DATE_TIME.fullmatch(value):
-        return None
+    """`value` if it is an RFC 3339 date-time that exists, as ADR-054 checks one (moment_bound), else None."""
     try:
-        datetime.fromisoformat(value.upper().replace("Z", "+00:00"))
+        moment_bound(value)
     except ValueError:
         return None
     return value
