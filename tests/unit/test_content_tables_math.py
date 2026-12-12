@@ -127,15 +127,24 @@ def test_what_is_in_a_table_but_in_no_cell_comes_before_it() -> None:
       [("甲", "table > tr:nth-of-type(1)")]),
      ("<table><tr>甲<td>1</tr><tr><a href=/x></a><td>2</tr></table>", [("甲", "table > tr:nth-of-type(1)")]),
      ("<table><tr>甲<td>1</tr><tr><math></math><td>2</tr></table>", [("甲", "table > tr:nth-of-type(1)")]),
-     ("<table><tr>甲<td>1</tr><tr>\u00a0<td>2</tr></table>", [("甲\u00a0", "table > tr:nth-of-type(1)")])],
+     ("<table><tr>甲<td>1</tr><tr>\u00a0<td>2</tr></table>", [("甲\u00a0", "table > tr:nth-of-type(1)")]),
+     ("<table><tr><span>甲</span><td>1<td>2</tr></table>", [("甲", "table > tr")]),
+     ("<table><tr><span>甲<math display=block></math></span><td>1<td>2</tr></table>", [("甲", "table > tr")]),
+     ("<table><tr><span><math display=block></math>甲</span><td>1<td>2</tr></table>", [("甲", "table > tr")]),
+     ("<table><tr><span><span>甲<img src=/i.png></span></span><td>1</tr><tr>乙<td>2</tr></table>",
+      [("甲", "table > tr:nth-of-type(1)"), ("", "table > tr:nth-of-type(1) > span > span > img"),
+       ("乙", "table > tr:nth-of-type(2)")])],
     ids=["in a row", "in a group", "in the table", "in two rows: one run, as a browser shows it", "in one of rows",
          "parted by a rule", "parted by an image", "a comment in another row", "a comment in an element",
-         "an empty link", "an empty formula", "whitespace alone in another row"],
+         "an empty link", "an empty formula", "whitespace alone in another row", "in an element",
+         "in an element read through, an empty formula after", "in an element read through, an empty formula before",
+         "in elements read through, an image in them"],
 )  # fmt: skip
 def test_what_is_in_no_cell_is_where_it_was(html: str, before: list[tuple[str, str]]) -> None:
     """ADR-057 point 3 (ADR-056 point 6): what a browser shows before the table is read as it shows it (a run across
     rows is one); each paragraph of it is where all of its text was: the nearest element that holds what shows text
-    in it (not whitespace alone: a comment, an empty element, U+00A0 alone are nowhere)."""
+    in it (not whitespace alone: a comment, an empty element, U+00A0 alone are nowhere), as the table has it (an inline
+    element read through, for a block in it, is where it is: in its row)."""
     found = cleaned(html)
     assert [(b["text"], b["origin"]["locator"]) for b in found if b["type"] != "table"] == before
 
@@ -317,6 +326,8 @@ def test_a_cell_s_text_keeps_its_lines_code_and_images_as_text(cell: str, text: 
         ("<table><tr><td><h3>T</h3>body<td>b</table>", [("heading", "T"), ("paragraph", "body"), ("paragraph", "b")]),
         ("<table><tr><td>" + "w" * 1001 + "<td>b</table>", [("paragraph", "w" * 1001), ("paragraph", "b")]),
         ("<table><tr><td>" + "w" * 1000 + "<td>b</table>", [("table", "w" * 1000 + "\tb")]),
+        ("<table><tr><td><pre><table><tr><td>甲<td>乙</table></pre><td>丙</table>", [("table", "甲乙\t丙")]),
+        ("<table><tr><td><pre><h2>甲</h2></pre><td>丙</table>", [("table", "甲\t丙")]),
     ],
 )  # fmt: skip
 def test_a_table_that_lays_out_the_page_is_read_as_containers(html: str, expected: list[Any]) -> None:
@@ -1248,22 +1259,22 @@ def test_cells_count_outside_the_answer_s_strings_as_they_are_made(monkeypatch: 
                          ids=["a line break", "U+3000"])  # fmt: skip
 def test_a_caption_of_whitespace_alone_in_a_mark_is_the_image_s(blank: str, expected: str) -> None:
     """ADR-056 point 9: a mark over whitespace alone is none, around a caption too: a caption of whitespace alone in a
-    <b> is the image's, as the others are (its line break, its U+3000 between theirs)."""
-    found = cleaned(f"<figure><img src=/i.png><figcaption>A</figcaption><b><figcaption>{blank}</figcaption></b>"
+    deletion is the image's, as the others are (its line break, its U+3000 between theirs)."""
+    found = cleaned(f"<figure><img src=/i.png><figcaption>A</figcaption><del><figcaption>{blank}</figcaption></del>"
                     "<figcaption>B</figcaption></figure>")  # fmt: skip
     assert [(b["type"], b["attrs"].get("caption")) for b in found] == [("image", expected)]
 
 
 @pytest.mark.parametrize(
     ("caption", "expected"),
-    [("\n  摄影 <a href='/p'>甲</a>\n", [("image", "", None, []), ("paragraph", "摄影 甲", None, ["link"])]),
-     (" a<b> </b>bc", [("image", "", "a bc", [])])],
-    ids=["a link of one letter at its end", "a bold space"],
+    [("<br>摄影 <a href='/p'>甲</a>", [("image", "", None, []), ("paragraph", "摄影 甲", None, ["link"])]),
+     ("<br>a<del> </del>bc", [("image", "", "a bc", [])])],
+    ids=["a link of one letter at its end", "a deleted space"],
 )  # fmt: skip
 def test_a_caption_s_marks_are_told_on_its_text_as_trimmed(caption: str, expected: list[Any]) -> None:
-    """ADR-056 point 9: whether a caption has a mark is told on its text as trimmed (the spaces and line breaks it
-    starts with left out): a link over its last letter is one (the caption is read where it is, the link kept); a
-    bold space is none (the caption is the image's)."""
+    """ADR-056 point 9: whether a caption has a mark is told on its text as trimmed (the line break it starts with left
+    out): a link over its last letter is one (the caption is read where it is, the link kept); a deleted space is none
+    (the caption is the image's)."""
     found = cleaned(f"<figure><img src=/i.png><figcaption>{caption}</figcaption></figure>")
     assert [(b["type"], b["text"], b["attrs"].get("caption"), [m["type"] for m in b["attrs"].get("marks", [])])
             for b in found] == expected  # fmt: skip
@@ -1277,9 +1288,73 @@ def test_a_heading_s_text_in_an_element_with_an_image_is_where_the_heading_is() 
         ("heading", "标题", "h2"), ("image", "", "h2 > span > img")]  # fmt: skip
 
 
-def test_a_table_that_lays_out_text_alone_is_a_container() -> None:
+@pytest.mark.parametrize(
+    ("html", "expected"),
+    [("<div>前<table role=presentation>中</table>后</div>",
+      [("paragraph", "前", "div"), ("paragraph", "中", "div > table"), ("paragraph", "后", "div")]),
+     ("<h2>前<table role=presentation>中</table>后</h2>", [("heading", "前中后", "h2")]),
+     ("<div>前<table role=presentation><caption>说明</caption>中</table>后</div>",
+      [("paragraph", "前", "div"), ("paragraph", "说明", "div > table > caption"), ("paragraph", "中", "div > table"),
+       ("paragraph", "后", "div")])],
+    ids=["in a container", "in a heading: its text", "its caption a container too"],
+)  # fmt: skip
+def test_a_table_that_lays_out_text_alone_is_a_container(html: str, expected: list[Any]) -> None:
     """ADR-057 point 2: a table that says it lays out the page is a container, though no cell is in it: its text is a
-    paragraph of its own, apart from the text around it."""
-    found = cleaned("<div>前<table role=presentation>中</table>后</div>")
-    assert [(b["type"], b["text"], b["origin"]["locator"]) for b in found] == [
-        ("paragraph", "前", "div"), ("paragraph", "中", "div > table"), ("paragraph", "后", "div")]  # fmt: skip
+    paragraph of its own, apart from the text around it, or in a heading the heading's; its caption is read (a table
+    of data with no row keeps only what is in no cell)."""
+    found = cleaned(html)
+    assert [(b["type"], b["text"], b["origin"]["locator"]) for b in found] == expected
+
+
+def test_a_table_in_code_in_a_cell_is_its_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    """ADR-057 point 2 (ADR-056 point 8): a table or a heading in code in a cell is the code's text, as written: the
+    table it is in still holds data, both cells kept, the code marked."""
+    found = table("<table><tr><td><pre><table><tr><td>甲<td>乙</table></pre><td>丙</table>")
+    assert found["attrs"]["cells"] == [
+        [{"text": "甲乙", "header": False, "marks": [{"type": "code", "start": 0, "end": 2}]},
+         {"text": "丙", "header": False}]]  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    ("block", "kind"),
+    [("<math display=block><mi>x</mi></math>", "math"), ("<img src=/i.png>", "image")],
+    ids=["display math", "an image"],
+)
+def test_a_block_in_elements_read_through_is_searched_once(
+    monkeypatch: pytest.MonkeyPatch, block: str, kind: str
+) -> None:
+    """ADR-056 point 6, ADR-057 point 4: 512 elements of no mark, one in another, around a block and 20,000 line
+    breaks are read through, each searched for a block once: as many tests of what a block is with the block first as
+    with it last, at most a few for each element of the page (not each again for each element around it)."""
+    tests = [0]
+    told = extracting._is_block
+
+    def counted(tag: Tag, kinds: frozenset[str] = extracting.BLOCKS) -> bool:
+        tests[0] += 1
+        return told(tag, kinds)
+
+    monkeypatch.setattr(extracting, "_is_block", counted)
+    found: list[int] = []
+    for body in (block + "<br>" * 20_000, "<br>" * 20_000 + block):
+        tests[0] = 0
+        page = "<p>正文</p>" + "<span>" * 512 + body + "</span>" * 512
+        assert [b["type"] for b in cleaned(page)] == ["paragraph", kind]
+        found.append(tests[0])
+    assert max(found) < 4 * (512 + 20_000 + 2)
+
+
+@pytest.mark.parametrize("size", [200_000, 200_001])
+@pytest.mark.parametrize(
+    "html", ["<pre>{t}</pre>", "<script type='math/tex; mode=display'>{t}</script>"], ids=["code", "a TeX script"]
+)
+def test_a_block_s_text_past_its_bound_is_refused_where_the_block_is_made(html: str, size: int) -> None:
+    """ADR-056 point 12, ADR-057 point 7: a block's text is bounded where the block is made, not a paragraph's alone:
+    code of 200,001 characters, or the TeX of a script's formula (no MathML of the page's to bound), refuses the page;
+    200,000 are kept."""
+    page = html.format(t="x" * size)
+    if size == 200_000:
+        assert [len(b["text"]) for b in cleaned(page)] == [size]
+    else:
+        with pytest.raises(Invalid) as caught:
+            extracting.extract(page, URL)
+        assert caught.value.code == "AST_LIMIT_EXCEEDED"

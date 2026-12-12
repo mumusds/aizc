@@ -97,6 +97,8 @@ ASIDE = ("caption", "colgroup", "col")  # in a table, none of its rows: its capt
 CLOSED_BY.update({key: {*SECTIONS, "tr", "td", "th"} for key in (*SECTIONS, *ASIDE)})
 # A table's parts: one dropped keeps its place, empty (its spans kept), as rows, groups and columns are laid out.
 PLACES = frozenset({"tr", *CELLS, *SECTIONS, *ASIDE})
+# Read whole, what is in them none of the page's blocks, tables or headings: a formula (its MathML), code (as written).
+UNSEARCHED = ("math", "pre")
 LAYOUT_TEXT = 1_000  # a cell with more text than this lays out a page: it holds no datum
 SPANS = {"colspan": 1_000, "rowspan": 65_534}  # as HTML clamps them
 TEX = "application/x-tex"
@@ -263,15 +265,15 @@ def _is_block(tag: Tag, kinds: frozenset[str] = BLOCKS) -> bool:
 
 
 def _holds(tag: Tag, wanted: Callable[[Tag], bool]) -> bool:
-    """Whether an element in `tag` is `wanted`, what is in math not searched: a formula is read whole (an HTML element
-    in an annotation is its MathML, none of the page's blocks)."""
-    stack = [] if tag.name == "math" else list(tag.contents)
+    """Whether an element in `tag` is `wanted`, what is in math or code not searched (UNSEARCHED): a formula is read
+    whole (an HTML element in an annotation is its MathML, none of the page's blocks), code is text as written."""
+    stack = [] if tag.name in UNSEARCHED else list(tag.contents)
     while stack:
         node = stack.pop()
         if isinstance(node, Tag):
             if wanted(node):
                 return True
-            if node.name != "math":
+            if node.name not in UNSEARCHED:
                 stack.extend(node.contents)
     return False
 
@@ -723,9 +725,29 @@ class _Cleaner:
         # each table of data's rows, what is in no cell, how many rows its cells span
         self.data: dict[int, tuple[list[list[Tag]], list[PageElement], dict[int, int]]] = {}
         self.unread: set[int] = set()  # what a table of data reads as text (a cell, its caption) or leaves out
+        self.holding: dict[bool, dict[int, bool]] = {True: {}, False: {}}  # holds_block's, by id, in a heading or not
 
     def inline(self, *, cell: bool = False) -> _Inline:
         return _Inline(self.base, tuple(self.around), self, cell)
+
+    def holds_block(self, tag: Tag, is_block: Callable[[Tag], bool]) -> bool:
+        """Whether a block (`is_block`, as blocks_of tells one: in a heading or not) is in `tag`, what is in math or
+        code not searched (_holds). Each element's answer is kept for where it was asked: an element is searched once,
+        however many inline elements around it are read through (blocks_of)."""
+        known = self.holding[self.level is not None]
+        if id(tag) not in known:
+            order: list[Tag] = []  # `tag` and what is in it not known yet, each before what is in it
+            stack = [tag]
+            while stack:
+                node = stack.pop()
+                order.append(node)
+                if node.name not in UNSEARCHED:
+                    stack.extend(child for child in node.contents if isinstance(child, Tag) and id(child) not in known)
+            for node in reversed(order):  # what is in an element before it
+                known[id(node)] = node.name not in UNSEARCHED and any(
+                    is_block(child) or known[id(child)] for child in node.contents if isinstance(child, Tag)
+                )
+        return known[id(tag)]
 
     def mathml(self, math: Tag) -> str | None:
         """The page's own MathML for `math` (within its bound: bounded)."""
@@ -772,7 +794,7 @@ class _Cleaner:
             node = stack.pop()
             if node.name == "table":
                 tables.append(node)
-            if node.name not in ("math", "pre"):
+            if node.name not in UNSEARCHED:
                 stack.extend(reversed([child for child in node.contents if isinstance(child, Tag)]))
         for table in tables:
             rows, stray, downs = _rows(table)
@@ -897,10 +919,12 @@ class _Cleaner:
         own text), else to a paragraph. An inline element that holds a block is read as a container if it has a mark
         (its mark on each block in it), else its content is read with what is around it (so are a container and a
         custom element in a heading: its text). A paragraph is where `where` is; `held`: where its text was, the
-        nearest element in `where` that holds what it is read from (what a table shows before it), a comment nowhere."""
+        nearest element in `where` that holds what of `nodes` it is read from (what a table shows before it; an inline
+        element read through is where it is, not what is in it), a comment nowhere."""
         out: list[dict[str, Any]] = []
         run = own if own is not None else self.inline()
-        read: list[PageElement] = []  # what the run's text is read from (held): what shows some
+        read: list[PageElement] = []  # what the run's text is read from (held): what of `nodes` shows some
+        within: dict[int, PageElement] = {}  # what is in an inline element read through (held): what of `nodes` it is
         # in a heading, only a block that is no container is one of its own (a table, when it holds data: one that
         # lays out the page is containers): the rest is the heading's text
         kinds = OWN_BLOCKS if self.level is not None else BLOCKS
@@ -916,11 +940,13 @@ class _Cleaner:
             node = stack.pop()
             if isinstance(node, Tag) and id(node) in self.skip:
                 continue
-            if isinstance(node, Tag) and (is_block(node) or _holds(node, is_block)):
+            if isinstance(node, Tag) and (is_block(node) or self.holds_block(node, is_block)):
                 flows = _flows(node) if self.level is None else not is_block(node)
                 if flows and _written_mark(node) is None:
                     # an inline element with no mark (a container, in a heading): the text before and after the
                     # block in it runs on with the text around it
+                    if held:
+                        within.update((id(child), within.get(id(node), node)) for child in node.children)
                     stack.extend(reversed(list(node.children)))
                     continue
                 if run is not own:
@@ -932,7 +958,7 @@ class _Cleaner:
                 before = len(run.parts)
                 run.gather(node)
                 if held and NOT_SPACE.search("".join(run.parts[before:])):  # it shows text (not whitespace alone)
-                    read.append(node)
+                    read.append(within.get(id(node), node))
         if run is not own:
             settle()
         return out
