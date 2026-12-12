@@ -1,23 +1,33 @@
-"""The parsing child (sandbox.py): `python -I -B -m app.content.child <entry>`.
+"""The parsing child (sandbox.py): `python -I -B -m app.content.child <entry> <the id of the process starting it> <the
+descriptor it is told to go on by>`.
 
-It bounds itself first (guard), then reads its input from stdin and writes one JSON answer to stdout: {"ok": …}, or
-{"error": CODE} for an input it cannot take (the code is fixed, no content). Bounds: MEMORY bytes of address space,
-CPU_S seconds of CPU, OUTPUT_MAX bytes written to any file (its answer included: past it the kernel ends the child,
-SIGXFSZ), no bytecode written, and an audit hook that refuses any socket, any process started or signalled, any file
-opened to write; what it refuses raises, and the child exits non-zero.
+In this order: it bounds itself (bound: MEMORY bytes of address space, CPU_S seconds of CPU, OUTPUT_MAX bytes written
+to any file, its answer included (past it the kernel ends the child, SIGXFSZ), no core file, no bytecode written; it
+dies with its starter and cannot be dumped, confine.tie); it waits to be told to go on (GO on its last descriptor: its
+starter holds it; anything else, and it ends, 2, reading nothing); it reads its input from stdin (bytes: nothing of
+them runs or is parsed yet) and loads all its entry runs; it seals itself (seal: the kernel's bounds, confine.seal: it
+opens or looks up no file at all, no socket, no process, no signal but to itself; then an audit hook that refuses any
+socket, any process started or signalled, any file opened to write, ctypes); then it parses and writes one JSON answer
+to stdout: {"ok": …}, or {"error": CODE} for an input it cannot take (one of its entry's ERRORS: fixed, no content).
+What a bound refuses raises, and the child exits non-zero; a bound it cannot set, and it parses nothing.
 """
 
+import codecs
 import json
 import os
 import resource
 import signal
 import sys
+import warnings
 from collections.abc import Callable
 from typing import Any
+
+from app.content import confine
 
 MEMORY = 1024 * 1024 * 1024
 CPU_S = 60
 OUTPUT_MAX = 64 * 1024 * 1024
+GO = b"\x01"  # what its starter writes once it holds the child
 # Audit events the child never raises: a socket, a process (started, replaced or signalled).
 REFUSED = ("socket.", "subprocess.", "os.system", "os.exec", "os.posix_spawn", "os.spawn", "os.fork", "os.forkpty",
            "os.kill", "os.killpg", "pty.spawn", "ctypes.")  # fmt: skip
@@ -36,43 +46,78 @@ def _audit(event: str, args: tuple[Any, ...]) -> None:
         raise Refused(event)
 
 
-def guard() -> None:
-    """The child's bounds, before it reads anything (see the module's docstring)."""
+def bound(parent: int) -> None:
+    """The bounds set before the child reads anything: its resources and the kernel's tie to `parent`, which started
+    it (see the module's docstring)."""
     resource.setrlimit(resource.RLIMIT_AS, (MEMORY, MEMORY))
     resource.setrlimit(resource.RLIMIT_CPU, (CPU_S, CPU_S))
     resource.setrlimit(resource.RLIMIT_FSIZE, (OUTPUT_MAX, OUTPUT_MAX))
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     signal.signal(signal.SIGXFSZ, signal.SIG_DFL)  # Python ignores it: past the bound the kernel ends the child
     sys.dont_write_bytecode = True
+    confine.tie(parent)
+
+
+def seal() -> None:
+    """The bounds set once the child has read its input and loaded all it runs: the kernel's, then the audit hook."""
+    confine.seal()
     sys.addaudithook(_audit)
 
 
-def _extract(data: bytes) -> dict[str, Any]:
-    """A stored original (a page's WARC record) cleaned into blocks (extract.py): the URI it came from, when, the
-    encoding it was read in, and what extract.extract gives."""
+def guard(parent: int) -> None:
+    """All of the child's bounds at once (bound, then seal): for a child with nothing to read or load first."""
+    bound(parent)
+    seal()
+
+
+def _extract() -> Callable[[bytes], dict[str, Any]]:
+    """The extract entry, loaded: what it runs imported, each codec it may decode in looked up (a codec's module is
+    imported on its first lookup), so that bounded it opens no file. It cleans a stored original (a page's WARC record)
+    into blocks (extract.py): the URI it came from, when (WARC-Date), the encoding it was read in, and what
+    extract.extract gives."""
     from app.content import extract, page
 
-    captured = page.read_record(data)
-    if captured.media_type not in page.HTML:
-        return {"error": "NOT_HTML"}
-    found = extract.extract(page.decoded(captured), captured.url)
-    when, encoding = captured.captured_at, page.encoding(captured)
-    return {"ok": {"url": captured.url, "captured_at": when, "encoding": encoding, **found}}
+    for codec, _labels in page.ENCODINGS.values():
+        if codec is not None:
+            codecs.lookup(codec)
+
+    def parse(data: bytes) -> dict[str, Any]:
+        captured = page.read_record(data)
+        if captured.media_type not in page.HTML:
+            return {"error": "NOT_HTML"}
+        found = extract.extract(page.decoded(captured), captured.url)
+        when, encoding = captured.captured_at, page.encoding(captured)
+        return {"ok": {"url": captured.url, "captured_at": when, "encoding": encoding, **found}}
+
+    return parse
 
 
-ENTRIES: dict[str, Callable[[bytes], dict[str, Any]]] = {"extract": _extract}
+# Each entry's loader: it imports what the entry runs and returns it, before the child is bounded.
+ENTRIES: dict[str, Callable[[], Callable[[bytes], dict[str, Any]]]] = {"extract": _extract}
+# What each entry may answer: a fixed code, no content.
+ERRORS: dict[str, frozenset[str]] = {"extract": frozenset({"WARC_INVALID", "NOT_HTML", "AST_LIMIT_EXCEEDED"})}
 
 
 def main(argv: list[str]) -> int:
-    guard()
-    entry = ENTRIES.get(argv[1]) if len(argv) == 2 else None
-    if entry is None:
+    numbers = argv[2:]
+    ruled = len(argv) == 4 and all(n.isascii() and n.isdigit() and len(n) < 10 for n in numbers)
+    load = ENTRIES.get(argv[1]) if ruled else None
+    if load is None:
         return 2
     from app.content.canonical import Invalid
     from app.content.page import NotAPage
 
+    bound(int(argv[2]))
+    told = os.read(int(argv[3]), len(GO))
+    os.close(int(argv[3]))
+    if told != GO:  # its starter does not hold it: it goes no further
+        return 2
     data = sys.stdin.buffer.read()
+    parse = load()
+    warnings.simplefilter("ignore")  # stderr is /dev/null: a warning shown would only look for its source line's file
+    seal()
     try:
-        answer = entry(data)
+        answer = parse(data)
     except (NotAPage, Invalid) as wrong:  # a fixed code, no content
         answer = {"error": wrong.code}
     sys.stdout.buffer.write(json.dumps(answer).encode("ascii"))

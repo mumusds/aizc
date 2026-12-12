@@ -142,7 +142,7 @@ def test_the_original_becomes_the_resource_s_first_version(
     assert ast["source"] == {"kind": "manual", "url": link(site, "/final"), "author": "作者",
                              "published_at": "2026-12-01T08:00:00Z", "captured_at": fields["WARC-Date"]}  # fmt: skip
     assert [(block["type"], block["text"]) for block in ast["blocks"]] == SHAPE
-    assert report["encoding"] == "utf-8"
+    assert report["encoding"] == "UTF-8"  # the WHATWG name (ADR-055 point 3)
     assert [removed["rule"] for removed in report["removed"]] == ["tag:nav"]
     assert (report["removed_more"], report["folded"]) == (0, [])
     assert saver.rows("SELECT version_id, artifact_id, role FROM version_artifacts WHERE version_id = %s", made_id) == [

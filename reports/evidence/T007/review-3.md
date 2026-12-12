@@ -23,3 +23,12 @@
 ## 门禁
 
 本片不单独跑门禁：第 4 片叠在它上面，门禁在第 4 片的头上跑，覆盖本片（见 `review-4.md`）。
+
+## 合入第 2 片审核以后的设计（`9ae2d06a`）
+
+第 1 片与第 2 片各自审完（都在收口复核记为 BLOCKED，见 `review-1.md`、`review-2.md` 文末），第 2 片的终稿（含第 1 片的修复，`59561fa0`）合进本片，冲突按第 2 片的新设计解决：
+- `extract` 入口改成加载器：导入 `extract` 与它用到的模块、查找 `page.ENCODINGS` 里每种编码的编解码器，然后子进程封住、只解析；`child.ERRORS["extract"]` 是 `WARC_INVALID`、`NOT_HTML`、`AST_LIMIT_EXCEEDED`（ADR-056 第 1 条与验收照此补写）。
+- 沙箱用例里问 `page` 的改问 `extract`（参数规则、放行描述符在文件结尾、每种编码在封住以后都能读），编码名是 WHATWG 的（`GBK`）。
+- 第 1 片去掉了 `canonical.DATE_TIME`：发布时间改用 ADR-054 的检查 `moment_bound`（真有过的闰秒保留）；补了用例。
+- 封住以后的系统调用：在 206 份原件（第 2 片的 83 份，加上 `tests/unit/test_content_extract.py` 交给 `extract` 的每个页面）上跟踪 `extract` 入口，都以 0 结束，只有 `brk`、`mmap`、`mremap`、`munmap`、`rt_sigaction`、`write`、`exit_group`，都在白名单里。脚本与结果在 `reports/runtime/t007s3-merge/trace/`（`seen-raw.txt` 的 SHA-256 `fd51c622bea836b75c5b9223743e8dcbf9961ef5aaa910b2c41587f39e0c6e4f`）。
+- 合并以后：`tests/unit` 与 `tests/contract` 1324 个通过，沙箱用例 153 个通过（`-W error`）；ruff、格式、mypy 通过；manifest、reference、design 三档通过；docs 档只有已知的那 1 个失败（这条栈还没合入 main 上 M1 的批准）。

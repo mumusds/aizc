@@ -428,6 +428,10 @@ def test_the_title_is_the_page_s_then_its_first_heading_then_its_address(html: s
         ("<meta property='article:published_time' content='2026-12-01'>", "", None, None),
         ("<meta property='article:published_time' content='2026-12-01T08:00:00+08:00'>", "", None,
          "2026-12-01T08:00:00+08:00"),
+        # ADR-054's check: a leap second there was is kept, one there was not is no time
+        ("<meta property='article:published_time' content='2016-12-31T23:59:60Z'>", "", None, "2016-12-31T23:59:60Z"),
+        ("<meta property='article:published_time' content='2026-12-01T23:59:60Z'>", "", None, None),
+        ("<meta property='article:published_time' content='2026-12-01T08:00:00+08:60'>", "", None, None),
     ],
 )  # fmt: skip
 def test_language_author_and_publication_time_are_kept_only_when_well_formed(
