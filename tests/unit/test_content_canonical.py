@@ -3,7 +3,9 @@ tree's bounds, ids once a version, each block's payload hash, a version's hash; 
 version to the next (fidelity, as validation/reference.py's validate_preservation)."""
 
 import copy
+import hashlib
 import json
+import tracemalloc
 from collections.abc import Callable
 from typing import Any
 
@@ -136,6 +138,10 @@ def test_what_the_schema_refuses_is_refused(name: str, change: Callable[[dict[st
 # Formats the schema names, asserted here; the schema's checker in this environment has none for uri or date-time.
 FORMATS: list[tuple[str, Callable[[dict[str, Any]], None]]] = [
     ("a relative source url", _set(("source", "url"), "/a/b")),
+    ("a source url with a space", _set(("source", "url"), "https://e.org/a b")),
+    ("a source url with a % that escapes nothing", _set(("source", "url"), "https://example.org/%GG")),
+    ("a capture time whose zone is 60 minutes past", _set(("source", "captured_at"), "2026-01-02T03:04:05+00:60")),
+    ("a capture time at a second 60 that was no leap second", _set(("source", "captured_at"), "2026-01-02T23:59:60Z")),
     ("a capture time that is no time", _set(("source", "captured_at"), "yesterday")),
     ("a capture time without its zone", _set(("source", "captured_at"), "2026-09-14T09:00:00")),
     ("a capture time on no day", _set(("source", "captured_at"), "2026-02-30T09:00:00Z")),
@@ -155,6 +161,25 @@ def test_the_schema_s_formats_are_asserted(name: str, change: Callable[[dict[str
     assert code(lambda: canonical.checked(doc)) == canonical.INVALID
 
 
+# Values in the formats the schema names, as RFC 3986 and RFC 3339 have them (the repo's one reading of each:
+# app.links.absolute_uri, app.api.schemas.moment_bound; extract review R1-01).
+ALLOWED_FORMATS: list[tuple[str, tuple[Any, ...], str]] = [
+    ("a url with its space escaped", ("source", "url"), "https://e.org/a%20b"),
+    ("a mailto url", ("source", "url"), "mailto:a@e.org"),
+    ("a urn", ("source", "url"), "urn:isbn:0451450523"),
+    ("a leap second", ("source", "captured_at"), "2016-12-31T23:59:60Z"),
+    ("a leap second in another zone", ("source", "captured_at"), "2016-12-31T15:59:60-08:00"),
+    ("a time in lower case with its fraction", ("source", "published_at"), "2026-01-02t03:04:05.123z"),
+]
+
+
+@pytest.mark.parametrize(("name", "path", "value"), ALLOWED_FORMATS, ids=[name for name, _, _ in ALLOWED_FORMATS])
+def test_the_schema_s_formats_take_what_their_rfcs_take(name: str, path: tuple[Any, ...], value: str) -> None:
+    doc = copy.deepcopy(FIXTURE)
+    _set(path, value)(doc)
+    canonical.checked(doc)
+
+
 @pytest.mark.parametrize("level", [1, 6])
 def test_a_heading_has_its_level_from_one_to_six(level: int) -> None:
     canonical.checked(document(block("heading", "标题", {"level": level})))
@@ -172,6 +197,13 @@ def test_a_heading_without_its_level_is_refused_and_one_of_1_0_too() -> None:
     assert list(SCHEMA.iter_errors(doc)) and code(lambda: canonical.checked(doc)) == canonical.INVALID
     # JSON Schema counts 1.0 an integer; a level here is one as JSON writes integers (ADR-054)
     assert code(lambda: canonical.checked(document(block("heading", "标题", {"level": 1.0})))) == canonical.INVALID
+
+
+def test_an_origin_s_page_is_one_as_json_writes_integers() -> None:
+    doc = copy.deepcopy(FIXTURE)
+    doc["blocks"][0]["origin"]["page"] = 3.0
+    SCHEMA.validate(doc)  # JSON Schema counts 3.0 an integer; not here, as with a heading's level (ADR-054)
+    assert code(lambda: canonical.checked(doc)) == canonical.INVALID
 
 
 def test_what_the_schema_allows_is_allowed() -> None:
@@ -202,6 +234,49 @@ def test_a_pattern_is_matched_whole_a_trailing_newline_included(path: tuple[Any,
     assert code(lambda: canonical.checked(doc)) == canonical.INVALID
 
 
+def _deep() -> list[Any]:
+    deep: list[Any] = []
+    for _ in range(100_000):
+        deep = [deep]
+    return deep
+
+
+UNWRITABLE: list[tuple[str, Callable[[], Any]]] = [
+    ("infinity", lambda: json.loads("1e400")),
+    ("minus infinity", lambda: json.loads("-1e400")),
+    ("not a number", lambda: float("nan")),
+    ("a lone surrogate", lambda: json.loads('"\\ud800"')),
+    ("nesting too deep to write", _deep),
+]
+
+
+@pytest.mark.parametrize(("name", "value"), UNWRITABLE, ids=[name for name, _ in UNWRITABLE])
+def test_a_document_that_cannot_be_written_as_json_is_refused(name: str, value: Callable[[], Any]) -> None:
+    # in a block's open attributes, nested; its hash whatever it may be (none can be written)
+    odd = block("table", "a|b", {"cells": [["a", "b"]]}, id="b_odd")
+    odd["attrs"]["result"] = {"x": [value()]}
+    odd["content_hash"] = "0" * 64
+    assert code(lambda: canonical.checked(document(odd))) == canonical.INVALID
+
+
+@pytest.mark.parametrize("where", ["title", "text"])
+def test_a_lone_surrogate_in_text_is_refused(where: str) -> None:
+    lone = json.loads('"\\udc00"')
+    doc = document(block("paragraph", "正文"))
+    if where == "title":
+        doc["title"] = "题" + lone
+    else:
+        doc["blocks"][0]["text"] = "正" + lone
+        doc["blocks"][0]["content_hash"] = "0" * 64  # none can be written
+    assert code(lambda: canonical.checked(doc)) == canonical.INVALID
+
+
+def test_the_one_serialization_writes_no_number_json_has_not() -> None:
+    for value in (float("inf"), float("-inf"), float("nan")):
+        with pytest.raises(ValueError):
+            canonical.canonical_json({"x": value})
+
+
 # ---------------------------------------------------------------- the tree
 
 
@@ -214,17 +289,53 @@ def nested(depth: int) -> dict[str, Any]:
 
 
 def test_thirty_two_levels_below_the_top_and_no_more() -> None:
-    canonical.checked(document(nested(canonical.MAX_DEPTH)))
-    assert code(lambda: canonical.checked(document(nested(canonical.MAX_DEPTH + 1)))) == canonical.LIMIT
+    canonical.checked(document(nested(32)))  # docs/10 section 8, as written there
+    assert code(lambda: canonical.checked(document(nested(33)))) == canonical.LIMIT
 
 
 def test_twenty_thousand_blocks_in_all_and_no_more() -> None:
-    top = [block("list", "", id=f"b_l{n}", children=[]) for n in range(4)]
-    for n in range(canonical.MAX_BLOCKS - 4):
-        top[n % 4]["children"].append(block("list_item", "", id=f"b_i{n}"))
+    # two lists of 9,999 items each and the lists: 20,000 (docs/10 section 8), no list past the schema's 10,000
+    top = [block("list", "", id=f"b_l{n}", children=[]) for n in range(2)]
+    for n in range(19_998):
+        top[n % 2]["children"].append(block("list_item", "", id=f"b_i{n}"))
     canonical.checked(document(*top))
     top[0]["children"].append(block("list_item", "", id="b_more"))
     assert code(lambda: canonical.checked(document(*top))) == canonical.LIMIT
+
+
+def test_twenty_thousand_blocks_at_the_top_and_no_more() -> None:
+    top = [block("paragraph", "", id=f"b_{n}") for n in range(20_000)]
+    canonical.checked(document(*top))
+    assert code(lambda: canonical.checked(document(*top, block("paragraph", "", id="b_more")))) == canonical.LIMIT
+
+
+def test_a_block_has_ten_thousand_children_and_no_more() -> None:
+    def wide(count: int) -> dict[str, Any]:
+        return document(
+            block("list", "", id="b_l", children=[block("list_item", "", id=f"b_i{n}") for n in range(count)])
+        )
+
+    canonical.checked(wide(10_000))
+    doc = wide(10_001)  # 10,002 blocks in all, within the tree's 20,000: the schema's maxItems refuses it
+    assert list(SCHEMA.iter_errors(doc))
+    assert code(lambda: canonical.checked(doc)) == canonical.INVALID
+
+
+@pytest.mark.parametrize("where", ["top", "nested"])
+def test_the_walk_stops_at_the_limit_without_laying_out_the_rest(where: str) -> None:
+    # a million siblings: the walk reads them one at a time, and refuses at the 20,001st block without first taking
+    # up room for every other one (extract review R1-03); less than a pointer's worth (8 bytes) a sibling, at most
+    leaf = block("paragraph", "叶")
+    siblings = [leaf] * 1_000_000
+    doc = copy.deepcopy(FIXTURE)
+    doc["blocks"] = siblings if where == "top" else [block("list", "", id="b_wide", children=siblings)]
+    tracemalloc.start()
+    try:
+        assert code(lambda: canonical.checked(doc)) == canonical.LIMIT
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 8 * len(siblings), peak
 
 
 def test_a_block_that_is_its_own_ancestor_is_refused() -> None:
@@ -268,10 +379,43 @@ def test_a_block_s_hash_is_of_its_type_text_and_attrs_alone() -> None:
 def test_a_version_s_hash_is_of_the_whole_document_whatever_its_keys_order() -> None:
     again = json.loads(json.dumps(FIXTURE, sort_keys=True))
     assert canonical.document_hash(FIXTURE) == canonical.document_hash(dict(reversed(again.items())))
-    for change in (_set(("title",), "另一个"), _set(("blocks", 0, "id"), "b_other"), _set(("source", "kind"), "api")):
-        doc = copy.deepcopy(FIXTURE)
-        change(doc)
-        assert canonical.document_hash(doc) != canonical.document_hash(FIXTURE)
+    # the fixture's canonical JSON as another program writes it: `jq -cS . fixtures/canonical_article.json | tr -d
+    # '\n' | sha256sum` (sorted keys, no spaces, UTF-8 as written)
+    assert canonical.document_hash(FIXTURE) == "ab41bdb9832c80fc9a1ae8b430bf167f9c71edb7a11eae848ffc21aac29a89e6"
+
+
+def _add_child(doc: dict[str, Any]) -> None:
+    doc["blocks"][0]["children"].append(block("paragraph", "子", id="b_child"))
+
+
+def _reorder(doc: dict[str, Any]) -> None:
+    doc["blocks"].reverse()
+
+
+# Each part of a version: each changes its hash (ADR-054 point 4).
+VERSION_PARTS: list[tuple[str, Callable[[dict[str, Any]], None]]] = [
+    ("the title", _set(("title",), "另一个")),
+    ("the language", _set(("language",), "en")),
+    ("the source's kind", _set(("source", "kind"), "api")),
+    ("the source's url", _set(("source", "url"), "https://e.org/a")),
+    ("the source's author", _set(("source", "author"), "某人")),
+    ("the capture time", _set(("source", "captured_at"), "2026-09-14T09:00:01Z")),
+    ("a block's id", _set(("blocks", 0, "id"), "b_other")),
+    ("a block's text", _set(("blocks", 0, "text"), "另一句")),
+    ("a block's attrs", _set(("blocks", 1, "attrs", "language"), "go")),
+    ("a block's hash", _set(("blocks", 0, "content_hash"), "0" * 64)),
+    ("a block's origin", _set(("blocks", 0, "origin", "locator"), "article p")),
+    ("a block's page", _set(("blocks", 0, "origin", "page"), 2)),
+    ("a block's children", _add_child),
+    ("the blocks' order", _reorder),
+]
+
+
+@pytest.mark.parametrize(("name", "change"), VERSION_PARTS, ids=[name for name, _ in VERSION_PARTS])
+def test_a_version_s_hash_changes_with_each_of_its_parts(name: str, change: Callable[[dict[str, Any]], None]) -> None:
+    doc = copy.deepcopy(FIXTURE)
+    change(doc)
+    assert canonical.document_hash(doc) != canonical.document_hash(FIXTURE)
 
 
 # ---------------------------------------------------------------- fidelity (validation/reference.py's cases too)
@@ -311,6 +455,45 @@ def test_a_code_block_s_language_alone_may_change_and_nothing_else_s() -> None:
     assert fidelity.preserved(before, after) and fidelity.frozen(before) == fidelity.frozen(after)
     before[3]["attrs"]["language"], after[3]["attrs"]["language"] = "zh", "en"
     assert not fidelity.preserved(before, after)
+
+
+def reference_frozen_hash(b: dict[str, Any]) -> str:
+    """validation/reference.py's frozen_hash, written out: its type, its text and its attributes but a code block's
+    language, as a JSON array."""
+    attrs = {key: value for key, value in b["attrs"].items() if not (b["type"] == "code" and key == "language")}
+    payload = [b["type"], b["text"], json.dumps(attrs, ensure_ascii=False, sort_keys=True, separators=(",", ":"))]
+    return hashlib.sha256(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+
+
+def test_frozen_is_the_frozen_blocks_hashes_in_document_order() -> None:
+    inner_code = block("code", "a = 1\n", {"raw_code": "a = 1\n", "language": "python"}, id="b_ic")
+    inner_math = block("math", "e^{i\\pi}", {"display": "block"}, id="b_im")
+    table = block("table", "a|b", {"cells": [["a", "b"]]}, id="b_t")
+    tree = [
+        block("paragraph", "前", id="b_p"),
+        block("list", "", id="b_l", children=[block("list_item", "", id="b_li", children=[inner_code])]),
+        block("quote", "", id="b_q", children=[inner_math]),
+        table,
+    ]
+    assert fidelity.frozen(tree) == [reference_frozen_hash(b) for b in (inner_code, inner_math, table)]
+    assert fidelity.frozen([block("paragraph", "无")]) == []
+
+
+@pytest.mark.parametrize(
+    ("index", "text"), [(1, "print( 1)\n"), (2, "x<=5"), (3, "speed | 3.2")], ids=["code", "math", "table"]
+)
+def test_whitespace_inside_a_frozen_block_is_a_change(index: int, text: str) -> None:
+    after = body()
+    after[index]["text"] = text  # the text of the whole body the same, whitespace aside
+    assert not fidelity.preserved(body(), after)
+
+
+@pytest.mark.parametrize(("index", "key", "value"), [(2, "display", "block"), (3, "cells", [["speed", "3.3"]])],
+                         ids=["math", "table"])  # fmt: skip
+def test_a_frozen_block_s_attributes_alone_changed_is_a_change(index: int, key: str, value: Any) -> None:
+    after = body()
+    after[index]["attrs"][key] = value
+    assert not fidelity.preserved(body(), after)
 
 
 @pytest.mark.parametrize("container", ["list", "quote", "table"])

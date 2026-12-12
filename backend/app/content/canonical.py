@@ -1,30 +1,32 @@
 """The Canonical AST (contracts/content.schema.json; docs/10 sections 2 and 8; ADR-054).
 
 `checked` takes a document as JSON gives it and returns it as the contract has it, or raises Invalid with a fixed code:
-the schema, as strict (no other field, no value of another type), with the patterns matched whole (`re.fullmatch`: a
-`$` lets a trailing newline through); the tree walked within its bounds first (depth at most 32 below the top, 20,000
-blocks in all; AST_LIMIT_EXCEEDED, never cut short); every block's id once in the version; and every block's
-`content_hash` its payload's hash (`block_hash`). A version's own hash (`content_versions.content_hash`) is the hash of
-the whole document as checked (`document_hash`).
+the tree walked within its bounds first, one block at a time (depth at most 32 below the top, 20,000 blocks in all;
+AST_LIMIT_EXCEEDED, never cut short, the rest not laid out first); the document one that can be written as JSON (no NaN
+or infinity, no lone surrogate, not nested past what can be written); the schema, as strict (no other field, no value of
+another type), with the patterns matched whole (`re.fullmatch`: a `$` lets a trailing newline through) and the formats
+as their RFCs have them (the repo's one reading of each: `app.links.absolute_uri`, `app.api.schemas.moment_bound`);
+every block's id once in the version; and every block's `content_hash` its payload's hash (`block_hash`). A version's
+own hash (`content_versions.content_hash`) is the hash of the whole document as checked (`document_hash`).
 """
 
 import hashlib
 import json
 import re
 from collections.abc import Iterator, Mapping, Sequence
-from datetime import datetime
 from typing import Annotated, Any, Literal
-from urllib.parse import urlsplit
 from uuid import UUID
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
+
+from app.api.schemas import moment_bound
+from app.links import absolute_uri
 
 SCHEMA_VERSION = "1.0"
 MAX_DEPTH = 32  # below the top level (docs/10 section 8): a top-level block is at 0
 MAX_BLOCKS = 20_000  # in the whole tree
 BLOCK_ID = re.compile(r"b_[A-Za-z0-9_-]{1,80}")
 HASH = re.compile(r"[0-9a-f]{64}")
-DATE_TIME = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)", re.IGNORECASE)  # RFC 3339
 
 # Fixed codes, safe to record (no content).
 LIMIT, CYCLE, INVALID, DUPLICATE_ID, HASH_MISMATCH = (
@@ -50,16 +52,13 @@ def _whole(pattern: re.Pattern[str]) -> AfterValidator:
 
 
 def _uri(value: str) -> str:
-    parts = urlsplit(value)  # raises ValueError for what it cannot read
-    if not parts.scheme or not re.fullmatch(r"[A-Za-z][A-Za-z0-9+.-]*", parts.scheme):
+    if not absolute_uri(value):  # RFC 3986's absolute URI, as the links are read (extract review R1-01)
         raise ValueError("not an absolute URI")
     return value
 
 
 def _date_time(value: str) -> str:
-    if not DATE_TIME.fullmatch(value):
-        raise ValueError("not an RFC 3339 date-time")
-    datetime.fromisoformat(value.upper().replace("Z", "+00:00"))  # a real date and time
+    moment_bound(value)  # RFC 3339's, as the API reads it: a moment that exists, its leap seconds too
     return value
 
 
@@ -160,8 +159,9 @@ class Document(_Strict):
 
 
 def canonical_json(value: Any) -> bytes:
-    """The one serialization every hash is of: sorted keys, no spaces, UTF-8 as written."""
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+    """The one serialization every hash is of: sorted keys, no spaces, UTF-8 as written; JSON's numbers only (ValueError
+    for NaN or infinity, as for a lone surrogate, which UTF-8 cannot write)."""
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
 
 
 def block_hash(block: Mapping[str, Any]) -> str:
@@ -170,14 +170,22 @@ def block_hash(block: Mapping[str, Any]) -> str:
     return hashlib.sha256(canonical_json({key: block[key] for key in ("type", "text", "attrs")})).hexdigest()
 
 
+_DONE = object()  # a level's siblings all read
+
+
 def walk(blocks: Sequence[Any]) -> Iterator[Mapping[str, Any]]:
     """Every block, in document order, within the bounds (LIMIT); a block that is its own ancestor is CYCLE, anything
-    not a block with a list of children INVALID. Lazily: a caller may stop early, the bounds hold for what it saw."""
-    stack: list[tuple[Any, int, frozenset[int]]] = [(block, 0, frozenset()) for block in reversed(blocks)]
+    not a block with a list of children INVALID. Lazily: a caller may stop early, the bounds hold for what it saw. One
+    block at a time, each level's siblings read as it goes: past the bounds, the rest is never laid out (R1-03)."""
+    levels: list[tuple[Iterator[Any], frozenset[int]]] = [(iter(blocks), frozenset())]
     seen = 0
-    while stack:
-        block, depth, ancestors = stack.pop()
-        if depth > MAX_DEPTH or seen >= MAX_BLOCKS:
+    while levels:
+        siblings, ancestors = levels[-1]
+        block = next(siblings, _DONE)
+        if block is _DONE:
+            levels.pop()
+            continue
+        if len(levels) - 1 > MAX_DEPTH or seen >= MAX_BLOCKS:
             raise Invalid(LIMIT)
         if id(block) in ancestors:
             raise Invalid(CYCLE)
@@ -185,8 +193,7 @@ def walk(blocks: Sequence[Any]) -> Iterator[Mapping[str, Any]]:
             raise Invalid(INVALID)
         seen += 1
         yield block
-        below = ancestors | {id(block)}
-        stack.extend((child, depth + 1, below) for child in reversed(block["children"]))
+        levels.append((iter(block["children"]), ancestors | {id(block)}))
 
 
 def checked(document: Mapping[str, Any]) -> Document:
@@ -196,8 +203,9 @@ def checked(document: Mapping[str, Any]) -> Document:
         raise Invalid(INVALID)
     every = list(walk(blocks))  # bounded before anything recurses into it
     try:
+        canonical_json(document)  # what every hash is of; nothing JSON cannot write (R1-02)
         parsed = Document.model_validate(document)
-    except ValidationError:
+    except (ValueError, RecursionError):  # a ValidationError is a ValueError
         raise Invalid(INVALID) from None
     ids = [block["id"] for block in every]
     if len(set(ids)) != len(ids):
