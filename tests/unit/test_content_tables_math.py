@@ -632,27 +632,29 @@ class _Spent(Exception):
 
 
 def test_marks_are_trimmed_in_one_pass_over_the_text() -> None:
-    """A cell of 512 marks around 20,000 line breaks (read as containers: past 1,000 characters): a mark's ends are
-    found without a pass over the text for each mark (no clock: the lines run in _Inline.done are counted, and the run
-    stopped past 200,000; a pass per mark would be about ten million)."""
+    """A cell of 512 marks around 20,000 line breaks (read as containers: past 1,000 characters): its marks are trimmed
+    in one pass over its text when it is read, and not when it is measured (no clock: the instructions run in
+    _Inline.done are counted, and the run stopped past 400,000; it takes about 280,000 on Python 3.12, twice that if
+    the cell is measured with its marks, hundreds of times that with a pass over the text for each mark)."""
     monitoring = sys.monitoring
-    tool, lines = 3, 0
+    tool, run = 3, 0
 
-    def line(code: CodeType, number: int) -> None:
-        nonlocal lines
-        lines += 1
-        if lines > 200_000:
+    def instruction(code: CodeType, offset: int) -> None:
+        nonlocal run
+        run += 1
+        if run > 400_000:
             raise _Spent
 
     cell = "<td>a" + "<del>" * 512 + "<br>" * 20_000 + "</del>" * 512 + "b"
+    done = extracting._Inline.done.__code__
     monitoring.use_tool_id(tool, "a test")
     try:
-        monitoring.register_callback(tool, monitoring.events.LINE, line)
-        monitoring.set_local_events(tool, extracting._Inline.done.__code__, monitoring.events.LINE)
+        monitoring.register_callback(tool, monitoring.events.INSTRUCTION, instruction)
+        monitoring.set_local_events(tool, done, monitoring.events.INSTRUCTION)
         found = cleaned(f"<table><tr>{cell}<td>c</table>")
     finally:
-        monitoring.set_local_events(tool, extracting._Inline.done.__code__, 0)
-        monitoring.register_callback(tool, monitoring.events.LINE, None)
+        monitoring.set_local_events(tool, done, 0)
+        monitoring.register_callback(tool, monitoring.events.INSTRUCTION, None)
         monitoring.free_tool_id(tool)
     assert [b["type"] for b in found] == ["paragraph", "paragraph"]
     assert len(found[0]["text"]) == 20_002

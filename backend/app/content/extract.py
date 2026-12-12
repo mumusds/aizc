@@ -216,7 +216,7 @@ def _pre_newlines(soup: BeautifulSoup) -> None:
 def _unnest(soup: BeautifulSoup) -> None:
     """Step 1 (see the module's docstring)."""
     for group in soup.find_all("colgroup"):  # it holds columns alone: what is not one ends it
-        rest = next((child for child in group.children if not _column(child)), None)
+        rest = next((child for child in group.children if not (isinstance(child, Tag) and child.name == "col")), None)
         if rest is not None:
             group.insert_after(*[rest, *rest.next_siblings])
     for tag in soup.find_all(list(CLOSED_BY)):
@@ -224,13 +224,6 @@ def _unnest(soup: BeautifulSoup) -> None:
         while isinstance(parent, Tag) and parent.name in CLOSED_BY[tag.name]:
             parent.insert_after(*[tag, *tag.next_siblings])
             parent = tag.parent
-
-
-def _column(node: PageElement) -> bool:
-    """What a column group holds as a browser builds it: a column, a comment, ASCII whitespace alone."""
-    if isinstance(node, NavigableString):
-        return isinstance(node, PreformattedString) or SPACE.fullmatch(node) is not None
-    return isinstance(node, Tag) and node.name == "col"
 
 
 def _steps(soup: BeautifulSoup) -> dict[int, str]:
