@@ -223,3 +223,18 @@ def test_inline_math_s_mathml_counts_in_the_answer(monkeypatch: pytest.MonkeyPat
         extracting.extract(page(12_000), URL)
     found = cleaned(page(4_000))[0]
     assert (found["text"], found["attrs"]["marks"][0]["type"]) == ("设 x 为", "math")
+
+
+@pytest.mark.parametrize(
+    ("html", "expected"),
+    [("<h2>欧拉公式<math display=block><mi>e</mi></math></h2>", [("heading", "欧拉公式"), ("math", "e")]),
+     ("<figure><img src=/i.png><figcaption>如图<math display=block><mi>x</mi></math></figcaption></figure>",
+      [("image", ""), ("paragraph", "如图"), ("math", "x")])],
+    ids=["in a heading", "in a figure's caption"],
+)  # fmt: skip
+def test_display_math_is_a_block_where_slice_3_asks_for_one(html: str, expected: list[Any]) -> None:
+    """Display math is a block as an image is (ADR-057 point 4): in a heading, a block of its own outside the heading's
+    text (ADR-056 point 6); a figure's caption that holds it is no image's caption, read where it is (point 9)."""
+    found = cleaned(html)
+    assert [(b["type"], b["text"]) for b in found] == expected
+    assert "caption" not in found[0]["attrs"]

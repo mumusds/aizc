@@ -77,14 +77,13 @@ CONTAINERS = frozenset({"html", "head", "body", "article", "main", "section", "d
 BLOCKS = CONTAINERS | HEADINGS.keys() | {"ul", "ol", "li", "pre", "blockquote", "hr", "figure", "img", "table"}
 # Blocks that are no container: one in a heading or a figure's caption is a block of its own, not their text.
 OWN_BLOCKS = frozenset({"ul", "ol", "li", "pre", "blockquote", "hr", "figure", "img", "table"})
-# Read whole, never the body; a table and its parts only when it holds data (_part).
+# Read whole, never the body; a table only when it holds data (_part): its rows and cells are in it.
 PARTS = frozenset({"p", "ul", "ol", "li", "dl", "dt", "dd", "blockquote", "pre", "figure", "figcaption"})
 # The parent kinds an element closes (as a browser does).
 CLOSED_BY = {"p": {"p"}, "li": {"li"}, "dt": {"dt", "dd"}, "dd": {"dt", "dd"}, "td": {"td", "th"}, "th": {"td", "th"},
              "tr": {"tr", "td", "th"}}  # fmt: skip
 CELLS = frozenset({"td", "th"})
 SECTIONS = frozenset({"thead", "tbody", "tfoot"})
-TABLE_PARTS = CELLS | SECTIONS | {"table", "tr", "caption"}
 LAYOUT_TEXT = 1_000  # a cell with more text than this lays out a page: it holds no datum
 SPANS = (("colspan", 1_000), ("rowspan", 65_534))  # as HTML clamps them
 TEX = "application/x-tex"
@@ -310,12 +309,11 @@ def _laid_out(table: Tag, rows: list[list[Tag]]) -> bool:
 
 
 def _part(tag: Tag) -> bool:
-    """Whether `tag` is part of a block read whole: never the body. A table, or a part of one (a row, a cell…), is
-    only when the table holds data: one that lays out the page is containers (_laid_out)."""
-    if tag.name not in TABLE_PARTS:
-        return tag.name in PARTS
-    table = tag if tag.name == "table" else tag.find_parent("table")
-    return table is not None and not _laid_out(table, _rows(table)[0])
+    """Whether `tag` is part of a block read whole: never the body. A table is when it holds data (what is found in
+    one, a cell or a row, is read from outside it); one that lays out the page is containers (_laid_out)."""
+    if tag.name == "table":
+        return not _laid_out(tag, _rows(tag)[0])
+    return tag.name in PARTS
 
 
 def _classes(tag: Tag) -> list[str]:
