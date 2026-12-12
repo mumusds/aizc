@@ -61,3 +61,67 @@
 脚本 `reports/runtime/t007-mutants/mutants-t007s1-r2.py`（SHA-256 `2195971e3f4a055853de4e37e83f15e8065f73d2932630b3578275df260defc0`）：55 个变异体，审核以前的 31 个按新代码改写（遍历的界、地址与时间的校验换了写法，“没有真实日期”一条随 `moment_bound` 并进“时间不校验”），加第 1 轮的 17 个（地址只看协议名、时间按原来的读法、写出 NaN、不先写整份文档、不接 `RecursionError`、顶层与子块先摆出来、页码宽松、31 与 33 层、19,999 与 20,001 个块、子块不限 10,000、版本哈希漏掉语言、版本哈希只算块的载荷、`frozen` 恒为空、公式不冻结、代码不冻结）与第 2 轮的 7 个（数照 `json.dumps` 写、整数取二进制值、留下负零、不接 `TypeError`、不查键、只核对顶层的文字、超限以前读完其余的兄弟块）。第 1 轮的脚本 `mutants-t007s1-r1.py`（SHA-256 `cd37696e7ac15a744d4655d64dff6a680d9dd9f5c6132a44aee9421fc42046a4`）没有单独跑：它的 48 个都在第 2 轮的脚本里。在 `682a332d` 的分离检出里各跑一次 `tests/unit/test_content_canonical.py`（`-x -W error`）：日志 `t007s1-mutants-682a332d.log`（SHA-256 `08a7904b83adf6127ddf6f969cc0f6f2d284a534452e67073fc8202414376537`），未变异 138 个通过，55 个全部被杀。
 
 第 1 轮：高、中级 6 条（5 条成立，1 条误报），修复带进来的新问题 0 条。第 2 轮：高、中级 4 条（都成立），低级 1 条，修复带进来的新问题 0 条（R2-01 在审核以前就有）。
+
+## 第 3 轮
+
+审核 `541f4b38...a5abfa2b`（xhigh，gpt-6.2-astra）。`reports/runtime/t007-review/t007s1-r3.json`（审核目录 `codex-review-20261212T013932Z-r3.AU1GWW` 里 `review.json` 的副本，SHA-256 `8ecaf643d0b885b7d39bc46263a231291d0464888e4b4e9b9d12077bced06f3c`）：要修改，0 高 4 中 1 低，一条跟进（重提第 2 轮的两条）。5 条都核实成立。高、中级 4 条，与第 2 轮相同，没有减少（第一轮没减少）。
+
+- **R3-01（中）`checked` 交回的模型按默认导出会补上 null，版本哈希随之改变。** 核实：`checked` 交回 pydantic 的 `Document`，`model_dump()` 给省略的 `source.author`、`source.published_at`、`origin.page` 补 null，固定样例的版本哈希从 `ab41bdb9…` 变成别的值；按输入算哈希、按交回的值写库的调用方，读回来就对不上。后面的分片（`extracting.py`、`structure.py`、`imaging.py`、`markdowning.py`、`converting.py`）现在都不用交回的值，是潜在的隐患。修改：`checked` 原样交回它收到的那一份文档（同一个对象，一处不改），模型只用来校验；ADR-054 第 1 条写明。用例：固定样例交回的就是它自己；可选字段省略与写 null 两种，交回的是同一个对象、内容不变、哈希不变；往返用例存的是 `checked` 交回的那一份，也分省略与 null 两种。
+- **R3-02（中）开放属性里不是 JSON 自己的种类的值：算得出哈希，写库时失败，或抛出别的异常。** 核实：`_as_stored` 按 `Mapping` 认对象，嵌套的 `collections.UserDict` 算得出规范 JSON 与块哈希，写库用的 `json.dumps` 却抛 `TypeError`；浮点数的枚举（`float` 的子类）`is_integer()` 为真时 `repr` 是 `<Whole.ONE: 1.0>`，`Decimal` 抛 `InvalidOperation`（不是 `ValueError`），`checked` 接不住。修改：`_as_stored` 按确切的种类认（`type(value) is …`：键是文字的 `dict`、`list`、`str`、`int`、`float`、`bool`、null；`tuple` 当列表），别的一律 `TypeError`，`checked` 转成 `AST_INVALID`；ADR-054 第 4 条写明。用例：`UNWRITABLE` 加嵌套的 `UserDict`、整数值与带小数的浮点数枚举、文字的枚举。
+- **R3-03（中）保真的用例分不出冻结块的丢失与合法的段落合并。** 核实：删去带文字的公式块的用例靠文字核对就发现了；把冻结哈希的比较改成逐对比较（`zip`），删去文字为空、内容在 `cells` 里的表格得到真；把文字核对改成逐块比较，现有用例都通过，却会拒绝把两段合成一段。修改：加用例：没有文字、内容在属性里的冻结表格删去或加上都不保真；两段按原来的顺序合成一段保真，换了顺序不保真。
+- **R3-04（中）错误码的用例跟着实现的常量走。** 核实：断言都与 `canonical.INVALID` 等常量比较，五个常量改成同一个字符串也区分不出。修改：加用例，五种输入各自触发，`Invalid.code` 与 `str(Invalid)` 都等于 ADR-054 写出的字符串。
+- **R3-05（低）ADR 说 jsonb 读回来没有小数部分的是整数，与第 2 轮的实测不符。** 核实：本机 PostgreSQL 17 上 `100.0` 读回来仍是 `100.0`（浮点数），`-0.0` 是 `0.0`。修改：ADR-054 第 4 条与 `_as_stored` 的说明改为：jsonb 存数的十进制值，读回来的写法可能变，驱动给出的可能是整数也可能是浮点数，规范 JSON 一律按十进制值写，没有小数部分的写成整数。
+
+跟进：第 2 轮的两条（大写的 IPvFuture 标记、U+0000）照旧在所属的分片核对。另外，往上合并时要改的一处：本片第 1 轮去掉了 `canonical.DATE_TIME`，T007 第 3 片的 `content/extract.py` 从 `canonical` 导入它（`_published` 按旧的读法校验页面里的发布时间）；本片的修复合并上去时，`_published` 要改用 `app.api.schemas.moment_bound`，否则偏移 60 分钟这样的时间能过 `_published`、整篇被 `checked` 拒绝。这一处随第 3 片的合并做，在那一片的审核里核对。
+
+修复以前的用例输出：`reports/runtime/t007-r3/before-r3-unit.out`（SHA-256 `8f8a16676d612be2e0154aeefd2c663844bc0ee853207c39f5aba9c35ea436d8`；`a5abfa2b` 上 7 个失败、141 个通过：R3-01 的 3 个（固定样例的用例改成了核对交回的对象）、R3-02 的 4 个，都失败在要核对的那一句上；R3-03、R3-04 的用例在修复以前就通过，由变异体证明）。补丁脚本在 `reports/runtime/t007-r3/`。
+
+修复：`14d05c72`（手写的产品代码 `canonical.py` +24 −17，用例：单元 +64 −2，往返用例 +9 −4，ADR-054 改 3 行）。
+
+## 第 4 轮
+
+审核 `541f4b38...14d05c72`（xhigh，gpt-6.2-astra）。`reports/runtime/t007-review/t007s1-r4.json`（审核目录 `codex-review-20261212T014702Z-r4.EtxMW5` 里 `review.json` 的副本，SHA-256 `286f69685521372a6b5c8668a582126170a55623ab33240d3b8a7ac0429723a0`）：要修改，0 高 3 中 0 低，一条跟进（重提第 2 轮的两条）。3 条都核实成立。高、中级 3 条，比第 3 轮的 4 条少。
+
+- **R4-01（中）开放属性里的元组照样通过。** 核实：第 3 轮的 `_as_stored` 把 `tuple` 当列表写，含元组的文档算得出与列表相同的哈希，`checked` 原样交回含元组的文档，与 ADR-054 第 4 条“只收 JSON 自己的种类”不符（JSON 没有元组）。第 3 轮修复时有意放过元组（写库的 `json.dumps` 也把它写成数组，哈希不会对不上），与它自己的说明不一致，算修复带进来的问题。修改：只收 `list`；ADR-054 第 4 条与验收写明。用例：`UNWRITABLE` 加元组；`canonical_json` 对元组、`UserDict`、浮点数与文字的枚举、字节串都抛 `TypeError`。
+- **R4-02（中）文档与块不是 `dict` 时，先读字段再拒绝，读的时候就可能抛别的异常。** 核实：`checked` 对任何 `Mapping` 先调 `.get("blocks")`，`walk` 对块先调 `.get("children")`；`weakref.WeakKeyDictionary().get("blocks")` 抛 `TypeError`（文字不能弱引用），在转成固定错误码以前。修改：文档与块都要确实是 `dict`，否则不读任何字段，直接 `AST_INVALID`（`walk` 里子块的列表仍按 `isinstance(…, list)` 认：数读取次数的用例用列表的子类；列表的子类在规范 JSON 那一步照样被拒）；ADR-054 第 3 条写明。用例：`WeakKeyDictionary` 与 `UserDict` 作文档、作块，都是 `AST_INVALID`。
+- **R4-03（中）合法的来源种类没有正例，去掉 `ai_generated` 也没有用例失败。** 核实：交给 `checked` 的来源都是固定样例的 `manual`；T007 要补建的生成文章的来源是 `ai_generated`。修改：加用例，按 `contracts/content.schema.json` 的 `source.kind` 列出的每一种来源，schema 与 `checked` 都收。
+
+修复以前的用例输出：`reports/runtime/t007-r4/before-r4-unit.out`（SHA-256 `8be245b2c2b54b0451d3bf1a2241300cda9663177dc6be42d21ccc1874cffbe1`；`14d05c72` 上 4 个失败、157 个通过：R4-01 的 2 个、R4-02 的 2 个（`WeakKeyDictionary` 作文档、作块），都失败在要核对的那一句上；`UserDict` 的两个与来源的 7 个在修复以前就通过，由变异体证明）。补丁脚本在 `reports/runtime/t007-r4/`。
+
+修复：`9478aab4`（手写的产品代码 `canonical.py` +8 −7，用例 +25，ADR-054 改 3 行）。
+
+## 第 5 轮
+
+审核 `541f4b38...9478aab4`（xhigh，gpt-6.2-astra）。`reports/runtime/t007-review/t007s1-r5.json`（审核目录 `codex-review-20261212T015209Z-r5.zr3Liw` 里 `review.json` 的副本，SHA-256 `bbf25786755166e085d1aabdffc2599f4835c6dd4d7acf5fe87b11c52b3a5c8a`）：要修改，0 高 3 中 0 低，两条跟进（第 2 轮的两条；这一叠合并 main 以后再核 docs 档的授权检查）。3 条都核实成立。高、中级 3 条，与第 4 轮相同，没有减少。
+
+- **R5-01（中）列表的子类在认出种类以前就被读。** 核实：`checked` 用 `isinstance(blocks, list)`、`walk` 用 `isinstance(children, list)` 放过列表的子类，都在转成固定错误码以前经子类的迭代器读它；子类不让读（`__iter__` 抛 `TypeError`）时，调用方收到的是 `TypeError`。与 R4-02 同一类：第 4 轮只管了对象，没管数组，算第 4 轮修复没修全。修改：文档的 `blocks` 与块的 `children` 都要确实是 `list`，否则不读、`AST_INVALID`；`walk` 自己的参数照给的读（`checked` 给它的是文档自己的列表）。第 2 轮数读取次数的用例改为直接经 `walk` 读一个列表的子类（顶层）：一层一个迭代器，子块的读法与顶层相同。ADR-054 第 3 条与验收写明。用例：不让读的列表子类作 `blocks`、作 `children`，都是 `AST_INVALID`。
+- **R5-02（中）冻结块的顺序分不出父块在前还是子块在前。** 核实：顺序的用例里冻结块都没有冻结的祖先，前序与后序得到同一个序列；改成后序，表格（文字为空）里的代码移到表格前面，冻结序列与文字都相同，`preserved` 为真。修改：加用例：表格里有代码时，`frozen` 依次是表格、代码的参考哈希；代码移到表格前面（文字相同）不保真。
+- **R5-03（中）合法的块类型与图片状态没有正例。** 核实：`checked` 收过的块只有固定样例的段落、代码、图片（`missing`）与几个用例里的标题、表格、列表、引用、`archived` 的图片；从 `Kind` 里去掉 `math`、`divider` 或 `footnote`，或从图片状态里去掉 `excluded`，没有用例失败（公式的用例只调哈希与保真）。修改：加用例，按 `contracts/content.schema.json` 列出的每一种块类型（带各自必需的属性）与每一种图片状态，schema 与 `checked` 都收。
+
+修复以前的用例输出：`reports/runtime/t007-r5/before-r5-unit.out`（SHA-256 `8c266ff04f035d6d7a3ec0f91e584b550beca99a493372f75cccf9103f6f0df0`；`9478aab4` 上 2 个失败、175 个通过：R5-01 的 2 个，失败在要核对的那一句上；R5-02、R5-03 的用例在修复以前就通过，由变异体证明）。补丁脚本在 `reports/runtime/t007-r5/`。
+
+修复：`26eb6bf3`（手写的产品代码 `canonical.py` +5 −5，用例 +63 −8，ADR-054 改 2 行）。
+
+## 第 6 轮
+
+审核 `541f4b38...26eb6bf3`（xhigh，gpt-6.2-astra）。`reports/runtime/t007-review/t007s1-r6.json`（审核目录 `codex-review-20261212T015842Z-r6.8diCpa` 里 `review.json` 的副本，SHA-256 `4ee63914c322b03d184304fd78e4a7facb8b50ce6e068da0df38b785135c6abc`）：要修改，0 高 3 中 0 低，两条跟进（第 2 轮的两条）。3 条都核实成立，都是用例的空白。高、中级 3 条，与第 5 轮相同：连续两轮（第 5、6 轮）没有减少，按停审规则本轮以后停审，修完本轮的 3 条，对修复的差异做一次收口复核。
+
+- **R6-01（中）冻结表格里两个相邻的大整数算成同一个哈希，用例也通过。** 核实：数的用例只核对该相等的两种写法；把整数先转成浮点数再写的实现，现有用例都通过，表格单元格从 `9007199254740992` 改成 `9007199254740993` 时块哈希不变、`preserved` 为真。实现本身没有这个问题（整数照写）。修改：加用例：2 的 53 次方与它的下一个整数的规范 JSON 各是自己的全部数字；表格里只改这一位，块哈希、冻结哈希都变，`preserved` 为假。
+- **R6-02（中）第 5 轮去掉了嵌套子块的读取次数核对。** 核实：第 5 轮以后只有直接交给 `walk` 的顶层列表数读取次数；`walk` 进子块以前先把整层子块读一遍（常量内存），顶层的计数与两个内存峰值的用例都照样通过。算第 5 轮修复带进来的问题（R5-01 要求子块是确实的 `list`，原来的嵌套计数用例随之改掉）。修改：加用例：两份文档到超限为止相同，一份在超限以后多一倍的块，`sys.settrace` 数 `walk` 执行的行数（计数，不是计时），两份相同，顶层与一个块下各一。读完整层再走的实现，行数随块数增加。
+- **R6-03（中）开放属性的正例绕过了三种有专门属性的块。** 核实：带别的键的属性只在 `table` 上（它没有专门的属性模型）；交给 `checked` 的 `code`、`heading`、`image` 都只带各自声明的键；把 `_Attrs` 的 `extra` 从 `allow` 改成 `forbid`，用例照样通过，却会拒绝合同允许的文档。修改：加用例：三种块的属性除了必需的还带别的键，schema 与 `checked` 都收。
+
+本轮只加用例，修改以前没有失败的用例可列；修复以后 `tests/unit/test_content_canonical.py` 183 个通过（`reports/runtime/t007-r6/after-r6-unit.out`，SHA-256 `c96debf0ef70bd01153ccdd805dce9d2e87780a59a7d371dda0c52a75806cda4`）。新用例能发现问题，由下面的变异体证明（“R6-01 整数先转成浮点数”“R6-02 子块先读一遍”“R6-02 顶层先读一遍”“R6-03 专门的属性不许别的键”）。
+
+修复：`8c2962bd`（用例 +64，ADR-054 的验收 1 行）。
+
+## 第 6 轮以后的检查与变异测试
+
+检查（`8c2962bd`，`TECHVAULT_TEST_DATABASE_URL` 指向本机 PostgreSQL 17，`-W error`；输出 `reports/runtime/t007-r6/checks-8c2962bd.out`，SHA-256 `faa2c323991f0f25d6020c352b1ec21d6138b5c9bf6bcf5077a6c81c31c57435`）：`tests/integration/test_content_canonical_pg.py tests/unit/test_content_canonical.py` 185 个通过；`tests/unit tests/contract` 1018 个通过；ruff、格式通过；manifest、reference、design 档与 `gen_docs.py --check` 通过；docs 档仍是那 1 个授权内容的失败（见第 2 轮以后的检查）。mypy 报 2 个错：第 4、5 轮加的用例从 `SCHEMA.schema`（类型是 `bool | Mapping`）取下标。修改 `568fc4d2`：用例另读一份 schema 的字典（`CONTENT_SCHEMA`）；mypy 通过，本文件 183 个通过。这两处是第 4、5 轮的修复带进来的（只在类型检查上）。
+
+变异测试：脚本 `reports/runtime/t007-mutants/mutants-t007s1-r6.py`（SHA-256 `7f260f7d34058fc9b60cb85f2cd476cdcb746e023a9b51cd8569480ed0c741d8`）：77 个，第 2 轮以后的 55 个（随第 3–5 轮的代码改了模式）加第 3 轮的 8 个（交回模型、任何映射、浮点数与文字的子类、冻结块逐对比较、文字逐块比较、两个错误码）、第 4 轮的 4 个（元组当列表、任何映射当文档、任何映射当块、没有生成文章的来源）、第 5 轮的 6 个（`blocks` 与 `children` 收列表的子类、`frozen` 与 `preserved` 按后序、没有公式块、没有 `excluded` 的图片）、第 6 轮的 4 个（整数先转成浮点数、子块先读一遍、顶层先读一遍、专门的属性不许别的键）。在 `568fc4d2` 的分离检出里各跑一次 `tests/unit/test_content_canonical.py`（`-x -W error`）：日志 `t007s1-mutants-568fc4d2.log`（SHA-256 `5f72e9e25a1cba3fafe03358e03db5dda27114b6a628855c67da1ea333bfd6a7`），未变异 183 个通过，77 个全部被杀。第 3–5 轮各自的脚本（`mutants-t007s1-r3.py` 至 `r5.py`）没有单独跑，它们的变异体都在第 6 轮的脚本里。
+
+## 停审
+
+各轮的高、中级：6、4、4、3、3、3（第 1 轮 1 条误报）。第 5、6 轮连续两轮没有减少，按停审规则第 6 轮以后不再开新的一轮，对第 6 轮的修复（`26eb6bf3..568fc4d2`：第 6 轮的用例、ADR-054 的验收与 mypy 的修改）做一次收口复核。
+
+修复带进来的新问题：R4-01（第 3 轮有意放过元组，与它自己的说明不符）、R6-02（第 5 轮改掉了嵌套的读取计数）、mypy 的 2 处（第 4、5 轮的用例），共 4 条；R5-01 是第 4 轮没修全（只管了对象、没管数组），不算新问题。误报 1 条（R1-04）。
