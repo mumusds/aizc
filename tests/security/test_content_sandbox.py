@@ -25,6 +25,7 @@ import pytest
 
 from app import fetch, fetching
 from app.content import child, page, sandbox
+from app.content.canonical import Invalid
 from app.content.sandbox import Failed
 
 PYTHON = [sys.executable, "-I", "-B", "-c"]
@@ -828,6 +829,22 @@ def test_an_answer_past_what_the_child_may_write_is_refused_whole() -> None:
     href = b"https://e.org/" + b"x" * (4096 - 14)
     with pytest.raises(Failed) as caught:
         sandbox.run("extract", stored(b"<a href='" + href + b"'>" + b"<p>x</p>" * 20_000 + b"</a>"))
+    assert caught.value.code == "AST_LIMIT_EXCEEDED"
+
+
+def test_the_entry_checks_its_whole_answer_against_what_the_child_may_write(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Up to OUTPUT_MAX bytes, written; past it, AST_LIMIT_EXCEEDED before anything is written, not an answer the
+    kernel cuts off (SIGXFSZ), whatever extract.extract counted as it went (T007 slice 3 R2-F06)."""
+    from app.content import extract
+
+    parse = child.ENTRIES["extract"]()
+    found: dict[str, object] = {"title": "", "blocks": []}
+    monkeypatch.setattr(extract, "extract", lambda html, url: found)
+    found["title"] = "x" * (child.OUTPUT_MAX - len(json.dumps(parse(stored(b"<p>x</p>")))))
+    assert len(json.dumps(parse(stored(b"<p>x</p>")))) == child.OUTPUT_MAX
+    found["title"] = str(found["title"]) + "x"
+    with pytest.raises(Invalid) as caught:
+        parse(stored(b"<p>x</p>"))
     assert caught.value.code == "AST_LIMIT_EXCEEDED"
 
 

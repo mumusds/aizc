@@ -552,6 +552,15 @@ def test_an_image_in_a_heading_is_an_image_the_heading_s_text_around_it(html: st
     assert [(b["type"], b["text"], b["attrs"].get("level", b["attrs"].get("alt"))) for b in found] == expected
 
 
+def test_what_a_block_in_a_heading_holds_is_not_the_heading_s() -> None:
+    assert blocks("<h2>引<blockquote><p>原话</p></blockquote></h2>") == [
+        ("heading", "引"), ("quote", "", [("paragraph", "原话")]),
+    ]  # fmt: skip
+    assert blocks("<h2>清单<ul><li><p>一</p></li></ul></h2>") == [
+        ("heading", "清单"), ("list", "", [("list_item", "", [("paragraph", "一")])]),
+    ]  # fmt: skip
+
+
 def test_a_heading_s_marks_stay_on_its_text_beside_an_image() -> None:
     found = cleaned("<h2><code>x</code> 与 y<img src='/a.png'></h2>")["blocks"]
     assert found[0]["attrs"] == {"level": 2, "marks": [{"type": "code", "start": 0, "end": 1}]}

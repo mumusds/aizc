@@ -585,10 +585,11 @@ def extract(html: str, url: str) -> dict[str, Any]:
     cleaner = _Cleaner(soup, base)
     cleaner.drop()
     root = _root(soup)
-    for node in reversed([root, *root.parents]):  # the body in a link, or a link itself: its mark is on its blocks
+    for node in reversed([root, *root.parents]):  # the body in a link or a heading, or one itself: as of() reads it
         kind = _mark_of(node, base) if node.name not in BLOCKS else None
         if kind is not None:
             cleaner.around.append(kind)
+        cleaner.level = HEADINGS.get(node.name, None if node.name in OWN_BLOCKS else cleaner.level)
     blocks = cleaner.blocks_of(root.children, root)
     _number(blocks)
     if not title:
