@@ -22,7 +22,6 @@ waitid on a pidfd).
 import contextlib
 import json
 import os
-import re
 import select
 import signal
 import subprocess
@@ -34,10 +33,7 @@ from typing import Any, NoReturn, cast
 from app.content import child as parser
 
 WALL_S = 60.0  # a parse's wall time
-SKELETON_MAX = 64 * 1024  # an answer's bytes outside its strings, their quotes counted: more than its values and keys
-# A token of an answer: a JSON string (RFC 8259), closed, or a run of what is outside strings. Every quantifier is
-# possessive: a token is matched once, in one pass over it.
-TOKEN = re.compile(r'"(?:[^"\\]++|\\.)*+"|[^"]++', re.DOTALL)
+SKELETON_MAX = parser.SKELETON_MAX  # the bound an answer is read within, the one the child keeps its answer within
 
 
 class Failed(Exception):
@@ -155,13 +151,13 @@ def run(entry: str, data: bytes, wall_s: float = WALL_S) -> Any:
 def answer(written: bytes, codes: Collection[str]) -> Any:
     """What a child wrote, read as its answer: the value of its `ok`, or Failed with the code of its `error`, one of
     `codes` (its entry's; any other, and anything but such an object, PARSER_OUTPUT). It is decoded only if it is ASCII
-    (the child writes it so) and within its bound (_within): what it decodes to holds no more values than that, nested
-    or not. NaN and the infinities are no JSON (RFC 8259)."""
+    (the child writes it so) and within its bound (child.within): what it decodes to holds no more values than that,
+    nested or not. NaN and the infinities are no JSON (RFC 8259)."""
     try:
         text = written.decode("ascii")
     except UnicodeDecodeError:
         raise Failed("PARSER_OUTPUT") from None
-    if not _within(text):
+    if not parser.within(text):
         raise Failed("PARSER_OUTPUT")
     try:
         parsed = json.loads(text, parse_constant=_no_constant)
@@ -173,22 +169,6 @@ def answer(written: bytes, codes: Collection[str]) -> Any:
         code = parsed["error"]
         raise Failed(code if isinstance(code, str) and code in codes else "PARSER_OUTPUT")
     return parsed["ok"]
-
-
-def _within(text: str) -> bool:
-    """Whether `text` is strings, each closed, and what is between them, at most SKELETON_MAX bytes of it outside the
-    strings, their quotes counted: scanned token by token, keeping only where it is and the count, and stopped as soon
-    as the count is over (each token counts at least one)."""
-    at = outside = 0
-    while at < len(text):
-        token = TOKEN.match(text, at)
-        if token is None:  # a string left open
-            return False
-        outside += 2 if text[at] == '"' else token.end() - at
-        if outside > SKELETON_MAX:
-            return False
-        at = token.end()
-    return True
 
 
 def _no_constant(name: str) -> NoReturn:

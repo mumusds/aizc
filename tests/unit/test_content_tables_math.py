@@ -182,3 +182,44 @@ def test_mathml_past_a_block_s_bound_is_refused_not_cut_short() -> None:
         with pytest.raises(Invalid) as caught:
             extracting.extract(html, URL)
         assert caught.value.code == "AST_LIMIT_EXCEEDED"
+
+
+@pytest.mark.parametrize(
+    ("html", "mark"),
+    [("<a href='/t'><table><tr><td>甲<td>乙</table></a>", {"type": "link", "href": "https://e.org/t"}),
+     ("<del><table><tr><td>甲<td>乙</table></del>", {"type": "del"})],
+    ids=["a link", "a deletion"],
+)  # fmt: skip
+def test_an_inline_element_around_a_table_marks_each_cell(html: str, mark: dict[str, Any]) -> None:
+    """ADR-056 point 6: an inline element with a mark around blocks puts it on each one's text; a table's text is its
+    cells', so each cell has it (ADR-057 point 3); a cell of whitespace alone, none."""
+    rows = table(html.replace("<td>乙", "<td>乙<td>\u00a0"))["attrs"]["cells"]
+    assert [cell.get("marks") for cell in rows[0]] == [[{**mark, "start": 0, "end": 1}]] * 2 + [None]
+
+
+def test_cells_count_in_the_answer_as_they_are_made(monkeypatch: pytest.MonkeyPatch) -> None:
+    """ADR-056 point 12, ADR-057 point 7: a table's cells are in the answer besides its text, counted as each is made;
+    with 10,000 bytes for the answer, 100 cells of 40 characters (about 4,100 in the table's text, as many again in
+    its cells and their keys) are refused, 50 are not."""
+    monkeypatch.setattr(extracting, "OUTPUT_MAX", 10_000)
+
+    def page(cells: int) -> str:
+        return "<table>" + ("<tr>" + ("<td>" + "x" * 40 + "</td>") * (cells // 2) + "</tr>") * 2 + "</table>"
+
+    with pytest.raises(Invalid):
+        extracting.extract(page(100), URL)
+    assert [len(row) for row in table(page(50))["attrs"]["cells"]] == [25, 25]
+
+
+def test_inline_math_s_mathml_counts_in_the_answer(monkeypatch: pytest.MonkeyPatch) -> None:
+    """ADR-057 point 7: an inline formula's MathML is in its mark, counted as the mark is; with 10,000 bytes for the
+    answer, 12,000 characters of it (an annotation, not shown: the text is "x") are refused, 4,000 are not."""
+
+    def page(size: int) -> str:
+        return f"<p>设 <math><mi>x</mi><annotation-xml>{'y' * size}</annotation-xml></math> 为</p>"
+
+    monkeypatch.setattr(extracting, "OUTPUT_MAX", 10_000)
+    with pytest.raises(Invalid):
+        extracting.extract(page(12_000), URL)
+    found = cleaned(page(4_000))[0]
+    assert (found["text"], found["attrs"]["marks"][0]["type"]) == ("设 x 为", "math")
