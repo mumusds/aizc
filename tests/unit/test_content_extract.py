@@ -249,6 +249,8 @@ def test_the_blog_s_marks_code_and_metadata() -> None:
         ("<article><p>短</p><p>\u00a0</p><p>\u00a0</p></article><main>正文页</main>", [("paragraph", "正文页")]),
         ("<article><p>短</p><p>\u3000</p><p>\u3000</p></article><main>正文页</main>", [("paragraph", "正文页")]),
         ("<article><p>甲 乙 丙</p></article><main>正文页文</main>", [("paragraph", "正文页文")]),
+        # half of the whole page's text, outside its <body> too, where its candidates are found (R7-F01)
+        ("<body><main>正文内容</main></body><article>短文</article>", [("paragraph", "正文内容")]),
         # text between two links is the part's, as text before and after them is
         ("<article><p><a href='/a'>甲</a>这里是正文的文字<a href='/b'>乙</a></p></article><main><p>短</p></main>",
          [("paragraph", "甲这里是正文的文字乙")]),
@@ -345,6 +347,9 @@ def test_past_its_bound_the_record_counts_drops() -> None:
     [
         ("<p>  a \n\t b  <b> c </b> </p>", "a b c", []),
         ("<p>a<br>  b<br></p>", "a\nb", []),
+        # nor one before it: a line ends there (R7-F05)
+        ("<p>甲 <br><sup>乙</sup></p>", "甲\n乙", [{"type": "sup", "start": 2, "end": 3}]),
+        ("<p><sup>甲 </sup><br> 乙</p>", "甲\n乙", [{"type": "sup", "start": 0, "end": 1}]),
         ("<p>见 <a href='/x?y=1'> 链接 </a>。</p>", "见 链接 。", [{"type": "link", "start": 2, "end": 4,
                                                              "href": "https://e.org/x?y=1"}]),
         ("<p><a href='javascript:go()'>x</a><a href='mailto:a@e.org'>m</a></p>", "xm",
@@ -432,6 +437,9 @@ def test_marks_around_code_hold_across_its_text_as_written() -> None:
         {"type": "link", "href": "https://e.org/x", "start": 0, "end": 15}, {"type": "del", "start": 0, "end": 15},
     ]  # fmt: skip
     assert "marks" not in first("<del><pre></pre></del><p>x</p>")["attrs"]
+    # nor one of whitespace alone (U+00A0, U+3000 too): no mark is on whitespace alone (R7-F02)
+    for space in ("\u00a0", "\u3000", "  \n "):
+        assert "marks" not in first(f"<a href='/x'><del><pre>{space}</pre></del></a><p>x</p>")["attrs"]
 
 
 @pytest.mark.parametrize(
@@ -577,8 +585,10 @@ def test_links_resolve_against_the_page_s_base_and_a_long_address_is_not_kept() 
         ("<blockquote> </blockquote><hr>", [("divider", "")]),
         ("<dl><dt>term<dd>meaning<dt>next</dl>",
          [("paragraph", "term"), ("paragraph", "meaning"), ("paragraph", "next")]),
+        # an inline element with no mark around an image parts no text: what is before and after the image runs on
+        # with the text around it (R7-F03)
         ("<div>text <span>in <img src=/i.png> it</span> after</div>",
-         [("paragraph", "text"), ("paragraph", "in"), ("image", ""), ("paragraph", "it"), ("paragraph", "after")]),
+         [("paragraph", "text in"), ("image", ""), ("paragraph", "it after")]),
     ],
 )  # fmt: skip
 def test_blocks_follow_the_page_s_structure(html: str, expected: list[Any]) -> None:
@@ -712,6 +722,17 @@ def test_an_image_s_address_is_the_first_of_its_attributes() -> None:
         # what holds no image in a heading is its text, a container's too
         ("<h2><div>标题</div><img src='/a.png' alt='图'></h2>", [("heading", "标题", 2), ("image", "", "图")]),
         ("<h2><span>标题</span><div>副标题</div></h2>", [("heading", "标题副标题", 2)]),
+        # an element with no mark around the image (a span, a container) parts none of the text around it (R7-F03)
+        ("<h1>如何<span>使用<img src='/i' alt='图'>新的</span>接口</h1>",
+         [("heading", "如何使用", 1), ("image", "", "图"), ("heading", "新的接口", 1)]),
+        ("<h1>如何<div>使用<img src='/i' alt='图'>新的</div>接口</h1>",
+         [("heading", "如何使用", 1), ("image", "", "图"), ("heading", "新的接口", 1)]),
+        ("<p>如何<span>使用<img src='/i' alt='图'>新的</span>接口</p>",
+         [("paragraph", "如何使用", None), ("image", "", "图"), ("paragraph", "新的接口", None)]),
+        # one with a mark is read as a container: its mark on each block in it
+        ("<h1>如何<del>使用<img src='/i' alt='图'>新的</del>接口</h1>",
+         [("heading", "如何", 1), ("heading", "使用", 1), ("image", "", "图"), ("heading", "新的", 1),
+          ("heading", "接口", 1)]),
     ],
 )  # fmt: skip
 def test_an_image_in_a_heading_is_an_image_the_heading_s_text_around_it(html: str, expected: list[Any]) -> None:
@@ -719,6 +740,8 @@ def test_an_image_in_a_heading_is_an_image_the_heading_s_text_around_it(html: st
     are headings of its level (R2-F04)."""
     found = cleaned(html)["blocks"]
     assert [(b["type"], b["text"], b["attrs"].get("level", b["attrs"].get("alt"))) for b in found] == expected
+    if found[0]["type"] == "heading":  # with no <title>, the page's is its first heading's text, whole
+        assert cleaned(html)["title"] == found[0]["text"]
 
 
 def test_what_a_block_in_a_heading_holds_is_not_the_heading_s() -> None:
@@ -895,6 +918,9 @@ def test_a_short_call_to_follow_is_folded_not_dropped(text: str, folded: bool) -
     found = cleaned(f"<p>{text}</p>")
     assert (found["blocks"][0]["text"], bool(found["blocks"][0]["attrs"].get("folded"))) == (text, folded)
     assert found["report"]["folded"] == (["b_1"] if folded else [])
+    if text.startswith("欢迎关注"):  # at the bound: a space before a line break is not shown, so not counted (R7-F05)
+        lines = cleaned(f"<p>{text[:-2]} <br>{text[-1]}</p>")["blocks"][0]
+        assert (lines["text"], bool(lines["attrs"].get("folded"))) == (f"{text[:-2]}\n{text[-1]}", folded)
 
 
 @pytest.mark.parametrize(
@@ -917,6 +943,21 @@ def test_ids_are_in_document_order_and_locators_name_the_page_as_it_was() -> Non
         ("b_6", "d", "div > p:nth-of-type(3)"),  # the dropped paragraph still counted
     ]
     assert extracting.extract("<p>a</p>", URL) == extracting.extract("<p>a</p>", URL)
+
+
+@pytest.mark.parametrize(
+    ("html", "locator"),
+    [
+        ("<my-card.v1><p>正文</p></my-card.v1>", "my-card\\.v1 > p"),
+        ("<x:y><p>正文</p></x:y>", "x\\:y > p"),
+        ("<a'b><p>正文</p></a'b>", "a\\'b > p"),
+        ("<x-卡片><p>正文</p></x-卡片>", "x-卡片 > p"),
+    ],
+)  # fmt: skip
+def test_a_tag_name_in_a_locator_is_written_as_a_css_identifier(html: str, locator: str) -> None:
+    """A tag name, as html.parser reads it, holds characters CSS reads otherwise (`.` a class, `:` a pseudo-class):
+    escaped as CSSOM serializes an identifier, so the selector names the element (R7-F04)."""
+    assert first(html)["origin"]["locator"] == locator
 
 
 @pytest.mark.parametrize(
@@ -1068,6 +1109,9 @@ def test_a_paragraph_s_addresses_are_resolved_one_by_one_as_its_block_is_made(mo
     ]
     assert calls == ["/x"]
     calls.clear()
+    # nor a link around code of whitespace alone (R7-F02)
+    assert "marks" not in first("<a href='/unused'><pre>\u00a0</pre></a>")["attrs"]
+    assert calls == []
     # nor a link around U+00A0 or U+3000 alone: no text, no mark (R6-F03)
     for space in ("\u00a0", "\u3000"):
         assert "marks" not in first(f"<p>正<a href='/unused'>{space}</a>文</p>")["attrs"]

@@ -18,20 +18,20 @@ Deterministic, no model; run in the parsing child (child.py). In order:
    links in the page) the whole page; read from outside the outermost list, table, paragraph, quote, code or heading
    it is in.
 4. Its content as blocks, in document order: headings, paragraphs, lists and their items, code (a <pre>, its text as
-   written), images (where the page says to load them from, with alt and caption; not fetched here), quotes,
-   dividers. A container's text is its own; what follows a nested block in it is a paragraph. A heading's text is
-   headings of its level around what in it is a block but no container (an image, code…); a figure's own caption that
-   is text alone (no block, no mark) is its first own image's, else it is read where it is. An inline element that
-   holds a block is read as a container, its mark on the text of each block in it (a code block's too, as written).
-   Whitespace is collapsed as a browser shows it, a <br> is a line break, a CDATA section is text in XHTML only, and
-   links, code, superscripts, subscripts and deletions are marks on the text (code-point offsets, the outer first). A
-   short paragraph that asks the reader to follow or scan (PROMO) is kept, folded. Ids are b_1, b_2, … in document
-   order; each block's hash is canonical.block_hash. Past the AST's bounds (a block's text, its children, its depth,
-   the blocks in all) the page is refused, AST_LIMIT_EXCEEDED, never cut short; so is a page whose answer is past
-   what the worker reads (child.SKELETON_MAX outside its strings) or the child may write (child.OUTPUT_MAX): counted
-   from below as its blocks are made (a link's address resolved and counted only then, one by one, each address
-   written once resolved once; a mark around many blocks is on each), refused once past, and checked whole by the
-   child's entry.
+   written), images (where the page says to load them from, with alt and caption; not fetched here), quotes, dividers. A
+   container's text is its own; what follows a nested block in it is a paragraph. A heading's text is headings of its
+   level around what in it is a block but no container (an image, code…); a figure's own caption that is text alone (no
+   block, no mark) is its first own image's, else it is read where it is. An inline element with a mark that holds a
+   block is read as a container, its mark on the text of each block in it (a code block's too, as written); one with
+   none parts no text. Whitespace is collapsed as a browser shows it (none before or after a <br>, a line break), a
+   CDATA section is text in XHTML only, and links, code, superscripts, subscripts and deletions are marks on the text
+   (code-point offsets, the outer first). A short paragraph that asks the reader to follow or scan (PROMO) is kept,
+   folded. Ids are b_1, b_2, … in document order; each block's hash is canonical.block_hash. Past the AST's bounds (a
+   block's text, its children, its depth, the blocks in all) the page is refused, AST_LIMIT_EXCEEDED, never cut short;
+   so is a page whose answer is past what the worker reads (child.SKELETON_MAX outside its strings) or the child may
+   write (child.OUTPUT_MAX): counted from below as its blocks are made (a link's address resolved and counted only then,
+   one by one, each address written once resolved once; a mark around many blocks is on each), refused once past, and
+   checked whole by the child's entry.
 
 Tables and math are slice 4's: until then a table's parts are containers and math is text.
 """
@@ -211,8 +211,28 @@ def _steps(soup: BeautifulSoup) -> dict[int, str]:
         total, seen = Counter(child.name for child in children), Counter[str]()
         for child in children:
             seen[child.name] += 1
-            steps[id(child)] = child.name if total[child.name] == 1 else f"{child.name}:nth-of-type({seen[child.name]})"
+            name = _identifier(child.name)
+            steps[id(child)] = name if total[child.name] == 1 else f"{name}:nth-of-type({seen[child.name]})"
     return steps
+
+
+def _identifier(name: str) -> str:
+    """`name` as CSS reads it as an identifier (CSSOM, serialize an identifier): a tag name as html.parser reads it may
+    hold characters CSS reads otherwise (`my-card.v1`: `.` a class; `x:y`: `:` a pseudo-class)."""
+    out = []
+    for n, char in enumerate(name):
+        code = ord(char)
+        if code == 0:
+            out.append("\ufffd")
+        elif 0x01 <= code <= 0x1F or code == 0x7F or ("0" <= char <= "9" and (n == 0 or (n == 1 and name[0] == "-"))):
+            out.append(f"\\{code:x} ")
+        elif n == 0 and char == "-" and len(name) == 1:
+            out.append("\\-")
+        elif code >= 0x80 or char in "-_" or (char.isascii() and char.isalnum()):
+            out.append(char)
+        else:
+            out.append(f"\\{char}")
+    return "".join(out)
 
 
 def _classes(tag: Tag) -> list[str]:
@@ -264,7 +284,8 @@ def _root(soup: BeautifulSoup) -> Tag:
     """Step 3 (see the module's docstring): the part found, read whole from outside the outermost list, table,
     paragraph, quote, code or heading it is in, through any wrapper (an article in a quote, a main that is a <pre>, a
     quote in a <div> in a heading)."""
-    whole = soup.body or soup
+    whole = soup  # the whole page, outside its <body> too, as its candidates are found in it (a browser moves what
+    # follows </body> into the body)
     found = _found(soup, whole)
     outer: Tag | None = None
     node: PageElement | None = found
@@ -327,6 +348,13 @@ class _Inline:
             self.length += len(text)
             self.spaced = text.endswith((" ", "\n"))
 
+    def newline(self) -> None:
+        """A line break (<br>): a space before it is not shown, as one after it is not (the line ends there)."""
+        if self.parts and self.parts[-1].endswith(" "):
+            self.parts[-1] = self.parts[-1][:-1]
+            self.length -= 1
+        self.add("\n", as_is=True)
+
     def gather(self, node: PageElement) -> None:
         if isinstance(node, NavigableString):
             if not isinstance(node, PreformattedString):  # comments, CDATA, declarations: not shown
@@ -335,7 +363,7 @@ class _Inline:
         if not isinstance(node, Tag):
             return
         if node.name == "br":
-            self.add("\n", as_is=True)
+            self.newline()
             return
         kind = _written_mark(node)
         mark = None if kind is None else {**kind, "start": self.length}
@@ -480,15 +508,23 @@ class _Cleaner:
 
     def blocks_of(self, nodes: Iterable[PageElement], where: Tag, own: _Inline | None = None) -> list[dict[str, Any]]:
         """`nodes` as blocks; inline content before the first block goes to `own` when one is given (a container's
-        own text), else to a paragraph."""
+        own text), else to a paragraph. An inline element that holds a block is read as a container if it has a mark
+        (its mark on each block in it), else its content is read with what is around it."""
         out: list[dict[str, Any]] = []
         run = own if own is not None else self.inline()
         # in a heading, only a block that is no container is one of its own: the rest is the heading's text
         kinds, names = (OWN_BLOCKS, OWN_BLOCK_NAMES) if self.level is not None else (BLOCKS, BLOCK_NAMES)
-        for node in list(nodes):
+        stack = list(reversed(list(nodes)))
+        while stack:
+            node = stack.pop()
             if isinstance(node, Tag) and id(node) in self.skip:
                 continue
             if isinstance(node, Tag) and (node.name in kinds or node.find(names) is not None):
+                if node.name not in kinds and _written_mark(node) is None:
+                    # an inline element with no mark (a container, in a heading): the text before and after the
+                    # block in it runs on with the text around it
+                    stack.extend(reversed(list(node.children)))
+                    continue
                 if run is not own:
                     out.extend(self.paragraph(run, where))
                 run = self.inline()
@@ -582,7 +618,8 @@ class _Cleaner:
                 parts.append(str(node))
         raw = "".join(parts)  # the newline right after <pre> is gone already (_pre_newlines)
         attrs: dict[str, Any] = {"raw_code": raw}
-        if raw and self.around:  # an inline element around the code: its mark on all of it, as written
+        if NOT_SPACE.search(raw) and self.around:  # an inline element around the code: its mark on all of it, as
+            # written; none on whitespace alone
             attrs["marks"] = [{**mark, "start": 0, "end": len(raw)} for mark in self.around]
         inner = pre.find("code")
         for tag in (pre, inner) if isinstance(inner, Tag) else (pre,):
