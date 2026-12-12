@@ -2,6 +2,8 @@
 of cells, a table that lays out the page is read as containers, math keeps its TeX and the page's MathML. Every page
 cleaned here is checked as a Canonical AST (canonical.checked)."""
 
+import sys
+from types import CodeType
 from typing import Any
 
 import pytest
@@ -36,9 +38,9 @@ def cells(html: str) -> list[list[str]]:
 def test_a_table_of_data_is_one_block_of_its_cells() -> None:
     block = table(
         "<table><caption> 速度 \n对比 </caption><thead><tr><th>库<th colspan=2>QPS</thead>"
-        "<tbody><tr><td><a href='/pg'>pgvector</a><td>3.2<td rowspan=2>k</tbody></table>"
+        "<tbody><tr><td><a href='/pg'>pgvector</a><td>3.2<td rowspan=2>k<tr><td>pg<td>2.9</tbody></table>"
     )
-    assert block["text"] == "库\tQPS\npgvector\t3.2\tk"
+    assert block["text"] == "库\tQPS\npgvector\t3.2\tk\npg\t2.9"
     assert block["attrs"] == {
         "caption": "速度 对比",
         "cells": [
@@ -49,6 +51,7 @@ def test_a_table_of_data_is_one_block_of_its_cells() -> None:
                 {"text": "3.2", "header": False},
                 {"text": "k", "header": False, "rowspan": 2},
             ],
+            [{"text": "pg", "header": False}, {"text": "2.9", "header": False}],
         ],
     }  # fmt: skip
 
@@ -68,6 +71,12 @@ def test_a_table_of_data_is_one_block_of_its_cells() -> None:
         ("<table><td>A</td><p>note</p><td>B</td></table>", [["A", "B"]]),  # nor what is shown before the table
         ("<table><td>a</td><caption>c</caption><td>b</td></table>", [["a"], ["b"]]),  # a caption ends one
         ("<table><td>a</td><colgroup></colgroup><td>b</td></table>", [["a"], ["b"]]),  # so do columns
+        ("<table><colgroup><col><col><tbody><tr><td>a<td>b</tbody></table>", [["a", "b"]]),  # columns left open
+        ("<table><colgroup><col><tr><td>a<td>b</table>", [["a", "b"]]),
+        ("<table><colgroup><col><td>a<td>b</table>", [["a", "b"]]),
+        ("<table><tbody><td>a</td><caption>c</caption><td>b</td></tbody></table>", [["a"], ["b"]]),  # in a group
+        ("<table><tbody><td>a</td><col><td>b</td></tbody></table>", [["a"], ["b"]]),
+        ("<table><tr><td>a</td><colgroup><col></colgroup><td>b</td></tr></table>", [["a"], ["b"]]),  # in a row
     ],
 )
 def test_rows_and_cells_are_as_a_browser_builds_them(html: str, expected: list[list[str]]) -> None:
@@ -82,6 +91,20 @@ def test_what_is_in_a_table_but_in_no_cell_comes_before_it() -> None:
     # whitespace alone in a table is in it, not shown (HTML: "in table text"); U+00A0 is no such whitespace
     shown = cleaned("<table><span>not</span> <em>equal</em>\u00a0<b>!</b><tr><td>1<td>2</table>")
     assert [(b["type"], b["text"]) for b in shown] == [("paragraph", "notequal\u00a0!"), ("table", "1\t2")]
+    shown = cleaned("<table><tr><span>not</span> <em>equal</em>\u00a0<b>!</b><td>1<td>2</table>")  # in a row too
+    assert [(b["type"], b["text"]) for b in shown] == [("paragraph", "notequal\u00a0!"), ("table", "1\t2")]
+    shown = cleaned("<table><colgroup><col>note<tr><td>1<td>2</table>")  # columns end at what is not one
+    assert [(b["type"], b["text"]) for b in shown] == [("paragraph", "note"), ("table", "1\t2")]
+    shown = cleaned("<figure><table><tr><td>a<td>b</tr><colgroup><img src=/c.png></colgroup></table>"
+                    "<figcaption>结果</figcaption></figure>")  # fmt: skip
+    assert [(b["type"], b["attrs"].get("caption")) for b in shown] == [("image", "结果"), ("table", None)]
+
+
+def test_a_caption_or_columns_a_group_a_row_or_a_cell_holds_are_the_table_s() -> None:
+    """ADR-057 point 1: a caption or columns in a group, a row or a cell is moved out, as a browser does."""
+    found = cleaned("<table><tbody><td>a<caption>说明</caption><td>b</tbody></table>")
+    assert [b["type"] for b in found] == ["table"]
+    assert found[0]["attrs"]["caption"] == "说明"
 
 
 def test_a_group_a_page_leaves_open_ends_at_the_next() -> None:
@@ -98,14 +121,45 @@ def test_a_group_a_page_leaves_open_ends_at_the_next() -> None:
     ("name", "value", "span"),
     [("colspan", "2", 2), ("colspan", " 3 ", 3), ("colspan", "1", None), ("colspan", "0", None),
      ("colspan", "x", None), ("colspan", "2px", None), ("colspan", "٢", None), ("colspan", "5000", 1000),
-     ("rowspan", "2", 2), ("rowspan", "70000", 65_534), ("rowspan", "0", None), ("colspan", "0002", 2),
-     ("colspan", "0" * 4300 + "2", 2), ("rowspan", "0" * 5000, None), ("colspan", "9" * 5000, 1000),
-     ("rowspan", "1" + "0" * 5000, 65_534), ("colspan", "1000", 1000), ("colspan", "1001", 1000),
-     ("rowspan", "65534", 65_534), ("rowspan", "65535", 65_534)],
+     ("rowspan", "2", 2), ("rowspan", "70000", 3), ("rowspan", "0", 3), ("colspan", "0002", 2),
+     ("colspan", "0" * 4300 + "2", 2), ("rowspan", "0" * 5000, 3), ("colspan", "9" * 5000, 1000),
+     ("rowspan", "1" + "0" * 5000, 3), ("colspan", "1000", 1000), ("colspan", "1001", 1000),
+     ("rowspan", "1", None), ("rowspan", "x", None), ("rowspan", "2px", None)],
 )  # fmt: skip
 def test_a_span_is_kept_when_it_is_one_a_browser_reads(name: str, value: str, span: int | None) -> None:
-    entry = table(f"<table><tr><td {name}='{value}'>a<td>b</table>")["attrs"]["cells"][0][0]
+    """ADR-057 point 3: a row span is as far as its group goes (0: to its end); here, three rows."""
+    entry = table(f"<table><tr><td {name}='{value}'>a<td>b<tr><td>c<tr><td>d</table>")["attrs"]["cells"][0][0]
     assert entry.get(name) == span
+
+
+@pytest.mark.parametrize(
+    ("value", "span"),
+    [("70000", 65_534), ("65534", 65_534), ("65535", 65_534), ("1" + "0" * 5000, 65_534), ("0", 0), ("x", None)],
+)
+def test_a_row_span_is_read_up_to_html_s_bound(value: str, span: int | None) -> None:
+    cell = BeautifulSoup(f"<td rowspan='{value}'>a", "html.parser").td
+    assert isinstance(cell, Tag)
+    assert extracting._span(cell, "rowspan") == span
+
+
+@pytest.mark.parametrize(
+    ("html", "spans"),
+    [("<table><tr><td rowspan=2>A<td rowspan=2>B<tr><tr><td>C<td>D</table>", [[None, None], [None, None]]),
+     ("<table><tr><td rowspan=3>A<td>B<tr><tr><td>C</table>", [[2, None], [None]]),
+     ("<table><tbody><tr><td rowspan=0>A<td>B<tr><td>C<tr><td>D</tbody><tbody><tr><td>E<td>F</tbody></table>",
+      [[3, None], [None], [None], [None, None]]),
+     ("<table><thead><tr><th rowspan=3>A<th>B</thead><tbody><tr><td>C<td>D</tbody></table>",
+      [[None, None], [None, None]]),
+     ("<table><tr><td rowspan=0>A<td>B<tr><td>C<tbody><tr><td>E<td>F</table>", [[2, None], [None], [None, None]]),
+     ("<table><tr><td rowspan=0>A<td>B</tr><caption>c</caption><tr><td>C<td>D</table>",
+      [[None, None], [None, None]])],
+    ids=["over a row of no cell", "a row of no cell inside", "0: to its group's end", "not past its group",
+         "rows in the table a group", "a caption ends their group"],
+)  # fmt: skip
+def test_a_row_span_covers_the_rows_it_does_in_a_browser(html: str, spans: list[list[int | None]]) -> None:
+    """ADR-057 point 3 (docs/10 section 2: merged cells as they are): a row span within its group, over the rows
+    kept (a row of no cell is none, and no row of the span)."""
+    assert [[cell.get("rowspan") for cell in row] for row in table(html)["attrs"]["cells"]] == spans
 
 
 @pytest.mark.parametrize(
@@ -126,6 +180,8 @@ def test_a_span_is_kept_when_it_is_one_a_browser_reads(name: str, value: str, sp
             [{"type": "code", "start": 0, "end": 1}, {"type": "code", "start": 2, "end": 3}],
         ),
         ("a<img alt=✓>b", "a✓b", []),  # an image's alt is text in its line
+        ("a<pre></pre>", "a", []),  # code of no text keeps no line
+        ("<pre>\n</pre>b", "b", []),  # nor one of the newline a <pre> starts with
         (
             "<del><pre>  x </pre></del>",
             "  x ",
@@ -294,11 +350,9 @@ def _kinds(html: str) -> list[tuple[str, str]]:
       [("table", "是\t否"), ("paragraph", "结果")]),
      ("<figure><table><caption><img src=/c.png>说明</caption><tr><td>a<td>b</table><figcaption>结果</figcaption>"
       "</figure>", [("table", "a\tb"), ("paragraph", "结果")]),
-     ("<figure><table><tr><td>a<td>b</tr><colgroup><img src=/c.png></colgroup></table><figcaption>结果</figcaption>"
-      "</figure>", [("table", "a\tb"), ("paragraph", "结果")]),
      ("<figure><p>x<math><mi>y</mi><annotation-xml><img src=/m.png></annotation-xml></math></p>"
       "<figcaption>结果</figcaption></figure>", [("paragraph", "xy"), ("paragraph", "结果")])],
-    ids=["in a cell", "in a table's caption", "in its columns", "in math"],
+    ids=["in a cell", "in a table's caption", "in math"],
 )  # fmt: skip
 def test_a_figure_s_caption_is_no_image_s_that_is_not_read_as_one(html: str, expected: list[Any]) -> None:
     """ADR-056 point 9: a figure's caption is its first image's that is read as one; an image a table of data reads
@@ -521,6 +575,87 @@ def test_cells_and_their_addresses_are_counted_one_by_one(monkeypatch: pytest.Mo
     made.clear()
     cleaned("<a href='/t'><table><tr><td><a href='/blank'> </a>甲<td>乙<td>丙</table></a>")
     assert made == ["/t"]
+
+
+def test_code_in_a_table_s_caption_is_its_text_as_written() -> None:
+    """ADR-057 point 3: code in a table's caption is its text as written (math in it too), collapsed as the
+    caption's is; none of its MathML is bounded (point 7)."""
+    math = "<math><mi>x</mi><annotation encoding='application/x-tex'>T</annotation></math>"
+    assert table(f"<table><caption>见<pre>{math}  y</pre></caption><tr><td>1<td>2</table>")["attrs"]["caption"] == (
+        "见xT y")  # fmt: skip
+    huge = "<math>" + "<mi>x</mi>" * 20_000 + "</math>"
+    assert table(f"<table><caption><pre>{huge}</pre></caption><tr><td>1<td>2</table>")["attrs"]["caption"] == (
+        "x" * 20_000)  # fmt: skip
+
+
+def test_a_tex_annotation_s_text_is_its_own() -> None:
+    """ADR-057 point 4: a TeX annotation's text is its own, not a formula's or an annotation's in it; one of none is
+    blank (the next is taken)."""
+    tex = "<annotation encoding='application/x-tex'>{}</annotation>"
+    nested = "<math>" + tex.format("bad") + "</math>"
+    for html, expected in ((tex.format(nested) + tex.format("good"), "good"), (tex.format(f"a{nested}b"), "ab"),
+                           (tex.format("a<annotation-xml>bad</annotation-xml>"), "a")):  # fmt: skip
+        [math] = cleaned(f"<math display=block><mi>x</mi>{html}</math>")
+        assert (math["text"], math["attrs"]["notation"]) == (expected, "tex")
+
+
+def test_addresses_in_cells_count_in_the_answer(monkeypatch: pytest.MonkeyPatch) -> None:
+    """ADR-056 point 12, ADR-057 point 7: a cell's resolved addresses are in the answer: 40 cells whose links are 200
+    characters longer are refused where those with short ones are not (the text is the same)."""
+
+    def page(path: str) -> str:
+        return "<table><tr>" + "".join(f"<td><a href='/{n:02}{path}'>x</a>" for n in range(40)) + "</table>"
+
+    monkeypatch.setattr(extracting, "OUTPUT_MAX", 6_000)
+    assert len(table(page(""))["attrs"]["cells"][0]) == 40
+    with pytest.raises(Invalid) as caught:
+        extracting.extract(page("p" * 200), URL)
+    assert caught.value.code == "AST_LIMIT_EXCEEDED"
+
+
+def test_a_tex_script_s_tex_counts_in_the_answer(monkeypatch: pytest.MonkeyPatch) -> None:
+    """ADR-057 point 5: the TeX a mark keeps is in the answer: with 4,000 bytes for it, a TeX script of 5,000 spaces
+    between two letters is refused, one of 1,000 is not (either shows as "x y")."""
+
+    def page(spaces: int) -> str:
+        return f"<p>设 <script type='math/tex'>x{' ' * spaces}y</script> 为</p>"
+
+    monkeypatch.setattr(extracting, "OUTPUT_MAX", 4_000)
+    assert cleaned(page(1_000))[0]["text"] == "设 x y 为"
+    with pytest.raises(Invalid) as caught:
+        extracting.extract(page(5_000), URL)
+    assert caught.value.code == "AST_LIMIT_EXCEEDED"
+
+
+class _Spent(Exception):
+    pass
+
+
+def test_marks_are_trimmed_in_one_pass_over_the_text() -> None:
+    """A cell of 512 marks around 20,000 line breaks (read as containers: past 1,000 characters): a mark's ends are
+    found without a pass over the text for each mark (no clock: the lines run in _Inline.done are counted, and the run
+    stopped past 200,000; a pass per mark would be about ten million)."""
+    monitoring = sys.monitoring
+    tool, lines = 3, 0
+
+    def line(code: CodeType, number: int) -> None:
+        nonlocal lines
+        lines += 1
+        if lines > 200_000:
+            raise _Spent
+
+    cell = "<td>a" + "<del>" * 512 + "<br>" * 20_000 + "</del>" * 512 + "b"
+    monitoring.use_tool_id(tool, "a test")
+    try:
+        monitoring.register_callback(tool, monitoring.events.LINE, line)
+        monitoring.set_local_events(tool, extracting._Inline.done.__code__, monitoring.events.LINE)
+        found = cleaned(f"<table><tr>{cell}<td>c</table>")
+    finally:
+        monitoring.set_local_events(tool, extracting._Inline.done.__code__, 0)
+        monitoring.register_callback(tool, monitoring.events.LINE, None)
+        monitoring.free_tool_id(tool)
+    assert [b["type"] for b in found] == ["paragraph", "paragraph"]
+    assert len(found[0]["text"]) == 20_002
 
 
 def test_mathml_is_bounded_in_the_body_only() -> None:

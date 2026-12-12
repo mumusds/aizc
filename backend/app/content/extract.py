@@ -3,9 +3,10 @@
 Deterministic, no model; run in the parsing child (child.py). In order:
 
 1. The tree as a browser builds it where html.parser does not: an element a browser closes when the next of its kind
-   starts (`<p>a<p>b`, `<li>a<li>b`, a <dt> or <dd> in another, a cell in a cell, a row in a row or a cell) is moved out
-   of the one it was parsed into, with what follows it. A tree, so repaired, nested deeper than DOM_DEPTH is refused
-   (AST_LIMIT_EXCEEDED).
+   starts (`<p>a<p>b`, `<li>a<li>b`, a <dt> or <dd> in another, a cell in a cell, a row in a row or a cell; a group of
+   rows, a caption or columns in a group, a row or a cell) is moved out of the one it was parsed into, with what follows
+   it; so is what is not a column (<col>) in a column group, and what follows it. A tree, so repaired, nested deeper
+   than DOM_DEPTH is refused (AST_LIMIT_EXCEEDED).
 2. What is dropped: scripts, styles, frames, embedded objects, media, form controls, navigation, dialogs, elements
    marked aria-hidden, tracking pixels (an image 0 or 1 pixel wide or high), and advertising the page marks as such
    (`data-ad`, a class or id that is an advertising token). Each drop is recorded (rule, where, characters of text; no
@@ -46,6 +47,7 @@ import ipaddress
 import json
 import re
 import sys
+from bisect import bisect_left
 from collections import Counter
 from collections.abc import Callable, Container, Iterable, Iterator
 from itertools import takewhile
@@ -89,10 +91,11 @@ CLOSED_BY = {"p": {"p"}, "li": {"li"}, "dt": {"dt", "dd"}, "dd": {"dt", "dd"}, "
              "tr": {"tr", "td", "th"}}  # fmt: skip
 CELLS = frozenset({"td", "th"})
 SECTIONS = frozenset({"thead", "tbody", "tfoot"})
-CLOSED_BY.update({key: {*SECTIONS, "tr", "td", "th"} for key in SECTIONS})  # a group of rows: a group, a row, a cell
 ASIDE = ("caption", "colgroup", "col")  # in a table, none of its rows: its caption, its columns (nothing in them shown)
+# A group of rows, a caption, columns: each closes a group, a row, a cell.
+CLOSED_BY.update({key: {*SECTIONS, "tr", "td", "th"} for key in (*SECTIONS, *ASIDE)})
 LAYOUT_TEXT = 1_000  # a cell with more text than this lays out a page: it holds no datum
-SPANS = (("colspan", 1_000), ("rowspan", 65_534))  # as HTML clamps them
+SPANS = {"colspan": 1_000, "rowspan": 65_534}  # as HTML clamps them
 TEX = "application/x-tex"
 AD_TOKENS = frozenset({"ad", "ads", "advert", "adverts", "advertisement", "advertising", "adsbygoogle", "ad-slot",
                        "ad-banner", "ad-container", "ad-wrapper", "sponsor", "sponsored"})  # fmt: skip
@@ -212,11 +215,22 @@ def _pre_newlines(soup: BeautifulSoup) -> None:
 
 def _unnest(soup: BeautifulSoup) -> None:
     """Step 1 (see the module's docstring)."""
+    for group in soup.find_all("colgroup"):  # it holds columns alone: what is not one ends it
+        rest = next((child for child in group.children if not _column(child)), None)
+        if rest is not None:
+            group.insert_after(*[rest, *rest.next_siblings])
     for tag in soup.find_all(list(CLOSED_BY)):
         parent = tag.parent
         while isinstance(parent, Tag) and parent.name in CLOSED_BY[tag.name]:
             parent.insert_after(*[tag, *tag.next_siblings])
             parent = tag.parent
+
+
+def _column(node: PageElement) -> bool:
+    """What a column group holds as a browser builds it: a column, a comment, ASCII whitespace alone."""
+    if isinstance(node, NavigableString):
+        return isinstance(node, PreformattedString) or SPACE.fullmatch(node) is not None
+    return isinstance(node, Tag) and node.name == "col"
 
 
 def _steps(soup: BeautifulSoup) -> dict[int, str]:
@@ -276,13 +290,27 @@ def _formula(math: Tag) -> tuple[str, str]:
         node, own = stack.pop()
         if isinstance(node, Tag):
             if node.name == "annotation":
-                if own and str(node.get("encoding", "")).strip().lower() == TEX and (tex := node.get_text().strip()):
+                if own and str(node.get("encoding", "")).strip().lower() == TEX and (tex := _note_text(node).strip()):
                     return tex, "tex"
             elif node.name != "annotation-xml":
                 stack.extend((child, own and node.name != "math") for child in reversed(node.contents))
         elif isinstance(node, NavigableString) and not isinstance(node, PreformattedString):
             shown.append(str(node))
     return _collapsed("".join(shown)), "text"
+
+
+def _note_text(note: Tag) -> str:
+    """An annotation's own text: its strings, not those of a formula or an annotation in it (comments are none)."""
+    parts: list[str] = []
+    stack: list[PageElement] = list(reversed(note.contents))
+    while stack:
+        node = stack.pop()
+        if isinstance(node, Tag):
+            if node.name not in ("math", "annotation", "annotation-xml"):
+                stack.extend(reversed(node.contents))
+        elif isinstance(node, NavigableString) and not isinstance(node, PreformattedString):
+            parts.append(str(node))
+    return "".join(parts)
 
 
 def _tex_script(tag: Tag) -> bool | None:
@@ -309,33 +337,72 @@ def _pre_text(pre: Tag) -> str:
     return "".join(parts)
 
 
-def _rows(table: Tag) -> tuple[list[list[Tag]], list[PageElement]]:
+def _rows(table: Tag) -> tuple[list[list[Tag]], list[PageElement], dict[int, int]]:
     """A table's rows, each its cells (cells outside a row make one, as a browser does: a row, a group, a caption or
-    columns end it), and what is in the table but in no cell (a browser shows it before the table, and the row it was
-    in goes on; whitespace alone, ASCII's, stays in the table, not shown)."""
-    rows: list[list[Tag]] = []
+    columns end it); what is in the table but in no cell (a browser shows it before the table, and the row it was in
+    goes on: _stray); and how many of the rows a cell spans when more than one (_downs)."""
+    groups: list[list[list[Tag]]] = []  # each group's rows, those of no cell too (a row span covers them)
     stray: list[PageElement] = []
-    implied = False
+    implied = loose = False  # a row of cells outside one is open; a group of rows in no group is
     for section in table.children:
         if isinstance(section, Tag) and section.name in ASIDE:
-            implied = False
+            implied = loose = False
             continue
         is_section = isinstance(section, Tag) and section.name in SECTIONS
-        implied = implied and not is_section  # a group of rows starts a row of its own, and ends one
+        if is_section:
+            groups.append([])
+            implied = loose = False  # a group of rows starts a row of its own, and ends one
         for node in section.children if is_section and isinstance(section, Tag) else [section]:
-            if isinstance(node, Tag) and node.name == "tr":
-                rows.append([cell for cell in node.children if isinstance(cell, Tag) and cell.name in CELLS])
-                stray.extend(n for n in node.children if not (isinstance(n, Tag) and n.name in CELLS))
+            if not (isinstance(node, Tag) and node.name in ("tr", *CELLS)):
+                if _stray(node):
+                    stray.append(node)
+                continue
+            if not is_section and not loose:  # rows in the table: a group of their own (a browser's <tbody>)
+                groups.append([])
+                loose = True
+            if node.name == "tr":
+                groups[-1].append([cell for cell in node.children if isinstance(cell, Tag) and cell.name in CELLS])
+                stray.extend(n for n in node.children if _stray(n) and not (isinstance(n, Tag) and n.name in CELLS))
                 implied = False
-            elif isinstance(node, Tag) and node.name in CELLS:
+            else:
                 if not implied:
-                    rows.append([])
+                    groups[-1].append([])
                     implied = True
-                rows[-1].append(node)
-            elif not (isinstance(node, NavigableString) and SPACE.fullmatch(node)):
-                stray.append(node)
-        implied = implied and not is_section
-    return [row for row in rows if row], stray
+                groups[-1][-1].append(node)
+        if is_section:
+            implied = False
+    return [row for group in groups for row in group if row], stray, _downs(groups)
+
+
+def _stray(node: PageElement) -> bool:
+    """What a browser moves out of a table, to show before it: anything but ASCII whitespace alone (that stays in the
+    table, not shown; U+00A0 is no such whitespace)."""
+    return not (isinstance(node, NavigableString) and SPACE.fullmatch(node))
+
+
+def _span(cell: Tag, name: str) -> int | None:
+    """A cell's span as HTML reads it (ASCII digits alone; past six digits, leading zeros aside, past its bound), up
+    to its bound (SPANS); none if it gives none."""
+    value = str(cell.get(name, "")).strip()
+    # past six digits (leading zeros aside) a span is past its bound: no more of them is read
+    return min(int(value.lstrip("0")[:6] or "0"), SPANS[name]) if re.fullmatch(r"[0-9]+", value) else None
+
+
+def _downs(groups: list[list[list[Tag]]]) -> dict[int, int]:
+    """How many of the rows kept a cell spans, where more than one, as a browser lays it out: its rowspan (0: to its
+    group's end), never past its group's end; a row of no cell is none, so a span over one is one row less."""
+    downs: dict[int, int] = {}
+    for group in groups:
+        kept = [0]  # kept[i]: the group's rows with a cell before row i
+        for row in group:
+            kept.append(kept[-1] + bool(row))
+        for at, row in enumerate(group):
+            for cell in row:
+                span = _span(cell, "rowspan")
+                end = len(group) if span == 0 else min(at + (span or 1), len(group))
+                if kept[end] - kept[at] > 1:
+                    downs[id(cell)] = kept[end] - kept[at]
+    return downs
 
 
 def _laid_out(table: Tag, rows: list[list[Tag]], base: str) -> bool:
@@ -354,7 +421,7 @@ def _laid_out(table: Tag, rows: list[list[Tag]], base: str) -> bool:
 def _cell_text(cell: Tag, base: str) -> str:
     probe = _Inline(base, cell=True)
     probe.gather(cell)
-    return probe.done()[0]
+    return probe.text()[0]  # its marks not trimmed: none is kept
 
 
 def _part(tag: Tag, data: Container[int]) -> bool:
@@ -539,10 +606,13 @@ class _Inline:
             mathml = self.page.mathml(node) if self.page is not None else None
             # no MathML (a TeX script; a blank one marks no text): its TeX as written, as the text is collapsed
             self.marks.append({**math, "mathml": mathml} if mathml else {**math, "tex": text})
-        elif lined and node.name == "pre":  # code, as written
+        elif node.name == "pre" and not lined:  # code in a table's caption: its text as written, collapsed as it is
+            self.add(_pre_text(node))
+        elif node.name == "pre":  # code in a cell, as written
             self.add(_pre_text(node), as_is=True)
-            self.kept.append({"type": "code", "start": start, "end": self.length})
-            self.marks.append(self.kept[-1])
+            if self.length > start:  # code of no text holds no line
+                self.kept.append({"type": "code", "start": start, "end": self.length})
+                self.marks.append(self.kept[-1])
         else:
             kind = _written_mark(node)
             mark = None if kind is None else {**kind, "start": start}
@@ -560,26 +630,31 @@ class _Inline:
         if self.parts and not self.parts[-1].endswith("\n"):
             self.newline()
 
-    def done(self) -> tuple[str, list[dict[str, Any]]]:
-        """The text, leading and trailing spaces and line breaks left out (not code's in a cell: as written), and its
-        marks, each without the spaces at its ends (not a cell's code), outer before inner; a mark over no text, or
-        whitespace alone (U+00A0, U+3000 too), is none."""
+    def text(self) -> tuple[str, int]:
+        """The text, leading and trailing spaces and line breaks left out (not code's in a cell: as written), and how
+        many characters were left out before it."""
         whole = "".join(self.parts)
         first, last = (self.kept[0]["start"], self.kept[-1]["end"]) if self.kept else (len(whole), 0)
         lead = min(len(whole) - len(whole.lstrip(" \n")), first)
-        text = whole[lead : max(len(whole.rstrip(" \n")), last)]
+        return whole[lead : max(len(whole.rstrip(" \n")), last)], lead
+
+    def done(self) -> tuple[str, list[dict[str, Any]]]:
+        """The text (text), and its marks, each without the spaces and line breaks at its ends (not a cell's code),
+        outer before inner; a mark over no text, or whitespace alone (U+00A0, U+3000 too), is none. Where a mark's ends
+        may stop is found in one pass over the text, for all of its marks."""
+        text, lead = self.text()
         marks = _spanning(self.around, text)
-        kept = bytearray(len(text))  # code's characters: no mark's end is trimmed into them
-        for code in self.kept:
-            kept[code["start"] - lead : code["end"] - lead] = b"\x01" * (code["end"] - code["start"])
+        stops: list[int] = []  # where a mark's ends may stop: a character not a space or a line break, or code's
+        if self.marks:
+            kept = bytearray(len(text))  # code's characters: no mark's end is trimmed into them
+            for code in self.kept:
+                kept[code["start"] - lead : code["end"] - lead] = b"\x01" * (code["end"] - code["start"])
+            stops = [at for at, char in enumerate(text) if char not in " \n" or kept[at]]
         for mark in self.marks:
             start, end = max(mark["start"] - lead, 0), min(mark["end"] - lead, len(text))
-            while start < end and text[start] in " \n" and not kept[start]:
-                start += 1
-            while end > start and text[end - 1] in " \n" and not kept[end - 1]:
-                end -= 1
-            if NOT_SPACE.search(text, start, end):
-                marks.append({**mark, "start": start, "end": end})
+            first, after = bisect_left(stops, start), bisect_left(stops, end)  # the first stop in it, the first past
+            if first < after and NOT_SPACE.search(text, stops[first], stops[after - 1] + 1):
+                marks.append({**mark, "start": stops[first], "end": stops[after - 1] + 1})
         return text, sorted(marks, key=lambda m: (m["start"], -m["end"]))  # stable: of one range, the outer first
 
 
@@ -612,7 +687,8 @@ class _Cleaner:
         self.images: dict[int, dict[str, Any]] = {}  # each <img> read, by id: its block
         self.made: set[int] = set()  # <math> made from a TeX script: no MathML of the page's
         self.kept: list[Tag] = []  # what they replaced, kept so that no id is reused
-        self.data: dict[int, tuple[list[list[Tag]], list[PageElement]]] = {}  # each table of data's rows, and strays
+        # each table of data's rows, what is in no cell, how many rows its cells span
+        self.data: dict[int, tuple[list[list[Tag]], list[PageElement], dict[int, int]]] = {}
         self.unread: set[int] = set()  # what a table of data reads as text (a cell, its caption) or leaves out
 
     def inline(self, *, cell: bool = False) -> _Inline:
@@ -657,9 +733,9 @@ class _Cleaner:
         """Which tables hold data (the rest lay out the page: _laid_out), each one's rows, and what it reads as text or
         leaves out (no block is made of it)."""
         for table in self.soup.find_all("table"):
-            rows, stray = _rows(table)
+            rows, stray, downs = _rows(table)
             if not _laid_out(table, rows, self.base):
-                self.data[id(table)] = rows, stray
+                self.data[id(table)] = rows, stray, downs
                 self.unread.update(id(cell) for row in rows for cell in row)
                 self.unread.update(id(tag) for tag in table.children if isinstance(tag, Tag) and tag.name in ASIDE)
 
@@ -959,11 +1035,11 @@ class _Cleaner:
         that lays out the page (_laid_out) is read as containers."""
         if id(table) not in self.data:
             return self.blocks_of(table.children, table)
-        rows, stray = self.data[id(table)]
+        rows, stray, downs = self.data[id(table)]
         before = self.blocks_of(stray, table)
         if not rows:
             return before
-        cells = [[self.cell(cell) for cell in row] for row in rows]
+        cells = [[self.cell(cell, downs.get(id(cell), 1)) for cell in row] for row in rows]
         attrs: dict[str, Any] = {"cells": cells}
         caption = next((c for c in table.children if isinstance(c, Tag) and c.name == "caption"), None)
         if caption is not None:  # read as a figure's is (math its TeX or text, its MathML within its bound), no mark
@@ -974,19 +1050,17 @@ class _Cleaner:
         text = "\n".join("\t".join(cell["text"] for cell in row) for row in cells)
         return [*before, self.block("table", table, text, attrs)]
 
-    def cell(self, cell: Tag) -> dict[str, Any]:
+    def cell(self, cell: Tag, down: int) -> dict[str, Any]:
         """A cell's text (a block in it a line of its own), its marks (an inline element's around the table too),
-        whether a header, its spans; counted as it is made, as a block is."""
+        whether a header, its spans (`down`: the rows it spans, _downs); counted as it is made, as a block is."""
         inline = self.inline(cell=True)
         inline.gather(cell)
         text, marks = inline.done()
         entry: dict[str, Any] = {"text": text, "header": cell.name == "th"}
-        for name, most in SPANS:
-            value = str(cell.get(name, "")).strip()
-            # past six digits (leading zeros aside) a span is past its bound: no more of them is read
-            span = min(int(value.lstrip("0")[:6] or "0"), most) if re.fullmatch(r"[0-9]+", value) else 0
-            if span > 1:
-                entry[name] = span
+        if (across := _span(cell, "colspan") or 1) > 1:
+            entry["colspan"] = across
+        if down > 1:
+            entry["rowspan"] = down
         self.spend(CELL_SKELETON, (text,))
         resolved = self.marks(marks)
         if resolved:
