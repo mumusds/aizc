@@ -559,11 +559,12 @@ class _Inline:
     """Text gathered for one block: whitespace collapsed as shown, marks at code-point offsets."""
 
     def __init__(self, base: str, around: tuple[dict[str, Any], ...] = (), page: "_Cleaner | None" = None,
-                 cell: bool = False) -> None:  # fmt: skip
+                 cell: bool = False, caption: bool = False) -> None:  # fmt: skip
         self.base = base
         self.around = around  # the marks of inline elements around the block this text is (a link around a card)
         self.page = page  # the page read, for its MathML (none: a probe, no MathML kept)
         self.cell = cell  # a table's cell: a block in it starts a line, a <pre> is code as written, an image its alt
+        self.caption = caption  # a table's caption: no mark kept, so a formula's TeX is as written (ADR-057 point 4)
         self.parts: list[str] = []
         self.marks: list[dict[str, Any]] = []
         self.kept: list[dict[str, Any]] = []  # the code marks of <pre>s in a cell: their text as written, ends too
@@ -605,9 +606,10 @@ class _Inline:
         if lined:
             self.line()
         start = self.length
-        if node.name == "math":  # its TeX when the page gives it, else its text (display math in a cell: as written)
+        if node.name == "math":  # its TeX when the page gives it, else its text (as written: display math in a cell,
+            # any in a table's caption, where no mark keeps it)
             text, notation = _formula(node)
-            self.add(text, as_is=lined)
+            self.add(text, as_is=lined or self.caption)
             math = {"type": "math", "start": start, "end": self.length, "notation": notation}
             mathml = self.page.mathml(node) if self.page is not None else None
             # no MathML (a TeX script; a blank one marks no text): its TeX as written, as the text is collapsed
@@ -663,11 +665,12 @@ class _Inline:
     def done(self) -> tuple[str, list[dict[str, Any]]]:
         """The text (text), and its marks, each without the spaces and line breaks at its ends (not a cell's code),
         outer before inner; a mark over no text, or whitespace alone (U+00A0, U+3000 too), is none. Where a mark's ends
-        may stop is found in one pass over the text, for all of its marks. Text (not whitespace alone, which holds no
-        mark and makes no block) past a block's bound is refused before then (AST_LIMIT_EXCEEDED: no index of it)."""
+        may stop is found in one pass over the text, for all of its marks. Whitespace alone holds no mark and is no
+        text (a cell's is as the cell has it); other text past a block's bound is refused before then
+        (AST_LIMIT_EXCEEDED: no index of it)."""
         text, lead = self.text()
-        if not NOT_SPACE.search(text):
-            return text, []
+        if not NOT_SPACE.search(text):  # no text (a paragraph's, a quote's, an item's); a cell's as it has it
+            return text if self.cell else "", []
         if len(text) > TEXT_MAX:
             raise Invalid(LIMIT)
         marks = _spanning(self.around, text)
@@ -761,8 +764,17 @@ class _Cleaner:
 
     def tables(self) -> None:
         """Which tables hold data (the rest lay out the page: _laid_out), each one's rows, and what it reads as text or
-        leaves out (no block is made of it)."""
-        for table in self.soup.find_all("table"):
+        leaves out (no block is made of it). One in a formula (its MathML) or in code (text as written) is neither: what
+        is in them is not searched."""
+        tables: list[Tag] = []
+        stack: list[Tag] = [self.soup]
+        while stack:
+            node = stack.pop()
+            if node.name == "table":
+                tables.append(node)
+            if node.name not in ("math", "pre"):
+                stack.extend(reversed([child for child in node.contents if isinstance(child, Tag)]))
+        for table in tables:
             rows, stray, downs = _rows(table)
             if not _laid_out(table, rows, self.base):
                 self.data[id(table)] = rows, stray, downs
@@ -1107,7 +1119,7 @@ class _Cleaner:
         captions: list[str] = []
         for caption in table.children:
             if isinstance(caption, Tag) and caption.name == "caption":
-                inline = _Inline(self.base)
+                inline = _Inline(self.base, caption=True)
                 inline.gather(caption)
                 if text := inline.text()[0]:
                     captions.append(text)
