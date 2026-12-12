@@ -53,20 +53,26 @@ def _audit(event: str, args: tuple[Any, ...]) -> None:
         raise Refused(event)
 
 
-def within(text: str) -> bool:
-    """Whether `text` is strings, each closed, and what is between them, at most SKELETON_MAX bytes of it outside the
-    strings, their quotes counted: scanned token by token, keeping only where it is and the count, and stopped as soon
-    as the count is over (each token counts at least one)."""
-    at = outside = 0
+def outside(text: str, most: int | None = None) -> int | None:
+    """How many bytes of `text` are outside its strings, their quotes counted; None for a string left open, or once the
+    count is past `most`: scanned token by token, keeping only where it is and the count, and stopped as soon as the
+    count is over (each token counts at least one)."""
+    at = count = 0
     while at < len(text):
         token = TOKEN.match(text, at)
         if token is None:  # a string left open
-            return False
-        outside += 2 if text[at] == '"' else token.end() - at
-        if outside > SKELETON_MAX:
-            return False
+            return None
+        count += 2 if text[at] == '"' else token.end() - at
+        if most is not None and count > most:
+            return None
         at = token.end()
-    return True
+    return count
+
+
+def within(text: str) -> bool:
+    """Whether `text` is strings, each closed, and what is between them, at most SKELETON_MAX bytes of it outside the
+    strings, their quotes counted (outside)."""
+    return outside(text, SKELETON_MAX) is not None
 
 
 def bound(parent: int) -> None:
@@ -110,7 +116,9 @@ def _extract() -> Callable[[bytes], dict[str, Any]]:
             return {"error": "NOT_HTML"}
         found = extract.extract(page.decoded(captured), captured.url)
         answer = {"ok": {"url": captured.url, "encoding": page.encoding(captured), **found}}
-        if not within(json.dumps(answer)):  # past what the worker reads: refused whole, not cut short (ADR-056 12)
+        written = json.dumps(answer)
+        # past what the worker reads, or what the child may write: refused whole, not cut short (ADR-056 point 12)
+        if len(written) > OUTPUT_MAX or not within(written):
             raise Invalid(LIMIT)
         return answer
 
@@ -129,9 +137,6 @@ def main(argv: list[str]) -> int:
     load = ENTRIES.get(argv[1]) if ruled else None
     if load is None:
         return 2
-    from app.content.canonical import Invalid
-    from app.content.page import NotAPage
-
     bound(int(argv[2]))
     told = os.read(int(argv[3]), len(GO))
     os.close(int(argv[3]))
@@ -139,6 +144,9 @@ def main(argv: list[str]) -> int:
         return 2
     data = sys.stdin.buffer.read()
     parse = load()
+    from app.content.canonical import Invalid  # what an entry raises for a fixed code: loaded with it, bound
+    from app.content.page import NotAPage
+
     warnings.simplefilter("ignore")  # stderr is /dev/null: a warning shown would only look for its source line's file
     seal()
     try:

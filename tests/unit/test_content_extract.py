@@ -201,6 +201,19 @@ def test_the_blog_s_marks_code_and_metadata() -> None:
          [("list", "", [("list_item", "", [("paragraph", "列表里的长文字" * 4)])]), ("paragraph", "尾注")]),
         ("<dl><dd><section><p>" + "定义里的长文字" * 4 + "</p></section></dd></dl><p>尾注</p>",
          [("paragraph", "定义里的长文字" * 4), ("paragraph", "尾注")]),
+        # a part of the page inside a link is link text, as the whole page counts it (R2-F01)
+        ("<a href='/other'><article><p>" + "推荐文章的摘要" * 3 + "</p></article></a><main><p>" + "真正的正文" * 6
+         + "</p></main>", [("paragraph", "真正的正文" * 6)]),
+        ("<a href='/other'><main><p>" + "推荐文章的摘要" * 3 + "</p></main></a><div><p>" + "真正的正文" * 6
+         + "</p></div>", [("paragraph", "真正的正文" * 6)]),
+        ("<div><a href='/other'><p>" + "推荐文章的摘要" * 6 + "</p></a></div><div><p>" + "真正的正文" * 6
+         + "</p></div>", [("paragraph", "真正的正文" * 6)]),
+        # an article or a main inside a quote or a list, or one that is code: read whole, from outside it (R2-F02)
+        ("<blockquote><article><p>" + "被引用的原话很长" * 4 + "</p></article></blockquote><p>作者的反驳</p>",
+         [("quote", "", [("paragraph", "被引用的原话很长" * 4)]), ("paragraph", "作者的反驳")]),
+        ("<ul><li><main><p>" + "列表里的长文字" * 4 + "</p></main></li></ul><p>尾注</p>",
+         [("list", "", [("list_item", "", [("paragraph", "列表里的长文字" * 4)])]), ("paragraph", "尾注")]),
+        ("<pre role=main>a\n    b</pre>", [("code", "a\n    b")]),
     ],
 )  # fmt: skip
 def test_the_body_is_the_part_of_the_page_that_holds_its_text(html: str, expected: list[Any]) -> None:
@@ -344,12 +357,35 @@ def test_marks_hold_across_the_blocks_they_wrap_outer_first(html: str, expected:
     assert [(b["type"], b["text"], b["attrs"].get("marks", [])) for b in found] == expected
 
 
+def test_marks_around_code_hold_across_its_text_as_written() -> None:
+    """A deletion or a link around a <pre>: on the code's whole text, in code points, the code as written (R2-F03)."""
+    assert first("<del><pre>old_api()</pre></del>")["attrs"] == {
+        "raw_code": "old_api()", "marks": [{"type": "del", "start": 0, "end": 9}],
+    }  # fmt: skip
+    raw = "  if \U0001f600:\n    f()"
+    code = first(f"<a href='/x'><del><pre>{raw}</pre></del></a>")
+    assert (code["type"], code["text"], code["attrs"]["raw_code"]) == ("code", raw, raw)
+    assert code["attrs"]["marks"] == [
+        {"type": "link", "href": "https://e.org/x", "start": 0, "end": 15}, {"type": "del", "start": 0, "end": 15},
+    ]  # fmt: skip
+    assert "marks" not in first("<del><pre></pre></del><p>x</p>")["attrs"]
+
+
 @pytest.mark.parametrize(
-    "href", ["http://:80/x", "https://e.org:bad/x", "https://e.org:99999/x", "http:///x", "https://[::1/x"]
-)
+    "href",
+    ["http://:80/x", "https://e.org:bad/x", "https://e.org:99999/x", "http:///x", "https://[::1/x",
+     # of the page's own scheme, written with no host: not completed from the page's address (R2-F07)
+     "https:///x", "https://", "https:", "https:x", "HTTPS:///x", "///x", "https:// /x", "https://a b/x",
+     "https://%20/x"],
+)  # fmt: skip
 def test_a_link_to_no_host_or_port_is_no_link(href: str) -> None:
-    """An http or https address needs a host and a port that is a port (R1-F08)."""
+    """An http or https address needs a host of its own and a port that is a port (R1-F08)."""
     assert "marks" not in first(f"<p><a href='{href}'>t</a></p>")["attrs"]
+
+
+def test_an_image_address_with_no_host_of_its_own_gives_way_to_the_next() -> None:
+    found = first("<img data-src='https:///lazy.png' data-original='//' src='https://cdn.e.org/a.png'>")
+    assert found["attrs"]["src"] == "https://cdn.e.org/a.png"
 
 
 def test_links_resolve_against_the_page_s_base_and_a_long_address_is_not_kept() -> None:
@@ -446,6 +482,10 @@ def test_lists_keep_their_items_and_what_pages_put_between_them(
         ("<pre>\n\ncode</pre>", "\ncode", None),
         ("<pre><button>copy</button>\ncode</pre>", "copy\ncode", None),
         ("<pre><!-- c -->\ncode</pre>", "\ncode", None),
+        # what is dropped first in a <pre>: the newline after it is the code's (R2-F11)
+        ("<pre><script>x()</script>\ncode</pre>", "\ncode", None),
+        ("<pre><style>p{}</style>\r\ncode</pre>", "\r\ncode", None),
+        ("<pre><template>t</template>\rcode</pre>", "\rcode", None),
     ],
 )  # fmt: skip
 def test_code_is_kept_as_written(html: str, raw: str, language: str | None) -> None:
@@ -494,6 +534,40 @@ def test_an_image_s_address_is_the_first_of_its_attributes() -> None:
     assert first("<img srcset='/set.png 1x'>")["attrs"]["src"] == "https://e.org/set.png"
 
 
+@pytest.mark.parametrize(
+    ("html", "expected"),
+    [
+        ("<h2>步骤<img src='/diagram.png' alt='流程图'></h2>", [("heading", "步骤", 2), ("image", "", "流程图")]),
+        ("<h3><img src='/a.png' alt='图'></h3>", [("image", "", "图")]),
+        ("<h3>前<img src='/a.png' alt=''>后</h3>", [("heading", "前", 3), ("image", "", ""), ("heading", "后", 3)]),
+        # what holds no image in a heading is its text, a container's too
+        ("<h2><div>标题</div><img src='/a.png' alt='图'></h2>", [("heading", "标题", 2), ("image", "", "图")]),
+        ("<h2><span>标题</span><div>副标题</div></h2>", [("heading", "标题副标题", 2)]),
+    ],
+)  # fmt: skip
+def test_an_image_in_a_heading_is_an_image_the_heading_s_text_around_it(html: str, expected: list[Any]) -> None:
+    """A heading that holds an image is read as a paragraph that holds one is: its text before and after the image
+    are headings of its level (R2-F04)."""
+    found = cleaned(html)["blocks"]
+    assert [(b["type"], b["text"], b["attrs"].get("level", b["attrs"].get("alt"))) for b in found] == expected
+
+
+def test_a_heading_s_marks_stay_on_its_text_beside_an_image() -> None:
+    found = cleaned("<h2><code>x</code> 与 y<img src='/a.png'></h2>")["blocks"]
+    assert found[0]["attrs"] == {"level": 2, "marks": [{"type": "code", "start": 0, "end": 1}]}
+
+
+def test_a_caption_that_holds_code_is_read_where_it_is_not_as_a_caption() -> None:
+    """A figcaption with a block in it but text and containers (code, a list, a quote…) is no caption: its blocks are
+    read in place, the code as written, nothing twice (R2-F05)."""
+    found = cleaned("<figure><img src='/a'><figcaption>清单 1<pre>if x:\n    f()</pre></figcaption></figure>")
+    assert shape(found["blocks"]) == [("image", ""), ("paragraph", "清单 1"), ("code", "if x:\n    f()")]
+    assert "caption" not in found["blocks"][0]["attrs"]
+    assert found["blocks"][2]["attrs"]["raw_code"] == "if x:\n    f()"
+    plain = cleaned("<figure><img src='/a'><figcaption><p>图 <b>3</b></p></figcaption></figure>")
+    assert [(b["type"], b["attrs"].get("caption")) for b in plain["blocks"]] == [("image", "图 3")]
+
+
 def test_an_image_s_alt_is_collapsed() -> None:
     assert first("<img src=/a.png alt=' an \n alt '>")["attrs"]["alt"] == "an alt"
 
@@ -508,7 +582,7 @@ def test_a_figure_s_caption_is_its_first_image_s() -> None:
         ("paragraph", "清单 2"), ("code", "y"),
     ]  # fmt: skip
     assert blocks("<figure><h4><img src=/a.png></h4><figcaption>图 2</figcaption></figure>") == [
-        ("paragraph", "图 2"),
+        ("image", ""),
     ]  # fmt: skip
 
 
@@ -594,6 +668,19 @@ def test_a_page_nested_past_its_bound_is_refused_not_cut_short() -> None:
     limited("<div>" * depth + "<p>deep</p>")
 
 
+@pytest.mark.parametrize(
+    ("html", "kind"),
+    [("<p>x" * (DOM_DEPTH + 1), "paragraph"), ("<ul>" + "<li>x" * (DOM_DEPTH + 1) + "</ul>", "list_item"),
+     ("<dl>" + "<dd>x" * (DOM_DEPTH + 1) + "</dl>", "paragraph")],
+    ids=["paragraphs", "items", "definitions"],
+)  # fmt: skip
+def test_the_nesting_bound_is_on_the_page_as_a_browser_builds_it(html: str, kind: str) -> None:
+    """Elements whose end tags are left out (html.parser nests them) are siblings once repaired: the bound is checked
+    after that, not on html.parser's tree (R2-F10)."""
+    found = [block for block in canonical.walk(cleaned(html)["blocks"]) if block["type"] == kind]
+    assert len(found) == DOM_DEPTH + 1
+
+
 def test_blocks_nested_past_the_ast_s_depth_are_refused_not_cut_short() -> None:
     at = "<blockquote>" * (MAX_DEPTH + 1) + "deep"
     assert shown(cleaned(at)) == "deep"
@@ -624,6 +711,17 @@ def test_a_page_past_the_block_bound_is_refused_as_it_is_read(monkeypatch: pytes
 
     monkeypatch.setattr(extracting, "walk", numbered)
     limited("<p>x</p>" * (MAX_BLOCKS + 1))
+
+
+def test_marks_repeated_on_many_blocks_are_refused_as_they_are_made(monkeypatch: pytest.MonkeyPatch) -> None:
+    """64 deletions around 20,000 paragraphs: within the page's bounds, but their marks are past the answer's 4 MiB
+    outside strings (1,280,000 marks): refused while the blocks are made, before all of them are (R2-F06)."""
+
+    def numbered(blocks: Any) -> Any:
+        raise AssertionError("every block was made")
+
+    monkeypatch.setattr(extracting, "walk", numbered)
+    limited("<del>" * 64 + "<p>x</p>" * MAX_BLOCKS + "</del>" * 64)
 
 
 def test_a_page_at_the_ast_s_bounds_is_cleaned_whole() -> None:

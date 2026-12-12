@@ -169,12 +169,14 @@ def test_a_child_asked_for_no_entry_or_with_no_starter_does_nothing(args: list[s
 
 def test_a_child_its_starter_does_not_hold_goes_no_further() -> None:
     """Its go-ahead descriptor at end of file (the worker could not hold it): child.main ends, 2, having read nothing
-    of its input (R3-F01)."""
+    of its input (R3-F01) and loaded nothing of its entry, its errors' modules neither (T007 slice 3 R2-F09)."""
     code = (
         "import os, sys\nfrom app.content import child\nreading, going = os.pipe()\nos.close(going)\n"
-        "print(child.main(['child', 'extract', str(os.getppid()), str(reading)]), sys.stdin.buffer.read())"
+        "print(child.main(['child', 'extract', str(os.getppid()), str(reading)]), sys.stdin.buffer.read())\n"
+        "print(sorted(set(sys.modules) & {'app.content.extract', 'app.content.canonical', 'app.content.page', "
+        "'app.api.schemas', 'pydantic', 'bs4'}))"
     )
-    assert sandbox.spawn([*PYTHON, code], b"input") == b"2 b'input'\n"
+    assert sandbox.spawn([*PYTHON, code], b"input") == b"2 b'input'\n[]\n"
 
 
 def waiting(where: Path) -> list[str]:
@@ -802,6 +804,30 @@ def test_a_page_whose_answer_is_past_what_the_worker_reads_is_refused_whole() ->
     the child answers AST_LIMIT_EXCEEDED, not a page cut short (ADR-056 point 12; T007 slice 3 R1-F01)."""
     with pytest.raises(Failed) as caught:
         sandbox.run("extract", stored(b"<p>" + b"<code>x</code>" * 150_000 + b"</p>"))
+    assert caught.value.code == "AST_LIMIT_EXCEEDED"
+
+
+def test_a_page_whose_answer_is_just_within_what_the_worker_reads_comes_back_whole() -> None:
+    """120,000 marks: about 3.86 MB outside strings, within 4 MiB: the child's running bound on its answer (a bound
+    from below) does not refuse it (T007 slice 3 R2-F06)."""
+    found = sandbox.run("extract", stored(b"<p>" + b"<code>x</code>" * 120_000 + b"</p>"))
+    assert len(found["blocks"][0]["attrs"]["marks"]) == 120_000
+
+
+def test_marks_repeated_on_many_blocks_are_refused_before_they_fill_the_child_s_memory() -> None:
+    """512 deletions around 20,000 paragraphs, within the page's bounds: their 10,240,000 marks are refused as they
+    are made (AST_LIMIT_EXCEEDED), not built past the child's memory (T007 slice 3 R2-F06)."""
+    with pytest.raises(Failed) as caught:
+        sandbox.run("extract", stored(b"<del>" * 512 + b"<p>x</p>" * 20_000 + b"</del>" * 512))
+    assert caught.value.code == "AST_LIMIT_EXCEEDED"
+
+
+def test_an_answer_past_what_the_child_may_write_is_refused_whole() -> None:
+    """A 4,096-character link around 20,000 paragraphs: its address on each of them is over 64 MiB in all, within the
+    bound outside strings; refused (AST_LIMIT_EXCEEDED), not cut off as it is written (SIGXFSZ) (slice 3 R2-F06)."""
+    href = b"https://e.org/" + b"x" * (4096 - 14)
+    with pytest.raises(Failed) as caught:
+        sandbox.run("extract", stored(b"<a href='" + href + b"'>" + b"<p>x</p>" * 20_000 + b"</a>"))
     assert caught.value.code == "AST_LIMIT_EXCEEDED"
 
 
