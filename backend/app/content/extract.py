@@ -50,7 +50,7 @@ import sys
 from bisect import bisect_left
 from collections import Counter
 from collections.abc import Callable, Container, Iterable, Iterator
-from itertools import takewhile
+from itertools import accumulate, takewhile
 from typing import Any, cast
 from urllib.parse import urlsplit
 
@@ -94,6 +94,8 @@ SECTIONS = frozenset({"thead", "tbody", "tfoot"})
 ASIDE = ("caption", "colgroup", "col")  # in a table, none of its rows: its caption, its columns (nothing in them shown)
 # A group of rows, a caption, columns: each closes a group, a row, a cell.
 CLOSED_BY.update({key: {*SECTIONS, "tr", "td", "th"} for key in (*SECTIONS, *ASIDE)})
+# A table's parts: one dropped keeps its place, empty (its spans kept), as rows, groups and columns are laid out.
+PLACES = frozenset({"tr", *CELLS, *SECTIONS, *ASIDE})
 LAYOUT_TEXT = 1_000  # a cell with more text than this lays out a page: it holds no datum
 SPANS = {"colspan": 1_000, "rowspan": 65_534}  # as HTML clamps them
 TEX = "application/x-tex"
@@ -367,6 +369,16 @@ def _rows(table: Tag) -> tuple[list[list[Tag]], list[PageElement], dict[int, int
     return [row for group in groups for row in group if row], stray, _downs(groups)
 
 
+def _holding(nodes: list[PageElement], table: Tag) -> Tag:
+    """The nearest element in `table` that holds all of `nodes` (it, if none other does)."""
+    where = nodes[0].parent
+    for node in nodes[1:]:
+        above = {id(tag) for tag in takewhile(lambda tag: tag is not table, node.parents)}  # a group, a row: no more
+        while isinstance(where, Tag) and where is not table and id(where) not in above:
+            where = where.parent
+    return where if isinstance(where, Tag) else table
+
+
 def _stray(node: PageElement) -> bool:
     """What a browser moves out of a table, to show before it: anything but ASCII whitespace alone (that stays in the
     table, not shown; U+00A0 is no such whitespace)."""
@@ -638,16 +650,19 @@ class _Inline:
         text, lead = self.text()
         marks = _spanning(self.around, text)
         stops: list[int] = []  # where a mark's ends may stop: a character not a space or a line break, or code's
+        spaces: list[int] = []  # spaces[i]: the whitespace of any kind before i (U+00A0, U+3000 too, as NOT_SPACE's)
         if self.marks:
             kept = bytearray(len(text))  # code's characters: no mark's end is trimmed into them
             for code in self.kept:
                 kept[code["start"] - lead : code["end"] - lead] = b"\x01" * (code["end"] - code["start"])
             stops = [at for at, char in enumerate(text) if char not in " \n" or kept[at]]
+            spaces = list(accumulate(map(str.isspace, text), initial=0))
         for mark in self.marks:
             start, end = max(mark["start"] - lead, 0), min(mark["end"] - lead, len(text))
             first, after = bisect_left(stops, start), bisect_left(stops, end)  # the first stop in it, the first past
-            if first < after and NOT_SPACE.search(text, stops[first], stops[after - 1] + 1):
-                marks.append({**mark, "start": stops[first], "end": stops[after - 1] + 1})
+            start, end = (stops[first], stops[after - 1] + 1) if first < after else (0, 0)
+            if end - start > spaces[end] - spaces[start]:  # it holds a character that is not whitespace
+                marks.append({**mark, "start": start, "end": end})
         return text, sorted(marks, key=lambda m: (m["start"], -m["end"]))  # stable: of one range, the outer first
 
 
@@ -715,11 +730,11 @@ class _Cleaner:
 
     def formulas(self) -> None:
         """KaTeX's display math, once what it hides is dropped (its rendering): the <math> in it is display math,
-        where it is (nothing else in the wrapper is lost). In code it is code, read as written: a block in a <pre> is
-        none."""
+        where it is (nothing else in the wrapper is lost). Not in a formula: it is the formula's MathML, as written (so
+        in code in one; in code alone it is code, read as written, and the mark shows nothing)."""
         for wrapper in self.soup.find_all(class_="katex-display"):
             shown = wrapper.find("math")
-            if isinstance(shown, Tag):
+            if isinstance(shown, Tag) and shown.find_parent("math") is None:
                 shown["display"] = "block"
 
     def tables(self) -> None:
@@ -774,10 +789,17 @@ class _Cleaner:
                     self.spend(0, (why, self.removed[-1]["locator"]))
                 else:
                     self.more += 1
+            if tag.name in PLACES and tag.find_parent("table") is not None:
+                # its place kept, empty: a row span over it, the group it ends, its cell's column (ADR-057 point 3)
+                self.replace(
+                    tag, self.soup.new_tag(tag.name, attrs={k: str(v) for k, v in tag.attrs.items() if k in SPANS})
+                )
             tag.decompose()
 
     def block(self, kind: str, tag: Tag, text: str = "", attrs: dict[str, Any] | None = None,
-              children: list[dict[str, Any]] | None = None) -> dict[str, Any]:  # fmt: skip
+              children: list[dict[str, Any]] | None = None, counted: bool = False) -> dict[str, Any]:  # fmt: skip
+        """A block of `kind` where `tag` is; its text counted in the answer now, unless it was as it was made
+        (`counted`: a table's, as its cells are)."""
         self.count += 1
         children = children or []
         if self.count > MAX_BLOCKS or len(text) > TEXT_MAX or len(children) > CHILDREN_MAX:
@@ -791,7 +813,7 @@ class _Cleaner:
         # what the block adds to the answer, from below: its keys, its strings as written (its text, where it is, its
         # attributes'); its marks' are counted as they are resolved
         strings = [v for v in attrs.values() if isinstance(v, str)]
-        self.spend(BLOCK_SKELETON, [text, locator, *strings])
+        self.spend(BLOCK_SKELETON, [*([] if counted else [text]), locator, *strings])
         return {"type": kind, "text": text, "attrs": attrs, "children": children,
                 "origin": {"locator": locator}}  # fmt: skip
 
@@ -1029,19 +1051,28 @@ class _Cleaner:
         if id(table) not in self.data:
             return self.blocks_of(table.children, table)
         rows, stray, downs = self.data[id(table)]
-        before = self.blocks_of(stray, table)
+        before = self.blocks_of(stray, _holding(stray, table)) if stray else []  # one run, as a browser shows it
         if not rows:
             return before
-        cells = [[self.cell(cell, downs.get(id(cell), 1)) for cell in row] for row in rows]
+        cells: list[list[dict[str, Any]]] = []
+        for row in rows:
+            cells.append([])
+            for cell in row:
+                if len(cells) > 1 or cells[0]:
+                    self.spend(0, ("\t",))  # the table's text: a tab or a line between cells (as many bytes)
+                cells[-1].append(self.cell(cell, downs.get(id(cell), 1)))
         attrs: dict[str, Any] = {"cells": cells}
-        caption = next((c for c in table.children if isinstance(c, Tag) and c.name == "caption"), None)
-        if caption is not None:  # read as a figure's is (math its TeX or text, its MathML within its bound), no mark
-            inline = _Inline(self.base)  # text alone: no mark kept (a formula's MathML bounded with the body's)
-            inline.gather(caption)
-            if text := inline.done()[0]:
-                attrs["caption"] = text
+        # its captions, one after another, read as a figure's are (math its TeX or text, its MathML bounded with the
+        # body's), no mark
+        inline = _Inline(self.base)
+        for caption in table.children:
+            if isinstance(caption, Tag) and caption.name == "caption":
+                inline.add(" ")
+                inline.gather(caption)
+        if text := inline.done()[0]:
+            attrs["caption"] = text
         text = "\n".join("\t".join(cell["text"] for cell in row) for row in cells)
-        return [*before, self.block("table", table, text, attrs)]
+        return [*before, self.block("table", table, text, attrs, counted=True)]
 
     def cell(self, cell: Tag, down: int) -> dict[str, Any]:
         """A cell's text (a block in it a line of its own), its marks (an inline element's around the table too),
@@ -1054,7 +1085,7 @@ class _Cleaner:
             entry["colspan"] = across
         if down > 1:
             entry["rowspan"] = down
-        self.spend(CELL_SKELETON, (text,))
+        self.spend(CELL_SKELETON, (text, text))  # its cell's, and the table's text (ADR-056 point 12)
         resolved = self.marks(marks)
         if resolved:
             entry["marks"] = resolved

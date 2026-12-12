@@ -100,11 +100,41 @@ def test_what_is_in_a_table_but_in_no_cell_comes_before_it() -> None:
     assert [(b["type"], b["attrs"].get("caption")) for b in shown] == [("image", "结果"), ("table", None)]
 
 
+@pytest.mark.parametrize(
+    ("html", "before"),
+    [("<table><tbody><tr>说明<td>A<td>B</tr></tbody></table>", [("说明", "table > tbody > tr")]),
+     ("<table><tbody>说明<tr><td>A<td>B</tr></tbody></table>", [("说明", "table > tbody")]),
+     ("<table>说明<tr><td>A<td>B</tr></table>", [("说明", "table")]),
+     ("<table><tr>甲<td>1</tr><tr>乙<td>2</tr></table>", [("甲乙", "table")]),
+     ("<div><table><tr>甲<td>1</tr><tr><td>2</tr></table></div>", [("甲", "div > table > tr:nth-of-type(1)")])],
+    ids=["in a row", "in a group", "in the table", "in two rows: one run, as a browser shows it", "in one of rows"],
+)  # fmt: skip
+def test_what_is_in_no_cell_is_where_it_was(html: str, before: list[tuple[str, str]]) -> None:
+    """ADR-057 point 3 (ADR-056 point 6): what a browser shows before the table is read as one run, as it shows it;
+    a paragraph of it is where all of it was: the nearest element that holds it."""
+    found = cleaned(html)
+    assert [(b["text"], b["origin"]["locator"]) for b in found if b["type"] != "table"] == before
+
+
 def test_a_caption_or_columns_a_group_a_row_or_a_cell_holds_are_the_table_s() -> None:
     """ADR-057 point 1: a caption or columns in a group, a row or a cell is moved out, as a browser does."""
     found = cleaned("<table><tbody><td>a<caption>说明</caption><td>b</tbody></table>")
     assert [b["type"] for b in found] == ["table"]
     assert found[0]["attrs"]["caption"] == "说明"
+
+
+@pytest.mark.parametrize(
+    ("html", "caption"),
+    [("<table><caption>销售额</caption><tr><td>甲<td>100</tr><caption>单位：万元</caption></table>",
+      "销售额 单位：万元"),
+     ("<table><caption> </caption><tr><td>甲<td>100</tr><caption>单位</caption></table>", "单位"),
+     ("<table><caption>销售额</caption><tr><td>甲<td>100<caption>单位</caption></table>", "销售额 单位")],
+    ids=["two", "the first empty", "one moved out of a cell"],
+)  # fmt: skip
+def test_a_table_s_captions_are_its_caption_one_after_another(html: str, caption: str) -> None:
+    """ADR-057 point 3: a table's captions, each read once, one after another, apart (as a figure's: ADR-056 point 9);
+    a browser shows each."""
+    assert table(html)["attrs"]["caption"] == caption
 
 
 def test_a_group_a_page_leaves_open_ends_at_the_next() -> None:
@@ -165,6 +195,36 @@ def test_a_row_span_covers_the_rows_it_does_in_a_browser(html: str, spans: list[
 
 
 @pytest.mark.parametrize(
+    ("html", "texts", "spans", "rule"),
+    [("<table><tr><td rowspan=2>A<td>B</tr><tr class=ad><td>广告</tr><tr><td>C<td>D</tr></table>",
+      [["A", "B"], ["C", "D"]], [[None, None], [None, None]], "advertising"),
+     ("<table><tr><td rowspan=2>A<td>B</tr><tr aria-hidden=true><td>x</tr><tr><td>C<td>D</tr></table>",
+      [["A", "B"], ["C", "D"]], [[None, None], [None, None]], "hidden"),
+     ("<table><tr><td rowspan=3>A<td>B</tr><tr class=ad><td>广告</tr><tr><td>C</tr></table>",
+      [["A", "B"], ["C"]], [[2, None], [None]], "advertising"),
+     ("<table><tr><td rowspan=0>A<td>B</tr><tbody class=ad><tr><td>广告</tbody><tr><td>C<td>D</table>",
+      [["A", "B"], ["C", "D"]], [[None, None], [None, None]], "advertising"),
+     ("<table><tr><td rowspan=0>A<td>B</tr><caption aria-hidden=true>c</caption><tr><td>C<td>D</table>",
+      [["A", "B"], ["C", "D"]], [[None, None], [None, None]], "hidden"),
+     ("<table><tr><td rowspan=2>A<td class=ad>广告<td colspan=2 aria-hidden=true>x<td>B<tr><td>C<td>D</table>",
+      [["A", "", "", "B"], ["C", "D"]], [[2, None, None, None], [None, None]], "advertising")],
+    ids=["an advert's row", "a hidden row", "a row inside a span", "an advert's group", "a hidden caption",
+         "cells dropped"],
+)  # fmt: skip
+def test_a_part_of_a_table_dropped_keeps_its_place(html: str, texts: Any, spans: Any, rule: str) -> None:
+    """ADR-057 point 3 (ADR-056 point 3): a row, a cell, a group, a caption or columns dropped keeps its place in the
+    table, empty (its content is dropped and recorded): rows and groups end where they did, a span covers what it
+    did, a cell's column is where it was (its spans kept)."""
+    found = extracting.extract(html, URL)
+    [block] = [b for b in found["blocks"] if b["type"] == "table"]
+    assert [[cell["text"] for cell in row] for row in block["attrs"]["cells"]] == texts
+    assert [[cell.get("rowspan") for cell in row] for row in block["attrs"]["cells"]] == spans
+    assert rule in [entry["rule"] for entry in found["report"]["removed"]]
+    if "colspan" in html:
+        assert block["attrs"]["cells"][0][2] == {"text": "", "header": False, "colspan": 2}
+
+
+@pytest.mark.parametrize(
     ("cell", "text", "marks"),
     [
         ("<p>one</p><p>two</p>", "one\ntwo", []),
@@ -183,6 +243,8 @@ def test_a_row_span_covers_the_rows_it_does_in_a_browser(html: str, spans: list[
         ),
         ("a<img alt=✓>b", "a✓b", []),  # an image's alt is text in its line
         ("a<pre></pre>", "a", []),  # code of no text keeps no line
+        ("a<pre></pre>b", "a\nb", []),  # though between text it is a block, as an empty paragraph is
+        ("a<p></p>b", "a\nb", []),
         ("<pre>\n</pre>b", "b", []),  # nor one of the newline a <pre> starts with
         (
             "<del><pre>  x </pre></del>",
@@ -403,6 +465,24 @@ def test_math_in_code_is_code_as_written() -> None:
         assert (code["type"], code["text"], code["attrs"]["raw_code"]) == ("code", "beforexafter", "beforexafter")
 
 
+@pytest.mark.parametrize(
+    "inner",
+    [
+        '<pre class="katex-display"><math><mi>y</mi></math></pre>',
+        '<span class="katex-display"><math><mi>y</mi></math></span>',
+    ],
+    ids=["in code", "not in code"],
+)
+def test_katex_in_a_formula_is_the_formula_s_mathml_as_written(inner: str) -> None:
+    """ADR-057 points 6 and 7: KaTeX's math in a formula's MathML is not marked: the formula's MathML is the page's,
+    as written, and so is its length (exactly 200,000 characters kept)."""
+    frame = f'<math display="block"><mi>x</mi><annotation-xml>{inner}<mtext></mtext></annotation-xml></math>'
+    html = frame.replace("<mtext></mtext>", "<mtext>" + "z" * (200_000 - len(frame)) + "</mtext>")
+    [math] = cleaned(html)
+    assert math["attrs"]["mathml"] == html
+    assert len(math["attrs"]["mathml"]) == 200_000
+
+
 def test_what_is_beside_katex_s_math_is_read() -> None:
     """ADR-057 point 6: KaTeX's display math is the <math> in it, marked as display math where it is; nothing else in
     the wrapper is lost."""
@@ -579,6 +659,30 @@ def test_cells_and_their_addresses_are_counted_one_by_one(monkeypatch: pytest.Mo
     assert made == ["/t"]
 
 
+@pytest.mark.parametrize(
+    "inner",
+    ["{t}", "<span>{t}</span>", "<a href='/t'>{t}</a>", "<del>{t}</del>"],
+    ids=["in it", "in an element of no mark", "in a link", "in a deletion"],
+)
+def test_a_table_of_data_in_a_heading_is_a_block_of_its_own(inner: str) -> None:
+    """ADR-057 point 3 (ADR-056 point 6): a table of data in a heading is a block of its own, read outside the
+    heading's text, which is a heading before and after it; a mark around it is on its cells; the page's title, with
+    no <title>, is its first heading."""
+    data = "<table><tr><td>x<td>y</table>"
+    found = extracting.extract(f"<h2>前{inner.format(t=data)}后</h2>", URL)
+    blocks = found["blocks"]
+    assert [(b["type"], b["text"], b["attrs"].get("level")) for b in blocks] == [
+        ("heading", "前", 2), ("table", "x\ty", None), ("heading", "后", 2)]  # fmt: skip
+    marks = [cell.get("marks") for cell in blocks[1]["attrs"]["cells"][0]]
+    if "href" in inner:
+        assert marks == [[{"type": "link", "start": 0, "end": 1, "href": "https://e.org/t"}]] * 2
+    elif "del" in inner:
+        assert marks == [[{"type": "del", "start": 0, "end": 1}]] * 2
+    else:
+        assert marks == [None, None]
+    assert found["title"] == "前"
+
+
 def test_code_in_a_table_s_caption_is_its_text_as_written() -> None:
     """ADR-057 point 3: code in a table's caption is its text as written (math in it too), collapsed as the
     caption's is; none of its MathML is bounded (point 7)."""
@@ -600,6 +704,26 @@ def test_a_tex_annotation_s_text_is_its_own() -> None:
                            (tex.format("a<annotation-xml>bad</annotation-xml>"), "a")):  # fmt: skip
         [math] = cleaned(f"<math display=block><mi>x</mi>{html}</math>")
         assert (math["text"], math["attrs"]["notation"]) == (expected, "tex")
+
+
+def test_a_table_s_text_counts_as_its_cells_are_made(monkeypatch: pytest.MonkeyPatch) -> None:
+    """ADR-056 point 12, ADR-057 point 7: a cell's text is in the answer twice (its cell's, the table's): with 10,000
+    bytes for the answer, six cells of 1,000 characters are past it before the seventh is made (its address is not
+    resolved)."""
+    made: list[str] = []
+    resolve = extracting._url
+
+    def counted(base: str, value: Any, schemes: tuple[str, ...]) -> str | None:
+        made.append(str(value))
+        return resolve(base, value, schemes)
+
+    monkeypatch.setattr(extracting, "_url", counted)
+    monkeypatch.setattr(extracting, "OUTPUT_MAX", 10_000)
+    cells = "".join("<td>" + "x" * 1_000 for _ in range(6)) + "<td><a href='/seventh'>y</a>"
+    with pytest.raises(Invalid) as caught:
+        extracting.extract(f"<table><tr>{cells}<td>z</table>", URL)
+    assert caught.value.code == "AST_LIMIT_EXCEEDED"
+    assert made == []
 
 
 def test_addresses_in_cells_count_in_the_answer(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -661,6 +785,27 @@ def test_marks_are_trimmed_in_one_pass_over_the_text() -> None:
         monitoring.free_tool_id(tool)
     assert [b["type"] for b in found] == ["paragraph", "paragraph"]
     assert len(found[0]["text"]) == 20_002
+
+
+@pytest.mark.parametrize("space", ["\u3000", "\u00a0"])
+def test_marks_over_wide_whitespace_are_told_in_one_pass(monkeypatch: pytest.MonkeyPatch, space: str) -> None:
+    """512 marks around 20,000 U+3000 (or U+00A0: no line breaks, so none are trimmed): whether a mark holds text is
+    found without a search of its text for each mark (the characters NOT_SPACE searches are counted: under ten times
+    the text's, where a search per mark would be 512 times it)."""
+    real = extracting.NOT_SPACE
+    searched = 0
+
+    class Counted:
+        def search(self, text: str, start: int = 0, end: int | None = None) -> Any:
+            nonlocal searched
+            end = len(text) if end is None else end
+            searched += max(end - start, 0)
+            return real.search(text, start, end)
+
+    monkeypatch.setattr(extracting, "NOT_SPACE", Counted())
+    found = cleaned("<p>a" + "<del>" * 512 + space * 20_000 + "</del>" * 512 + "b</p>")
+    assert len(found[0]["text"]) == 20_002
+    assert searched < 200_000
 
 
 def test_mathml_is_bounded_in_the_body_only() -> None:
