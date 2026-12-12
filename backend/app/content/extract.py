@@ -1232,8 +1232,10 @@ def extract(html: str, url: str, xhtml: bool = False) -> dict[str, Any]:
     folded (see the module's docstring); `xhtml`: the page is XHTML (application/xhtml+xml), read as XML reads it: a
     CDATA section is text, a <pre>'s first newline is kept."""
     sys.setrecursionlimit(max(sys.getrecursionlimit(), 4 * DOM_DEPTH + 1000))  # a block per element, nested
-    # U+0000 left out: a browser ignores it in a page's body, and a version's jsonb cannot hold it (ADR-058 point 4)
-    soup = BeautifulSoup(html.replace("\x00", ""), "html.parser")
+    # U+0000 as U+FFFD, before parsing: the HTML tokenizer writes it so in tag names, attributes, comments and raw text,
+    # and replaced, not left out, it joins nothing into a tag or a character reference (ADR-058 point 4); a version's
+    # jsonb cannot hold it
+    soup = BeautifulSoup(html.replace("\x00", "\ufffd"), "html.parser")
     if xhtml:  # XML: a CDATA section is text, as written (in HTML it is a comment)
         for section in [node for node in soup.descendants if isinstance(node, CData)]:
             section.replace_with(NavigableString(str(section)))

@@ -25,7 +25,8 @@ there), so the receipt follows the save until the page is read (ADR-058 point 2)
    its link and original kept, and ends the item.
 
 The lease lost (the `lost` event: the database may still hold it), nothing is written: the attempt is dropped whatever
-it came to, and a write-back that sees it last, under the locks it waited for, rolls back (ADR-058 point 4).
+it came to (an error it raised too), and a write-back that sees it last, under the locks it waited for (the job's row
+the last of them), rolls back (ADR-058 point 4).
 """
 
 import json
@@ -41,7 +42,7 @@ from app import jobs, pipeline, storage, worker
 from app.config import AppConfig
 from app.content import canonical, extract, page, sandbox
 from app.content.canonical import Invalid
-from app.db import WORKSPACE_SETTING
+from app.db import WORKSPACE_SETTING, RuntimeRoleError
 
 EXTRACT = "extract"
 EXTRACT_VERSION = 1  # the dedupe key's pipeline version (docs/09 section 3), and the parser's
@@ -89,16 +90,16 @@ ADD_SOURCE = text(
        VALUES (:ws, :version, :artifact, 'source') ON CONFLICT DO NOTHING"""
 )
 # docs/06: a version made current in one transaction, the resource's revision one more, its language the version's
-# (none: the resource's as it was).
+# (none: the resource's as it was). Run once the resource's row is locked: its time is after whatever that waited for.
 MAKE_CURRENT = text(
     """UPDATE resources r SET current_version_id = v.id, processing_state = 'ready', revision = r.revision + 1,
                               content_language = COALESCE(NULLIF(v.canonical_ast->>'language', ''), r.content_language),
-                              updated_at = now()
+                              updated_at = statement_timestamp()
        FROM content_versions v
        WHERE r.workspace_id = :ws AND r.id = :id AND v.workspace_id = :ws AND v.id = :version"""
 )
 FAIL_RESOURCE = text(
-    """UPDATE resources SET processing_state = 'failed', updated_at = now()
+    """UPDATE resources SET processing_state = 'failed', updated_at = statement_timestamp()
        WHERE workspace_id = :ws AND id = :id AND current_version_id IS NULL AND processing_state = 'partial'"""
 )
 
@@ -109,6 +110,7 @@ def _failed(w: jobs.Writes, ws: UUID, payload: Mapping[str, Any], code: str) -> 
     succeeded, its link and original there."""
     item, resource = UUID(str(payload["item_id"])), UUID(str(payload["resource_id"]))
     pipeline.lock_save(w, ws, item)
+    w.execute(LOCK_RESOURCE, {"ws": ws, "id": resource})  # first: its time is after whatever this waited for
     w.execute(FAIL_RESOURCE, {"ws": ws, "id": resource})
     pipeline.end_fetch(w, ws, item, resource, blocked=False)
 
@@ -149,21 +151,26 @@ def wanted(row: Any, artifact: UUID) -> bool:
     )
 
 
-def _ended(ws: UUID, item: UUID, resource: UUID, lost: threading.Event) -> jobs.WriteBack:
+def _ended(ws: UUID, item: UUID, resource: UUID, held: Callable[[jobs.Writes], None]) -> jobs.WriteBack:
     """The item ended with no version written: succeeded, its link and original there."""
 
     def write(w: jobs.Writes) -> None:
         pipeline.end_fetch(w, ws, item, resource, blocked=False)
-        _held(lost)
+        held(w)
 
     return write
 
 
-def _held(lost: threading.Event) -> None:
-    """A write-back's last check, under the locks it waited for: the lease lost, it rolls back (the worker writes
-    nothing)."""
-    if lost.is_set():
-        raise jobs.LeaseLost("lease lost while the write-back waited")
+def _held(job: jobs.Claimed, lost: threading.Event) -> Callable[[jobs.Writes], None]:
+    """A write-back's last check: the job's row taken (jobs takes it next, after the write-back, and then waits for no
+    other row), the lease lost, the write-back rolls back (LeaseLost: the worker writes nothing)."""
+
+    def check(w: jobs.Writes) -> None:
+        w.execute(jobs.LOCK, {"id": job.id, "ws": job.workspace_id})
+        if lost.is_set():
+            raise jobs.LeaseLost("lease lost while the write-back waited")
+
+    return check
 
 
 def _scope(conn: Connection, ws: UUID) -> None:
@@ -173,8 +180,9 @@ def _scope(conn: Connection, ws: UUID) -> None:
 def document(found: Any, kind: str, record: page.Captured) -> tuple[dict[str, Any], dict[str, Any]]:
     """The child's answer as a document checked whole (canonical.checked), and the cleaning report with the encoding;
     Invalid with PARSER_OUTPUT for an answer not of the entry's shape (its source not the record's, its report not as
-    ADR-056 point 4 has it, U+0000 anywhere: jsonb cannot hold it), with the check's code for a document that fails
-    it. The source is the record's (`record`, read by the parent from the original it checked)."""
+    ADR-056 point 4 has it, its images not extract's, U+0000 or a lone surrogate anywhere: jsonb cannot hold them),
+    with the check's code for a document that fails it. The source is the record's (`record`, read by the parent from
+    the original it checked)."""
     if (
         record.media_type not in page.HTML  # the child's NOT_HTML: an answer for it is a lie
         or not isinstance(found, dict)
@@ -188,13 +196,10 @@ def document(found: Any, kind: str, record: page.Captured) -> tuple[dict[str, An
               "published_at": found["published_at"], "captured_at": record.captured_at}  # fmt: skip
     made = {"schema_version": "1.0", "title": found["title"], "language": found["language"], "source": source,
             "blocks": found["blocks"]}  # fmt: skip
+    if not _storable(made) or not _storable(found["report"]):  # first: a lone surrogate fails the check too
+        raise Invalid(OUTPUT)
     canonical.checked(made)
-    if (
-        not _reported(found["report"], made)
-        or not _unarchived(made)
-        or not _storable(made)
-        or not _storable(found["report"])
-    ):
+    if not _reported(found["report"], made) or not _unarchived(made):
         raise Invalid(OUTPUT)
     return made, {**found["report"], "encoding": found["encoding"]}
 
@@ -202,7 +207,7 @@ def document(found: Any, kind: str, record: page.Captured) -> tuple[dict[str, An
 def _reported(report: Any, made: dict[str, Any]) -> bool:
     """Whether `report` is a cleaning report as ADR-056 point 4 has it: each removal (at most REPORT_MAX) a rule the
     cleaning records, a locator, a count of characters; how many more were removed, when the list is full; the ids of
-    the document's folded blocks, in its order."""
+    the document's folded blocks, in its order, each a paragraph with attrs.folded true (ADR-056 point 10)."""
     if type(report) is not dict or set(report) != REPORT:
         return False
     removed, more = report["removed"], report["removed_more"]
@@ -218,7 +223,12 @@ def _reported(report: Any, made: dict[str, Any]) -> bool:
             return False
         if not 0 < len(locator) <= LOCATOR_MAX or type(chars) is not int or chars < 0:
             return False
-    folded = [block["id"] for block in canonical.walk(made["blocks"]) if block["attrs"].get("folded") is True]
+    folded = []
+    for block in canonical.walk(made["blocks"]):
+        if "folded" in block["attrs"]:
+            if block["attrs"]["folded"] is not True or block["type"] != "paragraph":
+                return False  # only a paragraph folds, as extract marks it
+            folded.append(block["id"])
     return bool(report["folded"] == folded)
 
 
@@ -263,7 +273,7 @@ def _kept(
     resource: UUID,
     artifact: UUID,
     version: Callable[[jobs.Writes], UUID],
-    lost: threading.Event,
+    held: Callable[[jobs.Writes], None],
 ) -> jobs.WriteBack:
     """The version (`version` writes or finds it) made the resource's current one, the original its source, when the
     resource still wants it (wanted); the item ends either way."""
@@ -275,7 +285,7 @@ def _kept(
             w.execute(ADD_SOURCE, {"ws": ws, "version": current, "artifact": artifact})
             w.execute(MAKE_CURRENT, {"ws": ws, "id": resource, "version": current})
         pipeline.end_fetch(w, ws, item, resource, blocked=False)
-        _held(lost)
+        held(w)
 
     return write
 
@@ -316,26 +326,33 @@ def _written(
 
 
 def run(engine: Engine, config: AppConfig, job: jobs.Claimed, lost: threading.Event) -> worker.Outcome:
-    outcome = _attempt(engine, config, job, lost)
+    try:
+        outcome = _attempt(engine, config, job, lost)
+    except RuntimeRoleError:
+        raise  # the worker stops on it, wherever it is found
+    except Exception as error:
+        if lost.is_set():  # no handler_error written for it either (nor, at the last attempt, the job failed)
+            return worker.Drop(f"lease lost; the attempt raised {type(error).__name__}")
+        raise
     if lost.is_set():  # whatever the attempt came to (a failure too: the database may still hold the lease)
         return worker.Drop("lease lost while the page was read")
     return outcome
 
 
 def _attempt(engine: Engine, config: AppConfig, job: jobs.Claimed, lost: threading.Event) -> worker.Outcome:
-    ws = job.workspace_id
+    ws, held = job.workspace_id, _held(job, lost)
     resource, item = UUID(str(job.payload["resource_id"])), UUID(str(job.payload["item_id"]))
     artifact = UUID(str(job.payload["artifact_id"]))
     with engine.begin() as conn:
         _scope(conn, ws)
         row = conn.execute(READ, {"ws": ws, "id": resource}).one_or_none()
         if row is None or not wanted(row, artifact):
-            return worker.Done(write=_ended(ws, item, resource, lost))
+            return worker.Done(write=_ended(ws, item, resource, held))
         there = conn.execute(SAME_VERSION, _same(ws, resource, artifact)).one_or_none()
         if there is not None:  # made before (docs/09 section 4): used as it is, or none is made
             if there.status != "validated":
                 return worker.Fail(NOT_VALIDATED)
-            used = _kept(ws, item, resource, artifact, lambda w: _validated(w, _same(ws, resource, artifact)), lost)
+            used = _kept(ws, item, resource, artifact, lambda w: _validated(w, _same(ws, resource, artifact)), held)
             return worker.Done(write=used)
         try:
             original, data = storage.read(conn, config, ws, artifact)
@@ -357,7 +374,7 @@ def _attempt(engine: Engine, config: AppConfig, job: jobs.Claimed, lost: threadi
         made, report = document(found, row.source_kind, record)
     except Invalid as wrong:
         return worker.Fail(wrong.code)
-    return worker.Done(write=_kept(ws, item, resource, artifact, _written(ws, resource, original, made, report), lost))
+    return worker.Done(write=_kept(ws, item, resource, artifact, _written(ws, resource, original, made, report), held))
 
 
 def handler(config: AppConfig, engine: Engine | None = None) -> worker.Handler:

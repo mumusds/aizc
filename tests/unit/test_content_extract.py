@@ -434,10 +434,28 @@ def test_text_is_collapsed_as_shown_and_marked(html: str, text: str, marks: list
     assert (block["text"], block["attrs"].get("marks", [])) == (text, marks)
 
 
-def test_u_0000_is_left_out_as_a_browser_leaves_it_out_of_a_page_s_body() -> None:
+def test_u_0000_is_u_fffd_as_the_html_tokenizer_writes_it() -> None:
+    """R3-F03: replaced before parsing, not left out: the page is tokenized as it was written (ADR-058 point 4)."""
     found = cleaned("<title>a\x00b</title><p>x\x00y <a href='/q\x00'>l</a></p><pre>p\x00q</pre>")
-    assert (found["title"], shape(found["blocks"])) == ("ab", [("paragraph", "xy l"), ("code", "pq")])
-    assert found["blocks"][0]["attrs"]["marks"][0]["href"] == "https://e.org/q"
+    assert (found["title"], shape(found["blocks"])) == ("a\ufffdb", [("paragraph", "x\ufffdy l"), ("code", "p\ufffdq")])
+    assert found["blocks"][0]["attrs"]["marks"][0]["href"] == "https://e.org/q\ufffd"  # as other non-ASCII is kept
+
+
+@pytest.mark.parametrize(
+    ("html", "expected"),
+    [
+        ("<pre>a<\x00b>c</pre>", [("code", "a<\ufffdb>c")]),  # no tag made: the code as written
+        ("<p>x<scr\x00ipt>正文</scr\x00ipt>y</p>", [("paragraph", "x正文y")]),  # no script made: its text is the page's
+        ("<pre>\x00\nx</pre>", [("code", "\ufffd\nx")]),  # the newline not the first after <pre>: kept
+        ("<p>&am\x00p;</p>", [("paragraph", "&am\ufffdp;")]),  # no character reference made
+    ],
+    ids=["a tag", "a script", "a newline after pre", "a reference"],
+)
+def test_u_0000_makes_no_new_token(html: str, expected: list[tuple[Any, ...]]) -> None:
+    found = cleaned(html)
+    assert shape(found["blocks"]) == expected
+    code = [block for block in found["blocks"] if block["type"] == "code"]
+    assert [block["attrs"]["raw_code"] for block in code] == [block["text"] for block in code]
 
 
 @pytest.mark.parametrize(
