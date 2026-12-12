@@ -22,7 +22,7 @@ from typing import Any
 
 import pytest
 
-from app import fetch
+from app import fetch, links
 from app.ai import outbound
 from app.config import AppConfig, RecordingEndpoint
 from app.fetch import Failed, Refused
@@ -871,11 +871,11 @@ def test_dot_segments_are_removed_in_linear_time() -> None:
             started = time.perf_counter()
             for path in paths:
                 for _ in range(3):
-                    fetch._without_dots(path)
+                    links.without_dots(path)
             best = min(best, time.perf_counter() - started)
         return best
 
-    assert fetch._without_dots("/" + "a/./b/../" * 3 + "c") == "/a/a/a/c"  # the cursor keeps the result
+    assert links.without_dots("/" + "a/./b/../" * 3 + "c") == "/a/a/a/c"  # the cursor keeps the result
     assert cost(32000) < 8 * cost(8000)
 
 
