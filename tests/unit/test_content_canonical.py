@@ -7,9 +7,11 @@ import copy
 import enum
 import hashlib
 import json
+import sys
 import tracemalloc
 import weakref
 from collections.abc import Callable, Iterator
+from types import FrameType
 from typing import Any
 
 import pytest
@@ -252,6 +254,21 @@ def test_every_block_type_the_contract_has_is_taken(kind: str) -> None:
     assert canonical.checked(doc) is doc
 
 
+OTHER_ATTRS: list[tuple[str, dict[str, Any]]] = [
+    ("code", {"raw_code": "x\n", "language": "python", "highlight": [1]}),
+    ("heading", {"level": 2, "marks": [{"start": 0, "end": 1}]}),
+    ("image", {"image_state": "missing", "artifact_id": None, "alt": "图", "width": 640}),
+]
+
+
+@pytest.mark.parametrize(("kind", "attrs"), OTHER_ATTRS, ids=[kind for kind, _ in OTHER_ATTRS])
+def test_a_typed_block_takes_attributes_of_its_own_and_others_too(kind: str, attrs: dict[str, Any]) -> None:
+    # `attrs` is an open object for every type (review R6-03)
+    doc = document(block(kind, "文", attrs))
+    SCHEMA.validate(doc)
+    assert canonical.checked(doc) is doc
+
+
 @pytest.mark.parametrize("state", IMAGE_STATES)
 def test_every_image_state_the_contract_has_is_taken(state: str) -> None:
     attrs = {"image_state": state, "artifact_id": UUID if state == "archived" else None, "alt": "图"}
@@ -366,6 +383,17 @@ def test_a_number_hashes_as_its_value_whatever_its_notation(written: str, read_b
     assert fidelity.frozen(made[:1]) == fidelity.frozen(made[1:])
 
 
+def test_whole_numbers_past_a_float_s_precision_are_written_whole() -> None:
+    # 2**53 and the next: a float has no room for the second (review R6-01)
+    assert canonical.canonical_json({"n": 9007199254740992}) == b'{"n":9007199254740992}'
+    assert canonical.canonical_json({"n": 9007199254740993}) == b'{"n":9007199254740993}'
+    before = [block("table", "n", {"cells": [[9007199254740992]]}, id="b_t")]
+    after = [block("table", "n", {"cells": [[9007199254740993]]}, id="b_t")]
+    assert canonical.block_hash(before[0]) != canonical.block_hash(after[0])
+    assert fidelity.frozen(before) != fidelity.frozen(after)
+    assert not fidelity.preserved(before, after)
+
+
 def test_a_number_with_a_fraction_and_a_truth_stay_as_they_are() -> None:
     assert (
         canonical.canonical_json([1.5e-07, 0.1, -2.5, True, False, 1, None]) == b"[1.5e-07,0.1,-2.5,true,false,1,null]"
@@ -465,6 +493,42 @@ def test_the_walk_reads_no_block_past_the_limit() -> None:
         for _ in canonical.walk(siblings):
             pass
     assert (caught.value.code, siblings.read) == ("AST_LIMIT_EXCEEDED", 20_001)
+
+
+def _lines_walked(doc: dict[str, Any]) -> int:
+    """How many lines of canonical.walk ran while `checked` refused the document (sys.settrace: a count, not a time)."""
+    walk_code, count = canonical.walk.__code__, 0
+
+    def tracer(frame: FrameType, event: str, arg: Any) -> Any:
+        nonlocal count
+        if frame.f_code is not walk_code:
+            return None
+        count += event == "line"
+        return tracer
+
+    sys.settrace(tracer)
+    try:
+        with pytest.raises(Invalid) as caught:
+            canonical.checked(doc)
+    finally:
+        sys.settrace(None)
+    assert caught.value.code == "AST_LIMIT_EXCEEDED"
+    return count
+
+
+@pytest.mark.parametrize("where", ["top", "nested"])
+def test_the_walk_stops_at_the_same_place_whatever_lies_past_the_limit(where: str) -> None:
+    # two documents alike up to the limit, one with twice as many blocks past it: the walk does the same work on each,
+    # so nothing past the limit is read, under a block too (review R6-02)
+    leaf = block("paragraph", "叶")
+
+    def wide(count: int) -> dict[str, Any]:
+        doc = copy.deepcopy(FIXTURE)
+        siblings = [leaf] * count
+        doc["blocks"] = siblings if where == "top" else [block("list", "", id="b_wide", children=siblings)]
+        return doc
+
+    assert _lines_walked(wide(30_000)) == _lines_walked(wide(60_000))
 
 
 class Unreadable(list[Any]):
