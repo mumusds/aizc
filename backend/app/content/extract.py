@@ -904,7 +904,7 @@ class _Cleaner:
     def paragraph(self, inline: _Inline, where: Tag) -> list[dict[str, Any]]:
         """A paragraph of `inline`'s text; in a heading, a heading of its level."""
         text, marks = inline.done()
-        if not text.strip():
+        if not text:  # whitespace alone is no text (done())
             return []
         attrs: dict[str, Any] = {"marks": marks} if marks else {}
         if self.level is not None:
@@ -988,7 +988,7 @@ class _Cleaner:
             own = self.inline()
             children = self.blocks_of(tag.children, tag, own)
             text, marks = own.done()
-            if not text.strip() and not children:
+            if not text and not children:
                 return []
             return [self.block("quote", tag, text, {"marks": marks} if marks else {}, children)]
         if tag.name == "hr":
