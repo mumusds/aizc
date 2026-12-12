@@ -234,9 +234,10 @@ def test_the_blog_s_marks_code_and_metadata() -> None:
         ("<main>甲<a href='/x'>X</a> <a href='/y'>Y</a>乙</main><main>正文页</main>", [("paragraph", "正文页")]),
         ("<div><p>甲<a href='/x'>X</a> <a href='/y'>Y</a>乙</p></div><div><p>正文页</p></div>",
          [("paragraph", "正文页")]),
-        # whitespace counts as shown: a part indented on many lines holds no more text for it
-        ("<article>\n\n\n          \n<p>短</p>\n\n          </article><main><p>正文内容</p></main>",
-         [("paragraph", "正文内容")]),
+        # whitespace counts as shown: a run of spaces in a part's text is one (whitespace alone between tags the parser
+        # already makes one newline)
+        ("<article><p>甲" + " " * 40 + "乙</p></article><main><p>正文内容很长</p></main>",
+         [("paragraph", "正文内容很长")]),
         # text between two links is the part's, as text before and after them is
         ("<article><p><a href='/a'>甲</a>这里是正文的文字<a href='/b'>乙</a></p></article><main><p>短</p></main>",
          [("paragraph", "甲这里是正文的文字乙")]),
