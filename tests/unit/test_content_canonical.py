@@ -231,6 +231,35 @@ def test_every_source_kind_the_contract_has_is_taken(kind: str) -> None:
     assert canonical.checked(doc) is doc
 
 
+SCHEMA_BLOCK: dict[str, Any] = SCHEMA.schema["$defs"]["Block"]
+NEEDED_ATTRS: dict[str, dict[str, Any]] = {
+    "code": {"raw_code": "x\n"},
+    "heading": {"level": 2},
+    "image": {"image_state": "missing", "artifact_id": None, "alt": "图"},
+}
+IMAGE_STATES: list[str] = next(
+    rule["then"]["properties"]["attrs"]["properties"]["image_state"]["enum"]
+    for rule in SCHEMA_BLOCK["allOf"]
+    if "image_state" in rule["then"]["properties"]["attrs"].get("required", [])
+)
+
+
+@pytest.mark.parametrize("kind", SCHEMA_BLOCK["properties"]["type"]["enum"])
+def test_every_block_type_the_contract_has_is_taken(kind: str) -> None:
+    # review R5-03
+    doc = document(block(kind, "文", NEEDED_ATTRS.get(kind, {})))
+    SCHEMA.validate(doc)
+    assert canonical.checked(doc) is doc
+
+
+@pytest.mark.parametrize("state", IMAGE_STATES)
+def test_every_image_state_the_contract_has_is_taken(state: str) -> None:
+    attrs = {"image_state": state, "artifact_id": UUID if state == "archived" else None, "alt": "图"}
+    doc = document(block("image", "", attrs))
+    SCHEMA.validate(doc)
+    assert canonical.checked(doc) is doc
+
+
 def test_what_the_schema_allows_is_allowed() -> None:
     archived = block("image", "", {"image_state": "archived", "artifact_id": UUID, "alt": "图", "caption": "说明"})
     other = block("table", "a|b", {"cells": [["a", "b"]], "anything": None}, id="b_table")  # attrs are open
@@ -428,15 +457,30 @@ class Counted(list[Any]):
             yield item
 
 
-@pytest.mark.parametrize(("where", "read"), [("top", 20_001), ("nested", 20_000)])
-def test_the_walk_reads_no_block_past_the_limit(where: str, read: int) -> None:
-    # at the top, the 20,001st block is past the limit; under one block, its 20,000th child is (review R2-04)
-    leaf = block("paragraph", "叶")
-    siblings = Counted([leaf] * 30_000)
+def test_the_walk_reads_no_block_past_the_limit() -> None:
+    # the 20,001st block is past the limit (review R2-04); walk reads the sequence it is given as it goes (checked
+    # gives it a document's own list; a block's children are read the same way, one level's iterator each)
+    siblings = Counted([block("paragraph", "叶")] * 30_000)
+    with pytest.raises(Invalid) as caught:
+        for _ in canonical.walk(siblings):
+            pass
+    assert (caught.value.code, siblings.read) == ("AST_LIMIT_EXCEEDED", 20_001)
+
+
+class Unreadable(list[Any]):
+    """A list of another kind, which may not be read through."""
+
+    def __iter__(self) -> Iterator[Any]:
+        raise TypeError("not to be read")
+
+
+@pytest.mark.parametrize("where", ["the blocks", "a block's children"])
+def test_a_list_of_another_kind_is_refused_before_it_is_read(where: str) -> None:
+    # review R5-01
+    odd = Unreadable([block("paragraph", "一")])
     doc = copy.deepcopy(FIXTURE)
-    doc["blocks"] = siblings if where == "top" else [block("list", "", id="b_wide", children=siblings)]
-    assert code(lambda: canonical.checked(doc)) == canonical.LIMIT
-    assert siblings.read == read
+    doc["blocks"] = odd if where == "the blocks" else [block("list", "", id="b_l", children=odd)]
+    assert code(lambda: canonical.checked(doc)) == "AST_INVALID"
 
 
 @pytest.mark.parametrize("where", ["top", "nested"])
@@ -604,6 +648,17 @@ def test_frozen_is_the_frozen_blocks_hashes_in_document_order() -> None:
     ]
     assert fidelity.frozen(tree) == [reference_frozen_hash(b) for b in (inner_code, inner_math, table)]
     assert fidelity.frozen([block("paragraph", "无")]) == []
+
+
+def test_a_frozen_block_comes_before_the_frozen_blocks_inside_it() -> None:
+    # document order is a block, then what it holds (review R5-02)
+    def code_block() -> dict[str, Any]:
+        return block("code", "x = 1\n", {"raw_code": "x = 1\n"}, id="b_c")
+
+    holding = [block("table", "", {"cells": [["x = 1"]]}, id="b_t", children=[code_block()])]
+    assert fidelity.frozen(holding) == [reference_frozen_hash(holding[0]), reference_frozen_hash(code_block())]
+    moved = [code_block(), block("table", "", {"cells": [["x = 1"]]}, id="b_t")]  # the text the same
+    assert not fidelity.preserved(holding, moved)
 
 
 @pytest.mark.parametrize(

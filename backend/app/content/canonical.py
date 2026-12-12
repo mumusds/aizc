@@ -203,9 +203,9 @@ _DONE = object()  # a level's siblings all read
 
 def walk(blocks: Sequence[Any]) -> Iterator[Mapping[str, Any]]:
     """Every block, in document order, within the bounds (LIMIT); a block that is its own ancestor is CYCLE, anything
-    not a JSON object (a dict) with a list of children INVALID, nothing read from it first (R4-02). Lazily: a caller
-    may stop early, the bounds hold for what it saw. One block at a time, each level's siblings read as it goes: past
-    the bounds, the rest is never laid out (R1-03)."""
+    not a JSON object (a dict) with a JSON array (a list) of children INVALID, nothing read from it first (R4-02,
+    R5-01); the sequence given is read as given. Lazily: a caller may stop early, the bounds hold for what it saw. One
+    block at a time, each level's siblings read as it goes: past the bounds, the rest is never laid out (R1-03)."""
     levels: list[tuple[Iterator[Any], frozenset[int]]] = [(iter(blocks), frozenset())]
     seen = 0
     while levels:
@@ -218,7 +218,7 @@ def walk(blocks: Sequence[Any]) -> Iterator[Mapping[str, Any]]:
             raise Invalid(LIMIT)
         if id(block) in ancestors:
             raise Invalid(CYCLE)
-        if type(block) is not dict or not isinstance(block.get("children"), list):  # read from a JSON object alone
+        if type(block) is not dict or type(block.get("children")) is not list:  # JSON's own object and array (R5-01)
             raise Invalid(INVALID)
         seen += 1
         yield block
@@ -228,7 +228,7 @@ def walk(blocks: Sequence[Any]) -> Iterator[Mapping[str, Any]]:
 def checked(document: Mapping[str, Any]) -> Mapping[str, Any]:
     """The document it was given, once it is one the contract has (see the module's docstring), or Invalid."""
     blocks = document.get("blocks") if type(document) is dict else None  # nothing read from what is not (R4-02)
-    if not isinstance(blocks, list):
+    if type(blocks) is not list:  # nothing read through a list of another kind (R5-01)
         raise Invalid(INVALID)
     every = list(walk(blocks))  # bounded before anything recurses into it
     try:
