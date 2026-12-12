@@ -21,11 +21,11 @@
 | `contracts/decisions.json` | 28 条锁定的决定 |
 | `contracts/openapi.yaml` | 接口合同，112 个操作 |
 | `contracts/commands.json`、`enums.json` | 15 个斜杠命令；类型、状态、权限、限额 |
-| `contracts/requirements.json` | 62 条需求，各自对应任务、文档、接口、门禁 |
+| `contracts/requirements.json` | 63 条需求，各自对应任务、文档、接口、门禁 |
 | `contracts/vectors/` | 10 个规则测试向量文件：命令匹配、模式识别、敏感检测、提醒解析、链接清单、链接分类、混合输入的拆分、代码块、Obsidian、保险箱信封 |
 | `contracts/i18n/` | 中英文文案目录 |
 | `database/001_initial.sql` | 建表脚本：46 张表，行级隔离 |
-| `tasks/BACKLOG.json` | 64 个任务，分 M0–M7 八个里程碑 |
+| `tasks/BACKLOG.json` | 65 个任务，分 M0–M7 八个里程碑 |
 | `design/` | 设计令牌；网页端、浏览器扩展、管理后台三个可用原型，共 31 个界面（20、4、7）；明暗两套截图 |
 | `docs/` | 41 份说明文档 |
 | `validation/` | 规则、保险箱、连接器的参考实现与测试 |

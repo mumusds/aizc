@@ -120,8 +120,17 @@ def test_scopes_are_known_and_security_is_consistent():
 
 
 def test_auth_and_idempotency_contract():
-    for oid in ('createIngestion', 'createVaultItem', 'createReminder', 'createImport'):
-        assert any(p['in'] == 'header' and p['name'] == 'Idempotency-Key' and p['required'] for p in OPS[oid]['parameters']), oid
+    kept_in = {'createIngestion': ('ingestions', 1), 'createVaultItem': ('vault_items', 8),
+               'createReminder': ('reminders', 8), 'createImport': ('import_sessions', 8)}
+    for oid, (table, least) in kept_in.items():
+        keys = [p for p in OPS[oid]['parameters'] if p['in'] == 'header' and p['name'] == 'Idempotency-Key']
+        assert len(keys) == 1 and keys[0]['required'], oid
+        body = re.search(rf'^CREATE TABLE {table} \((.*?)^\);', SQL, re.S | re.M)
+        column = body and re.search(r'^idempotency_key varchar\((\d+)\)', body.group(1), re.M)
+        assert column, (oid, table)  # the column is there, spelled as the schema spells it
+        # no longer than the column that keeps it (ADR-045): a client is never told it may send a key the server refuses
+        assert (keys[0]['schema']['minLength'], keys[0]['schema']['maxLength']) == (least, 128), oid
+        assert int(column.group(1)) == 128, (oid, table)
     assert {'409', '422', '202'} <= set(OPS['createIngestion']['responses'])
     assert OPS['searchKnowledge']['x-required-scopes'] == ['search:read']
     assert 'stars' not in S['ResourcePatch']['properties']
@@ -324,7 +333,7 @@ def test_requirement_traceability(req):
 
 
 def test_requirements_cover_every_operation_and_ids_are_dense():
-    assert [r['id'] for r in REQS] == [f'R{i:03d}' for i in range(1, 63)]
+    assert [r['id'] for r in REQS] == [f'R{i:03d}' for i in range(1, 64)]
     used = {o for r in REQS for o in r['operation_ids']}
     assert used == set(OPS), sorted(set(OPS) - used)
 
@@ -333,6 +342,9 @@ def test_every_journey_and_decision_is_claimed_by_a_requirement():
     journeys = set(re.findall(r'^## \d+\. (J\d\d) —', read('docs/03_USER_JOURNEYS.md'), re.M))
     assert journeys == {j for r in REQS for j in r['journeys']}
     assert PAGE_IDS == {d for r in REQS for d in r['design']}, '每个界面至少被一条需求引用'
+    for page in load('design/pages.json')['pages']:  # 需求引用的界面，界面清单里也列着这条需求（ADR-045）
+        base = page.get('variant_of', page['id'])
+        assert {r['id'] for r in REQS if base in r['design']} <= set(page['requirements']), page['id']
 
 
 def test_task_graph():
@@ -351,7 +363,7 @@ def test_task_graph():
         done.add(i)
     for i in TASKS:
         visit(i)
-    assert len(done) == 64 and 'T000' in TASKS and 'T099' in TASKS
+    assert len(done) == 65 and 'T000' in TASKS and 'T099' in TASKS
     for t in TASKS.values():
         assert t['status'] in TASK_STATUSES and t['steps'] and t['acceptance'], t['id']
         if t['status'] in {'in_progress', 'done'}:  # 只做依赖已全部完成的任务（ADR-014）
@@ -360,6 +372,7 @@ def test_task_graph():
             assert (R / path).is_file(), (t['id'], path)
         assert set(t['design']) <= PAGE_IDS, (t['id'], t['design'])
     assert set(TASKS['T099']['requirements']) == {r['id'] for r in REQS}
+    assert set(TASKS['T099']['depends_on']) == set(TASKS) - {'T000', 'T099'}  # 发布评测在其余全部任务之后（ADR-045）
 
 
 def test_task_acceptance_is_the_requirement_acceptance():

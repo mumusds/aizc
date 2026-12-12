@@ -346,7 +346,7 @@ def test_a_deleted_record_frees_its_key(app: FastAPI, live_db: LiveDatabase, mak
         ("/__test__/reminders", ""),
         ("/__test__/reminders", "k" * 129),
         ("/__test__/imports", "short"),
-        ("/__test__/imports", "k" * 129),  # the operation allows 200; the column holds 128
+        ("/__test__/imports", "k" * 129),  # past the operation's 128 (ADR-045) and the column's
     ],
 )
 def test_a_key_outside_the_limits_is_refused(
