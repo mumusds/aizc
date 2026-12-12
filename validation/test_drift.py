@@ -88,7 +88,7 @@ def test_numbers_quoted_in_docs_match_reality():
         'journeys': len(set(re.findall(r'\bJ(\d\d) —', read('docs/03_USER_JOURNEYS.md')))),
         'vector_files': len(list((R / 'contracts/vectors').glob('*.json'))),
     }
-    assert actual == {'operations': 112, 'tables': 46, 'requirements': 62, 'tasks': 64, 'pages': 31, 'docs': 41, 'decisions': 28,
+    assert actual == {'operations': 112, 'tables': 46, 'requirements': 63, 'tasks': 65, 'pages': 31, 'docs': 41, 'decisions': 28,
                       'commands': 15, 'journeys': 26, 'vector_files': 10}, actual
     patterns = {
         'operations': r'(\d+) 个(?:接口)?操作', 'tables': r'(\d+) 张表', 'requirements': r'(\d+) 条需求', 'tasks': r'(\d+) 个任务',
@@ -133,7 +133,7 @@ def test_journeys_are_defined_once_each():
 
 def test_goal_and_agent_rules_keep_their_anchors():
     goal, agents = read('goal.md'), read('AGENTS.md')
-    for anchor in ('R001–R062', 'J01–J26', 'G0–G9', 'contracts/decisions.json', 'tasks/IDEAS.md', '.ai/checkpoints.json', 'contracts/vectors/',
+    for anchor in ('R001–R063', 'J01–J26', 'G0–G9', 'contracts/decisions.json', 'tasks/IDEAS.md', '.ai/checkpoints.json', 'contracts/vectors/',
                    'design/tokens.css', '偏航自检', 'docs/26_ADR.md', 'scripts/gen_docs.py', 'BLOCKED'):
         assert anchor in goal, anchor
     for anchor in ('contracts/decisions.json', 'tasks/IDEAS.md', 'contracts/vectors/', 'design/', 'BLOCKED', '不换技术栈'):

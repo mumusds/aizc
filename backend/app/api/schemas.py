@@ -210,7 +210,7 @@ class AIProvider(Body):
     last_checked_at: datetime | None
     input_price: Price
     output_price: Price
-    version: str = Field(pattern=r"^[0-9a-f]{64}$")  # ADR-036: the entry's fingerprint, no key in it
+    version: str = Field(max_length=64, pattern=r"^[0-9a-f]{64}$")  # ADR-036: the entry's fingerprint, no key in it
     retired: bool  # ADR-042: a host entry the instance's host_models no longer offer, judged on its stored address
 
 
@@ -252,7 +252,7 @@ class HostModelShown(Body):
 class AISettings(Body):
     # ADR-042: moves on every save; If-Match of setAISettings names it. A decimal string: a JSON number past 2**53 would
     # not come back from a browser as it was sent.
-    revision: str = Field(pattern=r"^[1-9][0-9]{0,18}$")
+    revision: str = Field(max_length=19, pattern=r"^[1-9][0-9]{0,18}$")
     enabled: bool
     remote_content_policy: RemoteContentPolicy
     daily_budget: Budget
@@ -680,7 +680,7 @@ class TestProviderRequest(Body):
     allow_billable: Annotated[Literal[True], BeforeValidator(_json_true)]
     max_cost: MaxCost
     provider_id: Uuid
-    provider_version: str = Field(pattern=r"^[0-9a-f]{64}$")
+    provider_version: str = Field(max_length=64, pattern=r"^[0-9a-f]{64}$")
 
 
 class JobReceipt(Body):
