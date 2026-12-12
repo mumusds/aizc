@@ -134,16 +134,55 @@ WECHAT_NOISE = ["长按识别二维码关注我们", "微信扫一扫关注该�
 
 
 @pytest.mark.parametrize(
-    ("html", "golden", "noise"), [(BLOG, BLOG_GOLDEN, BLOG_NOISE), (WECHAT, WECHAT_GOLDEN, WECHAT_NOISE)],
+    ("html", "golden", "noise", "images"),
+    [(BLOG, BLOG_GOLDEN, BLOG_NOISE, []), (WECHAT, WECHAT_GOLDEN, WECHAT_NOISE, ["https://mmbiz.example/x/640"])],
     ids=["a blog", "a WeChat article, its body hidden by a style"],
 )  # fmt: skip
-def test_body_retention_is_whole_and_no_noise_is_shown(html: str, golden: list[str], noise: list[str]) -> None:
+def test_body_retention_is_whole_and_no_noise_is_shown(
+    html: str, golden: list[str], noise: list[str], images: list[str]
+) -> None:
     """docs/10 section 5: retention = golden characters kept / golden characters; residue = noise characters shown /
-    characters shown (docs/19: retention at least 99 %, residue at most 1 %; on these samples, all and none)."""
-    seen = shown(cleaned(html))
+    characters shown (docs/19: retention at least 99 %, residue at most 1 %; on these samples, all and none). Block by
+    block, what is shown is the golden text in its order and nothing else, and the images are the body's (R8-F03)."""
+    found = cleaned(html)
+    seen = shown(found)
     lines = set(seen.split("\n"))
     assert sum(len(g) for g in golden if g in lines) / sum(len(g) for g in golden) == 1.0
-    assert sum(len(n) for n in noise if n in seen) / len(seen) == 0.0
+    assert residue(noise, golden, seen) == 0.0
+    assert seen.split("\n") == golden
+    assert [b["attrs"]["src"] for b in canonical.walk(found["blocks"]) if b["type"] == "image"] == images
+
+
+def residue(noise: list[str], golden: list[str], seen: str) -> float:
+    """Noise characters shown / characters shown (docs/10 section 5): a noise character is shown when a run of 4 of
+    the noise's characters it is in is shown outside the golden text, whitespace collapsed to one space (a noise split
+    over blocks or lines, or shown in part, is still found; a run the golden text holds, " to " say, is not noise)."""
+    rest = " ".join(seen.split())
+    for each in golden:
+        rest = rest.replace(" ".join(each.split()), "\0")
+    count = 0
+    for each in noise:
+        text = " ".join(each.split())
+        covered = {n for i in range(len(text) - 3) if text[i : i + 4] in rest for n in range(i, i + 4)}
+        count += len(covered) if len(text) >= 4 else len(text) * (text in rest)
+    return count / len(seen)
+
+
+@pytest.mark.parametrize(
+    ("html", "golden", "noise", "added", "count"),
+    [(BLOG, BLOG_GOLDEN, BLOG_NOISE, "Buy our\ncourse", 14), (BLOG, BLOG_GOLDEN, BLOG_NOISE, "Buy our", 7),
+     (WECHAT, WECHAT_GOLDEN, WECHAT_NOISE, "长按识别二维码\n关注我们", 11),
+     (WECHAT, WECHAT_GOLDEN, WECHAT_NOISE, "长按识别", 4)],
+    ids=["a blog's, split", "a blog's, in part", "a WeChat article's, split", "a WeChat article's, in part"],
+)  # fmt: skip
+def test_the_residue_counts_noise_split_over_lines_or_cut_short(
+    html: str, golden: list[str], noise: list[str], added: str, count: int
+) -> None:
+    """The residue the test above checks finds noise shown split over blocks, or only in part (R8-F03): with none
+    shown on the page, what is added is all of it."""
+    seen = shown(cleaned(html))
+    assert residue(noise, golden, seen) == 0.0
+    assert residue(noise, golden, f"{seen}\n{added}") == count / len(f"{seen}\n{added}")
 
 
 def test_the_blog_s_marks_code_and_metadata() -> None:
@@ -251,6 +290,26 @@ def test_the_blog_s_marks_code_and_metadata() -> None:
         ("<article><p>甲 乙 丙</p></article><main>正文页文</main>", [("paragraph", "正文页文")]),
         # half of the whole page's text, outside its <body> too, where its candidates are found (R7-F01)
         ("<body><main>正文内容</main></body><article>短文</article>", [("paragraph", "正文内容")]),
+        # the body found, or read whole from outside a block, is no inline element: the nearest block or container
+        # around it, as an inline element parts no text (R8-F01); a custom element (a name with a hyphen) is one
+        ("<div>不<span>建议<blockquote><p>示例</p></blockquote>这样</span>做</div>",
+         [("paragraph", "不建议"), ("quote", "", [("paragraph", "示例")]), ("paragraph", "这样做")]),
+        ("<div>不<del>建议<blockquote><p>示例</p></blockquote>这样</del>做</div>",
+         [("paragraph", "不"), ("paragraph", "建议"), ("quote", "", [("paragraph", "示例")]), ("paragraph", "这样"),
+          ("paragraph", "做")]),
+        ("<div>前<span><p>" + "正文段落" * 3 + "</p><p>" + "第二段" * 3 + "</p></span>后</div>",
+         [("paragraph", "前"), ("paragraph", "正文段落" * 3), ("paragraph", "第二段" * 3), ("paragraph", "后")]),
+        ("<div>旁<my-post><p>" + "正文段落" * 3 + "</p><p>" + "第二段" * 3 + "</p></my-post>注</div>",
+         [("paragraph", "正文段落" * 3), ("paragraph", "第二段" * 3)]),
+        # an inline element the page names its main is the body as the page names it, not what is around it
+        ("<div>旁注<span role=main><p>" + "正文段落" * 3 + "</p><p>" + "第二段" * 3 + "</p></span>尾注</div>",
+         [("paragraph", "正文段落" * 3), ("paragraph", "第二段" * 3)]),
+        # in the body, a custom element parts the text around it as a container does; in a heading, it is its text
+        ("<article><div>前<my-card>卡<p>片片片片</p>注</my-card>后</div></article>",
+         [("paragraph", "前"), ("paragraph", "卡"), ("paragraph", "片片片片"), ("paragraph", "注"),
+          ("paragraph", "后")]),
+        ("<h1>如何<my-x>使用<img src='/i.png'>新的</my-x>接口</h1>",
+         [("heading", "如何使用"), ("image", ""), ("heading", "新的接口")]),
         # text between two links is the part's, as text before and after them is
         ("<article><p><a href='/a'>甲</a>这里是正文的文字<a href='/b'>乙</a></p></article><main><p>短</p></main>",
          [("paragraph", "甲这里是正文的文字乙")]),
@@ -513,6 +572,20 @@ def test_a_host_with_a_character_no_host_has_is_none(host: str) -> None:
     assert found["attrs"]["marks"][0]["href"] == "https://e.org/post/y"
 
 
+def test_http_addresses_are_kept_as_https_ones_are() -> None:
+    """Links, images and the base: http as https (ADR-056 points 7 and 9), on an http page too (R8-F04)."""
+    page = "http://e.org/post/1"
+    found = extracting.extract(
+        "<p><a href='x'>t</a><a href='http://o.org/y'>u</a></p><img src='i.png'><img data-src='http://c.org/j.png'>",
+        page,
+    )["blocks"]
+    assert [m["href"] for m in found[0]["attrs"]["marks"]] == ["http://e.org/post/x", "http://o.org/y"]
+    assert [b["attrs"]["src"] for b in found[1:]] == ["http://e.org/post/i.png", "http://c.org/j.png"]
+    based = extracting.extract("<base href='http://cdn.e.org/a/'><p><a href='x'>t</a></p><img src='i.png'>", URL)
+    assert based["blocks"][0]["attrs"]["marks"][0]["href"] == "http://cdn.e.org/a/x"
+    assert based["blocks"][1]["attrs"]["src"] == "http://cdn.e.org/a/i.png"
+
+
 def test_an_ipv6_host_in_brackets_is_one() -> None:
     assert first("<p><a href='https://[2001:db8::1]:8080/x'>t</a></p>")["attrs"]["marks"][0]["href"] == (
         "https://[2001:db8::1]:8080/x"
@@ -616,6 +689,18 @@ ONE_ITEM = [("list", "", [("list_item", "a")])]
          {"ordered": False}),
         ("<ol start=x>lead<li>a</ol>", [("list", "", [("list_item", "", [("paragraph", "lead")]), ("list_item", "a")])],
          {"ordered": True}),
+        # an item in an inline element with no mark is the list's own, as one straight in it (R8-F02)
+        ("<ol><li>甲</li><span><li>乙</li></span><li>丙</li></ol>",
+         [("list", "", [("list_item", "甲"), ("list_item", "乙"), ("list_item", "丙")])], {"ordered": True}),
+        ("<ol><span><li>甲</li></span><li>乙</li></ol>", [("list", "", [("list_item", "甲"), ("list_item", "乙")])],
+         {"ordered": True}),
+        ("<ul><li>甲</li><span>注<li>乙</li></span></ul>",
+         [("list", "", [("list_item", "甲", [("paragraph", "注")]), ("list_item", "乙")])], {"ordered": False}),
+        ("<ul><a href='/1'><li>一</li></a><a href='/2'><li>二</li></a></ul>",
+         [("list", "", [("list_item", "一"), ("list_item", "二")])], {"ordered": False}),
+        # a custom element is a container: what is in it belongs to the item before it
+        ("<ol><li>甲</li><my-li><li>乙</li></my-li></ol>",
+         [("list", "", [("list_item", "甲", [("list_item", "乙")])])], {"ordered": True}),
         ("<ul> </ul><p>x</p>", [("paragraph", "x")], None),
         ("<ul><li>a<li>b</li>c</ul>", [("list", "", [("list_item", "a"), ("list_item", "b", [("paragraph", "c")])])],
          {"ordered": False}),
@@ -639,6 +724,23 @@ def test_lists_keep_their_items_and_what_pages_put_between_them(
     assert shape(found) == expected
     if attrs is not None:
         assert found[0]["attrs"] == attrs
+
+
+def test_an_item_in_a_marked_element_is_the_list_s_own_with_its_mark() -> None:
+    """An item in an inline element with a mark is one of the list's own, the mark on it; what is in the element but
+    not in an item is read as a container's, its mark on each block, and goes to the item before it (R8-F02)."""
+    found = cleaned("<ul><li>甲</li>注<del>删<li>乙</li>尾</del>后<a href='/1'><li>一</li></a></ul>")["blocks"]
+    assert shape(found) == [("list", "", [
+        ("list_item", "甲", [("paragraph", "注"), ("paragraph", "删")]),
+        ("list_item", "乙", [("paragraph", "尾"), ("paragraph", "后")]),
+        ("list_item", "一"),
+    ])]  # fmt: skip
+    marks = [b["attrs"].get("marks") for b in canonical.walk(found)]
+    deleted, linked = (
+        [{"type": "del", "start": 0, "end": 1}],
+        [{"type": "link", "href": "https://e.org/1", "start": 0, "end": 1}],
+    )
+    assert marks == [None, None, None, deleted, deleted, deleted, None, linked]
 
 
 @pytest.mark.parametrize(

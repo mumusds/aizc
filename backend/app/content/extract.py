@@ -12,26 +12,27 @@ Deterministic, no model; run in the parsing child (child.py). In order:
    attribute is kept: a page fetched without running its scripts holds its body that way (a WeChat article's, the rest
    of a "read more"). A form, a header, a footer or an aside is content when it is in the body. In a <pre> nothing is
    dropped but what holds none of the page's content (SILENT): code is kept as written (D11).
-3. The body: the page's <article> with the most text (text outside links only: an <a> with an href; all of the
-   text of one in a link; no whitespace of any kind counts) if it holds at least half of the page's, else each <main>
-   or role=main the same way, else the element whose paragraphs hold the most text, else (and with no text outside
-   links in the page) the whole page; read from outside the outermost list, table, paragraph, quote, code or heading
-   it is in.
+3. The body: the page's <article> with the most text (text outside links only: an <a> with an href; all of the text of
+   one in a link; no whitespace of any kind counts) if it holds at least half of the page's, else each <main> or
+   role=main the same way, else the element whose paragraphs hold the most text, else (and with no text outside links in
+   the page) the whole page; read from outside the outermost list, table, paragraph, quote, code or heading it is in,
+   and from the nearest block, container or custom element around an inline element (unless the page names it its main).
 4. Its content as blocks, in document order: headings, paragraphs, lists and their items, code (a <pre>, its text as
    written), images (where the page says to load them from, with alt and caption; not fetched here), quotes, dividers. A
    container's text is its own; what follows a nested block in it is a paragraph. A heading's text is headings of its
    level around what in it is a block but no container (an image, code…); a figure's own caption that is text alone (no
    block, no mark) is its first own image's, else it is read where it is. An inline element with a mark that holds a
    block is read as a container, its mark on the text of each block in it (a code block's too, as written); one with
-   none parts no text. Whitespace is collapsed as a browser shows it (none before or after a <br>, a line break), a
-   CDATA section is text in XHTML only, and links, code, superscripts, subscripts and deletions are marks on the text
-   (code-point offsets, the outer first). A short paragraph that asks the reader to follow or scan (PROMO) is kept,
-   folded. Ids are b_1, b_2, … in document order; each block's hash is canonical.block_hash. Past the AST's bounds (a
-   block's text, its children, its depth, the blocks in all) the page is refused, AST_LIMIT_EXCEEDED, never cut short;
-   so is a page whose answer is past what the worker reads (child.SKELETON_MAX outside its strings) or the child may
-   write (child.OUTPUT_MAX): counted from below as its blocks are made (a link's address resolved and counted only then,
-   one by one, each address written once resolved once; a mark around many blocks is on each), refused once past, and
-   checked whole by the child's entry.
+   none parts no text, nor does one in a list: an item in it is the list's own (a mark on it, if it has one). A custom
+   element (a hyphen in its name) is a container, outside a heading. Whitespace is collapsed as a browser shows it (none
+   before or after a <br>, a line break), a CDATA section is text in XHTML only, and links, code, superscripts,
+   subscripts and deletions are marks on the text (code-point offsets, the outer first). A short paragraph that asks the
+   reader to follow or scan (PROMO) is kept, folded. Ids are b_1, b_2, … in document order; each block's hash is
+   canonical.block_hash. Past the AST's bounds (a block's text, its children, its depth, the blocks in all) the page is
+   refused, AST_LIMIT_EXCEEDED, never cut short; so is a page whose answer is past what the worker reads
+   (child.SKELETON_MAX outside its strings) or the child may write (child.OUTPUT_MAX): counted from below as its blocks
+   are made (a link's address resolved and counted only then, one by one, each address written once resolved once; a
+   mark around many blocks is on each), refused once past, and checked whole by the child's entry.
 
 Tables and math are slice 4's: until then a table's parts are containers and math is text.
 """
@@ -258,6 +259,12 @@ def _is_link(tag: PageElement) -> bool:
     return isinstance(tag, Tag) and tag.name == "a" and tag.has_attr("href")
 
 
+def _flows(tag: Tag) -> bool:
+    """An element read in the text around it (an inline element: a span, a link, an element not known), not one that
+    parts it (a block, a container, or a custom element: a hyphen in its name, a web component a page lays out)."""
+    return tag.name not in BLOCKS and "-" not in tag.name
+
+
 def _score(tag: Tag) -> int:
     """Characters of text outside links (an <a> with an href; an anchor with none is no link), whitespace of any kind
     not counted (U+00A0, U+3000 too: how much of it shows is the page's style, and whitespace alone makes no
@@ -279,7 +286,8 @@ def _score(tag: Tag) -> int:
 def _root(soup: BeautifulSoup) -> Tag:
     """Step 3 (see the module's docstring): the part found, read whole from outside the outermost list, table,
     paragraph, quote, code or heading it is in, through any wrapper (an article in a quote, a main that is a <pre>, a
-    quote in a <div> in a heading)."""
+    quote in a <div> in a heading); an inline element (a span around paragraphs) read whole from the block or container
+    around it, as its text runs on with the text around it (step 4), unless the page names it its main."""
     whole = soup  # the whole page, outside its <body> too, as its candidates are found in it (a browser moves what
     # follows </body> into the body)
     found = _found(soup, whole)
@@ -289,10 +297,10 @@ def _root(soup: BeautifulSoup) -> Tag:
         if node.name in PARTS or node.name in HEADINGS:
             outer = node
         node = node.parent
-    if outer is None:
-        return found
-    around = outer.parent  # it is read whole, as a block of the body
-    return around if isinstance(around, Tag) and not isinstance(around, BeautifulSoup) else whole
+    root = found if outer is None else outer.parent  # it is read whole, as a block of the body
+    while isinstance(root, Tag) and not isinstance(root, BeautifulSoup) and _flows(root) and root.get("role") != "main":
+        root = root.parent
+    return root if isinstance(root, Tag) and not isinstance(root, BeautifulSoup) else whole
 
 
 def _found(soup: BeautifulSoup, whole: Tag) -> Tag:
@@ -505,7 +513,8 @@ class _Cleaner:
     def blocks_of(self, nodes: Iterable[PageElement], where: Tag, own: _Inline | None = None) -> list[dict[str, Any]]:
         """`nodes` as blocks; inline content before the first block goes to `own` when one is given (a container's
         own text), else to a paragraph. An inline element that holds a block is read as a container if it has a mark
-        (its mark on each block in it), else its content is read with what is around it."""
+        (its mark on each block in it), else its content is read with what is around it (so are a container and a
+        custom element in a heading: its text)."""
         out: list[dict[str, Any]] = []
         run = own if own is not None else self.inline()
         # in a heading, only a block that is no container is one of its own: the rest is the heading's text
@@ -516,7 +525,8 @@ class _Cleaner:
             if isinstance(node, Tag) and id(node) in self.skip:
                 continue
             if isinstance(node, Tag) and (node.name in kinds or node.find(names) is not None):
-                if node.name not in kinds and _written_mark(node) is None:
+                flows = _flows(node) if self.level is None else node.name not in kinds
+                if flows and _written_mark(node) is None:
                     # an inline element with no mark (a container, in a heading): the text before and after the
                     # block in it runs on with the text around it
                     stack.extend(reversed(list(node.children)))
@@ -578,23 +588,41 @@ class _Cleaner:
 
     def list_of(self, tag: Tag) -> list[dict[str, Any]]:
         """A list; what is in it but not in an item belongs to the item before it (a list nested straight in a list,
-        as pages write it), or to an item of its own when it comes first."""
+        as pages write it), or to an item of its own when it comes first. An item in an inline element in it (a span
+        or a link around items) is one of the list's own: the element's mark, if it has one, is on each item, and on
+        what is in it but not in an item, read as a container's (step 4)."""
         items: list[dict[str, Any]] = []
         loose: list[PageElement] = []
-        for child in [*tag.children, None]:
-            if child is None or (isinstance(child, Tag) and child.name == "li"):
-                found = self.blocks_of(loose, tag)
-                loose = []
-                if found and items:
-                    items[-1]["children"].extend(found)
-                    if len(items[-1]["children"]) > CHILDREN_MAX:
-                        raise Invalid(LIMIT)
-                elif found:
-                    items.append(self.block("list_item", tag, "", {}, found))
-                if child is not None:
-                    items.append(self.item(child))
+
+        def settle() -> None:
+            found = self.blocks_of(loose, tag)
+            loose.clear()
+            if found and items:
+                items[-1]["children"].extend(found)
+                if len(items[-1]["children"]) > CHILDREN_MAX:
+                    raise Invalid(LIMIT)
+            elif found:
+                items.append(self.block("list_item", tag, "", {}, found))
+
+        stack: list[PageElement | None] = list(reversed(list(tag.children)))  # None: the end of a marked element
+        while stack:
+            child = stack.pop()
+            if child is None:
+                settle()
+                self.around.pop()
+            elif isinstance(child, Tag) and child.name == "li":
+                settle()
+                items.append(self.item(child))
+            elif isinstance(child, Tag) and _flows(child) and child.find("li") is not None:
+                kind = _written_mark(child)
+                if kind is not None:
+                    settle()
+                    self.around.append(kind)
+                    stack.append(None)
+                stack.extend(reversed(list(child.children)))
             else:
                 loose.append(child)
+        settle()
         if not items:
             return []
         attrs: dict[str, Any] = {"ordered": tag.name == "ol"}
