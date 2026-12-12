@@ -299,6 +299,8 @@ def test_the_blog_s_marks_code_and_metadata() -> None:
           ("paragraph", "做")]),
         ("<div>前<span><p>" + "正文段落" * 3 + "</p><p>" + "第二段" * 3 + "</p></span>后</div>",
          [("paragraph", "前"), ("paragraph", "正文段落" * 3), ("paragraph", "第二段" * 3), ("paragraph", "后")]),
+        ("<div>不<span><b>建议<blockquote><p>示例</p></blockquote>这样</b></span>做</div>",  # out of each of them
+         [("paragraph", "不建议"), ("quote", "", [("paragraph", "示例")]), ("paragraph", "这样做")]),
         ("<div>旁<my-post><p>" + "正文段落" * 3 + "</p><p>" + "第二段" * 3 + "</p></my-post>注</div>",
          [("paragraph", "正文段落" * 3), ("paragraph", "第二段" * 3)]),
         # an inline element the page names its main is the body as the page names it, not what is around it
@@ -444,6 +446,11 @@ def test_text_is_collapsed_as_shown_and_marked(html: str, text: str, marks: list
          [("heading", "标题", [{"type": "link", "start": 0, "end": 2, "href": "https://e.org/post"}]),
           ("paragraph", "摘要", [{"type": "link", "start": 0, "end": 2, "href": "https://e.org/post"},
                                  {"type": "code", "start": 1, "end": 2}])]),
+        # the body in an inline element with a mark, as the block found is no inline element: the mark on each of
+        # its blocks
+        ("<del><div><p>甲甲甲</p><p>乙乙乙</p></div></del><p>短</p>",
+         [("paragraph", "甲甲甲", [{"type": "del", "start": 0, "end": 3}]),
+          ("paragraph", "乙乙乙", [{"type": "del", "start": 0, "end": 3}])]),
         # a deletion across an image, in a link
         ("<p><a href='/a'><del>旧<img src=/i.png>价</del></a></p>",
          [("paragraph", "旧", [{"type": "link", "start": 0, "end": 1, "href": "https://e.org/a"},
@@ -696,6 +703,9 @@ ONE_ITEM = [("list", "", [("list_item", "a")])]
          {"ordered": True}),
         ("<ul><li>甲</li><span>注<li>乙</li></span></ul>",
          [("list", "", [("list_item", "甲", [("paragraph", "注")]), ("list_item", "乙")])], {"ordered": False}),
+        # one with no item in it is text as any is: no paragraph of its own, a <br> a line break
+        ("<ul><li>甲</li>注<del>删</del>后<br>尾</ul>",
+         [("list", "", [("list_item", "甲", [("paragraph", "注删后\n尾")])])], {"ordered": False}),
         ("<ul><a href='/1'><li>一</li></a><a href='/2'><li>二</li></a></ul>",
          [("list", "", [("list_item", "一"), ("list_item", "二")])], {"ordered": False}),
         # a custom element is a container: what is in it belongs to the item before it
