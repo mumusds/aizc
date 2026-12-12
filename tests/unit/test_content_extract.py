@@ -833,6 +833,32 @@ def test_images_whose_addresses_take_the_base_s_long_path_are_refused_as_they_ar
     limited(f"<base href='{base}'>" + "".join(f"<img src=a{n}>" for n in range(MAX_BLOCKS)))
 
 
+@pytest.mark.parametrize(
+    ("html", "within"),
+    [
+        # a caption: 1,000 non-BMP characters are 12,000 bytes written out, though 1,000 characters
+        ("<figure><img src=/a.png><figcaption>" + "\U0001f600" * 1000 + "</figcaption></figure>", False),
+        ("<figure><img src=/a.png><figcaption>" + "x" * 1000 + "</figcaption></figure>", True),
+        # the cleaning record: 400 drops, each with where it was
+        ("<nav>x</nav>" * 400 + "<p>y</p>", False),
+        ("<nav>x</nav>" * 40 + "<p>y</p>", True),
+        # an image's alt
+        ("<img src=/a.png alt='" + "\U0001f600" * 1000 + "'>", False),
+    ],
+    ids=["caption", "short caption", "record", "short record", "alt"],
+)
+def test_what_the_answer_holds_is_counted_as_the_child_writes_it(
+    html: str, within: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With 10,000 bytes for the answer: its captions, record and attributes count, as json.dumps writes them
+    (R3-F03)."""
+    monkeypatch.setattr(extracting, "OUTPUT_MAX", 10_000)
+    if within:
+        cleaned(html)
+    else:
+        limited(html)
+
+
 def test_an_address_repeated_on_many_blocks_is_refused_as_they_are_made(monkeypatch: pytest.MonkeyPatch) -> None:
     """A 4,096-character link around 20,000 paragraphs: its address on each is past the 64 MiB the child may write,
     the marks well within 4 MiB outside strings: refused while the blocks are made, not once the whole answer is
