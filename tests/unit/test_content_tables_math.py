@@ -62,6 +62,11 @@ def test_a_table_of_data_is_one_block_of_its_cells() -> None:
         ("<table><thead><th>A<th>B</thead><tbody><td>1<td>2</tbody></table>", [["A", "B"], ["1", "2"]]),
         ("<table><tbody><td>a</tbody><tbody><td>b</tbody></table>", [["a"], ["b"]]),
         ("<table><td>a</td><tbody><td>b</tbody><td>c</table>", [["a"], ["b"], ["c"]]),  # a group ends a row
+        ("<table><tbody><tr><td>1<td>2<tbody><tr><td>3<td>4</table>", [["1", "2"], ["3", "4"]]),  # a group ends one
+        ("<table><td>A</td><!-- note --><td>B</td></table>", [["A", "B"]]),  # a comment ends no row
+        ("<table><td>A</td><p>note</p><td>B</td></table>", [["A", "B"]]),  # nor what is shown before the table
+        ("<table><td>a</td><caption>c</caption><td>b</td></table>", [["a"], ["b"]]),  # a caption ends one
+        ("<table><td>a</td><colgroup></colgroup><td>b</td></table>", [["a"], ["b"]]),  # so do columns
     ],
 )
 def test_rows_and_cells_are_as_a_browser_builds_them(html: str, expected: list[list[str]]) -> None:
@@ -73,6 +78,19 @@ def test_what_is_in_a_table_but_in_no_cell_comes_before_it() -> None:
     assert [(b["type"], b["text"]) for b in blocks] == [("paragraph", "note"), ("paragraph", "loose"),
                                                         ("table", "a\tb")]  # fmt: skip
     assert cleaned("<table><caption>c</caption><tr></tr></table>") == []
+    # whitespace alone in a table is in it, not shown (HTML: "in table text"); U+00A0 is no such whitespace
+    shown = cleaned("<table><span>not</span> <em>equal</em>\u00a0<b>!</b><tr><td>1<td>2</table>")
+    assert [(b["type"], b["text"]) for b in shown] == [("paragraph", "notequal\u00a0!"), ("table", "1\t2")]
+
+
+def test_a_group_a_page_leaves_open_ends_at_the_next() -> None:
+    """ADR-057 point 1: a group (thead, tbody, tfoot) in a group, a row or a cell is moved out, as a browser does."""
+    found = cleaned("<table><thead><tr><th>A<th colspan=2>B</tr><tbody><tr><td>1<td>2</tbody></table>")
+    assert [b["type"] for b in found] == ["table"]
+    assert found[0]["attrs"]["cells"] == [
+        [{"text": "A", "header": True}, {"text": "B", "header": True, "colspan": 2}],
+        [{"text": "1", "header": False}, {"text": "2", "header": False}],
+    ]
 
 
 @pytest.mark.parametrize(
@@ -107,6 +125,16 @@ def test_a_span_is_kept_when_it_is_one_a_browser_reads(name: str, value: str, sp
             [{"type": "code", "start": 0, "end": 1}, {"type": "code", "start": 2, "end": 3}],
         ),
         ("a<img alt=✓>b", "a✓b", []),  # an image's alt is text in its line
+        (
+            "<del><pre>  x </pre></del>",
+            "  x ",
+            [{"type": "del", "start": 0, "end": 4}, {"type": "code", "start": 0, "end": 4}],
+        ),
+        (
+            "<a href=/l><pre> y\n</pre></a>",
+            " y\n",
+            [{"type": "link", "start": 0, "end": 3, "href": "https://e.org/l"}, {"type": "code", "start": 0, "end": 3}],
+        ),
     ],
 )
 def test_a_cell_s_text_keeps_its_lines_code_and_images_as_text(cell: str, text: str, marks: list[Any]) -> None:
@@ -154,7 +182,7 @@ def test_display_math_is_a_block_of_its_tex_with_the_page_s_mathml() -> None:
         "mathml": '<math display="block"><semantics><mi>a</mi><annotation encoding="Application/X-TeX"> \\frac{1}{2}'
                   "\n+ x </annotation></semantics></math>",
     }  # fmt: skip
-    assert math["origin"]["locator"] == "div > span"  # where the page had it
+    assert math["origin"]["locator"] == "div > span > span > span:nth-of-type(1) > math"  # where the page has it
 
 
 def test_math_with_no_tex_is_its_text_as_shown() -> None:
@@ -184,7 +212,7 @@ def test_math_a_page_writes_as_a_tex_script_keeps_its_tex_only() -> None:
         '<script type="text/javascript">no()</script><script type="application/ld+json">{}</script></div>'
     )
     assert [(b["type"], b["text"]) for b in blocks] == [("paragraph", "m x_1 and"), ("math", "E=mc^2")]
-    assert blocks[0]["attrs"]["marks"] == [{"type": "math", "start": 2, "end": 5, "notation": "tex"}]
+    assert blocks[0]["attrs"]["marks"] == [{"type": "math", "start": 2, "end": 5, "notation": "tex", "tex": "x_1"}]
     assert blocks[1]["attrs"] == {"notation": "tex"}
     assert blocks[1]["origin"]["locator"] == "div > script:nth-of-type(1)"  # where the page had it
 
@@ -312,6 +340,19 @@ def test_math_in_code_is_code_as_written() -> None:
     neither way a page writes math is read as a formula there."""
     assert _kinds("<pre>a<script type='math/tex'>x</script>b</pre>") == [("code", "ab")]
     assert _kinds("<pre>a<span class=katex-display><math><mi>x</mi></math>r</span>b</pre>") == [("code", "axrb")]
+    for html in ("<pre class=katex-display>before<math><mi>x</mi></math>after</pre>",
+                 "<div class=katex-display><pre>before<math><mi>x</mi></math>after</pre></div>"):  # fmt: skip
+        [code] = cleaned(html)
+        assert (code["type"], code["text"], code["attrs"]["raw_code"]) == ("code", "beforexafter", "beforexafter")
+
+
+def test_what_is_beside_katex_s_math_is_read() -> None:
+    """ADR-057 point 6: KaTeX's display math is the <math> in it, marked as display math where it is; nothing else in
+    the wrapper is lost."""
+    found = cleaned("<p>t</p><div class=katex-display>说明<math><mi>x</mi></math>后</div>")
+    assert [(b["type"], b["text"]) for b in found] == [("paragraph", "t"), ("paragraph", "说明"), ("math", "x"),
+                                                       ("paragraph", "后")]  # fmt: skip
+    assert found[2]["origin"]["locator"] == "div > math"
 
 
 @pytest.mark.parametrize(
@@ -400,8 +441,12 @@ def test_display_math_in_an_inline_element_has_its_marks() -> None:
     "html",
     ["<p>x</p><math display=block><annotation-xml>" + "y" * 200_001 + "</annotation-xml></math>",
      "<table><caption>c<math><mi>x</mi><annotation-xml>" + "y" * 200_001 + "</annotation-xml></math></caption>"
-     "<tr><td>a<td>b</table>"],
-    ids=["shown as nothing", "in a table's caption"],
+     "<tr><td>a<td>b</table>",
+     "<figure><img src=/i.png><figcaption>说明<math><annotation-xml>" + "y" * 200_001 + "</annotation-xml></math>"
+     "</figcaption></figure>",
+     "<table><caption>c<math><mi>x</mi><annotation-xml>" + "y" * 200_001 + "</annotation-xml></math></caption>"
+     "<tr></tr></table>"],
+    ids=["shown as nothing", "in a table's caption", "in a figure's caption", "in a table with no row"],
 )  # fmt: skip
 def test_mathml_past_its_bound_is_refused_wherever_it_is(html: str) -> None:
     with pytest.raises(Invalid) as caught:
@@ -472,3 +517,80 @@ def test_cells_and_their_addresses_are_counted_one_by_one(monkeypatch: pytest.Mo
     made.clear()
     cleaned("<a href='/t'><table><tr><td><a href='/blank'> </a>甲<td>乙<td>丙</table></a>")
     assert made == ["/t"]
+
+
+def test_mathml_is_bounded_in_the_body_only() -> None:
+    """ADR-057 point 7: the page's MathML is bounded where it is read, in the body; a formula out of the body is not
+    read, nor one a page writes as a TeX script (it has no MathML: its TeX is a block's text, or a mark's)."""
+    aside = "<aside><math><annotation-xml>" + "y" * 200_001 + "</annotation-xml></math></aside>"
+    assert _kinds("<article><p>" + "正文" * 10 + "</p></article>" + aside) == [("paragraph", "正文" * 10)]
+    tex = "x" * 199_990
+    [paragraph] = cleaned(f"<p>a <script type='math/tex'>{tex}</script></p>")
+    assert paragraph["attrs"]["marks"] == [{"type": "math", "start": 2, "end": 199_992, "notation": "tex", "tex": tex}]
+
+
+def test_a_formula_s_tex_is_its_own() -> None:
+    """ADR-057 point 4: a formula's TeX is its own annotation's, not one in a formula in it (its MathML)."""
+    inner = "<annotation-xml><math><annotation encoding='application/x-tex'>bad</annotation></math></annotation-xml>"
+    [math] = cleaned(f"<math display=block><mi>x</mi>{inner}<annotation encoding='application/x-tex'>good</annotation>"
+                     "</math>")  # fmt: skip
+    assert (math["text"], math["attrs"]["notation"]) == ("good", "tex")
+    [math] = cleaned(f"<math display=block><mi>x</mi>{inner}</math>")
+    assert (math["text"], math["attrs"]["notation"]) == ("x", "text")
+    assert "bad" in math["attrs"]["mathml"]
+
+
+def test_an_inline_tex_script_keeps_its_tex_as_written() -> None:
+    """ADR-057 points 5 and 6: inline math a page writes as a TeX script has no MathML; its mark keeps its TeX as
+    written (a newline ends a TeX comment), as the paragraph's text is collapsed."""
+    marks = [cleaned(f"<p>a <script type='math/tex'>{tex}</script> c</p>")[0]["attrs"]["marks"]
+             for tex in (" a%note\n+b ", "a%note +b")]  # fmt: skip
+    assert [mark[0]["tex"] for mark in marks] == ["a%note\n+b", "a%note +b"]
+    assert "tex" not in cleaned(f"<p>设 {KATEX.format(tex='a')} 为</p>")[0]["attrs"]["marks"][0]  # its MathML has it
+
+
+def test_code_scores_as_written() -> None:
+    """ADR-056 point 5: math in code is code (its text as written) when the body is scored, not a formula."""
+    code = "<article><pre><math><mi>123456</mi><annotation encoding='application/x-tex'>x</annotation></math></pre>"
+    assert _kinds(code + "</article><main>ab</main>") == [("code", "123456x")]
+
+
+@pytest.mark.parametrize(
+    ("tex", "expected"),
+    [("abcde", [("math", "abcde")]), ("abc", [("paragraph", "四个字符")])],
+    ids=["five against four", "three against four"],
+)
+def test_a_formula_scores_its_text_once(tex: str, expected: list[Any]) -> None:
+    """ADR-057 point 4: a formula scores the text it is read as (its TeX, not what it shows: x), once; an article of
+    it holds half the page's text or not."""
+    math = f"<math display=block><mi>x</mi><annotation encoding='application/x-tex'>{tex}</annotation></math>"
+    assert _kinds(f"<article>{math}</article><main>四个字符</main>") == expected
+
+
+def test_a_formula_named_the_main_is_read_from_its_block() -> None:
+    math = "<math display=block role=main><mi>x</mi><annotation encoding='application/x-tex'>" + "t" * 20
+    assert _kinds(f"<div>{math}</annotation></math><p>旁注</p></div><aside><p>其他十个字其他十个字</p></aside>") == [
+        ("math", "t" * 20), ("paragraph", "旁注")]  # fmt: skip
+
+
+def test_a_formula_is_read_once_however_deep_the_candidates(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A formula in 40 nested candidates for the body is read once to score them (and once for its mark)."""
+    calls: list[int] = []
+    read = extracting._formula
+
+    def counted(math: Any) -> tuple[str, str]:
+        calls.append(1)
+        return read(math)
+
+    monkeypatch.setattr(extracting, "_formula", counted)
+    page = "<div role=main>" * 40 + "<p>a<math>" + "<mi>x</mi>" * 50 + "</math></p>" + "</div>" * 40
+    assert _kinds(page) == [("paragraph", "a" + "x" * 50)]
+    assert len(calls) == 2
+
+
+def test_a_caption_with_a_block_only_in_math_is_the_image_s() -> None:
+    """ADR-057 point 4: a block in a formula's annotation is none of the page's; a caption of text alone (the formula
+    shows nothing: no mark) is the image's."""
+    found = cleaned("<figure><img src=/i.png><figcaption>图注<math><annotation-xml><div>备用</div></annotation-xml>"
+                    "</math></figcaption></figure>")  # fmt: skip
+    assert [(b["type"], b["attrs"].get("caption")) for b in found] == [("image", "图注")]
