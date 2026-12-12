@@ -1,13 +1,15 @@
 """Parsing in a child process with bounds (T007 slice 2, ADR-055; docs/16 section 7, docs/17).
 
-A page is parsed by `python -I -B -m app.content.child <entry>` (child.py), never in the worker: the child bounds itself
-before it reads its input (memory, CPU time, what it may write, no socket, no process started; child.guard), reads its
-input from stdin and writes its one JSON answer to stdout. It runs in a session of its own, with none of the worker's
-environment. Its whole process group is killed once it ends or its wall time is over, while its own process is not yet
-reaped (its id, the group's, cannot have gone to another process meanwhile), and nothing else is (no `pkill`). Input
-and answer go through files of this process's own: the answer is bounded by the child's RLIMIT_FSIZE. A child that is
-killed, crashes, or answers anything but JSON with an `ok` or an `error` code is Failed, with a fixed code and no
-content.
+A page is parsed by `python -I -B -m app.content.child <entry> <this process's id>` (child.py), never in the worker: the
+child bounds itself before it reads its input (memory, CPU time, the kernel's bounds: it dies with this process, reads
+only its runtime, writes no file, no socket, no process, no signal but to itself; child.guard), reads its input from
+stdin and writes its one JSON answer to stdout. It runs in a session of its own, with none of the worker's environment.
+Its whole process group is killed once it ends or its wall time is over, while its own process is not yet reaped by
+this one (its id, the group's, cannot have gone to another process meanwhile), and nothing else is (no `pkill`): this
+process must reap its children itself, so none is started while SIGCHLD is ignored, and one that another wait (for any
+child) has reaped is sent nothing. Input and answer go through files of this process's own: the answer is bounded by
+the child's RLIMIT_FSIZE. A child that is killed, crashes, or answers anything but JSON with an `ok` or an `error` code
+its entry answers (child.ERRORS) is Failed, with a fixed code and no content.
 """
 
 import contextlib
@@ -18,8 +20,10 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from typing import Any
+
+from app.content import child as parser
 
 WALL_S = 60.0  # a parse's wall time
 POLL_S = 0.02
@@ -46,7 +50,9 @@ def _ended(pid: int, deadline: float) -> bool:
 def spawn(command: Sequence[str], data: bytes, wall_s: float = WALL_S) -> bytes:
     """What `command` writes to stdout, given `data` on stdin (see the module's docstring): PARSER_TIMEOUT once
     `wall_s` is over, PARSER_OUTPUT for an answer over the child's bound (SIGXFSZ), PARSER_CRASHED for any other end
-    but exit 0."""
+    but exit 0, and for one another wait reaped. RuntimeError while SIGCHLD is ignored (the kernel reaps children)."""
+    if signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN:
+        raise RuntimeError("SIGCHLD is ignored: a child's id would not stay its own until it is reaped")
     with tempfile.TemporaryFile() as given, tempfile.TemporaryFile() as out:
         given.write(data)
         given.seek(0)
@@ -61,11 +67,13 @@ def spawn(command: Sequence[str], data: bytes, wall_s: float = WALL_S) -> bytes:
         )
         try:
             ended = _ended(child.pid, time.monotonic() + wall_s)
-        finally:
-            # the group: what the child started goes with it (none left, and the child reaped already: nothing to kill)
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(child.pid, signal.SIGKILL)
-            child.wait()
+        except ChildProcessError:  # reaped by another wait: its id may be another process's by now, so none is killed
+            child.wait()  # (Popen takes note that it can no longer be waited for)
+            raise Failed("PARSER_CRASHED") from None
+        except BaseException:
+            _kill(child)
+            raise
+        _kill(child)
         if not ended:
             raise Failed("PARSER_TIMEOUT")
         if child.returncode == -signal.SIGXFSZ:
@@ -76,14 +84,23 @@ def spawn(command: Sequence[str], data: bytes, wall_s: float = WALL_S) -> bytes:
         return out.read()
 
 
+def _kill(child: subprocess.Popen[bytes]) -> None:
+    """The child's group killed while the child is not yet reaped (what it started goes with it), then the child
+    reaped."""
+    with contextlib.suppress(ProcessLookupError):  # a group with no process: the child ended, nothing it started is
+        os.killpg(child.pid, signal.SIGKILL)
+    child.wait()
+
+
 def run(entry: str, data: bytes, wall_s: float = WALL_S) -> Any:
     """The child's answer for `entry` (child.ENTRIES) given `data`, or Failed with its code."""
-    return answer(spawn([sys.executable, "-I", "-B", "-m", "app.content.child", entry], data, wall_s))
+    command = [sys.executable, "-I", "-B", "-m", "app.content.child", entry, str(os.getpid())]
+    return answer(spawn(command, data, wall_s), parser.ERRORS[entry])
 
 
-def answer(written: bytes) -> Any:
-    """What a child wrote, read as its answer: the value of its `ok`, or Failed with the code of its `error` (one in
-    capitals and ASCII; any other, and anything but such an object, PARSER_OUTPUT)."""
+def answer(written: bytes, codes: Collection[str]) -> Any:
+    """What a child wrote, read as its answer: the value of its `ok`, or Failed with the code of its `error`, one of
+    `codes` (its entry's; any other, and anything but such an object, PARSER_OUTPUT)."""
     try:
         parsed = json.loads(written)
     except (UnicodeDecodeError, json.JSONDecodeError):
@@ -92,5 +109,5 @@ def answer(written: bytes) -> Any:
         raise Failed("PARSER_OUTPUT")
     if "error" in parsed:
         code = parsed["error"]
-        raise Failed(code if isinstance(code, str) and code.isascii() and code.isupper() else "PARSER_OUTPUT")
+        raise Failed(code if isinstance(code, str) and code in codes else "PARSER_OUTPUT")
     return parsed["ok"]

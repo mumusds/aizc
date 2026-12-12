@@ -1,10 +1,12 @@
-"""The parsing child (sandbox.py): `python -I -B -m app.content.child <entry>`.
+"""The parsing child (sandbox.py): `python -I -B -m app.content.child <entry> <the id of the process starting it>`.
 
 It bounds itself first (guard), then reads its input from stdin and writes one JSON answer to stdout: {"ok": …}, or
-{"error": CODE} for an input it cannot take (the code is fixed, no content). Bounds: MEMORY bytes of address space,
-CPU_S seconds of CPU, OUTPUT_MAX bytes written to any file (its answer included: past it the kernel ends the child,
-SIGXFSZ), no bytecode written, and an audit hook that refuses any socket, any process started or signalled, any file
-opened to write; what it refuses raises, and the child exits non-zero.
+{"error": CODE} for an input it cannot take (one of its entry's ERRORS: fixed, no content). Bounds: MEMORY bytes of
+address space, CPU_S seconds of CPU, OUTPUT_MAX bytes written to any file (its answer included: past it the kernel ends
+the child, SIGXFSZ), no bytecode written; the kernel's (confine.py: it dies with its starter, reads no file but its
+runtime's and writes none, no socket, no process, no signal but to itself); then an audit hook that refuses any socket,
+any process started or signalled, any file opened to write, ctypes. What a bound refuses raises, and the child exits
+non-zero; a bound it cannot set, and it reads nothing.
 """
 
 import json
@@ -15,6 +17,8 @@ import signal
 import sys
 from collections.abc import Callable
 from typing import Any
+
+from app.content import confine
 
 MEMORY = 1024 * 1024 * 1024
 CPU_S = 60
@@ -38,13 +42,20 @@ def _audit(event: str, args: tuple[Any, ...]) -> None:
         raise Refused(event)
 
 
-def guard() -> None:
-    """The child's bounds, before it reads anything (see the module's docstring)."""
+def runtime() -> list[str]:
+    """The directories the interpreter reads its code from (sys.path: the standard library, its extension modules,
+    site-packages, the app), the only files a bounded child reads besides its input."""
+    return [path for path in sys.path if os.path.isabs(path) and os.path.isdir(path)]
+
+
+def guard(parent: int) -> None:
+    """The child's bounds, before it reads anything; `parent` started it (see the module's docstring)."""
     resource.setrlimit(resource.RLIMIT_AS, (MEMORY, MEMORY))
     resource.setrlimit(resource.RLIMIT_CPU, (CPU_S, CPU_S))
     resource.setrlimit(resource.RLIMIT_FSIZE, (OUTPUT_MAX, OUTPUT_MAX))
     signal.signal(signal.SIGXFSZ, signal.SIG_DFL)  # Python ignores it: past the bound the kernel ends the child
     sys.dont_write_bytecode = True
+    confine.confine(parent, runtime())
     sys.addaudithook(_audit)
 
 
@@ -63,13 +74,14 @@ def _page(data: bytes) -> dict[str, Any]:
 
 
 ENTRIES: dict[str, Callable[[bytes], dict[str, Any]]] = {"page": _page}
+ERRORS: dict[str, frozenset[str]] = {"page": frozenset({"WARC_INVALID", "NOT_HTML"})}  # what each entry may answer
 
 
 def main(argv: list[str]) -> int:
-    guard()
-    entry = ENTRIES.get(argv[1]) if len(argv) == 2 else None
+    entry = ENTRIES.get(argv[1]) if len(argv) == 3 and argv[2].isascii() and argv[2].isdigit() else None
     if entry is None:
         return 2
+    guard(int(argv[2]))
     from app.content.page import NotAPage
 
     data = sys.stdin.buffer.read()
