@@ -403,6 +403,23 @@ def test_marks_hold_across_the_blocks_they_wrap_outer_first(html: str, expected:
     assert [(b["type"], b["text"], b["attrs"].get("marks", [])) for b in found] == expected
 
 
+@pytest.mark.parametrize(
+    ("html", "mark"),
+    [
+        ("<a href='/x'><blockquote>\u00a0<p>引文</p></blockquote></a>",
+         {"type": "link", "href": "https://e.org/x", "start": 0, "end": 2}),
+        ("<del><blockquote>\u3000<p>引文</p></blockquote></del>", {"type": "del", "start": 0, "end": 2}),
+    ],
+    ids=["link, U+00A0", "deletion, U+3000"],
+)  # fmt: skip
+def test_a_mark_around_blocks_is_not_on_whitespace_alone(html: str, mark: dict[str, Any]) -> None:
+    """A mark around a quote whose own text is whitespace alone is not on that text, as no mark is on whitespace alone
+    (point 7); it is on the quote's paragraph (round 6's mutants)."""
+    quote = first(html)
+    assert (quote["type"], "marks" in quote["attrs"]) == ("quote", False)
+    assert quote["children"][0]["attrs"]["marks"] == [mark]
+
+
 def test_marks_around_code_hold_across_its_text_as_written() -> None:
     """A deletion or a link around a <pre>: on the code's whole text, in code points, the code as written (R2-F03)."""
     assert first("<del><pre>old_api()</pre></del>")["attrs"] == {
