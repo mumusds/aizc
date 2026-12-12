@@ -21,9 +21,8 @@ from jsonschema import Draft202012Validator, FormatChecker
 from app.content import canonical, fidelity
 from app.content.canonical import Invalid
 
-SCHEMA = Draft202012Validator(
-    json.loads((ROOT / "contracts/content.schema.json").read_text("utf-8")), format_checker=FormatChecker()
-)
+CONTENT_SCHEMA: dict[str, Any] = json.loads((ROOT / "contracts/content.schema.json").read_text("utf-8"))
+SCHEMA = Draft202012Validator(CONTENT_SCHEMA, format_checker=FormatChecker())
 FIXTURE: dict[str, Any] = json.loads((ROOT / "fixtures/canonical_article.json").read_text("utf-8"))
 UUID = "11111111-1111-4111-8111-111111111111"
 
@@ -225,7 +224,7 @@ def test_an_origin_s_page_is_one_as_json_writes_integers() -> None:
     assert code(lambda: canonical.checked(doc)) == canonical.INVALID
 
 
-@pytest.mark.parametrize("kind", SCHEMA.schema["properties"]["source"]["properties"]["kind"]["enum"])
+@pytest.mark.parametrize("kind", CONTENT_SCHEMA["properties"]["source"]["properties"]["kind"]["enum"])
 def test_every_source_kind_the_contract_has_is_taken(kind: str) -> None:
     doc = copy.deepcopy(FIXTURE)
     doc["source"]["kind"] = kind
@@ -233,7 +232,7 @@ def test_every_source_kind_the_contract_has_is_taken(kind: str) -> None:
     assert canonical.checked(doc) is doc
 
 
-SCHEMA_BLOCK: dict[str, Any] = SCHEMA.schema["$defs"]["Block"]
+SCHEMA_BLOCK: dict[str, Any] = CONTENT_SCHEMA["$defs"]["Block"]
 NEEDED_ATTRS: dict[str, dict[str, Any]] = {
     "code": {"raw_code": "x\n"},
     "heading": {"level": 2},
