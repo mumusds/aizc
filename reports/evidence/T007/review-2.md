@@ -67,3 +67,29 @@
 修复以前的用例输出：`reports/runtime/t007s2-r2/before-fix.out`（SHA-256 `1d04e184f816e4f918635287304be664ee95b6503db44f46272e52c0f62eaf43`；新用例放在 `11b16e47` 的检出上跑，`SKELETON_MAX` 换成字面量才收得起来：54 个失败、71 个通过，不少失败在新的接口上，`confine.confine` 只要父进程号、`ENTRIES` 是加载函数）与 `before-fix-unit.out`（SHA-256 `bac55082140e2ea7457bfc9f167d4b7ab0cf6456ad6665475ee4136659f077f8`：20 个失败，孤立 `%` 的 4 个与新列进拒绝的 16 个调用）。
 
 修复：`9fec741e`（产品代码：`sandbox.py` +81 −41，`child.py` +36 −28，`confine.py` +19 −55，`page.py` +10 −2；用例 +310 −100；ADR-055 第 2、4 条、代价、验收，docs/29 第三十七批）。修复以后 `tests/unit/test_content_page.py`、`tests/unit/test_content_confine.py`、`tests/security/test_content_sandbox.py`、`tests/unit/test_links.py` 466 个通过，`tests/unit` 与 `tests/contract` 1095 个通过（`-W error`）；ruff、格式、mypy 通过；manifest、reference、design 三档通过，`gen_docs.py --check` 一致；docs 档仍是那 1 个已有的失败。输出 `reports/runtime/t007s2-r2/after-fix.out`（SHA-256 `4862267f4c3008f1ea700ea398987e78d3aacaf10a93906ae1b7bb9acea5b6ca`）。
+
+### 第 2 轮修复后的变异测试
+
+`34927c7a`（第 2 轮修复 `9fec741e`，加上把回答的上限测在正好 64 KiB 的 `34927c7a`）的分离检出，三个测试文件各跑一次（`-x -W error`）。脚本 `reports/runtime/t007-mutants/mutants-t007s2-r2.py`（SHA-256 `0b36c9914510482557ebdbcb0a291a5be9faa1b8399d78f3b7c4ce36dfb9b283`）：第 1 轮还套得上的 87 个，代码挪了位置、改写后的 4 个，第 2 轮新规则的 42 个（白名单加回各个按名字查找文件的调用与 `fcntl`、`ioctl`，加载在封住以后、输入在封住以后读、不查编解码器，pidfd 的核对、`ESRCH`、按组号杀、不杀、被别的等待回收、返回码，回答的 ASCII、上限及其边界、没闭合的字符串、字符串算进上限、转义的引号、长整数、深嵌套，孤立的 `%`）。日志 `reports/runtime/t007-mutants/t007s2-mutants-r2-34927c7a.log`（SHA-256 `4e0c1b1e5f53f54a74ad5329fa0026e81b9fe2e85f6fe220691b8400497e85af`）。未变异 307 个通过；133 个里 129 个被杀，4 个存活：
+- “头部不按 ASCII 解码”：等价，同第 1 轮。
+- “没有自己的会话”（去掉 `start_new_session`）：真实的缺口，原来靠杀进程组的用例护着，第 2 轮改成 pidfd 以后没有用例。第 3 轮的修复加了用例：子进程的会话号是它自己的号，与父进程的不同。
+- “封住以后才读输入”：在本机等价（glibc 2.43 的 `fstat` 是 `fstat` 调用，白名单放行）。第 3 轮把读输入挪到资源上限与死亡信号之后、封住之前，并加了经 `child.main` 的用例，加载入口时输入已经读完（`stdin` 上读不出东西）。
+- “没闭合的字符串放过”（去掉 `TOKENS` 的整体匹配）：功能上等价，`STRINGS.sub` 把没闭合的字符串算进字符串以外的部分，照样超限或解码失败；差别只在时间，这个变异体跑了 96 秒（未变异 5 秒），正是从每个引号重扫一遍的平方级。用例不断言耗时（不写墙钟断言），第 3 轮换成逐段扫描，没闭合的字符串当场判不合格。
+
+## 第 3 轮
+
+审核 `8b7305cc...3ab86fbc`（xhigh，gpt-6.2-astra）。`reports/runtime/t007-review/t007s2-r3.json`（审核目录 `codex-review-20261212T043004Z-r3.zusKb8` 里 `review.json` 的副本，SHA-256 `6ca6e443a08233476f1e04cbbfc719699ea3b1a91edc63b0ba49d8a9b5b34664`）：要修改，3 高 6 中 0 低，1 条跟进（docs 档 `test_checkpoints_and_agent_state` 的已有失败在分支同步后单独复核：这条栈合入 main 上 M1 的批准以后就会消失，见第 1 轮一节）。9 条都核实成立，没有误报。高、中合计三轮都是 9 条：连续两轮没有下降，按 `.claude/skills/codex-review/SKILL.md` 第 5 条不再加轮，修好以后对 `3ab86fbc` 之后的修复做收口复核。
+
+- **R3-F01（高）取不到或核对不了 pidfd 时子进程没人管。** 核实：`_held` 只接住 `ESRCH` 与 `ECHILD`；`EMFILE`、`ENOSYS`、`EPERM`、核对时的 `EINVAL` 或中断都把原始异常抛给调用方，已经取到的描述符也漏掉，子进程照常解析，墙钟与回收都不管它。修改：加一个放行管道：`spawn` 把读端的号作为命令最后一个参数传给子进程，取到并核对过 pidfd 以后才写一个字节 `child.GO`；`child.main` 设好资源上限与死亡信号以后先读这个字节，读到文件结尾就以 2 结束，输入一个字节也不读。取不到 pidfd 时关掉写端（子进程自己结束）、关掉已取到的描述符、按号等它结束（只等，不发信号），记为 `PARSER_CRASHED`，中断照样抛出。用例：`pidfd_open` 与 `waitid` 各报 `EMFILE`、`ENOSYS`、中断，子进程读到的是文件结尾、被回收、没有任何信号、描述符数不变；持有的子进程读到 `GO`；`child.main` 的放行描述符在文件结尾时返回 2，输入原样留在 `stdin` 上。
+- **R3-F02（高）预扫描先拼出整个替换结果。** 核实：`STRINGS.sub` 要把字符串之间的每一段收集起来再拼接，几百万个短字符串的回答在判出超限以前就分配了上百 MB。修改：`_within` 逐个记号匹配（字符串或字符串以外的一段，独占量词），只记位置与计数，字符串的两个引号也算进去（每个记号至少算 1，循环不超过 64 Ki 次），超过就停。用例：300 万个空字符串的回答，扫描时 `tracemalloc` 的峰值小于回答长度加 1 MiB（只有解出的文字）；4 万个空字符串超限。
+- **R3-F03（高）时钟调用能看别的进程。** 核实：`clock_gettime`、`clock_getres` 只按调用号放行，进程的 CPU 时钟以进程号命名（`((~pid) << 3) | 2`），能看出邻近进程在不在、用了多少 CPU。修改：三个时钟调用的第一个参数只能是 0–7（`CLOCK_REALTIME` 到 `CLOCK_BOOTTIME`，自己的 CPU 时钟在内）。用例：过滤器的单元用例（0–7 放行，8、11、别的进程的与按号写的自己的 CPU 时钟拒绝）；设限以后读邻近进程的 CPU 时钟是 `EPERM`（对照组成功），读自己的与固定的时钟、睡眠可以。
+- **R3-F04（中）读原件时还没有内存上限与死亡信号。** 核实：第 2 轮把读输入挪到设限以前，1 GiB 的上限与 `PR_SET_PDEATHSIG` 都在那之后。修改：设限分两步：`child.bound`（资源上限、`confine.tie`：死亡信号、核对父进程、不可转储）在读任何东西以前，`child.seal`（`confine.seal`：`no_new_privs`、seccomp；审计钩子）在读完输入、加载完以后。用例见 R3-F08。
+- **R3-F05（中）崩溃时原件可能进核心转储。** 核实：没有禁核心转储。修改：`RLIMIT_CORE` 设为 0，`PR_SET_DUMPABLE` 设为 0（也挡住同用户进程的 ptrace）。用例：设限以后 `RLIMIT_CORE` 是 (0, 0)，加载入口时不可转储（见 R3-F08）。
+- **R3-F06（中）孤立 `%` 的兼容放宽了主机，也收下用户信息与片段。** 核实：`_escaped` 改的是整个 URI，主机里的孤立 `%` 也被放过；`absolute_uri` 收用户信息与片段，`request_uri` 都写不出。修改：目标要合 `page.TARGET`（http 或 https、有主机、可以带端口、没有用户信息、有路径、可以有查询、没有片段），只有路径与查询里的孤立 `%` 当作 `%25`，主机照原样按 `absolute_uri` 判断。用例：主机里的孤立 `%`、用户信息、片段、没有主机、没有路径、端口不是数字都是 `WARC_INVALID`，原来的往返正例照样读回。
+- **R3-F07（中）`NaN` 与正负 `Infinity` 被当作回答。** 核实：`json.loads` 默认收这三个字面量。修改：`parse_constant` 一律拒绝，归 `PARSER_OUTPUT`。用例：三个字面量是 `PARSER_OUTPUT`，名叫 `NaN`、`Infinity` 的字符串照读。
+- **R3-F08（中）真实入口漏掉 `guard` 时用例照样通过。** 核实：内核限制的用例都自己调 `guard` 或 `confine`，经 `sandbox.run` 的用例只看结果。修改：新用例按 worker 的方式运行 `child.main`，带一个测试自己的入口：加载时看资源上限、核心转储、死亡信号（`PR_GET_PDEATHSIG`）、可否转储、`stdin` 是否已读完、是否已封住（`os.getcwd` 是否被拒），解析时看是否已封住；去掉 `seal`、把它挪到解析以后、把 `bound` 挪到加载以后，都会失败。
+- **R3-F09（中）父进程死亡的用例要 Linux 5.9 的 `Seccomp_filters`。** 核实：ADR 写的是 5.4 以上。修改：子进程在设限以前打开测试建的 FIFO，`guard` 返回以后写一个字节；测试有界地等这个字节（30 秒），收到才杀启动者。
+
+修复以前的用例输出：`reports/runtime/t007s2-r3/before-fix.out`（SHA-256 `7e7c0354c623075e45382dcff3a8b313d5f4535bde2954ebb622d0b64f000878`；新用例放在 `34927c7a` 的检出上跑：18 个失败、132 个通过）与 `before-fix-unit.out`（SHA-256 `e382614968900abecd1dac809d7f34ede6f69f86ef7487f9cb78c8ce0cb74c37`：8 个失败，目标的 5 个与时钟的 3 个）。会话的用例与放行描述符在文件结尾的用例在修复以前就通过（前者是变异测试补的缺口，后者旧的 `main` 对三个参数也返回 2）。
+
+修复：`079ddb18`（产品代码：`sandbox.py` +88 −46，`confine.py` +40 −17，`child.py` +38 −14，`page.py` +12 −7；用例 +200 −35；ADR-055 第 2、4 条、代价、验收，docs/29 第三十七批）。修复以后 `tests/unit/test_content_page.py`、`tests/unit/test_content_confine.py`、`tests/security/test_content_sandbox.py`、`tests/unit/test_links.py` 500 个通过，`tests/unit` 与 `tests/contract` 1104 个通过（`-W error`）；ruff、格式、mypy 通过；manifest、reference、design 三档通过，`gen_docs.py --check` 一致；docs 档仍是那 1 个已有的失败。输出 `reports/runtime/t007s2-r3/after-fix.out`（SHA-256 `074d9f4699bc06ddb3cf3363765e0f85fd01243bd19d9ae0f057913f220da48b`）。
