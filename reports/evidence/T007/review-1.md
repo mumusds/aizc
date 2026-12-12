@@ -137,4 +137,4 @@
 1. CLOSE-01：加用例，在顶层与一个块下，第 20,001 个块以后放一个非法块（`None`、没有 `children` 的块），`checked` 仍是 `AST_LIMIT_EXCEEDED`；变异测试加“进子块以前 `None in children`”与“顶层先 `None in blocks`”两个变异体。
 2. CLOSE-02：`_lines_walked` 进入时保存 `sys.gettrace()`，`finally` 里恢复它；或者在第 1 条的用例加上以后去掉行数探针（行数探针能发现的 Python 层扫描，第 1 条的用例在扫描看内容时也能发现）。
 
-本片的结论：BLOCKED（第 1–6 轮的 22 条高、中级意见里 21 条成立、都已修复，收口复核的 2 条只涉及用例，产品代码 `canonical.py`、`fidelity.py` 在收口复核里没有新的意见）。
+本片的结论：BLOCKED（第 1–6 轮的 23 条高、中级意见里 22 条成立、都已修复，1 条误报，收口复核的 2 条只涉及用例，产品代码 `canonical.py`、`fidelity.py` 在收口复核里没有新的意见）。
