@@ -35,7 +35,7 @@
 
 ## 第 1 轮
 
-审核 `agent/T007-sandbox...e0c10fc5`（xhigh，gpt-6.2-astra）。`reports/runtime/t007-review/t007s3-r1.json`（审核目录 `codex-review-20261212T051407Z-r1.wD6pPE` 里 `review.json` 的副本，SHA-256 `b6d19340662577913b632018dc7caa68d9946f12aaee619a13068e8356c8d53e`）：要修改，5 高 8 中 0 低，2 条跟进。13 条都核实成立，没有误报。
+审核 `agent/T007-sandbox...e0c10fc5`（xhigh，gpt-6.3-astra）。`reports/runtime/t007-review/t007s3-r1.json`（审核目录 `codex-review-20261212T051407Z-r1.wD6pPE` 里 `review.json` 的副本，SHA-256 `b6d19340662577913b632018dc7caa68d9946f12aaee619a13068e8356c8d53e`）：要修改，5 高 8 中 0 低，2 条跟进。13 条都核实成立，没有误报。
 
 - **R1-F01（高）一页的块装不进父进程读回答的上限。** 核实：ADR-055 的回答上限是字符串以外 64 KiB，1,023 个普通段落的回答就超过，`PARSER_OUTPUT`；单元用例直接调 `extract`，没经过这道检查。修改：上限改为 4 MiB（`child.SKELETON_MAX`，两万个普通段落约 1.3 MB），父进程（`sandbox.answer`）与子进程用同一个检查（`child.within`）；`extract` 入口写出以前自查，超过就是整页 `AST_LIMIT_EXCEEDED`。父进程解码一份正好在上限上的最坏回答，峰值约 100 MiB（全是空对象；全是 0 时约 20 MiB，本机 tracemalloc 测得），写进 ADR-056 的代价。用例：两万个块的页面经 `sandbox.run` 完整读回；十五万个标记的页面（文字与块都在 AST 的界限以内）是 `AST_LIMIT_EXCEEDED`；父进程与子进程的上限都是 4 MiB；原来靠 4 万个值超限的两条用例改成相对上限构造。
 - **R1-F02（高）没有 `href` 的锚点也被当作链接扣掉。** 核实：`_score` 扣所有 `<a>` 的文字，文章里整段包在命名锚点里时选中侧栏。修改：只扣有 `href` 的 `<a>`，链接里的链接不重复扣。
@@ -73,7 +73,7 @@
 
 ## 第 2 轮
 
-审核 `agent/T007-sandbox...7210caea`（xhigh，gpt-6.2-astra）。`reports/runtime/t007-review/t007s3-r2.json`（审核目录 `codex-review-20261212T054107Z-r2.i17T8J` 里 `review.json` 的副本，SHA-256 `51437489c388c304f49dd8fdb520df0ca782eb09003ac9b597fd9e1f4abebeb9`）：要修改，6 高 5 中 0 低，1 条跟进（就是第 1 轮的两条）。11 条都核实成立，没有误报。高、中级从 13 条降到 11 条，继续审。
+审核 `agent/T007-sandbox...7210caea`（xhigh，gpt-6.3-astra）。`reports/runtime/t007-review/t007s3-r2.json`（审核目录 `codex-review-20261212T054107Z-r2.i17T8J` 里 `review.json` 的副本，SHA-256 `51437489c388c304f49dd8fdb520df0ca782eb09003ac9b597fd9e1f4abebeb9`）：要修改，6 高 5 中 0 低，1 条跟进（就是第 1 轮的两条）。11 条都核实成立，没有误报。高、中级从 13 条降到 11 条，继续审。
 
 - **R2-F01（高）链接里的候选把链接文字算回正文。** 核实：整页计分时链接里的摘要被扣掉，单独给链接里的 `article` 计分时又全算回来，于是它够一半、抢在 `main` 前面。修改：候选自己或祖先是链接时，文字全是链接文字（得 0 分），同整页计分时一样。用例：链接包着 `article`、`main`、普通段落，各同真正的正文竞争。
 - **R2-F02（高）`article`、`main` 提前返回，绕过了往外取整块。** 核实：`<blockquote><article>…</article></blockquote><p>反驳</p>` 丢了引用与反驳；`<pre role=main>` 的代码按段落折叠了空白。修改：选出候选（`_found`）与往外取整块分开，三种候选都往外取；候选自己是列表、引用、代码这类块时也算。用例：引用里的 `article`、列表里的 `main`、`<pre role=main>`。
@@ -110,3 +110,49 @@
 - “说明没有图片接住时丢掉”：原来靠标题里的图片被丢掉才走到这一支，R2-F04 修好以后没有页面走到。补一句：图片只在代码里（代码原样，不成图片块）时，说明自成一段。
 
 三个缺口的变异单独重跑（`mutants-t007s3-r2-gaps.py`，SHA-256 `565e703a43348c419b097e81fba5b3b3ab6ab0a03a7708832ab9c5b50d8f3dcd`），都被杀（`t007s3-mutants-r2-gaps-115e9870.log`，SHA-256 `c25295a62dd408c40f1560e445f55283c86df83d8bdad81cc6bc11483d7e23c5`）。`115e9870` 上 `tests/unit` 与 `tests/contract` 1447 个通过，沙箱用例 160 个通过（`-W error`），ruff、格式、mypy 通过（`reports/runtime/t007s3-r2/after-mutants-115e9870.out`，SHA-256 `913dd70107205ee190efbb72ec2c29069e7fa232749258ea3b36931daeb65d88`）。
+
+## 第 3 轮
+
+审核 `agent/T007-sandbox...3cd6c29b`（xhigh，gpt-6.3-astra）。`reports/runtime/t007-review/t007s3-r3.json`（审核目录 `codex-review-20261212T062412Z-r3.WDLrtE` 里 `review.json` 的副本，SHA-256 `ff6e114409fb964afa2a327e6286a7dc512c05cfaef62ee4a184543c92bd8c50`）：要修改，3 高 6 中 0 低，2 条跟进。9 条都核实成立，没有误报。高、中级从 11 条降到 9 条，继续审。启动脚本的说明里有反引号，bash 把 `_found` 当成命令替换吃掉了（输出里一行 “command not found”），审核员读的是少了这个词的说明；以后的启动脚本不用反引号。
+
+模型的改正：审核目录里 `codex.log` 的 `model:` 行表明，第 2 片的收口复核与本片第 1–3 轮用的都是 gpt-6.3-astra（`~/.codex/config.toml` 的设置；`review.sh` 不指定模型），记录原来照抄成 gpt-6.2-astra，已改正（本文件第 1、2 轮，`review-2.md` 的收口复核）。第 1 片各轮与第 2 片第 1–3 轮确是 gpt-6.2-astra。
+
+- **R3-F01（高）链接里的空白让推荐卡片抢走正文。** 核实：计分先折叠整段文字，再减去各自去掉首尾空白的链接长度，链接之间与里面的空白没减掉；四个链接组成的 `article` 得 3 分，够全页 5 分的一半。修改：计分只收链接（有 `href` 的 `a`）子树以外的文字，再按显示的样子折叠（链接之间、里面的空白也算链接文字）；没有 `href` 的锚点照样算正文。用例：四个首尾带空白的相邻链接组成的 `article`、段落里八个带空白的推荐链接，各同 `main` 里的正文竞争。
+- **R3-F02（高）省略 `<body>` 时，顶层段落不参与计分。** 核实：`html.parser` 不补 `body`，顶层段落的父节点是文档根，被 `_found` 排除，只剩侧栏得分。修改：没有 `body` 时文档根就是正文容器，同其他父节点一样计分。用例：同一份页面有、无 `body` 结果一致（顶层段落对嵌套的侧栏）。
+- **R3-F03（高）许多图片展开长地址以后，整份写出先耗尽子进程内存。** 核实：累计只算块的文字、定位与链接地址，图片的 `src` 没算，字符数也不是写出的长度（非 BMP 字符写出 12 字节）；4000 个非 BMP 字符的 `base` 加两万个不同的相对图片地址，累计约 1.9 MB，写出要十几亿字节。修改：块的每个字符串（文字、定位、属性、标记的地址）、图注与清洗记录都按 `json.dumps` 写出的长度累计（ADR-056 第 12 条）。用例：单元里这种页面在建块的过程中就拒绝；沙箱里是 `AST_LIMIT_EXCEEDED`，不是 `PARSER_CRASHED`。
+- **R3-F04（中）主机与端口里的空白通过地址检查。** 核实：`urlsplit` 先删掉制表符与换行再给 `hostname`、`port`，原来的检查只看 ASCII，`https://a\tb/x`、主机里的 U+3000、`:8\t0` 都收了，带协议的地址还原样写回这些字符。修改：照浏览器读地址的办法（WHATWG URL），先删掉地址里的制表符与换行，去掉两头的 C0 控制字符与空格，再解析；`http`、`https` 的主机里有任何空白（U+3000、U+00A0……）、控制字符或 `%` 就不是主机。用例：主机里的各种空白与控制字符；制表符、换行在地址各处删掉以后的结果。
+- **R3-F05（中）相对地址的解析删掉空路径段。** 核实：`urljoin` 把 `images//cover.png` 解析成 `…/images/cover.png`，指向另一个资源。修改：照 RFC 3986 第 5.2 节严格解析、保留空路径段，用 `fetch.py` 里已有的算法：挪进 `app/links.py`（`resolve`、`without_dots`），`extract` 与 `fetch` 共用；重定向照旧继承页面的片段（RFC 9110 第 10.2.2 节），网页里的引用不继承。用例：连续斜杠的相对地址、`base` 里的连续斜杠与 `../`、大写的协议与主机、只有片段、点段，链接与图片各一遍。`tests/security/test_fetch.py` 改用 `links.without_dots`；`fetch`、代理、抓取任务的用例照旧通过（见下面）。
+- **R3-F06（中）标题里的引用多包一层容器，前后的标题文字就丢了。** 核实：`<h2>引<div><blockquote><p>原话</p></blockquote></div>结</h2>` 从引用往外只取到 `div`，“引”“结”不进 AST。修改：往外取整块时标题也算，正文落在标题里面时从标题外面整个读（标题里的块照第 2 轮的规则拆开）；第 2 轮在 `extract` 里补的标题级别因此不要了。用例：隔着 `div` 的引用、隔着 `span` 的列表，前后的标题文字都在。
+- **R3-F07（中）嵌套 `figure` 把内层的图注也给外层图片。** 修改：`figure` 只认自己的图片与图注（最近的 `figure` 祖先是它的），每个图注只用一次。用例：外层图片在前、内层 `figure` 在前两种顺序，整页只有两个图片块，各带自己的说明。
+- **R3-F08（中）图注压成文字时吞掉换行，没有图片接住时还改了顺序。** 核实：`10<br>20` 成了 `1020`；图片只在代码里时，图注被先跳过、最后追加在代码后面。修改：图注照行内文字的规则读（`<br>` 是换行）；没有图片接住时（只有代码里的图片）在原处读，标记照留。用例：`<br>` 的换行；图注在代码前面时顺序不变、标记还在。
+- **R3-F09（中）ADR 里父进程解码内存的上界偏低。** 核实：用项目的 Python 3.12 补测审核说的两种回答（`reports/runtime/t007s3-r3/measure.py`，SHA-256 `609979f49a45b2b8d631ca6d2f0d2e6819b7c9ae00b7a2fd13fe38d6530295e8`；输出 `measure-r3.out`，SHA-256 `caec26de2d974188f2ed51d106fdbe93c110fe64faadb3270c7ebb6fc3321cfb`）：字符串以外 4 MiB 的单键嵌套空对象加一个到 64 MiB、末尾带非 BMP 字符的长字符串，峰值 567.5 MiB；空对象加长字符串 535.8 MiB；第 2 轮的五种不变。修改：ADR-056 的代价改成测得约 570 MiB、按各部分估计的上界约 750 MiB（读进的字节、解码前的文字、字符串、解码长字符串的临时空间、对象），工作进程按 750 MiB 留内存。
+
+跟进：
+- docs/10 第 3 节与 `validation/reference.py` 的清洗示例删掉 `form`，参考示例还删掉 `footer`；ADR-056 第 3 条要留下表单里的正文与正文的页脚。按事实来源的顺序以 ADR-056 为准（`docs/` 在 ADR 以后；`validation/reference.py` 只验证规格与原型），这一处矛盾留给人决定是否统一说明，本片不改。
+- U+0000 与原件地址里孤立的 `%` 仍由第 5 片处理，同第 1、2 轮。
+
+修复以前的用例输出：`reports/runtime/t007s3-r3/before-fix.out`（SHA-256 `7600466394f6fab1036ba57a525d20a62189f06efd216d514b4eb504f92fb88d`；21 个失败、400 个通过）。
+
+修复：`4cbaa2cc`（产品代码 `extract.py`、`links.py`、`fetch.py`；用例；ADR-056 第 5、7、9、12 条、代价、验收、影响的文件；MANIFEST）。修复以后 `tests/unit` 与 `tests/contract` 1469 个通过，沙箱用例 161 个通过，`tests/security/test_fetch.py` 181 个通过（`-W error`）；ruff、格式、mypy 通过；manifest、reference、design 三档通过，`gen_docs.py --check` 一致；docs 档只有已知的那 1 个失败。输出 `reports/runtime/t007s3-r3/after-fix.out`（SHA-256 `080372cb7df753deef70054421b874e0d6df08ba1947a531d6216874795a3cf3`）。`fetch.py` 改了，另跑用到它的代理与抓取任务的用例：61 个、78 个通过（`after-fix-proxy.out`，SHA-256 `087c494be7e99b8082a404bfd0eb0e81daacc8f5aa14ecde3afa10e801335e8e`）。
+
+`9bdb53ca` 补了累计的用例：回答的上限改成 10,000 字节时，1000 个非 BMP 字符的图注、400 条清洗记录、1000 个非 BMP 字符的 `alt` 都在建块的过程中拒绝，短的图注、40 条记录照样通过（按 `json.dumps` 写出的长度累计，不是字符数）。
+
+### 第 3 轮修复后的系统调用
+
+在 `ddfdcc0d` 上重新跟踪 `extract` 入口封住以后的系统调用，393 份原件：第 2 片的 83 份，两个最大的页面，加上这时 `tests/unit/test_content_extract.py` 交给 `extract` 的 308 个页面。都以 0 结束，只有 `brk`、`mmap`、`mremap`、`munmap`、`rt_sigaction`、`write`、`exit_group`，都在白名单里。脚本与结果在 `reports/runtime/t007s3-r3/trace/`（`seen-raw.txt` 的 SHA-256 `5cc44bf88d10f39690088bda328d1b1cc0634dc7b4ce892b37f50d8c920fe390`），整批的脚本 `reports/runtime/t007s3-r3/run-s3r3-trace.sh`（SHA-256 `f2f2454c5726b46cacc248c3f5a5e1a088802f879ca025113c43cfac6bfbf0da`）与 `run-s3r3b.sh`（SHA-256 `107ac3df5547d6e713f8869d3dfdcd3ce2c0f8575ffcb683619056bdadba675f`）。在 `9bdb53ca` 上的第一次跟踪没有建转储的目录，没有跑成（`run-s3r3.sh` 的输出里转储的用例 265 个失败、原件 0 份），所以在 `ddfdcc0d` 上重跑。
+
+### 第 3 轮修复后的变异测试
+
+`9bdb53ca` 的分离检出，未变异时两个测试文件 426 个通过、加上 `tests/security/test_fetch.py` 607 个通过（`-x -W error`）。日志都在 `reports/runtime/t007-mutants/`，整批的脚本 `reports/runtime/t007s3-r3/run-s3r3.sh`（SHA-256 `bf15bcdac1e76d0cbe7c75be9d30d4d2f335d920fba723abd5f9bbfea2de0a3b`）：
+- 本轮的 32 个（`mutants-t007s3-r3.py`，SHA-256 `4a32209beb14b50315ee9eaa0243c45ac7d55b5565434b5b06cdc721b905bb7a`；计分只收链接以外的文字、注释、文档根、往外取到标题、写出的长度与属性、定位、图注、清洗记录、地址的读法与主机、`links.resolve`、重定向的片段、图注的归属、`<br>` 与回退），用例加上 `test_fetch.py`：27 个被杀，5 个存活（`t007s3-mutants-r3-9bdb53ca.log`，SHA-256 `35c9e283c08915cb6258180bd02c1cb8cbfa9b291562b116263769abc3dc661f`）。
+- 以前各轮的，套得上的全部被杀：审核以前的 120 个里 89 个（`t007s3-mutants-pre-9bdb53ca.log`，SHA-256 `5feace005ccb915d5c72f88532bce8dc9eb75312bd938c70dabacebfef64ee85`），审核以前改写过的 22 个里 20 个（`t007s3-mutants-pre-ported-9bdb53ca.log`，SHA-256 `a031924aebb8ebf1f694fdfeb5f99bb7ad11de4a7c9727fb24d3c78472ff0a68`），第 1 轮的 37 个里 32 个（`t007s3-mutants-r1-9bdb53ca.log`，SHA-256 `cb3553e7e28521cb4b664018f45a5ae27e80855a3df44029fcfd222d9be50ac5`），第 2 轮的 27 个里 20 个（`t007s3-mutants-r2-9bdb53ca.log`，SHA-256 `a7ebb3763850182ac8dc6f111ab20f38d9154e37f6965faf0dfb9661d3b60209`），第 2 轮改写的 10 个里 8 个（`t007s3-mutants-r2-ported-9bdb53ca.log`，SHA-256 `548c432d32a99d0eae803f44edc84ed569ba82aa73bdd8c9e6bfb1946ba02754`），第 2 轮缺口的 3 个里 1 个（`t007s3-mutants-r2-gaps-9bdb53ca.log`，SHA-256 `972c13276dcc0c8aafe5ee23e259f30ca44e48c14e9086d22bef76bbc55b9c10`）。
+- 本轮改了代码、套不上的：10 个按现在的代码改写成 `mutants-t007s3-r3-ported.py`（SHA-256 `6ff7719a5cc8f59a8dc8c8433b25b5c1705d4de0f91000d8f02b322fe69ce38f`；子进程的整份检查、锚点不是链接、包着块的行内元素的标记、主机、不解析、`%`、图注的取舍、不计地址、丢掉图注），全部被杀（`t007s3-mutants-r3-ported-9bdb53ca.log`，SHA-256 `3b7a4e971dbfec63e7b840507e0d8221d40a56ebe261e38cdb379db1e86f084b`）；另外 5 个的代码已经不在，脚本的说明里写了各由本轮哪个变异代替（链接里的链接算两遍、标题里的正文的级别、旧写法的“正文在列表里面”、按页面补全有协议的地址、`//` 地址用页面的主机）。
+
+5 个存活都是用例缺口，`ddfdcc0d` 补了用例：
+- “注释也算分”：补一行正文的选择：`article` 里的长注释不让它压过 `main`（第 7 条：注释不算文字）。
+- “不计定位”：累计的用例补两行：100 层包装里的 30 个段落（每个定位约 600 字符）在上限 10,000 字节时拒绝，5 个段落通过。
+- “空的地址当成页面”：图片懒加载属性的空占位（空的、只有空格、制表符与换行、控制字符）要跳到 `src`，空的链接地址不成链接。ADR-056 第 7 条原来没写这一点，补了一句：什么都不剩的不是地址（不当成页面自己）。
+- “没有路径的 base 不补斜杠”：解析的用例补 `<base href='https://cdn.e.org'>` 加 `c` 是 `https://cdn.e.org/c`（RFC 3986 第 5.2.3 节）。
+- “图注之间不隔开”：两个图注是 `甲 乙`。
+
+五个缺口的变异单独重跑（`mutants-t007s3-r3-gaps.py`，SHA-256 `f5c6110e0077247574f0b89dffe2da47e060b260097ee9c814d7b6516560aea4`）：未变异 615 个通过，5 个都被杀（`t007s3-mutants-r3-gaps-ddfdcc0d.log`，SHA-256 `e5c93f6c5206d06877b5d2689640a628d41a5b3b05afffbb8b70eebdc12e4fc4`）。`ddfdcc0d` 只加用例与 ADR 的一句，没有改产品代码与原有用例，已经被杀的变异不会因此存活，没有重跑。`ddfdcc0d` 上 `tests/unit` 与 `tests/contract` 1482 个通过，沙箱用例 161 个通过（`-W error`），ruff、格式、mypy 通过（`reports/runtime/t007s3-r3/after-gaps-ddfdcc0d.out`，SHA-256 `8c80eae02ddf0982fcd7aaf885744b419428430abe3df1f83d0f7a4c51f1a631`）；ADR 补了那一句以后 manifest、reference、design 三档通过，`gen_docs.py --check` 一致，docs 档只有已知的那 1 个失败。

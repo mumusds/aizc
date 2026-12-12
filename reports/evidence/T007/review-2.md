@@ -110,7 +110,7 @@
 
 ## 收口复核：不通过，BLOCKED
 
-审核 `3ab86fbc..1940e88d` 的修复差异（`34927c7a`、`079ddb18`、`1940e88d`；xhigh，gpt-6.2-astra）。`reports/runtime/t007-review/t007s2-closing.json`（审核目录 `codex-review-20261212T044828Z-rclosing.funxy9` 里 `review.json` 的副本，SHA-256 `fd8115dd68b5a0e0f9747a89e87ee0b1ca9d18c84c42ee92ff7a619022a0d022`）：要修改，0 高 3 中 0 低，1 条跟进（docs 档 `test_checkpoints_and_agent_state` 的已有失败，同第 3 轮）。3 条都核实成立：
+审核 `3ab86fbc..1940e88d` 的修复差异（`34927c7a`、`079ddb18`、`1940e88d`；xhigh，gpt-6.3-astra）。`reports/runtime/t007-review/t007s2-closing.json`（审核目录 `codex-review-20261212T044828Z-rclosing.funxy9` 里 `review.json` 的副本，SHA-256 `fd8115dd68b5a0e0f9747a89e87ee0b1ca9d18c84c42ee92ff7a619022a0d022`）：要修改，0 高 3 中 0 低，1 条跟进（docs 档 `test_checkpoints_and_agent_state` 的已有失败，同第 3 轮）。3 条都核实成立：
 
 - **C-F01（中）写放行字节时出了别的错，pidfd 与子进程都没人管。** 核实：`_held` 核对过 pidfd 以后写 `GO`，只接住 `BrokenPipeError`；别的 `OSError`，或者写的时候来的中断，关掉写端就抛出，这时 `spawn` 还没进管 `_end` 与关描述符的 `finally`：pidfd 漏掉，子进程没人杀、没人回收。`GO` 已经写进去时，子进程照常解析，墙钟管不到它（它仍受 60 秒 CPU 与死亡信号的限制）。
 - **C-F02（中）目标地址的方括号与端口比 `request_uri` 写得出的宽。** 核实：ADR-055 第 2 条写的是“`fetch.request_uri` 写出的那种”“方括号里的 IPv6 地址”；`TARGET` 把方括号里的内容与端口交给 `links.absolute_uri`，它收 IPvFuture（`https://[v1.example]/a`），也不查端口的范围（`https://e.org:65536/a`），两条记录 `read_record` 都收下；`links.reached_host` 两个都不收，抓取器写不出这样的记录。只有存储里坏掉或伪造的原件会走到这里，读出的 URI 不会被拿去请求。
