@@ -10,17 +10,21 @@ Deterministic, no model; run in the parsing child (child.py). In order:
    (`data-ad`, a class or id that is an advertising token). Each drop is recorded (rule, where, characters of text; no
    text), except tags that hold none of the page's content (SILENT). Content hidden by a style or the `hidden`
    attribute is kept: a page fetched without running its scripts holds its body that way (a WeChat article's, the rest
-   of a "read more"). A form, a header, a footer or an aside is content when it is in the body.
-3. The body: the page's <article> with the most text (link text not counted) if it holds at least half of the page's,
-   else its <main> the same way, else the element whose paragraphs hold the most text, else the whole page.
+   of a "read more"). A form, a header, a footer or an aside is content when it is in the body. In a <pre> nothing is
+   dropped but what holds none of the page's content (SILENT): code is kept as written (D11).
+3. The body: the page's <article> with the most text (link text not counted: an <a> with an href, once) if it holds
+   at least half of the page's, else each <main> or role=main the same way, else the element whose paragraphs hold the
+   most text (outside the outermost list, table, paragraph or quote it is in), else the whole page.
 4. Its content as blocks, in document order: headings, paragraphs, lists and their items, code (a <pre>, its text as
    written), images (where the page says to load them from, with alt and caption; not fetched here), quotes, dividers.
    A container's text is its own; what follows a nested block in it is a paragraph. An inline element that holds a
-   block is read as a container. Whitespace is collapsed as a browser shows it, a <br> is a line break, and links,
-   code, superscripts, subscripts and deletions are marks on the text (code-point offsets). A short paragraph that asks
-   the reader to follow or scan (PROMO) is kept, folded. Ids are b_1, b_2, … in document order; each block's hash is
+   block is read as a container, its mark on the text of each block in it. Whitespace is collapsed as a browser shows
+   it, a <br> is a line break, and links, code, superscripts, subscripts and deletions are marks on the text
+   (code-point offsets, the outer first). A short paragraph that asks the reader to follow or scan (PROMO) is kept,
+   folded. Ids are b_1, b_2, … in document order; each block's hash is
    canonical.block_hash. Past the AST's bounds (a block's text, its children, its depth, the blocks in all) the page is
-   refused, AST_LIMIT_EXCEEDED, never cut short.
+   refused, AST_LIMIT_EXCEEDED, never cut short; so is a page whose answer is past what the worker reads (the child
+   entry checks it: child.SKELETON_MAX).
 
 Tables and math are slice 4's: until then a table's parts are containers and math is text.
 """
@@ -70,6 +74,10 @@ MARKS = {"code": "code", "kbd": "code", "samp": "code", "tt": "code", "sup": "su
          "s": "del", "strike": "del"}  # fmt: skip
 SPACE = re.compile(r"[ \t\n\f\r]+")  # ASCII whitespace, collapsed as HTML shows it (not U+00A0, not U+3000)
 LAZY = ("data-src", "data-original", "data-lazy-src", "data-actualsrc", "src")  # an image's address, first found
+# srcset's first candidate (HTML's parse a srcset attribute): past whitespace and commas, up to whitespace
+SRCSET_FIRST = re.compile(r"[\t\n\f\r ,]*([^\t\n\f\r ]+)")
+START = re.compile(r"(-?)0*([0-9]{1,10})")  # a list's start: an integer, leading zeros or not
+NEWLINES = ("\r\n", "\n", "\r")  # a newline as written; HTML reads each as one
 LANGUAGE = re.compile(r"[A-Za-z]{2,3}(-[A-Za-z0-9]{1,8})*")
 CODE_LANGUAGE = re.compile(r"(?:language|lang)-([A-Za-z0-9+#.-]{1,30})")
 
@@ -79,15 +87,19 @@ def _collapsed(text: str) -> str:
 
 
 def _url(base: str, value: Any, schemes: tuple[str, ...]) -> str | None:
-    """`value` resolved against `base` if it is an address of one of `schemes`, not too long."""
+    """`value` resolved against `base` if it is an address of one of `schemes`, not too long; an http or https one
+    with a host, and a port that is one."""
     if not isinstance(value, str) or not value.strip():
         return None
     try:
         found = urljoin(base, value.strip())
-        scheme = urlsplit(found).scheme
+        parts = urlsplit(found)
+        _ = parts.port  # a port that is none (not digits, past 65535) raises
     except ValueError:
         return None
-    return found if scheme in schemes and len(found) <= URL_MAX else None
+    if parts.scheme not in schemes or len(found) > URL_MAX:
+        return None
+    return None if parts.scheme in ("http", "https") and not parts.hostname else found
 
 
 def _bounded(soup: BeautifulSoup) -> None:
@@ -97,6 +109,22 @@ def _bounded(soup: BeautifulSoup) -> None:
         if depth > DOM_DEPTH:
             raise Invalid(LIMIT)
         stack.extend((child, depth + 1) for child in node.children if isinstance(child, Tag))
+
+
+def _pre_newlines(soup: BeautifulSoup) -> None:
+    """The newline right after a <pre>'s start tag (LF, CRLF or CR) is not its text, as HTML parses it; only that one,
+    before anything in the <pre> is moved or dropped."""
+    for pre in soup.find_all("pre"):
+        first = pre.contents[0] if pre.contents else None
+        if not isinstance(first, NavigableString) or isinstance(first, PreformattedString):
+            continue
+        newline = next((n for n in NEWLINES if first.startswith(n)), None)
+        if newline is not None:
+            rest = str(first)[len(newline) :]
+            if rest:
+                first.replace_with(NavigableString(rest))
+            else:
+                first.extract()
 
 
 def _unnest(soup: BeautifulSoup) -> None:
@@ -143,9 +171,20 @@ def _why_dropped(tag: Tag) -> str | None:
     return None
 
 
+def _is_link(tag: PageElement) -> bool:
+    return isinstance(tag, Tag) and tag.name == "a" and tag.has_attr("href")
+
+
 def _score(tag: Tag) -> int:
-    """Characters of text, less those of link text."""
-    links = sum(len(_collapsed(a.get_text())) for a in tag.find_all("a"))
+    """Characters of text, less those of link text: of each link (an <a> with an href; an anchor with none is no link)
+    not in another link in `tag`."""
+    links = 0
+    for link in tag.find_all(_is_link):
+        outer = link.parent
+        while outer is not None and outer is not tag and not _is_link(outer):
+            outer = outer.parent
+        if outer is None or outer is tag:
+            links += len(_collapsed(link.get_text()))
     return len(_collapsed(tag.get_text())) - links
 
 
@@ -153,7 +192,7 @@ def _root(soup: BeautifulSoup) -> Tag:
     """Step 3 (see the module's docstring)."""
     whole = soup.body or soup
     half = _score(whole) / 2
-    mains = [found for found in (soup.find("main"), soup.find(attrs={"role": "main"})) if isinstance(found, Tag)]
+    mains = soup.find_all(lambda tag: tag.name == "main" or tag.get("role") == "main")  # each, in document order
     for candidates in (soup.find_all("article"), mains):
         if candidates:
             best = max(candidates, key=_score)
@@ -169,9 +208,16 @@ def _root(soup: BeautifulSoup) -> Tag:
     if not best_scored or best_scored[0] <= 0:
         return whole
     root = best_scored[1]
-    while root.name in PARTS and isinstance(root.parent, Tag) and not isinstance(root.parent, BeautifulSoup):
-        root = root.parent  # a list, a table or a paragraph is read whole, as a block of the body
-    return whole if root.name in PARTS else root
+    outer: Tag | None = None  # the outermost list, table, paragraph, quote… that holds it, through any wrapper
+    node: PageElement | None = root
+    while isinstance(node, Tag) and not isinstance(node, BeautifulSoup):
+        if node.name in PARTS:
+            outer = node
+        node = node.parent
+    if outer is None:
+        return root
+    around = outer.parent  # it is read whole, as a block of the body
+    return around if isinstance(around, Tag) and not isinstance(around, BeautifulSoup) else whole
 
 
 def _preorder(blocks: list[dict[str, Any]]) -> Iterator[dict[str, Any]]:
@@ -185,8 +231,9 @@ def _preorder(blocks: list[dict[str, Any]]) -> Iterator[dict[str, Any]]:
 class _Inline:
     """Text gathered for one block: whitespace collapsed as shown, marks at code-point offsets."""
 
-    def __init__(self, base: str) -> None:
+    def __init__(self, base: str, around: tuple[dict[str, Any], ...] = ()) -> None:
         self.base = base
+        self.around = around  # the marks of inline elements around the block this text is (a link around a card)
         self.parts: list[str] = []
         self.marks: list[dict[str, Any]] = []
         self.length = 0
@@ -212,15 +259,14 @@ class _Inline:
         if node.name == "br":
             self.add("\n", as_is=True)
             return
-        start = self.length
+        kind = _mark_of(node, self.base)
+        mark = None if kind is None else {**kind, "start": self.length}
+        if mark is not None:
+            self.marks.append(mark)  # before what it holds: outer before inner
         for child in node.children:
             self.gather(child)
-        if node.name == "a":
-            href = _url(self.base, node.get("href"), ("http", "https", "mailto"))
-            if href:
-                self.marks.append({"type": "link", "start": start, "end": self.length, "href": href})
-        elif node.name in MARKS:
-            self.marks.append({"type": MARKS[node.name], "start": start, "end": self.length})
+        if mark is not None:
+            mark["end"] = self.length
 
     def done(self) -> tuple[str, list[dict[str, Any]]]:
         """The text, leading and trailing spaces and line breaks left out, and its marks, each without the spaces at
@@ -228,7 +274,7 @@ class _Inline:
         whole = "".join(self.parts)
         lead = len(whole) - len(whole.lstrip(" \n"))
         text = whole.strip(" \n")
-        marks = []
+        marks = [{**mark, "start": 0, "end": len(text)} for mark in self.around] if text else []
         for mark in self.marks:
             start, end = max(mark["start"] - lead, 0), min(mark["end"] - lead, len(text))
             while start < end and text[start] in " \n":
@@ -237,7 +283,16 @@ class _Inline:
                 end -= 1
             if end > start:
                 marks.append({**mark, "start": start, "end": end})
-        return text, sorted(marks, key=lambda m: (m["start"], -m["end"], m["type"]))
+        return text, sorted(marks, key=lambda m: (m["start"], -m["end"]))  # stable: of one range, the outer first
+
+
+def _mark_of(tag: Tag, base: str) -> dict[str, Any] | None:
+    """The mark an inline element puts on its text, without its range: a link (an http, https or mailto address),
+    code, a superscript, a subscript, a deletion."""
+    if tag.name == "a":
+        href = _url(base, tag.get("href"), ("http", "https", "mailto"))
+        return {"type": "link", "href": href} if href else None
+    return {"type": MARKS[tag.name]} if tag.name in MARKS else None
 
 
 class _Cleaner:
@@ -248,6 +303,10 @@ class _Cleaner:
         self.removed: list[dict[str, Any]] = []
         self.more = 0
         self.skip: set[int] = set()
+        self.around: list[dict[str, Any]] = []  # the marks of the inline elements around the blocks being read
+
+    def inline(self) -> _Inline:
+        return _Inline(self.base, tuple(self.around))
 
     def locator(self, tag: Tag) -> str:
         """Where `tag` was in the page: its path from the top, as a CSS selector; its last 2048 characters."""
@@ -266,6 +325,8 @@ class _Cleaner:
             why = _why_dropped(tag)
             if why is None:
                 continue
+            if tag.name not in SILENT and tag.find_parent("pre") is not None:
+                continue  # code as written (D11): in a <pre>, only what holds none of the page's content goes
             if tag.name not in SILENT or not why.startswith("tag:"):
                 if len(self.removed) < REPORT_MAX:
                     chars = len(_collapsed(tag.get_text()))
@@ -296,14 +357,14 @@ class _Cleaner:
         """`nodes` as blocks; inline content before the first block goes to `own` when one is given (a container's
         own text), else to a paragraph."""
         out: list[dict[str, Any]] = []
-        run = own if own is not None else _Inline(self.base)
+        run = own if own is not None else self.inline()
         for node in list(nodes):
             if isinstance(node, Tag) and id(node) in self.skip:
                 continue
             if isinstance(node, Tag) and (node.name in BLOCKS or node.find(BLOCK_NAMES) is not None):
                 if run is not own:
                     out.extend(self.paragraph(run, where))
-                run = _Inline(self.base)
+                run = self.inline()
                 out.extend(self.of(node))
             else:
                 run.gather(node)
@@ -313,7 +374,7 @@ class _Cleaner:
 
     def of(self, tag: Tag) -> list[dict[str, Any]]:
         if tag.name in HEADINGS:
-            inline = _Inline(self.base)
+            inline = self.inline()
             inline.gather(tag)
             text, marks = inline.done()
             attrs = {"level": HEADINGS[tag.name], **({"marks": marks} if marks else {})}
@@ -325,7 +386,7 @@ class _Cleaner:
         if tag.name == "pre":
             return [self.code(tag)]
         if tag.name == "blockquote":
-            own = _Inline(self.base)
+            own = self.inline()
             children = self.blocks_of(tag.children, tag, own)
             text, marks = own.done()
             if not text.strip() and not children:
@@ -337,10 +398,17 @@ class _Cleaner:
             return self.figure(tag)
         if tag.name == "img":
             return [self.image(tag)]
-        return self.blocks_of(tag.children, tag)  # a container, or an inline element that holds a block
+        kind = None if tag.name in BLOCKS else _mark_of(tag, self.base)
+        if kind is None:
+            return self.blocks_of(tag.children, tag)  # a container, or an inline element that holds a block
+        self.around.append(kind)  # an inline element around blocks: its mark is on each one's text
+        try:
+            return self.blocks_of(tag.children, tag)
+        finally:
+            self.around.pop()
 
     def item(self, li: Tag) -> dict[str, Any]:
-        own = _Inline(self.base)
+        own = self.inline()
         children = self.blocks_of(li.children, li, own)
         text, marks = own.done()
         return self.block("list_item", li, text, {"marks": marks} if marks else {}, children)
@@ -367,9 +435,9 @@ class _Cleaner:
         if not items:
             return []
         attrs: dict[str, Any] = {"ordered": tag.name == "ol"}
-        start = str(tag.get("start", "")).strip()
-        if tag.name == "ol" and re.fullmatch(r"-?[0-9]{1,9}", start):
-            attrs["start"] = int(start)
+        start = START.fullmatch(str(tag.get("start", "")).strip()) if tag.name == "ol" else None
+        if start and -(2**31) <= (value := int(start[1] + start[2])) < 2**31:
+            attrs["start"] = value
         return [self.block("list", tag, "", attrs, items)]
 
     def code(self, pre: Tag) -> dict[str, Any]:
@@ -381,10 +449,7 @@ class _Cleaner:
                 parts.append("\n")
             elif isinstance(node, NavigableString) and not isinstance(node, PreformattedString):
                 parts.append(str(node))
-        raw = "".join(parts)
-        first = pre.contents[0] if pre.contents else None
-        if isinstance(first, NavigableString) and not isinstance(first, PreformattedString) and first.startswith("\n"):
-            raw = raw[1:]
+        raw = "".join(parts)  # the newline right after <pre> is gone already (_pre_newlines)
         attrs: dict[str, Any] = {"raw_code": raw}
         inner = pre.find("code")
         for tag in (pre, inner) if isinstance(inner, Tag) else (pre,):
@@ -407,7 +472,7 @@ class _Cleaner:
             if first is not None:
                 first["attrs"]["caption"] = caption
             else:
-                inline = _Inline(self.base)
+                inline = self.inline()
                 inline.add(caption)
                 out.extend(self.paragraph(inline, captions[0]))
         return out
@@ -420,8 +485,8 @@ class _Cleaner:
         }
         source = next(filter(None, (_url(self.base, img.get(name), ("http", "https")) for name in LAZY)), None)
         if source is None:
-            first = str(img.get("srcset") or img.get("data-srcset") or "").split(",")[0].split()
-            source = _url(self.base, first[0], ("http", "https")) if first else None
+            first = SRCSET_FIRST.match(str(img.get("srcset") or img.get("data-srcset") or ""))
+            source = _url(self.base, first[1].rstrip(","), ("http", "https")) if first else None
         if source:
             attrs["src"] = source
         return self.block("image", img, "", attrs)
@@ -464,10 +529,15 @@ def extract(html: str, url: str) -> dict[str, Any]:
     author = _meta(soup, "name", "author")
     published = _published(_meta(soup, "property", "article:published_time"))
     title = _collapsed(title_tag.get_text()) if title_tag else ""
+    _pre_newlines(soup)
     _unnest(soup)
     cleaner = _Cleaner(soup, base)
     cleaner.drop()
     root = _root(soup)
+    for node in reversed([root, *root.parents]):  # the body in a link, or a link itself: its mark is on its blocks
+        kind = _mark_of(node, base) if node.name not in BLOCKS else None
+        if kind is not None:
+            cleaner.around.append(kind)
     blocks = cleaner.blocks_of(root.children, root)
     _number(blocks)
     if not title:

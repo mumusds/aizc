@@ -683,9 +683,9 @@ def values(outside: int) -> bytes:
         b'{"ok": ' + b"[" * 30_000 + b"]" * 30_000 + b"}",  # within it, nested deeper than the decoder goes
         b'{"ok": ' + b"1" * 5_000 + b"}",  # an integer of more digits than int takes
         b'{"ok": "' + b'\\"' * 100_000,  # a string left open
-        b'{"ok": "' + b'\\"' * 100_000 + b'"' + b"[0," * 40_000,  # a string, then more values than its bound
+        b'{"ok": "' + b'\\"' * 100_000 + b'"' + b"[0," * (sandbox.SKELETON_MAX // 3 + 1),  # then past its bound
         '{"ok": "标题"}'.encode(),  # not ASCII: the child writes \\u escapes
-        b'{"ok": [' + b'"",' * 40_000 + b'""]}',  # strings count, their quotes (R3-F02)
+        b'{"ok": [' + b'"",' * (sandbox.SKELETON_MAX // 3 + 1) + b'""]}',  # strings count, their quotes (R3-F02)
         b'{"ok": NaN}',  # no JSON (R3-F07)
         b'{"ok": Infinity}',
         b'{"ok": [-Infinity]}',
@@ -709,6 +709,11 @@ def test_an_answer_it_cannot_decode_within_bounds_is_refused(written: bytes) -> 
     with pytest.raises(Failed) as caught:
         sandbox.answer(written, frozenset())
     assert caught.value.code == "PARSER_OUTPUT"
+
+
+def test_the_bound_is_4_mib_in_the_worker_and_the_child_alike() -> None:
+    """ADR-056 point 12: the bound ADR-055 set at 64 KiB, too small for a page's blocks (T007 slice 3 R1-F01)."""
+    assert sandbox.SKELETON_MAX == child.SKELETON_MAX == 4 * 1024 * 1024
 
 
 def test_an_answer_up_to_its_bound_is_read_whatever_its_strings() -> None:
@@ -784,6 +789,20 @@ def test_an_entry_the_child_does_not_have_is_a_crash() -> None:
     with pytest.raises(Failed) as caught:
         sandbox.run("page", stored(b"<p>x</p>"))  # slice 2's, replaced by extract
     assert caught.value.code == "PARSER_CRASHED"
+
+
+def test_a_page_at_the_ast_s_block_bound_comes_back_whole() -> None:
+    """20,000 blocks (docs/10 section 8) through the worker's bound on what it reads (T007 slice 3 R1-F01)."""
+    found = sandbox.run("extract", stored(b"<p>x</p>" * 20_000))
+    assert [block["id"] for block in found["blocks"]] == [f"b_{n}" for n in range(1, 20_001)]
+
+
+def test_a_page_whose_answer_is_past_what_the_worker_reads_is_refused_whole() -> None:
+    """Within the AST's bounds (150,000 characters, as many marks), but its answer is past 4 MiB outside its strings:
+    the child answers AST_LIMIT_EXCEEDED, not a page cut short (ADR-056 point 12; T007 slice 3 R1-F01)."""
+    with pytest.raises(Failed) as caught:
+        sandbox.run("extract", stored(b"<p>" + b"<code>x</code>" * 150_000 + b"</p>"))
+    assert caught.value.code == "AST_LIMIT_EXCEEDED"
 
 
 def test_a_page_that_is_not_html_is_not_parsed() -> None:

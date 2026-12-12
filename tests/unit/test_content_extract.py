@@ -13,6 +13,18 @@ from app.content.canonical import Invalid
 
 FIXTURES = Path(__file__).resolve().parents[2] / "fixtures"
 URL = "https://e.org/post/1"
+# The bounds as ADR-056 (points 2, 4, 7, 10, 11, 12) and docs/10 section 8 write them, not as extract.py names them
+# (R1-F12)
+DOM_DEPTH = 1024
+REPORT_MAX = 1000
+URL_MAX = 4096
+PROMO_MAX = 120
+AUTHOR_MAX = 200
+TITLE_MAX = 500
+TEXT_MAX = 200_000
+CHILDREN_MAX = 10_000
+MAX_BLOCKS = 20_000
+MAX_DEPTH = 32
 
 
 def cleaned(html: str, url: str = URL) -> dict[str, Any]:
@@ -171,6 +183,21 @@ def test_the_blog_s_marks_code_and_metadata() -> None:
          + "u" * 30 + "</p></section></div><div><p>" + "n" * 40 + "</p></div>",
          [("paragraph", "s" * 30), ("paragraph", "t" * 30), ("paragraph", "u" * 30)]),
         ("<h1>T</h1><div><p><a href=/a>only a link</a></p></div>", [("heading", "T"), ("paragraph", "only a link")]),
+        # an anchor with no href is no link: its text is the body's (R1-F02)
+        ("<article><p><a id='section'>" + "完整的文章正文" * 5 + "</a></p></article><div><p>侧栏</p></div>",
+         [("paragraph", "完整的文章正文" * 5)]),
+        # every <main> and role=main is weighed, not the first only (R1-F06)
+        ("<main hidden>旧</main><main><h1>标题</h1><section><p>实际正文内容</p></section></main>",
+         [("heading", "标题"), ("paragraph", "实际正文内容")]),
+        ("<div role=main>旧</div><div role=main><h1>标题</h1><section><p>实际正文内容</p></section></div>",
+         [("heading", "标题"), ("paragraph", "实际正文内容")]),
+        # the paragraphs' parent inside a quote or a list, through a wrapper: the container outside it (R1-F03)
+        ("<blockquote><div><p>" + "一段很长的引用文字" * 4 + "</p></div></blockquote><p>尾注</p>",
+         [("quote", "", [("paragraph", "一段很长的引用文字" * 4)]), ("paragraph", "尾注")]),
+        ("<ul><li><div><p>" + "列表里的长文字" * 4 + "</p></div></li></ul><p>尾注</p>",
+         [("list", "", [("list_item", "", [("paragraph", "列表里的长文字" * 4)])]), ("paragraph", "尾注")]),
+        ("<dl><dd><section><p>" + "定义里的长文字" * 4 + "</p></section></dd></dl><p>尾注</p>",
+         [("paragraph", "定义里的长文字" * 4), ("paragraph", "尾注")]),
     ],
 )  # fmt: skip
 def test_the_body_is_the_part_of_the_page_that_holds_its_text(html: str, expected: list[Any]) -> None:
@@ -192,6 +219,34 @@ def test_what_is_dropped_is_recorded(html: str, rule: str) -> None:
     found = cleaned(f"<div><p>kept</p>{html}</div>")
     assert shape(found["blocks"]) == [("paragraph", "kept")]
     assert [r["rule"] for r in found["report"]["removed"]] == [rule]
+
+
+# ADR-056 point 3, each tag as it names it; the six of them that hold none of the page's content are not recorded
+RECORDED_TAGS = ["noscript", "iframe", "frame", "frameset", "object", "embed", "applet", "video", "audio", "canvas",
+                 "svg", "input", "button", "select", "textarea", "nav", "dialog"]  # fmt: skip
+SILENT_TAGS = ["script", "style", "template", "title", "link", "meta"]
+AD_WORDS = ["ad", "ads", "advert", "adverts", "advertisement", "advertising", "adsbygoogle", "ad-slot", "ad-banner",
+            "ad-container", "ad-wrapper", "sponsor", "sponsored"]  # fmt: skip
+
+
+@pytest.mark.parametrize("tag", RECORDED_TAGS + SILENT_TAGS)
+def test_each_tag_point_3_names_is_dropped(tag: str) -> None:
+    """Each of them, its content too (R1-F13)."""
+    void = tag in ("input", "embed", "frame", "link", "meta")  # no content of their own
+    found = cleaned(f"<div><p>kept</p><{tag} data-x=1>" + ("" if void else f"gone</{tag}>") + "</div>")
+    assert shape(found["blocks"]) == [("paragraph", "kept")]
+    chars = 0 if void else 4
+    assert found["report"]["removed"] == ([{"rule": f"tag:{tag}", "locator": f"div > {tag}", "chars": chars}]
+                                          if tag in RECORDED_TAGS else [])  # fmt: skip
+
+
+@pytest.mark.parametrize("word", AD_WORDS)
+@pytest.mark.parametrize("where", ["class", "id"])
+def test_each_advertising_word_drops_what_it_marks(word: str, where: str) -> None:
+    found = cleaned(f"<div><p>kept</p><div {where}='{word.upper()}'>buy</div></div>")
+    assert (shape(found["blocks"]), [r["rule"] for r in found["report"]["removed"]]) == (
+        [("paragraph", "kept")], ["advertising"]
+    )  # fmt: skip
 
 
 @pytest.mark.parametrize("size", ["width=2", "height=' 10 '", "width=640 height=480", "width=10%"])
@@ -219,8 +274,8 @@ def test_what_may_be_the_body_is_kept(html: str) -> None:
 
 
 def test_past_its_bound_the_record_counts_drops() -> None:
-    found = cleaned("<p>kept</p>" + "<nav>n</nav>" * (extracting.REPORT_MAX + 3))
-    assert (len(found["report"]["removed"]), found["report"]["removed_more"]) == (extracting.REPORT_MAX, 3)
+    found = cleaned("<p>kept</p>" + "<nav>n</nav>" * (REPORT_MAX + 3))
+    assert (len(found["report"]["removed"]), found["report"]["removed_more"]) == (REPORT_MAX, 3)
 
 
 @pytest.mark.parametrize(
@@ -251,10 +306,53 @@ def test_text_is_collapsed_as_shown_and_marked(html: str, text: str, marks: list
     assert (block["text"], block["attrs"].get("marks", [])) == (text, marks)
 
 
+@pytest.mark.parametrize(
+    ("html", "expected"),
+    [
+        # a link around an image: its text is still a link (R1-F05)
+        ("<p>参见<a href='/manual'>手册<img src='/icon.png'></a></p>",
+         [("paragraph", "参见", []), ("paragraph", "手册", [{"type": "link", "start": 0, "end": 2,
+                                                          "href": "https://e.org/manual"}]), ("image", "", [])]),
+        # a link around a heading and a paragraph (a card)
+        ("<a href='/post'><h2>标题</h2><p>摘<code>要</code></p></a>",
+         [("heading", "标题", [{"type": "link", "start": 0, "end": 2, "href": "https://e.org/post"}]),
+          ("paragraph", "摘要", [{"type": "link", "start": 0, "end": 2, "href": "https://e.org/post"},
+                                 {"type": "code", "start": 1, "end": 2}])]),
+        # a deletion across an image, in a link
+        ("<p><a href='/a'><del>旧<img src=/i.png>价</del></a></p>",
+         [("paragraph", "旧", [{"type": "link", "start": 0, "end": 1, "href": "https://e.org/a"},
+                               {"type": "del", "start": 0, "end": 1}]), ("image", "", []),
+          ("paragraph", "价", [{"type": "link", "start": 0, "end": 1, "href": "https://e.org/a"},
+                               {"type": "del", "start": 0, "end": 1}])]),
+        # marks of one range: the outer first, whichever it is (R1-F07); offsets in code points
+        ("<p><a href='/a'><code>\U0001f600</code></a></p>",
+         [("paragraph", "\U0001f600", [{"type": "link", "start": 0, "end": 1, "href": "https://e.org/a"},
+                                         {"type": "code", "start": 0, "end": 1}])]),
+        ("<p><code><a href='/a'>\U0001f600</a></code></p>",
+         [("paragraph", "\U0001f600", [{"type": "code", "start": 0, "end": 1},
+                                         {"type": "link", "start": 0, "end": 1, "href": "https://e.org/a"}])]),
+        ("<p><sup><del>x</del></sup><del><sup>y</sup></del></p>",
+         [("paragraph", "xy", [{"type": "sup", "start": 0, "end": 1}, {"type": "del", "start": 0, "end": 1},
+                               {"type": "del", "start": 1, "end": 2}, {"type": "sup", "start": 1, "end": 2}])]),
+    ],
+)  # fmt: skip
+def test_marks_hold_across_the_blocks_they_wrap_outer_first(html: str, expected: list[Any]) -> None:
+    found = cleaned(html)["blocks"]
+    assert [(b["type"], b["text"], b["attrs"].get("marks", [])) for b in found] == expected
+
+
+@pytest.mark.parametrize(
+    "href", ["http://:80/x", "https://e.org:bad/x", "https://e.org:99999/x", "http:///x", "https://[::1/x"]
+)
+def test_a_link_to_no_host_or_port_is_no_link(href: str) -> None:
+    """An http or https address needs a host and a port that is a port (R1-F08)."""
+    assert "marks" not in first(f"<p><a href='{href}'>t</a></p>")["attrs"]
+
+
 def test_links_resolve_against_the_page_s_base_and_a_long_address_is_not_kept() -> None:
     marks = first("<base href='https://cdn.e.org/b/'><p><a href=c>c</a></p>")["attrs"]["marks"]
     assert marks[0]["href"] == "https://cdn.e.org/b/c"
-    long = "https://e.org/" + "x" * extracting.URL_MAX
+    long = "https://e.org/" + "x" * URL_MAX
     assert "marks" not in first(f"<p><a href='{long}'>c</a></p>")["attrs"]
 
 
@@ -284,6 +382,9 @@ def test_a_heading_keeps_its_level_and_marks(tag: str, level: int) -> None:
     assert heading["attrs"] == {"level": level, "marks": [{"type": "code", "start": 4, "end": 7}]}
 
 
+ONE_ITEM = [("list", "", [("list_item", "a")])]
+
+
 @pytest.mark.parametrize(
     ("html", "expected", "attrs"),
     [
@@ -301,6 +402,14 @@ def test_a_heading_keeps_its_level_and_marks(tag: str, level: int) -> None:
         ("<ol start=-2><li>a</ol>", [("list", "", [("list_item", "a")])], {"ordered": True, "start": -2}),
         ("<ul start=2><li>a</ul>", [("list", "", [("list_item", "a")])], {"ordered": False}),
         ("<ol start='٣'><li>a</ol>", [("list", "", [("list_item", "a")])], {"ordered": True}),  # no ASCII digit
+        # any number a 32-bit integer holds, leading zeros or not (R1-F11)
+        ("<ol start=1000000000><li>a</ol>", ONE_ITEM, {"ordered": True, "start": 10**9}),
+        ("<ol start=2147483647><li>a</ol>", ONE_ITEM, {"ordered": True, "start": 2**31 - 1}),
+        ("<ol start=-2147483648><li>a</ol>", ONE_ITEM, {"ordered": True, "start": -(2**31)}),
+        ("<ol start=007><li>a</ol>", ONE_ITEM, {"ordered": True, "start": 7}),
+        ("<ol start=" + "0" * 50 + "12><li>a</ol>", ONE_ITEM, {"ordered": True, "start": 12}),
+        ("<ol start=2147483648><li>a</ol>", ONE_ITEM, {"ordered": True}),
+        ("<ol start=" + "9" * 5000 + "><li>a</ol>", ONE_ITEM, {"ordered": True}),
     ],
 )  # fmt: skip
 def test_lists_keep_their_items_and_what_pages_put_between_them(
@@ -321,6 +430,17 @@ def test_lists_keep_their_items_and_what_pages_put_between_them(
         ("<pre class='x language-ts'><code class='language-js'>t</code></pre>", "t", "ts"),
         ("<pre><code class='language-c++'>c 关注我们</code></pre>", "c 关注我们", "c++"),
         ("<pre><code class='language-a_b'>t</code></pre>", "t", None),
+        # nothing in a <pre> is cleaned away but what holds none of the page's content (R1-F04)
+        ("<pre>if <span class='ad'>not </span>ready:</pre>", "if not ready:", None),
+        ("<pre>a<span aria-hidden='true'> // b</span><button>c</button><img src=/i.png width=1>d</pre>", "a // bcd",
+         None),
+        ("<pre>a<script>x()</script><style>p{}</style>b</pre>", "ab", None),
+        # one newline, as written (LF, CRLF or CR), right after <pre> and only there (R1-F10)
+        ("<pre>\r\n  code\r\n</pre>", "  code\r\n", None),
+        ("<pre>\rcode</pre>", "code", None),
+        ("<pre>\n\ncode</pre>", "\ncode", None),
+        ("<pre><button>copy</button>\ncode</pre>", "copy\ncode", None),
+        ("<pre><!-- c -->\ncode</pre>", "\ncode", None),
     ],
 )  # fmt: skip
 def test_code_is_kept_as_written(html: str, raw: str, language: str | None) -> None:
@@ -338,6 +458,17 @@ def test_code_is_kept_as_written(html: str, raw: str, language: str | None) -> N
         ("<img src='data:image/png;base64,AA' srcset='/s.png 1x, /m.png 2x'>", "https://e.org/s.png"),
         ("<img src='ftp://e.org/a.png'>", None),
         ("<a href='/big'><img src='i.png' alt=' an  alt '></a>", "https://e.org/post/i.png"),
+        # each lazy-loading attribute, in its order (R1-F13)
+        ("<img data-lazy-src='/l.png' data-actualsrc='/a.png' src='/s.png'>", "https://e.org/l.png"),
+        ("<img data-actualsrc='/a.png' src='/s.png'>", "https://e.org/a.png"),
+        # an address of no host or port is passed over for the next (R1-F08)
+        ("<img data-src='http://:80/img' src='/real.png'>", "https://e.org/real.png"),
+        ("<img data-src='https://img.example:bad/image' src='/real.png'>", "https://e.org/real.png"),
+        # srcset's first candidate whole, commas in its address kept (R1-F09)
+        ("<img srcset='/cdn-cgi/image/width=400,quality=80/photo.jpg 1x, /large.jpg 2x'>",
+         "https://e.org/cdn-cgi/image/width=400,quality=80/photo.jpg"),
+        ("<img data-srcset=' , /a.png?x=1,2 480w,/b.png 800w'>", "https://e.org/a.png?x=1,2"),
+        ("<img srcset='/c.png,, /d.png 2x'>", "https://e.org/c.png"),
     ],
 )  # fmt: skip
 def test_an_image_is_where_the_page_loads_it_from(html: str, src: str | None) -> None:
@@ -345,6 +476,17 @@ def test_an_image_is_where_the_page_loads_it_from(html: str, src: str | None) ->
     assert block["type"] == "image"
     assert block["attrs"].get("src") == src
     assert block["attrs"]["image_state"] == "missing" and block["attrs"]["artifact_id"] is None
+
+
+LAZY = ["data-src", "data-original", "data-lazy-src", "data-actualsrc", "src"]  # ADR-056 point 9, in its order
+
+
+def test_an_image_s_address_is_the_first_of_its_attributes() -> None:
+    """Each one, the ones before it left out one by one (R1-F13)."""
+    for n, name in enumerate(LAZY):
+        given = " ".join(f"{other}='/{other}.png'" for other in LAZY[n:])
+        assert first(f"<img {given} srcset='/set.png 1x'>")["attrs"]["src"] == f"https://e.org/{name}.png"
+    assert first("<img srcset='/set.png 1x'>")["attrs"]["src"] == "https://e.org/set.png"
 
 
 def test_an_image_s_alt_is_collapsed() -> None:
@@ -367,8 +509,8 @@ def test_a_figure_s_caption_is_its_first_image_s() -> None:
 
 @pytest.mark.parametrize(
     ("text", "folded"),
-    [("扫码关注，领取资料", True), ("点击上方蓝字关注", True), ("欢迎关注" + "长" * (extracting.PROMO_MAX - 4), True),
-     ("欢迎关注" + "长" * (extracting.PROMO_MAX - 3), False), ("关注点在召回率", False)],
+    [("扫码关注，领取资料", True), ("点击上方蓝字关注", True), ("欢迎关注" + "长" * (PROMO_MAX - 4), True),
+     ("欢迎关注" + "长" * (PROMO_MAX - 3), False), ("关注点在召回率", False)],
 )  # fmt: skip
 def test_a_short_call_to_follow_is_folded_not_dropped(text: str, folded: bool) -> None:
     found = cleaned(f"<p>{text}</p>")
@@ -405,7 +547,7 @@ def test_ids_are_in_document_order_and_locators_name_the_page_as_it_was() -> Non
         ("<svg><title>icon</title></svg><h2>Heading</h2><h1>Later</h1>", "Heading"),
         ("<blockquote><p>q</p><h3>Quoted</h3></blockquote><h2>Own</h2>", "Quoted"),  # first in document order
         ("<p>no heading</p>", URL),
-        ("<title>" + "t" * 600 + "</title>", "t" * 500),
+        ("<title>" + "t" * 600 + "</title>", "t" * TITLE_MAX),
     ],
 )  # fmt: skip
 def test_the_title_is_the_page_s_then_its_first_heading_then_its_address(html: str, title: str) -> None:
@@ -417,7 +559,7 @@ def test_the_title_is_the_page_s_then_its_first_heading_then_its_address(html: s
     [
         ("<html lang='zh-Hans-CN'><meta name=author content=' 作者 '>", "zh-Hans-CN", "作者", None),
         ("<html lang='not a tag'><meta name=author content=''>", "", None, None),
-        ("<meta name=author content='" + "a" * 300 + "'>", "", "a" * extracting.AUTHOR_MAX, None),
+        ("<meta name=author content='" + "a" * 300 + "'>", "", "a" * AUTHOR_MAX, None),
         ("<meta property='article:published_time' content='2026-02-30T00:00:00Z'>", "", None, None),
         ("<meta property='article:published_time' content='2026-12-01'>", "", None, None),
         ("<meta property='article:published_time' content='2026-12-01T08:00:00+08:00'>", "", None,
@@ -442,25 +584,25 @@ def limited(html: str) -> None:
 
 
 def test_a_page_nested_past_its_bound_is_refused_not_cut_short() -> None:
-    depth = extracting.DOM_DEPTH
+    depth = DOM_DEPTH
     assert shown(cleaned("<div>" * (depth - 1) + "<p>deep</p>")) == "deep"
     limited("<div>" * depth + "<p>deep</p>")
 
 
 def test_blocks_nested_past_the_ast_s_depth_are_refused_not_cut_short() -> None:
-    at = "<blockquote>" * (canonical.MAX_DEPTH + 1) + "deep"
+    at = "<blockquote>" * (MAX_DEPTH + 1) + "deep"
     assert shown(cleaned(at)) == "deep"
-    limited("<blockquote>" * (canonical.MAX_DEPTH + 2) + "deep")
-    limited("<blockquote>" * (extracting.DOM_DEPTH - 1) + "deep")  # read whole first, deeper than Python's own bound
+    limited("<blockquote>" * (MAX_DEPTH + 2) + "deep")
+    limited("<blockquote>" * (DOM_DEPTH - 1) + "deep")  # read whole first, deeper than Python's own bound
 
 
 @pytest.mark.parametrize(
     "html",
     [
-        "<p>x</p>" * (canonical.MAX_BLOCKS + 1),
-        "<p>" + "x" * (extracting.TEXT_MAX + 1) + "</p>",
-        "<ul>" + "<li>x</li>" * (extracting.CHILDREN_MAX + 1) + "</ul>",
-        "<ul><li>x</li>" + "<p>y</p>" * (extracting.CHILDREN_MAX + 1) + "</ul>",  # past it by what follows an item
+        "<p>x</p>" * (MAX_BLOCKS + 1),
+        "<p>" + "x" * (TEXT_MAX + 1) + "</p>",
+        "<ul>" + "<li>x</li>" * (CHILDREN_MAX + 1) + "</ul>",
+        "<ul><li>x</li>" + "<p>y</p>" * (CHILDREN_MAX + 1) + "</ul>",  # past it by what follows an item
     ],
     ids=["blocks", "text", "items", "loose children"],
 )
@@ -476,10 +618,10 @@ def test_a_page_past_the_block_bound_is_refused_as_it_is_read(monkeypatch: pytes
         raise AssertionError("every block was made")
 
     monkeypatch.setattr(extracting, "walk", numbered)
-    limited("<p>x</p>" * (canonical.MAX_BLOCKS + 1))
+    limited("<p>x</p>" * (MAX_BLOCKS + 1))
 
 
 def test_a_page_at_the_ast_s_bounds_is_cleaned_whole() -> None:
-    assert len(cleaned("<p>x</p>" * canonical.MAX_BLOCKS)["blocks"]) == canonical.MAX_BLOCKS
-    assert len(first("<p>" + "x" * extracting.TEXT_MAX + "</p>")["text"]) == extracting.TEXT_MAX
-    assert len(first("<ul>" + "<li>x</li>" * extracting.CHILDREN_MAX + "</ul>")["children"]) == extracting.CHILDREN_MAX
+    assert len(cleaned("<p>x</p>" * MAX_BLOCKS)["blocks"]) == MAX_BLOCKS
+    assert len(first("<p>" + "x" * TEXT_MAX + "</p>")["text"]) == TEXT_MAX
+    assert len(first("<ul>" + "<li>x</li>" * CHILDREN_MAX + "</ul>")["children"]) == CHILDREN_MAX

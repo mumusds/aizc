@@ -15,6 +15,7 @@ What a bound refuses raises, and the child exits non-zero; a bound it cannot set
 import codecs
 import json
 import os
+import re
 import resource
 import signal
 import sys
@@ -28,6 +29,12 @@ MEMORY = 1024 * 1024 * 1024
 CPU_S = 60
 OUTPUT_MAX = 64 * 1024 * 1024
 GO = b"\x01"  # what its starter writes once it holds the child
+# An answer's bytes outside its strings, their quotes counted: what the worker reads (sandbox.answer), and what an entry
+# keeps its answer within (ADR-056 point 12: 20,000 plain paragraphs take about 1.3 MB).
+SKELETON_MAX = 4 * 1024 * 1024
+# A token of an answer: a JSON string (RFC 8259), closed, or a run of what is outside strings. Every quantifier is
+# possessive: a token is matched once, in one pass over it.
+TOKEN = re.compile(r'"(?:[^"\\]++|\\.)*+"|[^"]++', re.DOTALL)
 # Audit events the child never raises: a socket, a process (started, replaced or signalled).
 REFUSED = ("socket.", "subprocess.", "os.system", "os.exec", "os.posix_spawn", "os.spawn", "os.fork", "os.forkpty",
            "os.kill", "os.killpg", "pty.spawn", "ctypes.")  # fmt: skip
@@ -44,6 +51,22 @@ def _audit(event: str, args: tuple[Any, ...]) -> None:
     # (path, mode, flags): the flags say what any open asks for, a mode string or none ('w' is O_WRONLY|O_CREAT|…)
     if event == "open" and (len(args) < 3 or not isinstance(args[2], int) or args[2] & WRITING):
         raise Refused(event)
+
+
+def within(text: str) -> bool:
+    """Whether `text` is strings, each closed, and what is between them, at most SKELETON_MAX bytes of it outside the
+    strings, their quotes counted: scanned token by token, keeping only where it is and the count, and stopped as soon
+    as the count is over (each token counts at least one)."""
+    at = outside = 0
+    while at < len(text):
+        token = TOKEN.match(text, at)
+        if token is None:  # a string left open
+            return False
+        outside += 2 if text[at] == '"' else token.end() - at
+        if outside > SKELETON_MAX:
+            return False
+        at = token.end()
+    return True
 
 
 def bound(parent: int) -> None:
@@ -75,6 +98,7 @@ def _extract() -> Callable[[bytes], dict[str, Any]]:
     imported on its first lookup), so that bounded it opens no file. It cleans a stored original (a page's WARC record)
     into blocks (extract.py): the URI it came from, the encoding it was read in, and what extract.extract gives."""
     from app.content import extract, page
+    from app.content.canonical import LIMIT, Invalid
 
     for codec, _labels in page.ENCODINGS.values():
         if codec is not None:
@@ -85,7 +109,10 @@ def _extract() -> Callable[[bytes], dict[str, Any]]:
         if captured.media_type not in page.HTML:
             return {"error": "NOT_HTML"}
         found = extract.extract(page.decoded(captured), captured.url)
-        return {"ok": {"url": captured.url, "encoding": page.encoding(captured), **found}}
+        answer = {"ok": {"url": captured.url, "encoding": page.encoding(captured), **found}}
+        if not within(json.dumps(answer)):  # past what the worker reads: refused whole, not cut short (ADR-056 12)
+            raise Invalid(LIMIT)
+        return answer
 
     return parse
 
