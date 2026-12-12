@@ -234,8 +234,7 @@ def test_the_blog_s_marks_code_and_metadata() -> None:
         ("<main>甲<a href='/x'>X</a> <a href='/y'>Y</a>乙</main><main>正文页</main>", [("paragraph", "正文页")]),
         ("<div><p>甲<a href='/x'>X</a> <a href='/y'>Y</a>乙</p></div><div><p>正文页</p></div>",
          [("paragraph", "正文页")]),
-        # whitespace counts as shown: a run of spaces in a part's text is one (whitespace alone between tags the parser
-        # already makes one newline)
+        # no whitespace counts, as shown or not: a run of spaces in a part's text is none (round 4's mutants)
         ("<article><p>甲" + " " * 40 + "乙</p></article><main><p>正文内容很长</p></main>",
          [("paragraph", "正文内容很长")]),
         # a part of whitespace alone (U+00A0, U+3000 too, which are not collapsed) holds no text; nor do such spaces
@@ -246,6 +245,10 @@ def test_the_blog_s_marks_code_and_metadata() -> None:
          [("paragraph", "正文页")]),
         ("<article>甲<a href='/x'>X</a>\u00a0<a href='/y'>Y</a>乙</article><main>正文页</main>",
          [("paragraph", "正文页")]),
+        # nor does it beside text: paragraphs of U+00A0 or U+3000 alone, no paragraph, give their part none (R6-F01)
+        ("<article><p>短</p><p>\u00a0</p><p>\u00a0</p></article><main>正文页</main>", [("paragraph", "正文页")]),
+        ("<article><p>短</p><p>\u3000</p><p>\u3000</p></article><main>正文页</main>", [("paragraph", "正文页")]),
+        ("<article><p>甲 乙 丙</p></article><main>正文页文</main>", [("paragraph", "正文页文")]),
         # text between two links is the part's, as text before and after them is
         ("<article><p><a href='/a'>甲</a>这里是正文的文字<a href='/b'>乙</a></p></article><main><p>短</p></main>",
          [("paragraph", "甲这里是正文的文字乙")]),
@@ -489,6 +492,17 @@ def test_an_ipv6_host_in_brackets_is_one() -> None:
     assert first("<p><a href='https://[2001:db8::1]:8080/x'>t</a></p>")["attrs"]["marks"][0]["href"] == (
         "https://[2001:db8::1]:8080/x"
     )
+
+
+@pytest.mark.parametrize("host", ["[v1.example]", "[fe80::1%25eth0]", "[fe80::1%bad space]"])
+def test_brackets_hold_an_ipv6_address_with_no_zone_or_no_host(host: str) -> None:
+    """In brackets, an IPv6 address alone (as links.reached_host takes it): an IPvFuture, an address with a zone is no
+    host: no link, the next address of an image, no base (R6-F02)."""
+    href = f"https://{host}/x"
+    assert "marks" not in first(f'<p><a href="{href}">t</a></p>')["attrs"]
+    assert first(f"<img data-src=\"{href}.png\" src='/a.png'>")["attrs"]["src"] == "https://e.org/a.png"
+    found = first(f"<base href=\"{href}/\"><p><a href='y'>t</a></p>")
+    assert found["attrs"]["marks"][0]["href"] == "https://e.org/post/y"
 
 
 @pytest.mark.parametrize("holder", ["template", "noscript", "svg", "math"])
@@ -750,6 +764,10 @@ def test_a_caption_with_marks_is_read_where_it_is_not_flattened() -> None:
     # once its block is made
     found = cleaned("<figure><img src='/i'><figcaption>图 <a href='javascript:x'>见</a></figcaption></figure>")
     assert [(b["type"], b["text"], b["attrs"]) for b in found["blocks"]][1] == ("paragraph", "图 见", {})
+    # a link with no text, or U+00A0 alone, puts no mark on the caption's text: it is the image's (R6-F04, R6-F03)
+    for empty in ("", "\u00a0"):
+        html = f"<figure><img src='/i'><figcaption>图<a href='/ref'>{empty}</a>注</figcaption></figure>"
+        assert first(html)["attrs"]["caption"] == f"图{empty}注"
 
 
 @pytest.mark.parametrize(
@@ -776,7 +794,7 @@ def test_a_caption_inside_a_mark_in_its_figure_is_read_where_it_is(html: str, ma
 
 def test_a_caption_is_read_once_not_again_from_a_caption_or_code_around_it() -> None:
     """A figcaption in another is read with it, once, in order; one in code is the code's, as written, not the image's
-    caption (R4-F06)."""
+    caption (R4-F06); one in a heading is the heading's (R6-F05)."""
     nested = cleaned("<figure><img src='/i'><figcaption>甲<figcaption>乙</figcaption>丙</figcaption></figure>")
     assert [(b["type"], b["text"], b["attrs"].get("caption")) for b in nested["blocks"]] == [
         ("image", "", None), ("paragraph", "甲", None), ("paragraph", "乙", None), ("paragraph", "丙", None),
@@ -787,6 +805,15 @@ def test_a_caption_is_read_once_not_again_from_a_caption_or_code_around_it() -> 
     assert [(b["type"], b["text"], b["attrs"].get("caption")) for b in code["blocks"]] == [
         ("image", "", "示例"), ("code", "f(arg)", None),
     ]  # fmt: skip
+    # one in a heading, through an inline element too, is the heading's text, as a container in it is (R6-F05)
+    for html in (
+        "<h2>标题<span><figcaption>图注</figcaption></span></h2>",
+        "<h2>标题<figcaption>图注</figcaption></h2>",
+    ):
+        assert [
+            (b["type"], b["text"], b["attrs"].get("caption"))
+            for b in cleaned(f"<figure><img src='/a'>{html}</figure>")["blocks"]
+        ] == [("image", "", None), ("heading", "标题图注", None)]
 
 
 def test_an_image_s_alt_is_collapsed() -> None:
@@ -1023,6 +1050,14 @@ def test_a_paragraph_s_addresses_are_resolved_one_by_one_as_its_block_is_made(mo
         {"type": "link", "href": "https://e.org/x", "start": 0, "end": 2}
     ]
     assert calls == ["/x"]
+    calls.clear()
+    # nor a link around U+00A0 or U+3000 alone: no text, no mark (R6-F03)
+    for space in ("\u00a0", "\u3000"):
+        assert "marks" not in first(f"<p>正<a href='/unused'>{space}</a>文</p>")["attrs"]
+    assert calls == []
+    # an address is resolved once, however many blocks a link around them marks (R6-F06)
+    assert len(blocks("<a href='data:,x'>" + "<p>段</p>" * 100 + "</a>")) == 100
+    assert calls == ["data:,x"]
     calls.clear()
     captions = "".join(f"<figcaption><a href='/{'x' * 100}{n}'>t</a></figcaption>" for n in range(1000))
     limited(f"<figure><img src='/i'>{captions}</figure>")

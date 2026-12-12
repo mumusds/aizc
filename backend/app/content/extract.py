@@ -12,8 +12,8 @@ Deterministic, no model; run in the parsing child (child.py). In order:
    attribute is kept: a page fetched without running its scripts holds its body that way (a WeChat article's, the rest
    of a "read more"). A form, a header, a footer or an aside is content when it is in the body. In a <pre> nothing is
    dropped but what holds none of the page's content (SILENT): code is kept as written (D11).
-3. The body: the page's <article> with the most text (text outside links only: an <a> with an href, the spaces
-   between two links its; all of the text of one in a link) if it holds at least half of the page's, else each <main>
+3. The body: the page's <article> with the most text (text outside links only: an <a> with an href; all of the
+   text of one in a link; no whitespace of any kind counts) if it holds at least half of the page's, else each <main>
    or role=main the same way, else the element whose paragraphs hold the most text, else (and with no text outside
    links in the page) the whole page; read from outside the outermost list, table, paragraph, quote, code or heading
    it is in.
@@ -29,12 +29,14 @@ Deterministic, no model; run in the parsing child (child.py). In order:
    order; each block's hash is canonical.block_hash. Past the AST's bounds (a block's text, its children, its depth,
    the blocks in all) the page is refused, AST_LIMIT_EXCEEDED, never cut short; so is a page whose answer is past
    what the worker reads (child.SKELETON_MAX outside its strings) or the child may write (child.OUTPUT_MAX): counted
-   from below as its blocks are made (a link's address resolved and counted only then, one by one; a mark around many
-   blocks is on each), refused once past, and checked whole by the child's entry.
+   from below as its blocks are made (a link's address resolved and counted only then, one by one, each address
+   written once resolved once; a mark around many blocks is on each), refused once past, and checked whole by the
+   child's entry.
 
 Tables and math are slice 4's: until then a table's parts are containers and math is text.
 """
 
+import ipaddress
 import json
 import re
 import sys
@@ -85,6 +87,8 @@ PROMO = re.compile(
 MARKS = {"code": "code", "kbd": "code", "samp": "code", "tt": "code", "sup": "sup", "sub": "sub", "del": "del",
          "s": "del", "strike": "del"}  # fmt: skip
 SPACE = re.compile(r"[ \t\n\f\r]+")  # ASCII whitespace, collapsed as HTML shows it (not U+00A0, not U+3000)
+ANY_SPACE = re.compile(r"\s+")  # whitespace of any kind (str.isspace, as str.strip takes it): U+00A0, U+3000 too
+NOT_SPACE = re.compile(r"\S")
 LAZY = ("data-src", "data-original", "data-lazy-src", "data-actualsrc", "src")  # an image's address, first found
 # srcset's first candidate (HTML's parse a srcset attribute): past whitespace and commas, up to whitespace
 SRCSET_FIRST = re.compile(r"[\t\n\f\r ,]*([^\t\n\f\r ]+)")
@@ -153,11 +157,15 @@ def _url(base: str, value: Any, schemes: tuple[str, ...]) -> str | None:
 
 
 def _a_host(host: str, netloc: str) -> bool:
-    """An IPv6 address in brackets (urlsplit checks it), or a name with none of the characters no host holds: WHATWG's
-    forbidden host code points (links.FORBIDDEN_HOST: a space, |, ^, \\, < and the rest), a control character, %, or
-    any other space (U+00A0, U+3000…)."""
+    """In brackets, an IPv6 address with no zone (as links.reached_host takes it: an IPvFuture, fe80::1%25eth0 is
+    none); else a name with none of the characters no host holds: WHATWG's forbidden host code points
+    (links.FORBIDDEN_HOST: a space, |, ^, \\, < and the rest), a control character, %, or any other space (U+00A0,
+    U+3000…)."""
     if netloc.rpartition("@")[2].startswith("["):
-        return True
+        try:
+            return ipaddress.IPv6Address(host).scope_id is None
+        except ValueError:
+            return False
     return host.isprintable() and not any(c in FORBIDDEN_HOST for c in host)
 
 
@@ -235,27 +243,21 @@ def _is_link(tag: PageElement) -> bool:
 
 
 def _score(tag: Tag) -> int:
-    """Characters of text outside links (an <a> with an href; an anchor with none is no link), as shown (whitespace
-    collapsed): the spaces inside links, and the spaces alone between two links, amid text too, are link text; none
-    for a `tag` in a link, or one with spaces alone (any: U+00A0, U+3000 are not collapsed, but no paragraph is made
-    of them either)."""
+    """Characters of text outside links (an <a> with an href; an anchor with none is no link), whitespace of any kind
+    not counted (U+00A0, U+3000 too: how much of it shows is the page's style, and whitespace alone makes no
+    paragraph); none for a `tag` in a link."""
     if any(_is_link(node) for node in (tag, *tag.parents)):
         return 0
-    runs: list[list[str]] = [[]]  # the text between links, in order: a new run after each link
+    count = 0
     stack: list[PageElement] = [tag]
     while stack:
         node = stack.pop()
         if isinstance(node, Tag):
             if node is tag or not _is_link(node):
-                stack.extend(reversed(node.contents))
-            else:
-                runs.append([])
+                stack.extend(node.contents)
         elif isinstance(node, NavigableString) and not isinstance(node, PreformattedString):
-            runs[-1].append(str(node))
-    texts = ["".join(run) for run in runs]
-    between = (text for text in texts[1:-1] if text.strip())  # spaces alone between two links (any): none of it
-    shown = _collapsed("".join((texts[0], *between, texts[-1]) if len(texts) > 1 else texts))
-    return len(shown) if shown.strip() else 0  # spaces alone, U+00A0 and U+3000 too, are no text (a paragraph's)
+            count += len(ANY_SPACE.sub("", node))
+    return count
 
 
 def _root(soup: BeautifulSoup) -> Tag:
@@ -346,18 +348,18 @@ class _Inline:
 
     def done(self) -> tuple[str, list[dict[str, Any]]]:
         """The text, leading and trailing spaces and line breaks left out, and its marks, each without the spaces at
-        its ends, outer before inner."""
+        its ends, outer before inner; a mark over no text, or whitespace alone (U+00A0, U+3000 too), is none."""
         whole = "".join(self.parts)
         lead = len(whole) - len(whole.lstrip(" \n"))
         text = whole.strip(" \n")
-        marks = [{**mark, "start": 0, "end": len(text)} for mark in self.around] if text else []
+        marks = [{**mark, "start": 0, "end": len(text)} for mark in self.around] if NOT_SPACE.search(text) else []
         for mark in self.marks:
             start, end = max(mark["start"] - lead, 0), min(mark["end"] - lead, len(text))
             while start < end and text[start] in " \n":
                 start += 1
             while end > start and text[end - 1] in " \n":
                 end -= 1
-            if end > start:
+            if NOT_SPACE.search(text, start, end):
                 marks.append({**mark, "start": start, "end": end})
         return text, sorted(marks, key=lambda m: (m["start"], -m["end"]))  # stable: of one range, the outer first
 
@@ -378,6 +380,7 @@ class _Cleaner:
         self.removed: list[dict[str, Any]] = []
         self.more = 0
         self.skip: set[int] = set()
+        self.resolved: dict[str, str | None] = {}  # each link's address as written, once resolved (None: no address)
         self.around: list[dict[str, Any]] = []  # the marks of the inline elements around the blocks being read
         self.level: int | None = None  # in a heading: its level, the level of the text read in it
         self.skeleton = self.size = 0  # the answer so far, from below: bytes outside its strings, and in its strings
@@ -439,11 +442,14 @@ class _Cleaner:
     def marks(self, marks: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """`marks` as written: each link's address resolved (one that is none, no mark) and each mark counted as it
         is, one by one (a mark around many blocks is on each), so past the bound the page is refused before the next
-        address is made (ADR-056 point 12)."""
+        address is made (ADR-056 point 12); an address written once is resolved once (a link around many blocks)."""
         out: list[dict[str, Any]] = []
         for mark in marks:
             if "as_written" in mark:
-                href = _url(self.base, mark["as_written"], LINK_SCHEMES)
+                written = str(mark["as_written"])
+                if written not in self.resolved:
+                    self.resolved[written] = _url(self.base, written, LINK_SCHEMES)
+                href = self.resolved[written]
                 if href is None:
                     continue
                 mark = {"type": "link", "href": href, "start": mark["start"], "end": mark["end"]}
@@ -587,15 +593,15 @@ class _Cleaner:
         return self.block("code", pre, raw, attrs)
 
     def figure(self, figure: Tag) -> list[dict[str, Any]]:
-        """A figure's content. Its own captions (not an inner figure's, nor one in another caption or in code) that
-        are text alone (no block, no mark) are its first own image's caption, read as text is (a <br> a line break),
-        when it has an image that is read as one (not one in code); else, and any other caption, read where they are,
-        each once."""
+        """A figure's content. Its own captions (not an inner figure's, nor one in another caption, in code or in a
+        heading, whose text it is) that are text alone (no block, no mark) are its first own image's caption, read as
+        text is (a <br> a line break), when it has an image that is read as one (not one in code); else, and any other
+        caption, read where they are, each once."""
         own = [tag for tag in figure.find_all(["img", "figcaption"]) if tag.find_parent("figure") is figure]
         images = [tag for tag in own if tag.name == "img" and tag.find_parent("pre") is None]
         captions = [
             tag for tag in own
-            if tag.name == "figcaption" and tag.find_parent(["figure", "figcaption", "pre"]) is figure
+            if tag.name == "figcaption" and tag.find_parent(["figure", "figcaption", "pre", *HEADINGS]) is figure
             and tag.find(BLOCK_NAMES) is None and not self.marked(tag, figure)
         ]  # fmt: skip
         if not images:
@@ -613,15 +619,18 @@ class _Cleaner:
         return out
 
     def marked(self, caption: Tag, figure: Tag) -> bool:
-        """Whether `caption`'s text has a mark, as the page writes it (a link is one whatever its address: none is
-        resolved to tell), of its own, of an inline element between it and `figure`, or around the figure: what it
-        says would be lost as a plain caption."""
+        """Whether `caption`'s text, read where it is, has a mark, as the page writes it (a link is one whatever its
+        address: none is resolved to tell): of its own, of an inline element between it and `figure`, or around the
+        figure; one over no text or whitespace alone is none (_Inline.done). What it says would be lost as a plain
+        caption."""
+        between: list[dict[str, Any]] = []
         for node in caption.parents:
             if node is figure:
                 break
-            if _written_mark(node) is not None:
-                return True
-        probe = self.inline()
+            kind = _written_mark(node)
+            if kind is not None:
+                between.insert(0, kind)  # the outer first
+        probe = _Inline(self.base, (*self.around, *between))
         probe.gather(caption)
         _text, marks = probe.done()
         return bool(marks)
