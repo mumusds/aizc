@@ -156,3 +156,39 @@
 - “图注之间不隔开”：两个图注是 `甲 乙`。
 
 五个缺口的变异单独重跑（`mutants-t007s3-r3-gaps.py`，SHA-256 `f5c6110e0077247574f0b89dffe2da47e060b260097ee9c814d7b6516560aea4`）：未变异 615 个通过，5 个都被杀（`t007s3-mutants-r3-gaps-ddfdcc0d.log`，SHA-256 `e5c93f6c5206d06877b5d2689640a628d41a5b3b05afffbb8b70eebdc12e4fc4`）。`ddfdcc0d` 只加用例与 ADR 的一句，没有改产品代码与原有用例，已经被杀的变异不会因此存活，没有重跑。`ddfdcc0d` 上 `tests/unit` 与 `tests/contract` 1482 个通过，沙箱用例 161 个通过（`-W error`），ruff、格式、mypy 通过（`reports/runtime/t007s3-r3/after-gaps-ddfdcc0d.out`，SHA-256 `8c80eae02ddf0982fcd7aaf885744b419428430abe3df1f83d0f7a4c51f1a631`）；ADR 补了那一句以后 manifest、reference、design 三档通过，`gen_docs.py --check` 一致，docs 档只有已知的那 1 个失败。
+
+## 第 4 轮
+
+审核 `agent/T007-sandbox...b7800a69`（xhigh，gpt-6.3-astra：审核目录 `codex.log` 的 `model:` 行）。`reports/runtime/t007-review/t007s3-r4.json`（审核目录 `codex-review-20261212T072720Z-r4.cGFYVN` 里 `review.json` 的副本，SHA-256 `f7d3a70727b863a65f9f1ef2400bcd082b754c5501c392df1f6b4404a1d0e155`）：要修改，3 高 5 中 0 低，2 条跟进（form、footer 的矛盾与第 5 片的 U+0000、孤立 `%`，同第 3 轮）。8 条都成立，没有误报：在审核的提交 `b7800a69` 上，用项目的 Python 3.12 与 `html.parser` 逐条复现（R4-F02 在真实的子进程里）。高、中级从 9 条降到 8 条，继续审。
+
+- **R4-F01（高）链接之间的空格夹在文字中间时，仍算正文。** 核实：`<article>甲<a>X</a> <a>Y</a>乙</article><main>正文页</main>` 选中 `article`（读出“甲X Y乙”），删掉两个链接之间的空格就选 `main`。第 5 条说“链接之间只剩的空白”不算。修改：计分时按链接把文字分成一段段，两个链接之间只有空白的那段不算，其余照显示的样子折叠。用例：`article`、`main`、段落的父元素三种候选各一行，一个空格就决定胜负；两个链接之间夹着正文的文字照样算（自查补的）。
+- **R4-F02（高）一段里的链接地址全部展开以后才累计。** 核实：在真实子进程里，4000 个非 BMP 字符的 `<base>` 加一段里七万个不同的相对链接，修复以前是 `PARSER_CRASHED`（内存耗尽），不是 `AST_LIMIT_EXCEEDED`。修改：读文字时只记链接在页面里写的地址，建块时才逐个解析、逐个累计（标记在字符串以外的字节与地址写出的长度），超过上限就拒绝，不再解析下一个；没有文字的链接不成标记，地址从不解析。用例：单元里一段一千个链接，回答上限 10,000 字节时，解析了不到 200 个地址就拒绝；一千个没有文字的链接一个地址也不解析。沙箱里上面那个页面是 `AST_LIMIT_EXCEEDED`，七万个没有文字的链接照样读出。
+- **R4-F03（高）图片接住图注时丢掉了行内标记。** 核实：`10<sup>9</sup> 次，<a>来源</a>` 成了说明“109 次，来源”。`attrs.caption` 是字符串（`contracts/content.schema.json`），放不下标记。修改：图注只在是纯文字（不含块，按第 7 条读也没有行内标记）时才作图片的说明；带标记的在原处读成段落，标记保留，有图片时也一样。不成标记的东西（`<b>`、地址不收的链接）不影响。用例：有图、无图两种；`<b>` 与 `javascript:` 链接的图注仍是说明；`figure` 包在链接里时，外层链接的标记也加在图注上，所以图注在原处读（自查补的）。
+- **R4-F04（中）全页没有链接以外的文字时，空的候选吞掉正文。** 核实：`<article></article><main><p><a>正文</a></p><img></main>` 一块都不剩。修改：全页没有链接以外的文字时，整页就是正文。用例：空 `article`、只有链接的 `article`、只有图片的 `main`、两个零分的 `article`。
+- **R4-F05（中）去掉点段以后才冒出来的主机被收下。** 核实：`https:/.//cdn.example/x`、`https:/a/..//cdn.example/x` 都成了 `https://cdn.example/x`。修改：解析以后，主机只能是地址自己写的（有协议或以 `//` 开头）或页面的；路径去掉点段才以 `//` 开头的没有主机。`fetch` 的重定向不变。用例：链接、图片的懒加载属性（跳到 `src`）、`<base>`（不用，退回 URI）各三行。
+- **R4-F06（中）嵌套的图注与代码里的图注重复收进说明。** 核实：`甲<figcaption>乙</figcaption>丙` 的说明是“甲乙丙 乙”；`<pre>` 里的 `figcaption` 既在代码里，又在说明里。修改：说明只取最近的 `figure` 是它、不在别的 `figcaption` 里、也不在代码里的 `figcaption`；含块的（别的 `figcaption`、段落……）在原处读。用例：嵌套的图注按文档顺序读成三段、各一次；代码里的图注只在代码里。原来“`<p>` 包着的图注照样是说明”的用例改成在原处读（段落是块）。
+- **R4-F07（中）`template` 里的 `<base>` 改写了整页的地址。** 修改：`<base>` 取第一个有 `href`、属于页面的：不在 `template`（不属于文档）、`noscript`（浏览器运行脚本时把它读成文字）、`svg`、`math`（那里没有 HTML 的 `base`）里。`iframe`、`title`、`textarea` 里的，项目的 Python 3.12 的 `html.parser` 已经读成文字。用例：四种容器各一行，有、没有真的 `<base>` 两种。
+- **R4-F08（中）XHTML 的 CDATA 里的代码被当成注释。** 核实：项目的 `html.parser` 把 `<![CDATA[…]]>` 读成 `CData` 节点，代码的原文是空的。修改：入口把媒体类型传给 `extract`（`xhtml`）；XHTML 页面按 XML 的规定读：CDATA 段是文字，`pre` 开头的换行保留（去掉它是 HTML 解析器的规定，自查补的）。HTML 页面照旧（CDATA 是注释）。用例：单元里 XHTML 与 HTML 各一遍（代码、段落、注释，`pre` 开头的换行）；沙箱里经入口读同一份原件，XHTML 读成代码，HTML 不是。
+
+ADR-056 改了第 5、7、8、9、12 条与验收。
+
+修复以前的用例输出：`reports/runtime/t007s3-r4/before-fix.out`（SHA-256 `25a72786b4b74ba24676c638a51ed37c85e99ceaabfd19f1aea20001e3dfd51a`；两个测试文件 21 个失败、433 个通过）。
+
+修复：`aebdff42`（`extract.py`、`child.py`；用例；ADR-056；MANIFEST）与 `5f06c7bd`（自查补的两条用例）。修复以后（`aebdff42` 的树）`tests/unit` 与 `tests/contract` 1500 个通过，沙箱用例 163 个通过（`-W error`）；ruff、格式、mypy 通过；manifest、reference、design 三档通过，`gen_docs.py --check` 一致；docs 档只有已知的那 1 个失败。输出 `reports/runtime/t007s3-r4/after-fix.out`（SHA-256 `224f743aefaad1155544e54f9ca83b0d085e9412c7082fa8b93f212a9d693e01`）。
+
+### 第 4 轮修复后的系统调用
+
+入口现在把媒体类型传给 `extract`，转储与生成原件的工具也跟着改：XHTML 的页面按 `application/xhtml+xml` 生成原件。在 `5f06c7bd` 上跟踪 `extract` 入口封住以后的系统调用，430 份原件：第 2 片的 83 份，两个最大的页面，加上这时 `tests/unit/test_content_extract.py` 交给 `extract` 的 345 个页面（2 个是 XHTML）。都以 0 结束，只有 `brk`、`mmap`、`mremap`、`munmap`、`rt_sigaction`、`write`、`exit_group`，都在白名单里。脚本与结果在 `reports/runtime/t007s3-r4/trace/`（`seen-raw.txt` 的 SHA-256 `120203c1bc7636a5b63c69a34696ef820e6995e8cb6c34679e1d5c8afed50874`），整批的脚本 `reports/runtime/t007s3-r4/run-s3r4.sh`（SHA-256 `54811818a187a16ca29a4d2fcd66d00c3d68325b9ae8d53dc7a1cc8986c544b0`）与 `run-s3r4-trace.sh`（SHA-256 `e95b9f3a1d38fbc31ad6c55e8c9248ffe1d30d674fdaf18507247d288747f0d5`）。
+
+### 第 4 轮修复后的变异测试
+
+`5f06c7bd` 的分离检出，两个测试文件（`-x -W error`）未变异 455 个通过，加上 `tests/security/test_fetch.py` 636 个通过。产品代码改了，以前各轮的脚本全部重跑。日志都在 `reports/runtime/t007-mutants/`：
+- 本轮的 27 个（`mutants-t007s3-r4.py`，SHA-256 `96efe6538ec9f93bdfddc82afa61ba11c980647bf2e7967f8642df2455e000cc`；链接之间的空格与夹着的文字、没有文字的页面、主机的来历、建块时才解析与逐个累计、无效地址的去掉、图注的取舍（标记、外层的标记、嵌套与代码里的、容器）、`<base>` 的四种容器、XHTML 的 CDATA 与换行、入口的媒体类型）：全部被杀（`t007s3-mutants-r4-5f06c7bd.log`，SHA-256 `c54aa1b89630464590361c2bfd8a9d51ac9977a8c70444975b6ac377ba307234`）。
+- 本轮改了代码、套不上的：9 个按现在的代码改写成 `mutants-t007s3-r4-ported.py`（SHA-256 `0c462eaa652fb1d847234a40a8f4b545142539d89ccc34074b577a92c4d45122`；收的协议、两处“没有别的标记”、不计标记、不计地址、注释算分、计分不折叠、不计属性、图注的取舍）：8 个被杀，1 个存活（`t007s3-mutants-r4-ported-5f06c7bd.log`，SHA-256 `606e839f28931333c134980e7d87eba53c08319d77c59cf8952c38c5b9b0447c`）。
+- 以前各轮的，套得上的：第 3 轮的 32 个里 29 个，28 个被杀、1 个存活（`t007s3-mutants-r3-5f06c7bd.log`，SHA-256 `4ab90aa5c5a4fca2807831714ef8fef44b13ad15efe0a1b487a6e9454978b3ec`）；其余都被杀：第 3 轮改写的 10 个里 8 个（`t007s3-mutants-r3-ported-5f06c7bd.log`，SHA-256 `66dfeb3c8b12b34cd926dbc52323bc1b6e47172d7cbfbb2f9b174a658e12ad38`），第 3 轮缺口的 5 个里 4 个（`t007s3-mutants-r3-gaps-5f06c7bd.log`，SHA-256 `0aaa87b619ab06e840e0ee8ef5506bd8b3ca3665c366709a1ce7c63e6e021b29`），第 2 轮缺口的 3 个里 1 个（`t007s3-mutants-r2-gaps-5f06c7bd.log`，SHA-256 `5bec64f13e41020f653ba83245aa8082d1e42945d02643341895273495fa09d0`），第 2 轮的 27 个里 19 个（`t007s3-mutants-r2-5f06c7bd.log`，SHA-256 `b03b3c2f8df59b4f1dfbabf8d10c73ae4c7fec532355aed6ea51a6e4cc0f9812`），第 2 轮改写的 10 个里 8 个（`t007s3-mutants-r2-ported-5f06c7bd.log`，SHA-256 `927db73e59bc3368db41e2a3848877d66bbb7ddb74e5847449d4ac07a3131f57`），第 1 轮的 37 个里 32 个（`t007s3-mutants-r1-5f06c7bd.log`，SHA-256 `0e1734638ee7f4285979cbf3097b682a4ed46e99fa9648913677bc7738d7ece6`），审核以前改写过的 22 个里 18 个（`t007s3-mutants-pre-ported-5f06c7bd.log`，SHA-256 `8077fbd766f00ae8f793518d9be2a1ac4d6400a8247052e9dc6483f1c474a70c`），审核以前的 120 个里 89 个（`t007s3-mutants-pre-5f06c7bd.log`，SHA-256 `46cb84d4aae07adb94ebaecb800ed22de93ffdc87a8cd7edcde570f19504d768`）。
+
+2 个存活都是用例缺口：
+- “计分不折叠空白”：第 3 轮靠链接之间的空格杀死它，本轮那些空格另有规则（R4-F01），就没有用例分得出折叠与不折叠了。补一行：`article` 的段落里两个字之间隔着 40 个空格，不让它压过 `main`。先写的一行（标签之间多行缩进）没有咬住：BeautifulSoup 把只有空白、带换行的字符串变成一个换行，缩进根本不进计分（`40e98b15`，变异仍存活，`t007s3-mutants-r4-gaps-40e98b15.log`，SHA-256 `a914f866404ece54ba079b1b3445bc1eea44af56487ba8034746847fc3c8d4be`），`3d4f01f6` 换成段落里的空格。
+- “空的 authority 用页面的”（`links.resolve`）：第 3 轮靠 `extract` 的 `///x` 用例杀死它，本轮 `_url` 新加的主机检查（R4-F05）也挡住了这种地址，`links.resolve` 本身对空 authority 就没人测了（`fetch` 的 RFC 3986 示例里没有）。`tests/unit/test_links.py` 补了直接测 `links.resolve` 的用例：`///x`、`//`、`//?y` 的 authority 是空的、不用页面的，没有路径的页面地址合并时补 `/`，空路径段保留。
+
+两个缺口的变异单独重跑（`mutants-t007s3-r4-gaps.py`，SHA-256 `e45b294b7e6705edafbef85e45a274f276d7678d577d992a2ae9d68c6f07e715`，用例加上 `tests/unit/test_links.py` 与 `test_fetch.py`）：未变异 801 个通过，2 个都被杀（`t007s3-mutants-r4-gaps-3d4f01f6.log`，SHA-256 `25e5911f6374142da06bb6cca900e0c4e36e5bce3033abf9308d7df880eb0fab`）。`40e98b15`、`3d4f01f6` 只加用例，没有改产品代码与原有用例，其余变异没有重跑。`3d4f01f6` 上 `tests/unit` 与 `tests/contract` 1507 个通过，沙箱用例 163 个通过（`-W error`），ruff、格式、mypy 通过（`reports/runtime/t007s3-r4/after-gaps-3d4f01f6.out`，SHA-256 `843ea2f7692c02ddb319c56bb66a58c36b05d370167e589c2234bcc3772eb02d`）。
