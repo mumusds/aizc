@@ -42,11 +42,12 @@ from typing import Any, cast
 from urllib.parse import quote, urlsplit
 
 from app.ai import outbound
-from app.config import AppConfig
+from app.config import AppConfig, ProxyEndpoint
 from app.links import reached_host
 
 MAX_BODY = 10 * 1024 * 1024  # a page once decoded, or an image (docs/09 section 5)
 MAX_REDIRECTS = 5
+MAX_PROXY_REPLY = 64 * 1024  # the egress proxy's reply to CONNECT, its status line and field lines together
 READ_CHUNK = 64 * 1024
 DEFAULT_PORT = {"http": 80, "https": 443}
 REDIRECTS = frozenset({301, 302, 303, 307, 308})
@@ -231,13 +232,97 @@ class _PageResponse(outbound._BoundedResponse):
         return int(digits, 16)
 
 
-class _PageHTTPS(outbound._PinnedHTTPS):
-    """The egress's pinned TLS connection, except that a connection closed without TLS's close_notify is an error
-    (suppress_ragged_eofs off), not an end of file: where a body ends where the connection does, a cut then cannot
-    pass for the whole body."""
+def _reach(proxy: ProxyEndpoint | None, candidates: list[outbound.Candidate], port: int, end: float) -> socket.socket:
+    """A TCP connection to the first checked candidate that accepts: directly, or through the egress proxy."""
+    return outbound._connect(candidates, end) if proxy is None else _tunnel(proxy, candidates, port, end)
+
+
+def _tunnel(proxy: ProxyEndpoint, candidates: list[outbound.Candidate], port: int, end: float) -> socket.socket:
+    """A tunnel through the egress proxy (RFC 9110 section 9.3.6) to the first checked candidate it connects to.
+    CONNECT names the checked address, never the host name: the proxy goes where the fetcher checked, resolving
+    nothing itself, and checks the address once more by its own rules. Each candidate gets a connection of its own to
+    the proxy, its name resolved anew (a replaced proxy container answers at its new address); a reply that opens no
+    tunnel (_tunnelled) is that candidate not accepting, and the next is tried."""
+    for candidate in candidates:
+        try:
+            proxies = outbound.resolve(proxy.host, proxy.port, end, "fetch")
+        except outbound.Unavailable:
+            raise TimeoutError("the proxy's name was not resolved in time") from None
+        except outbound.Refused:
+            raise OSError("the proxy's name does not resolve") from None
+        sock = outbound._connect(proxies, end)  # no proxy address accepting: nothing else to try
+        host = f"[{candidate.ip}]" if candidate.ip.version == 6 else str(candidate.ip)
+        authority = f"{host}:{port}".encode("ascii")
+        try:
+            sock.settimeout(outbound._left(end))
+            sock.sendall(b"CONNECT " + authority + b" HTTP/1.1\r\nHost: " + authority + b"\r\n\r\n")
+            if _tunnelled(sock, end):
+                return sock
+        except OSError:
+            pass  # a timeout included: the next _connect raises it again once the time is up
+        sock.close()
+    raise OSError("the proxy reached no checked address")
+
+
+def _tunnelled(sock: socket.socket, end: float) -> bool:
+    """Whether the proxy's reply to CONNECT is 2xx, which opens the tunnel (any Content-Length or Transfer-Encoding in
+    it is ignored, RFC 9110 section 9.3.6). The reply is read up to its blank line one byte at a time, so no byte of
+    the tunnel is read as the proxy's, and at most MAX_PROXY_REPLY bytes; its status line and field lines must be as
+    ADR-047 point 4 has them. A reply that is not, or the proxy closing first, opens nothing."""
+    lines: list[bytes] = []
+    line = bytearray()
+    read = 0
+    while not lines or lines[-1] not in (b"\r\n", b"\n"):
+        if read == MAX_PROXY_REPLY:
+            return False
+        sock.settimeout(outbound._left(end))
+        byte = sock.recv(1)
+        if not byte:
+            return False
+        read += 1
+        line += byte
+        if byte == b"\n":
+            lines.append(bytes(line))
+            line.clear()
+    status, fields = lines[0], lines[1:-1]
+    if not STATUS_LINE.fullmatch(status) or not all(FIELD_LINE.fullmatch(field) for field in fields):
+        return False
+    return status[9:10] == b"2"
+
+
+class _PageHTTP(outbound._PinnedHTTP):
+    """The egress's pinned connection, through the egress proxy when there is one."""
+
+    def __init__(
+        self, host: str, port: int, candidates: list[outbound.Candidate], end: float, proxy: ProxyEndpoint | None
+    ) -> None:
+        super().__init__(host, port, candidates, end)
+        self._proxy = proxy
 
     def connect(self) -> None:
-        raw = outbound._connect(self._candidates, self._end)
+        self.sock = self.pinned = _reach(self._proxy, self._candidates, self.port, self._end)
+
+
+class _PageHTTPS(outbound._PinnedHTTPS):
+    """The egress's pinned TLS connection, through the egress proxy when there is one (TLS then runs inside the
+    tunnel, its certificate checked against the name as ever), except that a connection closed without TLS's
+    close_notify is an error (suppress_ragged_eofs off), not an end of file: where a body ends where the connection
+    does, a cut then cannot pass for the whole body."""
+
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        candidates: list[outbound.Candidate],
+        end: float,
+        context: ssl.SSLContext,
+        proxy: ProxyEndpoint | None,
+    ) -> None:
+        super().__init__(host, port, candidates, end, context)
+        self._proxy = proxy
+
+    def connect(self) -> None:
+        raw = _reach(self._proxy, self._candidates, self.port, self._end)
         try:
             raw.settimeout(outbound._left(self._end))  # the handshake gets only what is left
             self.sock = self.pinned = self._tls.wrap_socket(raw, server_hostname=self.host, suppress_ragged_eofs=False)
@@ -502,15 +587,15 @@ def _exchange(config: AppConfig, url: str, end: float, accept: str, trust: Path 
     if not candidates or not all(_allowed(config, c, scheme, port) for c in candidates):
         raise Refused("address_not_allowed")
     checked = list(dict.fromkeys(candidates))
-    conn: outbound._PinnedHTTP | outbound._PinnedHTTPS
+    conn: _PageHTTP | _PageHTTPS
     if scheme == "https":
         try:
             context = ssl.create_default_context(cafile=None if trust is None else str(trust))
         except (OSError, ValueError):
             raise Failed("connection_failed") from None
-        conn = _PageHTTPS(host, port, checked, end, context)
+        conn = _PageHTTPS(host, port, checked, end, context, config.egress_proxy)
     else:
-        conn = outbound._PinnedHTTP(host, port, checked, end)
+        conn = _PageHTTP(host, port, checked, end, config.egress_proxy)
     conn.response_class = functools.partial(_PageResponse, seen=conn._saw)  # type: ignore[assignment]
     try:  # connect before the timer starts, so the timer never fires while there is no socket to shut down
         conn.connect()
