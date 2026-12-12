@@ -217,18 +217,14 @@ def _steps(soup: BeautifulSoup) -> dict[int, str]:
 
 
 def _identifier(name: str) -> str:
-    """`name` as CSS reads it as an identifier (CSSOM, serialize an identifier): a tag name as html.parser reads it may
-    hold characters CSS reads otherwise (`my-card.v1`: `.` a class; `x:y`: `:` a pseudo-class)."""
+    """A tag name as CSS reads it as an identifier (CSSOM, serialize an identifier): html.parser's may hold characters
+    CSS reads otherwise (`my-card.v1`: `.` a class; `x:y`: `:` a pseudo-class). Its names begin with an ASCII letter
+    and hold no NUL, so CSSOM's rules for a leading digit or hyphen and for NUL never apply."""
     out = []
-    for n, char in enumerate(name):
-        code = ord(char)
-        if code == 0:
-            out.append("\ufffd")
-        elif 0x01 <= code <= 0x1F or code == 0x7F or ("0" <= char <= "9" and (n == 0 or (n == 1 and name[0] == "-"))):
-            out.append(f"\\{code:x} ")
-        elif n == 0 and char == "-" and len(name) == 1:
-            out.append("\\-")
-        elif code >= 0x80 or char in "-_" or (char.isascii() and char.isalnum()):
+    for char in name:
+        if ord(char) <= 0x1F or ord(char) == 0x7F:
+            out.append(f"\\{ord(char):x} ")  # a control character: its code point
+        elif ord(char) >= 0x80 or char in "-_" or (char.isascii() and char.isalnum()):
             out.append(char)
         else:
             out.append(f"\\{char}")

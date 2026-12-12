@@ -952,6 +952,8 @@ def test_ids_are_in_document_order_and_locators_name_the_page_as_it_was() -> Non
         ("<x:y><p>正文</p></x:y>", "x\\:y > p"),
         ("<a'b><p>正文</p></a'b>", "a\\'b > p"),
         ("<x-卡片><p>正文</p></x-卡片>", "x-卡片 > p"),
+        ("<a\x01b><p>正文</p></a\x01b>", "a\\1 b > p"),
+        ("<h_1-2><p>正文</p></h_1-2>", "h_1-2 > p"),
     ],
 )  # fmt: skip
 def test_a_tag_name_in_a_locator_is_written_as_a_css_identifier(html: str, locator: str) -> None:
