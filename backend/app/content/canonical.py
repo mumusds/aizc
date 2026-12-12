@@ -168,14 +168,14 @@ def _as_stored(value: Any) -> Any:
     may give an int or a float), so a number whose decimal value has no fraction is written as that integer (`1e20`,
     `100.0`, `-0.0` as `100000000000000000000`, `100`, `0`; the decimal the float is written as, not its binary value);
     any other number, text, truth and null as they are. Only JSON's own kinds, as JSON gives them (a dict with text
-    keys, a list, text, an int, a float, a truth, null; review R3-02): TypeError for anything else, a mapping or a
-    number of another kind included, which `json.dumps` would write otherwise or not at all."""
+    keys, a list, text, an int, a float, a truth, null; review R3-02, R4-01): TypeError for anything else, a tuple, a
+    mapping or a number of another kind included, which `json.dumps` would write otherwise or not at all."""
     kind = type(value)
     if kind is dict:
         if not all(type(key) is str for key in value):
             raise TypeError("an object's keys are text")
         return {key: _as_stored(item) for key, item in value.items()}
-    if kind is list or kind is tuple:
+    if kind is list:
         return [_as_stored(item) for item in value]
     if kind is float:  # finite or not: NaN and infinity are left for json to refuse
         return int(Decimal(repr(value))) if value.is_integer() else value
@@ -203,8 +203,9 @@ _DONE = object()  # a level's siblings all read
 
 def walk(blocks: Sequence[Any]) -> Iterator[Mapping[str, Any]]:
     """Every block, in document order, within the bounds (LIMIT); a block that is its own ancestor is CYCLE, anything
-    not a block with a list of children INVALID. Lazily: a caller may stop early, the bounds hold for what it saw. One
-    block at a time, each level's siblings read as it goes: past the bounds, the rest is never laid out (R1-03)."""
+    not a JSON object (a dict) with a list of children INVALID, nothing read from it first (R4-02). Lazily: a caller
+    may stop early, the bounds hold for what it saw. One block at a time, each level's siblings read as it goes: past
+    the bounds, the rest is never laid out (R1-03)."""
     levels: list[tuple[Iterator[Any], frozenset[int]]] = [(iter(blocks), frozenset())]
     seen = 0
     while levels:
@@ -217,7 +218,7 @@ def walk(blocks: Sequence[Any]) -> Iterator[Mapping[str, Any]]:
             raise Invalid(LIMIT)
         if id(block) in ancestors:
             raise Invalid(CYCLE)
-        if not isinstance(block, Mapping) or not isinstance(block.get("children"), list):
+        if type(block) is not dict or not isinstance(block.get("children"), list):  # read from a JSON object alone
             raise Invalid(INVALID)
         seen += 1
         yield block
@@ -226,7 +227,7 @@ def walk(blocks: Sequence[Any]) -> Iterator[Mapping[str, Any]]:
 
 def checked(document: Mapping[str, Any]) -> Mapping[str, Any]:
     """The document it was given, once it is one the contract has (see the module's docstring), or Invalid."""
-    blocks = document.get("blocks") if isinstance(document, Mapping) else None
+    blocks = document.get("blocks") if type(document) is dict else None  # nothing read from what is not (R4-02)
     if not isinstance(blocks, list):
         raise Invalid(INVALID)
     every = list(walk(blocks))  # bounded before anything recurses into it

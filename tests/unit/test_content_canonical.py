@@ -8,6 +8,7 @@ import enum
 import hashlib
 import json
 import tracemalloc
+import weakref
 from collections.abc import Callable, Iterator
 from typing import Any
 
@@ -222,6 +223,14 @@ def test_an_origin_s_page_is_one_as_json_writes_integers() -> None:
     assert code(lambda: canonical.checked(doc)) == canonical.INVALID
 
 
+@pytest.mark.parametrize("kind", SCHEMA.schema["properties"]["source"]["properties"]["kind"]["enum"])
+def test_every_source_kind_the_contract_has_is_taken(kind: str) -> None:
+    doc = copy.deepcopy(FIXTURE)
+    doc["source"]["kind"] = kind
+    SCHEMA.validate(doc)
+    assert canonical.checked(doc) is doc
+
+
 def test_what_the_schema_allows_is_allowed() -> None:
     archived = block("image", "", {"image_state": "archived", "artifact_id": UUID, "alt": "图", "caption": "说明"})
     other = block("table", "a|b", {"cells": [["a", "b"]], "anything": None}, id="b_table")  # attrs are open
@@ -270,6 +279,7 @@ UNWRITABLE: list[tuple[str, Callable[[], Any]]] = [
     ("a whole number of a float's own kind", lambda: Whole.ONE),
     ("a number with a fraction of a float's own kind", lambda: Whole.HALF),
     ("text of its own kind", lambda: Text.WORD),
+    ("a tuple", lambda: ("a", "b")),
 ]
 
 
@@ -331,6 +341,12 @@ def test_a_number_with_a_fraction_and_a_truth_stay_as_they_are() -> None:
     assert (
         canonical.canonical_json([1.5e-07, 0.1, -2.5, True, False, 1, None]) == b"[1.5e-07,0.1,-2.5,true,false,1,null]"
     )
+
+
+def test_the_one_serialization_takes_json_s_own_kinds_alone() -> None:
+    for value in (("a", "b"), collections.UserDict({"x": 1}), Whole.ONE, Text.WORD, b"x"):
+        with pytest.raises(TypeError):
+            canonical.canonical_json({"x": [value]})
 
 
 def test_the_one_serialization_writes_no_number_json_has_not() -> None:
@@ -444,6 +460,15 @@ def test_a_block_that_is_its_own_ancestor_is_refused() -> None:
     loop = block("quote", "", id="b_loop")
     loop["children"].append(loop)
     assert code(lambda: canonical.checked(document(loop))) == canonical.CYCLE
+
+
+@pytest.mark.parametrize("where", ["the document", "a block"])
+@pytest.mark.parametrize("odd", [weakref.WeakKeyDictionary, lambda: collections.UserDict({"blocks": []})],
+                         ids=["a WeakKeyDictionary", "a UserDict"])  # fmt: skip
+def test_a_mapping_that_is_not_a_json_object_is_refused_before_it_is_read(where: str, odd: Callable[[], Any]) -> None:
+    # a WeakKeyDictionary's get raises for a text key (review R4-02); a UserDict's does not
+    doc: Any = odd() if where == "the document" else document(odd())
+    assert code(lambda: canonical.checked(doc)) == "AST_INVALID"
 
 
 def test_a_block_with_no_list_of_children_is_refused() -> None:
