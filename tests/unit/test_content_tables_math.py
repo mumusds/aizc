@@ -152,9 +152,11 @@ def test_a_row_span_is_read_up_to_html_s_bound(value: str, span: int | None) -> 
       [[None, None], [None, None]]),
      ("<table><tr><td rowspan=0>A<td>B<tr><td>C<tbody><tr><td>E<td>F</table>", [[2, None], [None], [None, None]]),
      ("<table><tr><td rowspan=0>A<td>B</tr><caption>c</caption><tr><td>C<td>D</table>",
-      [[None, None], [None, None]])],
+      [[None, None], [None, None]]),
+     ("<table><tr><td>X</tr><tbody><tr><td rowspan=0>A<td>B</tbody><tr><td>C<td>D</table>",
+      [[None], [None, None], [None, None]])],
     ids=["over a row of no cell", "a row of no cell inside", "0: to its group's end", "not past its group",
-         "rows in the table a group", "a caption ends their group"],
+         "rows in the table a group", "a caption ends their group", "a group ends theirs"],
 )  # fmt: skip
 def test_a_row_span_covers_the_rows_it_does_in_a_browser(html: str, spans: list[list[int | None]]) -> None:
     """ADR-057 point 3 (docs/10 section 2: merged cells as they are): a row span within its group, over the rows
@@ -594,6 +596,7 @@ def test_a_tex_annotation_s_text_is_its_own() -> None:
     tex = "<annotation encoding='application/x-tex'>{}</annotation>"
     nested = "<math>" + tex.format("bad") + "</math>"
     for html, expected in ((tex.format(nested) + tex.format("good"), "good"), (tex.format(f"a{nested}b"), "ab"),
+                           (tex.format("a<math><mi>z</mi></math>b"), "ab"), (tex.format("a<!-- c -->b"), "ab"),
                            (tex.format("a<annotation-xml>bad</annotation-xml>"), "a")):  # fmt: skip
         [math] = cleaned(f"<math display=block><mi>x</mi>{html}</math>")
         assert (math["text"], math["attrs"]["notation"]) == (expected, "tex")
