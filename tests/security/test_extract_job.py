@@ -18,7 +18,7 @@ from test_ingestions_api import Saver
 
 from app import extracting, fetching, jobs, pipeline, worker
 from app.config import AppConfig
-from app.content import canonical, sandbox
+from app.content import canonical, page, sandbox
 
 __all__ = ["alone", "config", "dns", "engine", "saver", "site", "sites"]  # fixtures
 ARTICLE = (
@@ -300,6 +300,12 @@ def test_an_original_that_cannot_be_had_fails_the_job(
     failed_for_good(saver, url, code)
 
 
+def _attrs(block: dict[str, Any], attrs: dict[str, Any]) -> None:
+    """The block's attributes these, its hash made again: it passes canonical.checked."""
+    block["attrs"] = attrs
+    block["content_hash"] = canonical.block_hash(block)
+
+
 @pytest.mark.parametrize(
     ("spoil", "code"),
     [
@@ -315,13 +321,23 @@ def test_an_original_that_cannot_be_had_fails_the_job(
         (lambda found: found["report"].update(more=1), "PARSER_OUTPUT"),
         (lambda found: found["report"].pop("folded"), "PARSER_OUTPUT"),
         (lambda found: found["report"].update(removed={}), "PARSER_OUTPUT"),
+        (lambda found: found.update(report=["removed", "removed_more", "folded"]), "PARSER_OUTPUT"),
+        (lambda found: found["report"].update(removed=[["rule", "locator", "chars"]]), "PARSER_OUTPUT"),
         (lambda found: found["report"]["removed"][0].update(rule="tag:p"), "PARSER_OUTPUT"),
         (lambda found: found["report"]["removed"][0].update(locator="body\x00"), "PARSER_OUTPUT"),
         (lambda found: found["report"]["removed"][0].update(chars="0"), "PARSER_OUTPUT"),
         (lambda found: found["report"]["removed"][0].update(chars=-1), "PARSER_OUTPUT"),
         (lambda found: found["report"]["removed"][0].update(more=1), "PARSER_OUTPUT"),
         (lambda found: found["report"].update(removed_more=1), "PARSER_OUTPUT"),
-        (lambda found: found["report"].update(removed_more=True), "PARSER_OUTPUT"),
+        (lambda found: found["report"].update(removed_more=False), "PARSER_OUTPUT"),
+        (lambda found: found["report"].update(removed=found["report"]["removed"] * 1001), "PARSER_OUTPUT"),
+        (
+            lambda found: found["report"].update(removed=found["report"]["removed"] * 1000, removed_more=-1),
+            "PARSER_OUTPUT",
+        ),
+        (lambda found: found["report"]["removed"][0].update(locator=1), "PARSER_OUTPUT"),
+        (lambda found: found.update(encoding="utf8"), "PARSER_OUTPUT"),  # a label: the name is UTF-8
+        (lambda found: _attrs(found["blocks"][1], {"x\x00": 1}), "PARSER_OUTPUT"),  # a paragraph
         (lambda found: found["report"].update(folded=[found["blocks"][0]["id"]]), "PARSER_OUTPUT"),
         (lambda found: found.update(title="页\x00"), "PARSER_OUTPUT"),
         # R1-F06: the source is the record's, as the parent reads it from the original it checked
@@ -342,6 +358,8 @@ def test_an_original_that_cannot_be_had_fails_the_job(
         "more in the report",
         "no folded",
         "removed not a list",
+        "a report of its keys",
+        "a removal of its keys",
         "a rule not dropped",
         "U+0000 in a locator",
         "chars not a number",
@@ -349,6 +367,11 @@ def test_an_original_that_cannot_be_had_fails_the_job(
         "more in a removal",
         "more past none left",
         "more a boolean",
+        "past the bound",
+        "more below 0",
+        "locator not a string",
+        "an encoding's label",
+        "U+0000 in a key",
         "folded not the folded",
         "U+0000 in the title",
         "another address",
@@ -645,3 +668,52 @@ def test_a_page_with_no_language_leaves_the_resource_s_language_set_before(
     run()
     ((made_id, *_),) = versions(saver)
     assert resource(saver, url)[1:5] == ("ready", made_id, revision + 1, "en")
+
+
+def test_a_record_the_parent_cannot_read_is_not_trusted(
+    saver: Saver, site: Site, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R1-F06: the child answered, but the parent cannot read the record's head from the original it checked: the
+    child read another, or lied (PARSER_OUTPUT)."""
+    url = fetched(saver, site, run)
+
+    def unread(record: bytes) -> page.Captured:
+        raise page.NotAPage("WARC_INVALID")
+
+    monkeypatch.setattr(page, "read_record", unread)  # the parent's: the child reads with its own
+    run(extracts_run=1)
+    failed_for_good(saver, url, "PARSER_OUTPUT")
+
+
+def test_a_version_not_validated_written_meanwhile_is_not_made_current(
+    saver: Saver, site: Site, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R1-F04: while the child ran, the version of the same original, parser and pipeline was written, not validated:
+    the write-back finds it under the resource's lock and does not make it current; the attempt is tried again
+    (handler_error), and the next one fails the job (version_not_validated)."""
+    url = fetched(saver, site, run)
+    made, *_ = resource(saver, url)
+    real = sandbox.run
+
+    def meanwhile(entry: str, data: bytes, wall_s: float) -> Any:
+        found = real(entry, data, wall_s)
+        admin(
+            saver,
+            """INSERT INTO content_versions(workspace_id, resource_id, raw_artifact_id, canonical_ast, content_hash,
+                                            source_hash, parser_version, pipeline_version, status, author_kind)
+               SELECT r.workspace_id, r.id, a.id, '{}', repeat('0', 64), a.sha256, %s, %s, 'rejected', 'parser'
+               FROM resources r JOIN artifacts a ON a.id = r.source_artifact_id WHERE r.id = %s""",
+            extracting.PARSER_VERSION,
+            extracting.PIPELINE_VERSION,
+            made,
+        )
+        return found
+
+    monkeypatch.setattr(sandbox, "run", meanwhile)
+    run(extracts_run=1)
+    assert [row[1:4] for row in jobs_of(saver)] == [("retry_wait", 1, "handler_error")]
+    assert resource(saver, url)[1:3] == ("partial", None)
+    due_now(saver)
+    run(extracts_run=1)
+    assert [row[1:4] for row in jobs_of(saver)] == [("failed", 2, "version_not_validated")]
+    assert resource(saver, url)[1:3] == ("failed", None)
