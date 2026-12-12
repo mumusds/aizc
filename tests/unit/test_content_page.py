@@ -1,12 +1,14 @@
 """A stored original read back (T007 slice 2, ADR-055): the WARC record the fetch job writes (fetching.warc_record),
 and the encoding its body is decoded in, chosen as the WHATWG sniffing algorithm does, simplified."""
 
+import hashlib
 import re
 from datetime import UTC, datetime
 
 import pytest
 
 from app import fetch, fetching
+from app.config import AppConfig
 from app.content import page
 from app.content.page import Captured, NotAPage
 
@@ -71,7 +73,8 @@ def _broken() -> list[tuple[str, bytes]]:
         ("a target no URI", good.replace(b"https://e.org/a?b=1", b"e.org/a", 1)),
         ("a target not http", good.replace(b"https://e.org/a?b=1", b"file:///etc/passwd", 1)),
         ("a target with a space", good.replace(b"https://e.org/a?b=1", b"https://e.org/a b", 1)),
-        ("a target with a bad escape", good.replace(b"https://e.org/a?b=1", b"https://e.org/a%zz", 1)),
+        ("a target with a host no URI has", good.replace(b"https://e.org/a?b=1", b"https://[zz]/a", 1)),
+        ("a target with a % and a space", good.replace(b"https://e.org/a?b=1", b"https://e.org/a%zz b", 1)),
         ("an end of other bytes", good[:-4] + b"\r\n\r\r"),
     ]
 
@@ -80,6 +83,19 @@ def _swapped(head: bytes) -> bytes:
     lines = head.split(b"\r\n")
     lines[4], lines[5] = lines[5], lines[4]  # the type before the target
     return b"\r\n".join(lines)
+
+
+@pytest.mark.parametrize(
+    "url", ["https://e.org/a%zz", "https://e.org/100%?q=%", "https://e.org/%7?%%41", "http://e.org/%"]
+)
+def test_a_page_fetched_from_an_address_with_a_lone_percent_is_read_back(offline_config: AppConfig, url: str) -> None:
+    """The fetch sends a % that starts no escape as the address had it (fetch.PATH_SAFE), and warc_record writes the
+    URI it asked for (ADR-050 point 3): such a record is read back, its URI as written (R2-F05)."""
+    uri = fetch.request_uri(offline_config, url)
+    fetched = fetch.Page(url=url, status=200, media_type="text/html", charset=None, body=b"<p>x</p>")
+    assert page.read_record(fetching.warc_record(fetched, uri, STARTED)) == Captured(
+        uri, "text/html", None, b"<p>x</p>"
+    )
 
 
 @pytest.mark.parametrize(("name", "broken"), _broken(), ids=[name for name, _ in _broken()])
@@ -189,6 +205,17 @@ SECOND = "<meta charset=utf-7><meta charset=gbk>标题"
 )
 def test_the_body_is_decoded_as_the_standard_decodes_its_encoding(body: bytes, charset: str | None, text: str) -> None:
     assert page.decoded(captured(body, charset)) == text
+
+
+# Every label of the WHATWG Encoding standard and the name of its encoding, one "label<TAB>name" line each in label
+# order, joined by line feeds: the SHA-256 of that text, made from https://encoding.spec.whatwg.org/encodings.json
+# (SHA-256 078212b3697f60b81225b6671bd9da2604497abff0aa8e96e4d46605c02ac9e7) and not from page.ENCODINGS (R2-F09).
+STANDARD_LABELS = "be7315d3c49c8beba66db5ec3287d1917afa921787b4cb8b28456773d3d504d2"
+
+
+def test_the_labels_are_the_standard_s_each_naming_its_encoding() -> None:
+    lines = "\n".join(f"{label}\t{name}" for label, name in sorted(page.LABELS.items()))
+    assert hashlib.sha256(lines.encode()).hexdigest() == STANDARD_LABELS
 
 
 def test_every_label_of_the_standard_names_its_encoding() -> None:

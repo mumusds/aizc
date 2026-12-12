@@ -19,6 +19,12 @@ REFUSED = {
     "perf_event_open": 298, "pidfd_send_signal": 424, "io_uring_setup": 425, "io_uring_enter": 426,
     "io_uring_register": 427, "pidfd_open": 434, "clone3": 435, "pidfd_getfd": 438, "unlink": 87, "rename": 82,
     "mkdir": 83, "setpriority": 141, "sched_setaffinity": 203, "keyctl": 250, "unshare": 272, "bpf": 321,
+    # a file by its name: opened, or whether it is there, its size, its times, where it leads (R2-F02, R2-F03)
+    "open": 2, "openat": 257, "openat2": 437, "creat": 85, "stat": 4, "lstat": 6, "newfstatat": 262, "statx": 332,
+    "access": 21, "faccessat": 269, "faccessat2": 439, "readlink": 89, "readlinkat": 267, "statfs": 137,
+    "getdents64": 217, "getcwd": 79, "chdir": 80, "truncate": 76, "ftruncate": 77,
+    # what a descriptor's fcntl or ioctl could reach: a signal to another process (F_SETOWN), a file's flags (R2-F01)
+    "fcntl": 72, "ioctl": 16,
 }  # fmt: skip
 OWN_ONLY = {"kill": 62, "rt_sigqueueinfo": 129, "tkill": 200, "tgkill": 234, "rt_tgsigqueueinfo": 297}
 PRLIMIT64 = 302

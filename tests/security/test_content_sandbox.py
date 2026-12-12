@@ -1,8 +1,8 @@
-"""Parsing in a child process with bounds (T007 slice 2, ADR-055; docs/16 section 7, docs/17): the child bounds itself
-before it reads anything (no socket, no process, no signal but to itself, no file read but its runtime's, none written,
-memory, output), by the kernel (confine.py) and by an audit hook, runs with none of the worker's environment, dies with
-the process that started it, in a process group of its own that is killed whole when it ends or its time is over, and
-nothing else is."""
+"""Parsing in a child process with bounds (T007 slice 2, ADR-055; docs/16 section 7, docs/17): the child reads its
+input and loads all it runs, then bounds itself before it parses (no file opened or looked up, none written, no socket,
+no process, no signal but to itself, memory, output), by the kernel (confine.py) and by an audit hook, runs with none
+of the worker's environment, dies with the process that started it, and is held by a pidfd through which it is killed
+when it ends or its time is over and reaped; nothing is sent to a process id."""
 
 import contextlib
 import json
@@ -20,11 +20,15 @@ from pathlib import Path
 import pytest
 
 from app import fetch, fetching
-from app.content import child, sandbox
+from app.content import child, page, sandbox
 from app.content.sandbox import Failed
 
 PYTHON = [sys.executable, "-I", "-B", "-c"]
+# All a test's child runs, loaded before it is bounded: once bounded it opens no file, so it imports nothing more
+# (encodings.idna: the codec socket's getaddrinfo looks up).
+LOADED = "import ctypes, encodings.idna, errno, fcntl, json, os, resource, signal, socket, subprocess, sys, time\n"
 GUARDED = f"from app.content import child; child.guard({os.getpid()})\n"  # this process starts it
+STARTED = datetime(2026, 12, 8, tzinfo=UTC)
 
 
 def failure(command: list[str], data: bytes = b"", wall_s: float = 30.0) -> str:
@@ -74,48 +78,78 @@ def kill_if_still(pid: int, started: int) -> None:
         os.close(handle)
 
 
+def seccomp_filters(pid: int) -> int:
+    """How many seccomp filters process `pid` has (its own and those it was started with)."""
+    for line in Path(f"/proc/{pid}/status").read_text().splitlines():
+        if line.startswith("Seccomp_filters:"):
+            return int(line.split()[1])
+    raise AssertionError("a kernel that shows no Seccomp_filters")
+
+
 @pytest.fixture
 def left(tmp_path: Path) -> Iterator[Path]:
-    """Where a test's child writes the id and start time of the process it leaves behind; that process is killed after
-    the test whatever happened (it must be gone before that), and nothing that took its number since."""
+    """Where a test's child writes its id and start time; it is killed after the test whatever happened (it must be
+    gone before that), and nothing that took its number since."""
     where = tmp_path / "pid"
     yield where
-    if where.exists():
+    if where.exists() and where.read_text().count(" ") == 1:
         kill_if_still(*map(int, where.read_text().split()))
 
 
-def leaving(where: Path, then: str) -> list[str]:
-    """A child (not guarded) that starts a process sleeping a minute, writes its id and start time to `where`, then
-    runs `then`."""
-    return [*PYTHON, f"import os, sys, time\npid = os.fork()\nif pid == 0:\n    time.sleep(60)\n    os._exit(0)\n"
-            f"started = open(f'/proc/{{pid}}/stat').read().rsplit(')', 1)[1].split()[19]\n"
-            f"open({str(where)!r}, 'w').write(f'{{pid}} {{started}}')\n{then}"]  # fmt: skip
+def recording(where: Path, then: str) -> list[str]:
+    """A child (not guarded) that writes its own id and start time to `where`, then runs `then`."""
+    return [*PYTHON, "import os, time\nstarted = open('/proc/self/stat').read().rsplit(')', 1)[1].split()[19]\n"
+            f"open({str(where)!r}, 'w').write(f'{{os.getpid()}} {{started}}')\n{then}"]  # fmt: skip
 
 
-def test_a_child_given_up_on_is_killed_with_its_whole_group(left: Path) -> None:
-    assert failure(leaving(left, "time.sleep(60)"), wall_s=1.0) == "PARSER_TIMEOUT"
-    assert wait_gone(*map(int, left.read_text().split())), "what the child started is killed with it"
+@pytest.fixture
+def sent(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """The signals spawn sends: through a pidfd, and whether it reached a process; any to a process id (kill, killpg)
+    too, which it must never send."""
+    signals: list[str] = []
+    through = signal.pidfd_send_signal
+
+    def by_pidfd(handle: int, number: int, *rest: object) -> None:
+        try:
+            through(handle, number, *rest)  # type: ignore[arg-type]
+        except ProcessLookupError:
+            signals.append("pidfd: no process")
+            raise
+        signals.append("pidfd")
+
+    monkeypatch.setattr(signal, "pidfd_send_signal", by_pidfd)
+    monkeypatch.setattr(os, "kill", lambda pid, number: signals.append(f"kill {pid}"))
+    monkeypatch.setattr(os, "killpg", lambda group, number: signals.append(f"killpg {group}"))
+    return signals
 
 
-def test_a_child_that_ended_leaves_nothing_behind(left: Path) -> None:
-    assert sandbox.spawn(leaving(left, "print('done')"), b"") == b"done\n"
-    assert wait_gone(*map(int, left.read_text().split()))
+def test_a_child_given_up_on_is_killed(left: Path, sent: list[str]) -> None:
+    assert failure(recording(left, "time.sleep(60)"), wall_s=2.0) == "PARSER_TIMEOUT"
+    assert wait_gone(*map(int, left.read_text().split())), "the child is killed once its time is over"
+    assert sent == ["pidfd"]
 
 
-def test_a_parse_given_up_on_from_outside_kills_the_child_s_group(left: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The wait cut short (the job lost, an interrupt): the group is killed before the error goes on."""
+def test_a_child_that_ended_is_reaped(left: Path) -> None:
+    assert sandbox.spawn(recording(left, "print('done')"), b"") == b"done\n"
+    assert stat(int(left.read_text().split()[0])) is None, "no zombie left: the child was reaped"
+
+
+def test_a_parse_given_up_on_from_outside_kills_the_child(left: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The wait cut short (the job lost, an interrupt): the child is killed and reaped before the error goes on. The
+    stand-in wait gives up by itself if the child ends, or never writes where it is (R2-F08)."""
     ended = sandbox._ended
 
-    def lost(pid: int, deadline: float) -> bool:
-        while not left.exists() or left.read_text().count(" ") != 1:
-            time.sleep(0.02)
+    def lost(handle: int, wall_s: float) -> bool:
+        deadline = time.monotonic() + 30
+        while not (left.exists() and left.read_text().count(" ") == 1):
+            if ended(handle, 0.02) or time.monotonic() > deadline:
+                raise AssertionError("the child ended, or never wrote where it is")
         raise KeyboardInterrupt
 
     monkeypatch.setattr(sandbox, "_ended", lost)
     with pytest.raises(KeyboardInterrupt):
-        sandbox.spawn(leaving(left, "time.sleep(60)"), b"")
-    monkeypatch.setattr(sandbox, "_ended", ended)
-    assert wait_gone(*map(int, left.read_text().split()))
+        sandbox.spawn(recording(left, "time.sleep(60)"), b"")
+    assert stat(int(left.read_text().split()[0])) is None, "killed and reaped"
 
 
 @pytest.mark.parametrize("args", [["page"], ["page", "1x"], ["page", "\uff11"], ["x", "1"], ["page", "1", "1"]])
@@ -124,20 +158,58 @@ def test_a_child_asked_for_no_entry_or_with_no_starter_does_nothing(args: list[s
     assert sandbox.spawn([*PYTHON, asked], b"") == b"2\n"
 
 
-def test_a_child_reaped_by_another_wait_is_not_killed_by_its_number(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Once another wait (one for any child) has reaped it, its number may be another process's: nothing is sent to
-    it, and how it ended is not known (R1-F03)."""
-    killed: list[tuple[int, int]] = []
-    monkeypatch.setattr(os, "killpg", lambda group, number: killed.append((group, number)))
+def test_a_child_reaped_by_another_wait_before_it_is_held_is_sent_nothing(
+    monkeypatch: pytest.MonkeyPatch, sent: list[str]
+) -> None:
+    """Another wait (one for any child) reaps it before its pidfd is opened: there is none to open, nothing is sent,
+    and how it ended is not known (R1-F03)."""
+    opened = os.pidfd_open
+
+    def after_another_wait(pid: int, *flags: int) -> int:
+        os.waitpid(pid, 0)
+        return opened(pid, *flags)
+
+    monkeypatch.setattr(os, "pidfd_open", after_another_wait)
+    assert failure([*PYTHON, "print('done')"]) == "PARSER_CRASHED"
+    assert sent == []
+
+
+def test_a_pidfd_on_a_process_that_is_not_its_child_is_not_taken(
+    monkeypatch: pytest.MonkeyPatch, sent: list[str]
+) -> None:
+    """Its id another process's by the time the pidfd is opened (here init, no child of this process): the pidfd is
+    closed unused, nothing is sent, and the child counts as crashed (R2-F04)."""
+    started: list[int] = []
+    opened = os.pidfd_open
+
+    def on_another(pid: int, *flags: int) -> int:
+        started.append(pid)
+        return opened(1, *flags)
+
+    monkeypatch.setattr(os, "pidfd_open", on_another)
+    try:
+        assert failure([*PYTHON, "print('done')"]) == "PARSER_CRASHED"
+    finally:
+        for pid in started:
+            os.waitpid(pid, 0)  # the child, which spawn left alone as not its own: this test reaps it
+    assert sent == []
+
+
+def test_a_child_reaped_by_another_wait_once_it_ended_is_sent_nothing_by_its_id(
+    monkeypatch: pytest.MonkeyPatch, sent: list[str]
+) -> None:
+    """Another wait reaps it between its end and its kill: the kill goes through its pidfd, which no other process can
+    have, and reaches none; how it ended is not known (R2-F04)."""
     ended = sandbox._ended
 
-    def reaped_first(pid: int, deadline: float) -> bool:
-        os.waitpid(pid, 0)
-        return ended(pid, deadline)
+    def reaped_then(handle: int, wall_s: float) -> bool:
+        done = ended(handle, wall_s)
+        os.waitid(os.P_PIDFD, handle, os.WEXITED)  # the other wait
+        return done
 
-    monkeypatch.setattr(sandbox, "_ended", reaped_first)
+    monkeypatch.setattr(sandbox, "_ended", reaped_then)
     assert failure([*PYTHON, "print('done')"]) == "PARSER_CRASHED"
-    assert killed == []
+    assert sent == ["pidfd: no process"]
 
 
 def test_no_child_is_started_while_the_kernel_reaps_children(tmp_path: Path) -> None:
@@ -152,17 +224,26 @@ def test_no_child_is_started_while_the_kernel_reaps_children(tmp_path: Path) -> 
 
 
 def test_a_child_dies_with_the_process_that_started_it(tmp_path: Path) -> None:
-    """The worker killed (a watchdog's SIGKILL, os._exit) leaves no child running past it (R1-F04)."""
+    """The worker killed (a watchdog's SIGKILL, os._exit) leaves no child running past it (R1-F04). The starter names
+    itself to the child as the worker does, and is killed only once the child has one seccomp filter more than this
+    process: guard sets it after the death signal and the check of its starter (R2-F07)."""
     where = tmp_path / "pid"
     record = "s = open('/proc/self/stat').read().rsplit(')', 1)[1].split()[19]"
-    inner = [*PYTHON, f"import os, time\n{record}\nopen({str(where)!r}, 'w').write(f'{{os.getpid()}} {{s}}')\n"
-             "from app.content import child\nchild.guard(os.getppid())\ntime.sleep(60)"]  # fmt: skip
-    starter = subprocess.Popen([*PYTHON, f"from app.content import sandbox\nsandbox.spawn({inner!r}, b'', 120)"])
+    inner = (f"import os, time\n{record}\nopen({str(where)!r}, 'w').write(f'{{os.getpid()}} {{s}}')\n"
+             "from app.content import child\nchild.guard(STARTER)\ntime.sleep(60)")  # fmt: skip
+    starting = (
+        f"import os\nfrom app.content import sandbox\ninner = {inner!r}.replace('STARTER', str(os.getpid()))\n"
+        f"sandbox.spawn({PYTHON!r} + [inner], b'', 120)"
+    )
+    mine = seccomp_filters(os.getpid())
+    starter = subprocess.Popen([*PYTHON, starting])
     try:
         for _ in range(500):
             if where.exists() and where.read_text().count(" ") == 1:
                 pid, started = map(int, where.read_text().split())
-                if "Seccomp:\t2" in Path(f"/proc/{pid}/status").read_text():
+                if gone(pid, started):
+                    pytest.fail("the child ended before it was bounded")
+                if seccomp_filters(pid) > mine:
                     break  # bounded: what is left is to sleep
             time.sleep(0.02)
         else:
@@ -179,19 +260,17 @@ def test_a_child_dies_with_the_process_that_started_it(tmp_path: Path) -> None:
 
 def test_a_child_whose_starter_has_already_ended_does_not_go_on() -> None:
     gave_up = (
-        "from app.content import child, confine\n"
-        "try:\n    confine.confine(1, child.runtime())\nexcept confine.Unconfined:\n    print('unconfined')"
+        "from app.content import confine\n"
+        "try:\n    confine.confine(1)\nexcept confine.Unconfined:\n    print('unconfined')"
     )  # its starter is this process, not init
     assert sandbox.spawn([*PYTHON, gave_up], b"") == b"unconfined\n"
 
 
-def test_nothing_outside_the_child_s_group_is_killed() -> None:
-    neighbour = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(30)"]
-    )  # in this test's group, not the child's
+def test_nothing_but_the_child_is_killed() -> None:
+    neighbour = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
     try:
         assert failure([*PYTHON, "import time; time.sleep(60)"], wall_s=0.5) == "PARSER_TIMEOUT"
-        assert neighbour.poll() is None, "a process of another group is not killed"
+        assert neighbour.poll() is None, "another process is not killed"
     finally:
         neighbour.kill()
         neighbour.wait()
@@ -200,25 +279,25 @@ def test_nothing_outside_the_child_s_group_is_killed() -> None:
 @pytest.mark.parametrize(
     "action",
     [
-        "import socket; socket.socket()",
-        "import socket; socket.create_connection(('127.0.0.1', 9))",
-        "import socket; socket.getaddrinfo('localhost', 80)",
-        "import subprocess; subprocess.run(['true'])",
-        "import os; os.system('true')",
-        "import os; os.fork()",
-        "import os; os.execv('/bin/true', ['true'])",
-        "import os; os.posix_spawn('/bin/true', ['true'], {})",
-        "import os; os.kill(os.getppid(), 0)",
+        "socket.socket()",
+        "socket.create_connection(('127.0.0.1', 9))",
+        "socket.getaddrinfo('localhost', 80)",
+        "subprocess.run(['true'])",
+        "os.system('true')",
+        "os.fork()",
+        "os.execv('/bin/true', ['true'])",
+        "os.posix_spawn('/bin/true', ['true'], {})",
+        "os.kill(os.getppid(), 0)",
         "open(WRITTEN, 'w')",
-        "import os; os.open(WRITTEN, os.O_WRONLY | os.O_CREAT)",
+        "os.open(WRITTEN, os.O_WRONLY | os.O_CREAT)",
         "open(WRITTEN, 'a+')",
-        "import ctypes; ctypes.CDLL(None)",
+        "ctypes.CDLL(None)",
         "bytearray(2 * 1024 * 1024 * 1024)",  # past its memory
     ],
 )
 def test_a_guarded_child_may_not(action: str, tmp_path: Path) -> None:
     written = tmp_path / "written-by-a-parser"  # this test's own: a refused write leaves nothing anywhere
-    assert failure([*PYTHON, f"WRITTEN = {str(written)!r}\n" + GUARDED + action]) == "PARSER_CRASHED"
+    assert failure([*PYTHON, LOADED + f"WRITTEN = {str(written)!r}\n" + GUARDED + action]) == "PARSER_CRASHED"
     assert not written.exists()
 
 
@@ -226,9 +305,9 @@ def outcome(action: str, *, confined: bool) -> str:
     """What `action` comes to in a child: "done", or the name of the error it failed with. Confined, the child has the
     kernel's bounds only (confine.confine, as child.guard sets them), no audit hook: whatever stops `action` is the
     kernel. Not confined, the same action is the control: it is not the call that fails (R1-F01, R1-F02)."""
-    bound = f"confine.confine({os.getpid()}, child.runtime())\n" if confined else ""
+    bound = f"confine.confine({os.getpid()})\n" if confined else ""
     code = (
-        f"import ctypes, errno, os, socket, sys\nfrom app.content import child, confine\n{bound}"
+        f"{LOADED}from app.content import confine\n{bound}"
         f"try:\n{textwrap.indent(action, '    ')}\nexcept OSError as error:\n    print(errno.errorcode[error.errno])\n"
         "else:\n    print('done')\n"
     )
@@ -288,7 +367,8 @@ def test_a_confined_child_starts_or_becomes_no_other_process(action: str, contro
     [
         "os.kill({pid}, 0)",
         "os.pidfd_open({pid})",
-        "import resource; resource.prlimit({pid}, resource.RLIMIT_NOFILE)",
+        "resource.prlimit({pid}, resource.RLIMIT_NOFILE)",
+        "fcntl.fcntl(0, fcntl.F_SETOWN, {pid})",  # its input's I/O signals sent to it (R2-F01)
     ],
 )
 def test_a_confined_child_reaches_no_other_process(action: str, neighbour: int) -> None:
@@ -299,13 +379,27 @@ def test_a_confined_child_reaches_no_other_process(action: str, neighbour: int) 
 @pytest.mark.parametrize(
     "action",
     [
-        "os.kill(os.getpid(), 0)",
-        "import signal; signal.raise_signal(signal.SIGWINCH)",  # ignored unless handled
-        "import resource; resource.prlimit(0, resource.RLIMIT_NOFILE)",
-        "import resource; resource.prlimit(os.getpid(), resource.RLIMIT_NOFILE)",
+        "fcntl.fcntl(0, fcntl.F_GETFD)",
+        "fcntl.fcntl(0, fcntl.F_SETSIG, signal.SIGKILL)",
+        "fcntl.ioctl(0, 0x541B, bytes(4))",  # FIONREAD: what is left of its input
     ],
 )
-def test_a_confined_child_may_still_signal_and_bound_itself(action: str) -> None:
+def test_a_confined_child_has_no_fcntl_or_ioctl(action: str) -> None:
+    assert outcome(action, confined=False) == "done"
+    assert outcome(action, confined=True) == "EPERM"
+
+
+@pytest.mark.parametrize(
+    "action",
+    [
+        "os.kill(os.getpid(), 0)",
+        "signal.raise_signal(signal.SIGWINCH)",  # ignored unless handled
+        "resource.prlimit(0, resource.RLIMIT_NOFILE)",
+        "resource.prlimit(os.getpid(), resource.RLIMIT_NOFILE)",
+        "os.write(1, b'')",  # its answer
+    ],
+)
+def test_a_confined_child_may_still_signal_and_bound_itself_and_answer(action: str) -> None:
     assert outcome(action, confined=True) == "done"
 
 
@@ -319,48 +413,77 @@ def test_a_confined_child_cannot_take_back_that_it_dies_with_its_starter() -> No
 
 
 @pytest.mark.parametrize(
-    ("action", "refused"),
+    "action",
     [
-        ("open({secret!r}).read()", "EACCES"),  # a file beside the runtime: the worker's configuration, say
-        ("os.listdir({folder!r})", "EACCES"),
-        ("open('/proc/{parent}/environ', 'rb').read()", "EACCES"),  # the worker's environment
-        ("open({secret!r}, 'a').write('x')", "EACCES"),
-        ("open({folder!r} + '/new', 'w')", "EACCES"),
-        ("os.unlink({secret!r})", "EPERM"),
-        ("os.rename({secret!r}, {secret!r} + '.moved')", "EPERM"),
-        ("os.mkdir({folder!r} + '/made')", "EPERM"),
-        ("os.symlink('/etc/passwd', {folder!r} + '/link')", "EPERM"),
+        "open({secret!r}).read()",  # a file beside the runtime: the worker's configuration, say
+        "open(os.__file__).read()",  # the runtime's own: once bounded, nothing is read by its name
+        "os.listdir({folder!r})",
+        "open('/proc/{parent}/environ', 'rb').read()",  # the worker's environment
+        "open({secret!r}, 'a').write('x')",
+        "open({folder!r} + '/new', 'w')",
+        "os.unlink({secret!r})",
+        "os.rename({secret!r}, {secret!r} + '.moved')",
+        "os.mkdir({folder!r} + '/made')",
+        "os.symlink('/etc/passwd', {folder!r} + '/link')",
+        "os.truncate({secret!r}, 0)",
+        # whether a file is there, its size, its times, where a link leads: another workspace's object, say (R2-F03)
+        "os.stat({secret!r})",
+        "os.lstat({secret!r})",
+        "os.statvfs({folder!r})",
+        "os.readlink('/proc/self/exe')",
+        "os.getcwd()",
+        "os.chdir({folder!r})",
+        "if not os.access({secret!r}, os.F_OK):\n    raise FileNotFoundError(errno.ENOENT, 'not seen')",
     ],
 )
-def test_a_confined_child_reads_or_changes_no_file_but_its_runtime(action: str, refused: str, tmp_path: Path) -> None:
+def test_a_confined_child_opens_looks_up_or_changes_no_file(action: str, tmp_path: Path) -> None:
     secret = tmp_path / "app_config.json"
     secret.write_text('{"secret_key": "s"}')
     code = action.format(secret=str(secret), folder=str(tmp_path), parent=os.getpid())
-    assert outcome(code, confined=True) == refused
+    expected = "ENOENT" if "os.access" in action else "EPERM"  # access answers no error, only that it is not there
+    assert outcome(code, confined=True) == expected
     assert sorted(tmp_path.iterdir()) == [secret]
     assert secret.read_text() == '{"secret_key": "s"}'
     assert outcome(code, confined=False) == "done"
 
 
-@pytest.mark.parametrize("action", ["open(os.__file__).read()", "import html.parser, encodings.gb18030"])
-def test_a_confined_child_reads_its_runtime(action: str) -> None:
-    assert outcome(action, confined=True) == "done"
+def test_a_confined_child_loads_no_more_code() -> None:
+    load = "try:\n    import html.parser\nexcept ImportError:\n    print('not loaded')\nelse:\n    print('loaded')"
+    bound = f"from app.content import confine\nconfine.confine({os.getpid()})\n"
+    assert sandbox.spawn([*PYTHON, load], b"") == b"loaded\n"
+    assert sandbox.spawn([*PYTHON, bound + load], b"") == b"not loaded\n"
 
 
 @pytest.mark.parametrize(
     "unsupported",
     [
         "confine.MACHINE = 'no-such-machine'",  # no list of system calls for it
-        "confine.CREATE_RULESET = 1023",  # a kernel with no Landlock: no such call
+        "confine.PR_SET_SECCOMP = 1000",  # a kernel with no seccomp filter: no such option
+        "confine.PR_SET_NO_NEW_PRIVS = 1000",
     ],
 )
 def test_a_child_the_kernel_cannot_bound_parses_nothing(unsupported: str) -> None:
     tried = (
-        f"from app.content import child, confine\n{unsupported}\n"
-        f"try:\n    confine.confine({os.getpid()}, child.runtime())\n"
+        f"from app.content import confine\n{unsupported}\n"
+        f"try:\n    confine.confine({os.getpid()})\n"
         "except confine.Unconfined:\n    print('unconfined')"
     )
     assert sandbox.spawn([*PYTHON, tried], b"") == b"unconfined\n"
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        "socket.__new__", "socket.connect", "socket.getaddrinfo", "subprocess.Popen", "os.system", "os.exec",
+        "os.posix_spawn", "os.spawn", "os.fork", "os.forkpty", "os.kill", "os.killpg", "pty.spawn", "ctypes.dlopen",
+        "ctypes.dlsym",
+    ],
+)  # fmt: skip
+def test_the_audit_hook_refuses_a_socket_a_process_a_signal_and_ctypes(event: str) -> None:
+    """Python's audit events (its audit events table) for what the hook refuses: a layer of its own, whatever the
+    kernel refuses after it."""
+    with pytest.raises(child.Refused):
+        child._audit(event, ())
 
 
 @pytest.mark.parametrize("args", [("f",), ("f", "r", None), ("f", "r", "0"), ("f", None, os.O_RDONLY | os.O_CREAT)])
@@ -369,32 +492,33 @@ def test_an_open_whose_flags_the_hook_cannot_read_or_that_writes_is_refused(args
         child._audit("open", args)
 
 
-def test_an_open_to_read_is_let_through() -> None:
+def test_an_open_to_read_and_an_import_are_let_through() -> None:
     child._audit("open", ("f", "r", os.O_RDONLY | os.O_CLOEXEC))
     child._audit("open", ("f", None, os.O_RDONLY))
+    child._audit("import", ("json", None, [], [], []))
 
 
 def test_a_guarded_child_has_the_bounds_it_says() -> None:
     status = "import os\nstatus = os.open('/proc/self/status', os.O_RDONLY)\n"  # opened before: read after
     show = (
-        "import json, resource, signal, sys\n"
         "fields = dict(line.split(':', 1) for line in os.pread(status, 65536, 0).decode().splitlines())\n"
         "print(json.dumps([resource.getrlimit(r) for r in (resource.RLIMIT_AS, resource.RLIMIT_CPU,"
         " resource.RLIMIT_FSIZE)] + [sys.dont_write_bytecode, signal.getsignal(signal.SIGXFSZ) == signal.SIG_DFL]"
         " + [fields['Seccomp'].strip(), fields['NoNewPrivs'].strip()]))"
     )
-    shown = json.loads(sandbox.spawn([sys.executable, "-I", "-c", status + GUARDED + show], b""))  # no -B: guard
+    command = [sys.executable, "-I", "-c", LOADED + status + GUARDED + show]  # no -B: guard sets it
+    shown = json.loads(sandbox.spawn(command, b""))
     assert shown == [[child.MEMORY] * 2, [child.CPU_S] * 2, [child.OUTPUT_MAX] * 2, True, True, "2", "1"]
 
 
-def test_a_guarded_child_may_read_its_input_and_answer() -> None:
-    command = [*PYTHON, GUARDED + "import sys; sys.stdout.write(sys.stdin.read()[::-1])"]
+def test_a_child_reads_its_input_then_bounded_answers() -> None:
+    command = [*PYTHON, LOADED + "data = sys.stdin.buffer.read()\n" + GUARDED + "sys.stdout.write(data.decode()[::-1])"]
     assert sandbox.spawn(command, "正文".encode()) == "文正".encode()
 
 
 def test_an_answer_past_the_child_s_bound_is_refused() -> None:
-    write = "import sys; from app.content import child\nsys.stdout.buffer.write(b'x' * (child.OUTPUT_MAX + 1))"
-    assert failure([*PYTHON, GUARDED + write]) == "PARSER_OUTPUT"
+    write = "sys.stdout.buffer.write(b'x' * (child.OUTPUT_MAX + 1))"
+    assert failure([*PYTHON, LOADED + GUARDED + write]) == "PARSER_OUTPUT"
 
 
 def test_the_child_has_none_of_the_worker_s_environment(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -434,6 +558,38 @@ def test_an_answer_is_an_ok_or_an_error_code_its_entry_answers(written: bytes, c
     assert caught.value.code == code
 
 
+def values(count: int) -> bytes:
+    """An answer whose bytes outside its strings ({: […]}) are 2 * count + 7."""
+    return b'{"ok": [' + b"0," * count + b"0]}"
+
+
+@pytest.mark.parametrize(
+    "written",
+    [
+        values((sandbox.SKELETON_MAX - 7) // 2 + 1),  # more values than its bound
+        b'{"ok": ' + b"[" * 100_000 + b"]" * 100_000 + b"}",
+        b'{"ok": ' + b"[" * 30_000 + b"]" * 30_000 + b"}",  # within it, nested deeper than the decoder goes
+        b'{"ok": ' + b"1" * 5_000 + b"}",  # an integer of more digits than int takes
+        b'{"ok": "' + b'\\"' * 100_000,  # a string left open
+        b'{"ok": "' + b'\\"' * 100_000 + b'"' + b"[0," * 40_000,  # a string, then more values than its bound
+        '{"ok": "标题"}'.encode(),  # not ASCII: the child writes \\u escapes
+    ],
+    ids=["values", "nested", "deep", "digits", "open string", "string then values", "not ascii"],
+)
+def test_an_answer_it_cannot_decode_within_bounds_is_refused(written: bytes) -> None:
+    """Refused before it is decoded into more values than its bound, or as it fails to decode (R2-F06)."""
+    with pytest.raises(Failed) as caught:
+        sandbox.answer(written, frozenset())
+    assert caught.value.code == "PARSER_OUTPUT"
+
+
+def test_an_answer_up_to_its_bound_is_read_whatever_its_strings() -> None:
+    most = (sandbox.SKELETON_MAX - 7) // 2
+    assert len(sandbox.answer(values(most), frozenset())) == most + 1
+    text = "\\" + '"' + "x" * sandbox.SKELETON_MAX * 4
+    assert sandbox.answer(json.dumps({"ok": {"title": text}}).encode(), frozenset()) == {"title": text}
+
+
 def test_the_page_entry_answers_its_two_codes() -> None:
     assert {entry: set(codes) for entry, codes in child.ERRORS.items()} == {"page": {"WARC_INVALID", "NOT_HTML"}}
 
@@ -444,9 +600,28 @@ def test_an_ok_answer_is_its_value() -> None:
 
 def test_a_stored_page_is_read_in_the_child() -> None:
     body = "<html><head><title> 标题\n一 </title></head><body><p>正文</p></body></html>".encode("gbk")
-    page = fetch.Page(url="https://e.org/a", status=200, media_type="text/html", charset="gbk", body=body)
-    stored = fetching.warc_record(page, "https://e.org/a", datetime(2026, 12, 8, tzinfo=UTC))
+    fetched = fetch.Page(url="https://e.org/a", status=200, media_type="text/html", charset="gbk", body=body)
+    stored = fetching.warc_record(fetched, "https://e.org/a", STARTED)
     assert sandbox.run("page", stored) == {"url": "https://e.org/a", "title": "标题 一", "encoding": "GBK"}
+
+
+def test_a_bounded_child_reads_a_page_in_every_encoding() -> None:
+    """Each encoding's codec is loaded with the page entry: bounded, the child decodes in any of them, opening no
+    file."""
+    labels = [labels.split()[0] for _codec, labels in page.ENCODINGS.values()]
+    records = [
+        fetching.warc_record(
+            fetch.Page(url="https://e.org/a", status=200, media_type="text/html", charset=label, body=b"<p>x</p>"),
+            "https://e.org/a",
+            STARTED,
+        )
+        for label in labels
+    ]
+    read = (
+        f"{LOADED}from app.content import child\nparse = child.ENTRIES['page']()\n{GUARDED}"
+        f"print(json.dumps([parse(record)['ok']['encoding'] for record in {records!r}]))"
+    )
+    assert json.loads(sandbox.spawn([*PYTHON, read], b"")) == list(page.ENCODINGS)
 
 
 @pytest.mark.parametrize(("data", "code"), [(b"junk", "WARC_INVALID")])
@@ -457,8 +632,10 @@ def test_an_original_that_is_no_page_s_record_is_the_child_s_own_code(data: byte
 
 
 def test_a_page_that_is_not_html_is_not_parsed() -> None:
-    page = fetch.Page(url="https://e.org/a.json", status=200, media_type="application/json", charset=None, body=b"{}")
-    stored = fetching.warc_record(page, "https://e.org/a.json", datetime(2026, 12, 8, tzinfo=UTC))
+    fetched = fetch.Page(
+        url="https://e.org/a.json", status=200, media_type="application/json", charset=None, body=b"{}"
+    )
+    stored = fetching.warc_record(fetched, "https://e.org/a.json", STARTED)
     with pytest.raises(Failed) as caught:
         sandbox.run("page", stored)
     assert caught.value.code == "NOT_HTML"

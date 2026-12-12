@@ -1,20 +1,22 @@
 """The parsing child (sandbox.py): `python -I -B -m app.content.child <entry> <the id of the process starting it>`.
 
-It bounds itself first (guard), then reads its input from stdin and writes one JSON answer to stdout: {"ok": …}, or
-{"error": CODE} for an input it cannot take (one of its entry's ERRORS: fixed, no content). Bounds: MEMORY bytes of
-address space, CPU_S seconds of CPU, OUTPUT_MAX bytes written to any file (its answer included: past it the kernel ends
-the child, SIGXFSZ), no bytecode written; the kernel's (confine.py: it dies with its starter, reads no file but its
-runtime's and writes none, no socket, no process, no signal but to itself); then an audit hook that refuses any socket,
-any process started or signalled, any file opened to write, ctypes. What a bound refuses raises, and the child exits
-non-zero; a bound it cannot set, and it reads nothing.
+It reads its input from stdin (bytes: nothing of them runs or is parsed yet) and loads all its entry runs, then bounds
+itself (guard), then parses and writes one JSON answer to stdout: {"ok": …}, or {"error": CODE} for an input it cannot
+take (one of its entry's ERRORS: fixed, no content). Bounds: MEMORY bytes of address space, CPU_S seconds of CPU,
+OUTPUT_MAX bytes written to any file (its answer included: past it the kernel ends the child, SIGXFSZ), no bytecode
+written; the kernel's (confine.py: it dies with its starter, opens or looks up no file at all, no socket, no process, no
+signal but to itself); then an audit hook that refuses any socket, any process started or signalled, any file opened to
+write, ctypes. What a bound refuses raises, and the child exits non-zero; a bound it cannot set, and it parses nothing.
 """
 
+import codecs
 import json
 import os
 import re
 import resource
 import signal
 import sys
+import warnings
 from collections.abc import Callable
 from typing import Any
 
@@ -42,51 +44,57 @@ def _audit(event: str, args: tuple[Any, ...]) -> None:
         raise Refused(event)
 
 
-def runtime() -> list[str]:
-    """The directories the interpreter reads its code from (sys.path: the standard library, its extension modules,
-    site-packages, the app), the only files a bounded child reads besides its input."""
-    return [path for path in sys.path if os.path.isabs(path) and os.path.isdir(path)]
-
-
 def guard(parent: int) -> None:
-    """The child's bounds, before it reads anything; `parent` started it (see the module's docstring)."""
+    """The child's bounds, before it parses anything; `parent` started it (see the module's docstring)."""
     resource.setrlimit(resource.RLIMIT_AS, (MEMORY, MEMORY))
     resource.setrlimit(resource.RLIMIT_CPU, (CPU_S, CPU_S))
     resource.setrlimit(resource.RLIMIT_FSIZE, (OUTPUT_MAX, OUTPUT_MAX))
     signal.signal(signal.SIGXFSZ, signal.SIG_DFL)  # Python ignores it: past the bound the kernel ends the child
     sys.dont_write_bytecode = True
-    confine.confine(parent, runtime())
+    confine.confine(parent)
     sys.addaudithook(_audit)
 
 
-def _page(data: bytes) -> dict[str, Any]:
-    """A stored original (a page's WARC record): the URI it came from, its title and the encoding it was read in."""
+def _page() -> Callable[[bytes], dict[str, Any]]:
+    """The page entry, loaded: what it runs imported, each codec it may decode in looked up (a codec's module is
+    imported on its first lookup), so that bounded it opens no file. It reads a stored original (a page's WARC record):
+    the URI it came from, its title and the encoding it was read in."""
     from bs4 import BeautifulSoup
 
     from app.content import page
 
-    captured = page.read_record(data)
-    if captured.media_type not in page.HTML:
-        return {"error": "NOT_HTML"}
-    soup = BeautifulSoup(page.decoded(captured), "html.parser")
-    title = SPACES.sub(" ", soup.title.get_text()).strip(" ") if soup.title else ""
-    return {"ok": {"url": captured.url, "title": title, "encoding": page.encoding(captured)}}
+    for codec, _labels in page.ENCODINGS.values():
+        if codec is not None:
+            codecs.lookup(codec)
+
+    def parse(data: bytes) -> dict[str, Any]:
+        captured = page.read_record(data)
+        if captured.media_type not in page.HTML:
+            return {"error": "NOT_HTML"}
+        soup = BeautifulSoup(page.decoded(captured), "html.parser")
+        title = SPACES.sub(" ", soup.title.get_text()).strip(" ") if soup.title else ""
+        return {"ok": {"url": captured.url, "title": title, "encoding": page.encoding(captured)}}
+
+    return parse
 
 
-ENTRIES: dict[str, Callable[[bytes], dict[str, Any]]] = {"page": _page}
+# Each entry's loader: it imports what the entry runs and returns it, before the child is bounded.
+ENTRIES: dict[str, Callable[[], Callable[[bytes], dict[str, Any]]]] = {"page": _page}
 ERRORS: dict[str, frozenset[str]] = {"page": frozenset({"WARC_INVALID", "NOT_HTML"})}  # what each entry may answer
 
 
 def main(argv: list[str]) -> int:
-    entry = ENTRIES.get(argv[1]) if len(argv) == 3 and argv[2].isascii() and argv[2].isdigit() else None
-    if entry is None:
+    load = ENTRIES.get(argv[1]) if len(argv) == 3 and argv[2].isascii() and argv[2].isdigit() else None
+    if load is None:
         return 2
-    guard(int(argv[2]))
     from app.content.page import NotAPage
 
     data = sys.stdin.buffer.read()
+    parse = load()
+    warnings.simplefilter("ignore")  # stderr is /dev/null: a warning shown would only look for its source line's file
+    guard(int(argv[2]))
     try:
-        answer = entry(data)
+        answer = parse(data)
     except NotAPage as wrong:
         answer = {"error": wrong.code}
     sys.stdout.buffer.write(json.dumps(answer).encode("ascii"))
