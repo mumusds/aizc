@@ -222,6 +222,9 @@ def test_the_blog_s_marks_code_and_metadata() -> None:
         # with no <body>, the page itself holds what is at its top (R3-F02)
         ("<p>这是整页里最长的正文段落</p><aside><p>侧栏</p></aside>",
          [("paragraph", "这是整页里最长的正文段落"), ("paragraph", "侧栏")]),
+        # a comment is no text (point 7): it gives a part no score
+        ("<article><!--" + "注释" * 20 + "--><p>短</p></article><main><p>正文内容在这里</p></main>",
+         [("paragraph", "正文内容在这里")]),
         ("<body><p>这是整页里最长的正文段落</p><aside><p>侧栏</p></aside></body>",
          [("paragraph", "这是整页里最长的正文段落"), ("paragraph", "侧栏")]),
     ],
@@ -421,12 +424,21 @@ def test_tabs_and_newlines_in_an_address_are_none_of_it(href: str, found: str) -
         ("<base href='HTTPS://CDN.e.org/B/'>", "c", "HTTPS://CDN.e.org/B/c"),
         ("", "#part", "https://e.org/post/1#part"),
         ("", "https://e.org/a/./b/../c", "https://e.org/a/c"),
+        ("<base href='https://cdn.e.org'>", "c", "https://cdn.e.org/c"),
     ],
 )
 def test_an_address_resolves_as_rfc_3986_says_empty_segments_kept(base: str, href: str, found: str) -> None:
     """RFC 3986 section 5.2: empty path segments are kept (urljoin drops them), dot segments removed (R3-F05)."""
     assert first(f"{base}<p><a href='{href}'>t</a></p>")["attrs"]["marks"][0]["href"] == found
     assert first(f"{base}<img src='{href}.png'>")["attrs"]["src"] == f"{found}.png"
+
+
+@pytest.mark.parametrize("blank", ["", " ", "\t\n", "\x01 "])
+def test_a_blank_address_is_none_not_the_page(blank: str) -> None:
+    """Nothing left once read (tabs and newlines removed, the ends stripped): no address, not the page itself; a lazy
+    image's empty placeholder gives way to its src."""
+    assert first(f"<img data-src='{blank}' src='/a.png'>")["attrs"]["src"] == "https://e.org/a.png"
+    assert "marks" not in first(f"<p><a href='{blank}'>t</a></p>")["attrs"]
 
 
 def test_an_image_address_with_no_host_of_its_own_gives_way_to_the_next() -> None:
@@ -666,6 +678,8 @@ def test_a_caption_keeps_its_line_breaks_and_with_no_image_to_take_it_its_place(
 def test_a_figure_s_caption_is_its_first_image_s() -> None:
     found = cleaned("<figure><div><img src=/a.png><img src=/b.png></div><figcaption>图 <b>1</b></figcaption></figure>")
     assert [b["attrs"].get("caption") for b in found["blocks"]] == ["图 1", None]
+    two = first("<figure><img src=/a.png><figcaption>甲</figcaption><figcaption>乙</figcaption></figure>")
+    assert two["attrs"]["caption"] == "甲 乙"  # its captions, one after the other, apart
     assert blocks("<figure><pre>x</pre><figcaption>清单 1</figcaption></figure>") == [
         ("code", "x"), ("paragraph", "清单 1"),
     ]  # fmt: skip
@@ -842,10 +856,13 @@ def test_images_whose_addresses_take_the_base_s_long_path_are_refused_as_they_ar
         # the cleaning record: 400 drops, each with where it was
         ("<nav>x</nav>" * 400 + "<p>y</p>", False),
         ("<nav>x</nav>" * 40 + "<p>y</p>", True),
+        # where each block is: 30 paragraphs 100 wrappers deep, each locator about 600 characters
+        ("<div>" * 100 + "<p>a</p>" * 30 + "</div>" * 100, False),
+        ("<div>" * 100 + "<p>a</p>" * 5 + "</div>" * 100, True),
         # an image's alt
         ("<img src=/a.png alt='" + "\U0001f600" * 1000 + "'>", False),
     ],
-    ids=["caption", "short caption", "record", "short record", "alt"],
+    ids=["caption", "short caption", "record", "short record", "where", "near", "alt"],
 )
 def test_what_the_answer_holds_is_counted_as_the_child_writes_it(
     html: str, within: bool, monkeypatch: pytest.MonkeyPatch
