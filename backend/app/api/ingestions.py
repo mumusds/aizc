@@ -479,7 +479,8 @@ def cancel_ingestion(
     and what it made goes to the trash when the caller may delete and no one else has a hand in it (TRASH); a caller
     that may only save leaves it. A save done is 409. One already shown cancelled is answered 200 (a repeat whose
     answer was lost; or its first job was cancelled by an administrator, and the rest of it is cancelled now); another
-    workspace's, or none, 404.
+    workspace's, or none, 404. After each lock it may wait for (the save's and its jobs', the resources' rows: ENDING,
+    MADE) the caller is checked again (still_signed_in) before it writes, or commits, anything more.
     """
     conn, p = ctx.conn, ctx.principal
     params = {"ws": p.workspace_id, "id": ingestion_id}
@@ -512,11 +513,13 @@ def cancel_ingestion(
         raise ApiError("invalid_state")  # ended, as getIngestion shows it, whatever another job of it does
     if DELETE_SCOPE not in p.scopes:
         conn.execute(ENDING, params)  # the resources of the items it ends, before them
+        still_signed_in(conn, p)  # after the rows it may have waited for, before its first write
     conn.execute(CANCEL_SAVE, params)
     conn.execute(CANCEL_JOBS, params)
     conn.execute(CANCEL_ITEMS, params | {"own": ITEM_FAILED, "again": again})
     if DELETE_SCOPE in p.scopes:  # a caller that may only save leaves what was made (ADR-040)
         made = list(conn.execute(MADE, params).scalars())
+        still_signed_in(conn, p)  # after the rows it may have waited for, before the trash and the commit
         if made:
             conn.execute(TRASH, params | {"made": made})
     return schemas.OK(ok=True)

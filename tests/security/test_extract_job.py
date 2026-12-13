@@ -646,6 +646,20 @@ def test_a_save_of_another_type_merged_while_a_page_may_be_kept_as_a_link_takes_
     assert effective_of(engine, saver, url) == ("disabled", "disabled")
 
 
+REVISIONS = "SELECT revision, user_revision FROM resources WHERE id = %s"
+
+
+def merged_into(saver: Saver, ingestion: Any, made: Any, revisions: tuple[int, int]) -> None:
+    """A save seen merged into the resource and committed, not rolled back (an item that fails is rolled back to its
+    savepoint, and its save job still ends): the save completed, its item merged into the resource (duplicate), the
+    resource's two revisions one up from what they were before it."""
+    assert saver.rows("SELECT state FROM ingestions WHERE id = %s", ingestion) == [("completed",)]
+    assert saver.rows("SELECT state, resource_id FROM ingestion_items WHERE ingestion_id = %s", ingestion) == [
+        ("duplicate", made)
+    ]
+    assert saver.rows(REVISIONS, made) == [(revisions[0] + 1, revisions[1] + 1)]
+
+
 NAMING = {"hints": {"type_hint": "article"}}  # a save naming its page an article (/网页)
 NAMING_ITS_OWN = {**NAMING, "options": {"ai_policy": "remote_allowed"}}  # and with a policy of its own
 
@@ -681,15 +695,19 @@ def test_a_save_merged_while_a_page_may_be_kept_as_a_link_leaves_it_no_easier_to
     inherits an article's alone, so the stricter it had is written on it. The first save's content is sent no more
     easily than before the merge, and stays so once the page is read (an article: the merge named it one). A website's
     default as loose as an article's, nothing is written (inherit, as before); a second save naming no type settles
-    nothing, and writes nothing either: the page, kept as a link, inherits a website's default."""
+    nothing, and writes nothing either: the page, kept as a link, inherits a website's default. R7-F03: each merge is
+    seen committed (merged_into), so a policy kept as it was is not one a merge rolled back left."""
     prefer(saver, website=website)
     site.routes["/a"] = reply(200, SHORT, HTML)
     url = link(site, "/a")
     saver.save(url)
     run(extracts_run=0)
     assert effective_of(engine, saver, url) == ("inherit", website)
-    saver.save(url, **second)
+    made, *_ = resource(saver, url)
+    (revisions,) = saver.rows(REVISIONS, made)
+    merging = saver.save(url, **second)["ingestion_id"]
     run(extracts_run=0)
+    merged_into(saver, merging, made, revisions)
     assert effective_of(engine, saver, url) == after
     run()
     assert kept(saver, url)[:2] == kind
@@ -861,15 +879,19 @@ def test_a_save_merged_after_the_page_is_read_counts_as_its_type(
 ) -> None:
     """R4-F01, ADR-060 point 7: a website's default disabled, an article's lets content out. A page long enough to be
     an article, read: a second save of its link, naming none, is merged once the page is read, when it may no longer
-    be kept as a link; its content counts as an article's, as it would alone, and the resource still inherits."""
+    be kept as a link; its content counts as an article's, as it would alone, and the resource still inherits. R7-F03:
+    the merge is seen committed (merged_into)."""
     prefer(saver, website="disabled")
     site.routes["/a"] = reply(200, ARTICLE, HTML)
     url = link(site, "/a")
     saver.save(url)
     run()
     assert effective_of(engine, saver, url) == ("inherit", "remote_allowed")
-    saver.save(url)
+    made, *_ = resource(saver, url)
+    (revisions,) = saver.rows(REVISIONS, made)
+    merging = saver.save(url)["ingestion_id"]
     run(extracts_run=0)
+    merged_into(saver, merging, made, revisions)
     assert kept(saver, url)[:2] == ("article", None)
     assert effective_of(engine, saver, url) == ("inherit", "remote_allowed")
 
