@@ -7,10 +7,11 @@ attempt:
 1. reads, before each call, what the job's runs say and its version, and decides in this order (_decided; the reaper
    ends a job whose last lease ran out in the same order): a result not faithful (point 4) fails the job
    (CONTENT_REVIEW_REQUIRED); a version no longer its resource's current one (a newer one was made current), or gone,
-   leaves nothing to do; when the result's key (point 5) already has a version, the model is not asked: a validated
-   one is made current (point 5), one that is not (candidate, rejected) fails the job (NOT_VALIDATED), the version as
-   it was (as an extraction's, ADR-058 point 3); replies not taken as often as it may ask fail it (invalid_output,
-   point 3); else it asks;
+   or a resource whose saves were all cancelled (ADR-040: a cancel stops the rest of a save's work; a resource another
+   source points to is not the cancelled save's alone), leaves nothing to do; when the result's key (point 5) already
+   has a version, the model is not asked: a validated one is made current (point 5), one that is not (candidate,
+   rejected) fails the job (NOT_VALIDATED), the version as it was (as an extraction's, ADR-058 point 3); replies not
+   taken as often as it may ask fail it (invalid_output, point 3); else it asks;
 2. asks the model (generate.step, purpose `structure`, its content routed as any generation's: no model, generation
    off, or content no model may take, and nothing is asked) with prompts/structure.md and the contract's schema, then
    the version's blocks (`shown`): at most MAX_BLOCKS, in document order, each with its id, type, parent, whether it
@@ -26,18 +27,22 @@ attempt:
    not asked again (its output still marked as passing: the reply was the contract's; and its result as not
    faithful, ai_runs.result.faithful, committed before the failure: whoever ends the job after, the lease lost in
    between, ends it so too, point 1);
-5. ends, under the resource's lock, while the version is still current: the result written as a new version
-   (validated, by the parser, of the same original, its source hash the version's content hash, its pipeline the
-   version's and this prompt's: the result's key; the version's cleaning report with what was applied and refused)
-   and made current, the resource's revision one more, its time the write-back's after the lock; the call's run marked
-   as passing (ai_runs.result.output_valid) in that transaction. A version the key has by then is read under its row's
-   lock and made current only when validated; else the write-back raises (its lease runs out) and the next attempt,
-   or the reaper, fails the job (point 1).
+5. ends, under the locks of the saves the resource came from (FOR SHARE, taken before the resource's, as a cancel
+   takes them: a cancel that came first is waited for) and of the resource, while the version is still current and
+   not all those saves are cancelled: the result written as a new version (validated, by the parser, of the same
+   original, its source hash the version's content hash, its pipeline the version's and this prompt's: the result's
+   key; the version's cleaning report with what was applied and refused) and made current, the resource's revision
+   one more, its time the write-back's after the lock; the call's run marked as passing (ai_runs.result.output_valid)
+   in that transaction. A version the key has by then is read under its row's lock and made current only when
+   validated; else the write-back raises (its lease runs out) and the next attempt, or the reaper, fails the job
+   (point 1).
 
 A model that gives no reply to read is tried again later, as the job's attempts allow; any other refusal fails it; a
 connector's entry has the job wait (T052). A reply not taken is one dropped, or read and never checked (its attempt's
 lease lost before it marked it); a call with no reply read, in flight or ended without one, is not counted (TALLY).
-A reply is marked only while its attempt holds the job's lease (_mark): an attempt that lost it writes nothing more.
+A reply is marked only while its attempt holds the job's lease (_mark: checked under the job's row lock after the
+mark's own writes, before its commit): an attempt that lost it writes nothing more. A result not faithful whose mark
+the database refused twice still fails the job (REVIEW), its failure written back under the lease.
 """
 
 import functools
@@ -76,9 +81,16 @@ NOT_VALIDATED = "version_not_validated"  # the result's key held by a version no
 NOTHING_TO_DO, REUSE = "nothing_to_do", "reuse"  # _decided's answers that are not a failure's code
 LEASE_LOST = "lease_lost"
 
-# Whether the version is its resource's current one, and the status of the version the result's key already has (the
-# same resource, input, parser, and pipeline with this prompt: module docstring, point 5), if any.
-VERSION = """r.current_version_id = v.id AS current, s.status AS same
+# Whether the resource is still some source's: not all the saves it came from cancelled (R3-F01, ADR-040). Each source
+# that is no save's, or a save not cancelled, keeps it.
+KEPT = """EXISTS (SELECT 1 FROM resource_sources rs
+               LEFT JOIN ingestions g ON g.workspace_id = rs.workspace_id AND g.id = rs.ingestion_id
+               WHERE rs.workspace_id = r.workspace_id AND rs.resource_id = r.id
+                 AND g.state IS DISTINCT FROM 'cancelled')"""
+# Whether the version is its resource's current one, the resource kept (KEPT), and the status of the version the
+# result's key already has (the same resource, input, parser, and pipeline with this prompt: module docstring, point
+# 5), if any.
+VERSION = f"""r.current_version_id = v.id AND {KEPT} AS current, s.status AS same
        FROM content_versions v JOIN resources r ON r.workspace_id = v.workspace_id AND r.id = v.resource_id
        LEFT JOIN content_versions s ON s.workspace_id = v.workspace_id AND s.resource_id = v.resource_id
             AND s.source_hash = v.content_hash AND s.parser_version = v.parser_version
@@ -90,7 +102,18 @@ READ_VERSION = text(
     + VERSION
 )
 VERSION_STATE = text("SELECT " + VERSION)  # as the reaper reads it: no body
-LOCK_RESOURCE = text("SELECT current_version_id FROM resources WHERE workspace_id = :ws AND id = :id FOR UPDATE")
+# The saves the resource came from, their rows locked in id order before the resource's: a cancel takes its save's
+# row first, then the resources it made (R3-F01), so the write-back sees a cancel that came first as committed.
+LOCK_SAVES = text(
+    """SELECT g.id FROM ingestions g
+       WHERE g.workspace_id = :ws AND g.id IN (SELECT s.ingestion_id FROM resource_sources s
+                                               WHERE s.workspace_id = :ws AND s.resource_id = :id)
+       ORDER BY g.id FOR SHARE"""
+)
+LOCK_RESOURCE = text(
+    f"""SELECT r.current_version_id, {KEPT} AS kept FROM resources r
+        WHERE r.workspace_id = :ws AND r.id = :id FOR UPDATE OF r"""  # noqa: S608 - KEPT is a constant
+)
 ADD_VERSION = text(
     """INSERT INTO content_versions(workspace_id, resource_id, raw_artifact_id, canonical_ast, content_hash,
                                    source_hash, parser_version, pipeline_version, cleaning_report, status, author_kind)
@@ -298,7 +321,7 @@ def _mark(engine: Engine, job: jobs.Claimed, run: UUID | None, valid: bool, *, f
     """Whether a reply passed (and, `faithful` False, that its result was not faithful), in its run's record, before
     the job asks again or ends, while the attempt holds its lease (R2-F03): False, nothing written, when it is gone (the
     job its next holder's, or the reaper's). Made once more when the database refused it for a moment (as
-    suggest._dropped); refused again, it raises, as any handler's error."""
+    suggest._dropped); refused again, it raises (run: a result not faithful still fails the job)."""
     try:
         return _marked(engine, job, run, valid, faithful)
     except (OperationalError, InterfaceError):
@@ -306,15 +329,17 @@ def _mark(engine: Engine, job: jobs.Claimed, run: UUID | None, valid: bool, *, f
 
 
 def _marked(engine: Engine, job: jobs.Claimed, run: UUID | None, valid: bool, faithful: bool) -> bool:
-    """The mark, under the job's row lock (as the job's end and the reaper take it), its lease checked after the lock
-    on the database's time (jobs.STILL_HELD)."""
+    """The mark, under the job's row lock (as the job's end and the reaper take it), its lease checked on the
+    database's time (jobs.STILL_HELD) after its writes, which may wait for the run's row while the lease runs out
+    (R3-F02), before its commit: rolled back when it is gone."""
     held = {"id": job.id, "ws": job.workspace_id, "token": job.lease_token}
-    with engine.begin() as conn:
+    with engine.connect() as conn, conn.begin() as transaction:
         set_context(conn, workspace_id=job.workspace_id, user_id=UUID(str(job.payload["requested_by"])))
         conn.execute(jobs.LOCK, held)
-        if conn.execute(jobs.STILL_HELD, held).scalar_one_or_none() is None:
-            return False
         _checked(conn, job.workspace_id, run, valid, faithful)
+        if conn.execute(jobs.STILL_HELD, held).scalar_one_or_none() is None:
+            transaction.rollback()
+            return False
     return True
 
 
@@ -343,10 +368,12 @@ def _store(
     report: dict[str, Any] | None,
 ) -> None:  # fmt: skip
     """The result kept as a new version, or (`document` None) the version its key already has, made current while the
-    version is still the resource's current one; the call's output marked as passing either way (module docstring,
-    point 5)."""
+    version is still the resource's current one and the resource kept (not all its saves cancelled, read under their
+    rows' locks); the call's output marked as passing either way (module docstring, point 5)."""
     _checked(w, ws, run, True)
-    if w.execute(LOCK_RESOURCE, {"ws": ws, "id": version.resource}).scalar_one_or_none() != version.id:
+    w.execute(LOCK_SAVES, {"ws": ws, "id": version.resource})
+    held = w.execute(LOCK_RESOURCE, {"ws": ws, "id": version.resource}).one_or_none()
+    if held is None or held.current_version_id != version.id or not held.kept:
         return
     key = {"ws": ws, "resource": version.resource, "source": version.content_hash, "parser": version.parser,
            "pipeline": f"{version.pipeline} {PROMPT_VERSION}"}  # fmt: skip
@@ -362,8 +389,8 @@ def _store(
 
 
 def _read(engine: Engine, job: jobs.Claimed) -> tuple[Row[Any], Version | None]:
-    """What the job's runs say (TALLY), and its version while it is its resource's current one (None: it is not, or it
-    is gone), in one transaction."""
+    """What the job's runs say (TALLY), and its version while it is its resource's current one and the resource is
+    kept (None: it is not, it is gone, or its saves were all cancelled), in one transaction."""
     ws = job.workspace_id
     resource, version = UUID(str(job.payload["resource_id"])), UUID(str(job.payload["version_id"]))
     with engine.begin() as conn:
@@ -400,8 +427,11 @@ def run(engine: Engine, config: AppConfig, job: jobs.Claimed, *, fake: Fake | No
         try:
             made = structure.applied(version.document, got.reply, offered=got.shown.ids)
         except Invalid:  # structure.applied raises REVIEW alone: back to the version made by rules, not asked again
-            if not _mark(engine, job, got.run, True, faithful=False):
-                return worker.Drop(LEASE_LOST)
+            try:
+                if not _mark(engine, job, got.run, True, faithful=False):
+                    return worker.Drop(LEASE_LOST)
+            except (OperationalError, InterfaceError):  # refused twice: the result is still not faithful (R3-F03),
+                pass  # and jobs.fail writes the failure under the lease
             return worker.Fail(structure.REVIEW)
         if canonical.document_hash(made.document) == version.content_hash:  # none applied, or none changed anything
             return worker.Done(write=functools.partial(_checked, ws=ws, run=got.run, valid=True))

@@ -17,8 +17,9 @@ from typing import Any
 import pytest
 from conftest import ROOT, LiveDatabase
 from sqlalchemy import Engine
+from sqlalchemy.exc import OperationalError
 from test_ai_settings_api import add_connector
-from test_cancel_retry_api import Background, behind, blockers, waiting
+from test_cancel_retry_api import Background, behind, blockers, cancel, issue, waiting
 from test_egress import entry, remote_allowed, routing, settings
 from test_egress_settlement import add_entry
 from test_extract_job import ARTICLE, FILLER, admin, resource, versions
@@ -370,11 +371,13 @@ def test_a_result_not_faithful_ends_the_job_whoever_ends_it(
         real_apply(operation, places)
         places["b_2"].block["text"] = "改写过的正文"
 
-    def lost(*args: Any, **kwargs: Any) -> None:  # marked, then the lease another's
-        real_mark(*args, **kwargs)
+    def lost(*args: Any, **kwargs: Any) -> bool:  # marked, then the lease another's; R3-F05: the mark's answer
+        marked = real_mark(*args, **kwargs)
+        assert marked is True
         admin(saver, """UPDATE jobs SET lease_token = gen_random_uuid(),
                                         attempt = CASE WHEN %s THEN max_attempts ELSE attempt END
                         WHERE workspace_id = %s AND type = 'structure'""", last, ws)  # fmt: skip
+        return marked
 
     monkeypatch.setattr(structure, "_apply", wrong)
     monkeypatch.setattr(structuring, "_mark", lost)
@@ -390,8 +393,47 @@ def test_a_result_not_faithful_ends_the_job_whoever_ends_it(
                     WHERE workspace_id = %s AND type = 'structure'""", ws)  # fmt: skip
     run()  # reaped: taken up again, or (the last lease) ended
     assert [row[1:3] for row in structure_jobs(saver)] == [("failed", structure.REVIEW)]
-    assert (current_of(saver, url)[0], len(fake.calls)) == (current, 1)
+    revision = before[1] + (meanwhile == "another version current")  # R3-F05: the test's own change alone
+    assert (current_of(saver, url), len(fake.calls)) == ((current, revision), 1)
     assert len(versions(saver)) == (1 if meanwhile == "nothing" else 2)
+
+
+@pytest.mark.parametrize("dropped", [0, 1], ids=["the first reply", "after a dropped reply"])
+def test_a_result_not_faithful_whose_mark_is_refused_twice_still_fails_the_job(
+    saver: Saver, site: Site, run: Callable[..., None], fake: Model, monkeypatch: pytest.MonkeyPatch, dropped: int
+) -> None:
+    """R3-F03: the mark of a result not faithful refused twice (the database unreachable for a moment): the result is
+    still not faithful, so the attempt still fails the job CONTENT_REVIEW_REQUIRED, its failure written back under its
+    lease (jobs.fail), not as a handler's error to be retried: the model not asked again, and, after a dropped reply,
+    not invalid_output either. The run is left never checked."""
+    url = saved(saver, site, run)
+    before = current_of(saver, url)
+    real_apply, real_marked = structure._apply, structuring._marked
+    refused: list[Any] = []
+
+    def wrong(operation: Any, places: Any) -> None:
+        real_apply(operation, places)
+        places["b_2"].block["text"] = "改写过的正文"
+
+    def refusing(engine: Engine, job: Any, made: Any, valid: bool, faithful: bool) -> bool:
+        if not faithful:
+            refused.append(made)
+            raise OperationalError("UPDATE ai_runs", {}, ConnectionError("the database refused it"))
+        return real_marked(engine, job, made, valid, faithful)
+
+    monkeypatch.setattr(structure, "_apply", wrong)
+    monkeypatch.setattr(structuring, "_marked", refusing)
+    fake.answers.extend(
+        [answer({"op": "rewrite", "block_ids": ["b_2"]}, version=before[0])] * dropped
+        + [answer({"op": "fold", "block_ids": ["b_2"]}, version=before[0])]
+    )
+    run()
+    assert len(refused) == 2
+    assert [row[1:3] for row in structure_jobs(saver)] == [("failed", structure.REVIEW)]
+    assert (current_of(saver, url), len(fake.calls)) == (before, 1 + dropped)
+    assert runs(saver) == [("structure", "structure-v2", "succeeded", False)] * dropped + [
+        ("structure", "structure-v2", "succeeded", None)
+    ]
 
 
 def test_a_reply_read_by_an_attempt_that_lost_its_lease_is_not_marked(
@@ -451,6 +493,35 @@ def test_a_mark_waits_for_the_job_s_row_and_checks_the_lease_after_it(
         marking = behind(saver, holder, lambda: structuring._mark(engine, claimed, made, False))
     assert marking.finish() is False
     assert [row[2:] for row in runs(saver)] == [("succeeded", None)]
+
+
+def past_the_lease(saver: Saver, job: Any) -> None:
+    """Waits until the database's clock is past the job's lease (the deadline only ends a hang; nothing is timed)."""
+    deadline = time.monotonic() + 30
+    while not saver.rows("SELECT clock_timestamp() > lease_expires_at FROM jobs WHERE id = %s", job)[0][0]:
+        assert time.monotonic() < deadline, "the lease never ran out"
+        time.sleep(0.1)
+
+
+def test_a_mark_that_waits_for_its_run_s_row_past_the_lease_writes_nothing(
+    saver: Saver, site: Site, run: Callable[..., None], engine: Engine
+) -> None:
+    """R3-F02: a mark checks the lease again after its own writes, before it commits: one that waited for its run's row
+    (another transaction holds it) while the lease ran out writes nothing, and the job's next holder reads the reply
+    as never checked. Checked only before its writes, it would commit the mark (here: the result not faithful) past
+    the lease."""
+    saved(saver, site, run)
+    ws = uuid.UUID(str(saver.account.workspace_id))
+    claimed = jobs.claim(engine, ws, [structuring.STRUCTURE], lease=timedelta(seconds=2))
+    assert claimed is not None
+    ((made,),) = saver.rows(RECORD, ws, claimed.id, "structure", *UNCHECKED)
+    with saver.db.admin() as holder, holder.transaction():
+        holder.execute("SELECT 1 FROM ai_runs WHERE id = %s FOR UPDATE", (made,))
+        marking = behind(saver, holder, lambda: structuring._mark(engine, claimed, made, True, faithful=False))
+        past_the_lease(saver, claimed.id)
+    assert marking.finish() is False
+    assert [row[2:] for row in runs(saver)] == [("succeeded", None)]
+    assert saver.rows("SELECT result FROM ai_runs WHERE id = %s", made) == [({},)]
 
 
 @pytest.mark.parametrize(
@@ -801,11 +872,52 @@ def test_a_version_not_validated_that_takes_the_key_while_the_model_answers_fail
 
 
 @pytest.mark.parametrize(
+    ("meanwhile", "during", "end", "asked"),
+    [
+        ("the key's version validated", 2, ("succeeded", None), 2),
+        ("the key's version a candidate", 2, ("failed", "version_not_validated"), 2),
+        ("another version current", 1, ("succeeded", None), 1),
+    ],
+)
+def test_after_a_dropped_reply_the_version_is_read_again_before_the_model_is_asked_or_the_job_ends(
+    saver: Saver, site: Site, run: Callable[..., None], fake: Model, caplog: pytest.LogCaptureFixture, meanwhile: str,
+    during: int, end: tuple[str, Any], asked: int,
+) -> None:  # fmt: skip
+    """R3-F04: replies that are not the contract's, and while the model gives one (the `during`th), the version changes:
+    the next pass reads it before anything else. The key's version written during the second reply: validated, it is
+    made current (the job succeeds); not validated, the job fails version_not_validated; never invalid_output, and no
+    warning. Another version made current during the first: the model is not asked again."""
+    url = saved(saver, site, run)
+    rules, revision = current_of(saver, url)
+    expected = {"current": rules, "revision": revision}
+
+    def changed() -> None:
+        if len(fake.calls) < during:  # this call counted already
+            return
+        fake.after = None
+        if meanwhile == "another version current":
+            expected["current"], expected["revision"] = another_version(saver, url, rules), revision + 1
+            return
+        made = key_version(saver, rules, "validated" if meanwhile == "the key's version validated" else "candidate")
+        if meanwhile == "the key's version validated":
+            expected["current"], expected["revision"] = made, revision + 1
+
+    fake.after = changed
+    fake.reply_for("structure", answer({"op": "rewrite", "block_ids": ["b_2"]}, version=rules))
+    with caplog.at_level(logging.WARNING):
+        run()
+    assert [row[1:3] for row in structure_jobs(saver)] == [end]
+    assert (current_of(saver, url), len(fake.calls)) == ((expected["current"], expected["revision"]), asked)
+    assert "structure reply discarded" not in caplog.text
+
+
+@pytest.mark.parametrize(
     ("meanwhile", "end"),
     [
         ("another version current", ("succeeded", None)),
         ("the key's version a candidate", ("failed", "version_not_validated")),
         ("the key's version validated", ("failed", "lease_expired")),
+        ("its save cancelled", ("succeeded", None)),
     ],
 )
 def test_a_job_whose_last_lease_ran_out_ends_as_its_version_says(
@@ -814,7 +926,7 @@ def test_a_job_whose_last_lease_ran_out_ends_as_its_version_says(
     """R2: the reaper decides as the next attempt would, in the same order: after a result not faithful, the version
     no longer current (nothing to do: succeeded), then the result's key (a version not validated: failed so; a
     validated one, which the next attempt would make current, none left: lease_expired), and only then the replies'
-    count (two dropped here)."""
+    count (two dropped here). R3-F01: a resource whose save was cancelled is left alone, as one no longer current."""
     url = saved(saver, site, run)
     rules, _ = current_of(saver, url)
     ((job, *_),) = structure_jobs(saver)
@@ -823,6 +935,8 @@ def test_a_job_whose_last_lease_ran_out_ends_as_its_version_says(
         saver.rows(RECORD, ws, job, "structure", *DROPPED)
     if meanwhile == "another version current":
         another_version(saver, url, rules)
+    elif meanwhile == "its save cancelled":
+        admin(saver, "UPDATE ingestions SET state = 'cancelled' WHERE workspace_id = %s", ws)
     else:
         key_version(saver, rules, "candidate" if meanwhile == "the key's version a candidate" else "validated")
     admin(saver, """UPDATE jobs SET state = 'running', attempt = max_attempts, lease_token = gen_random_uuid(),
@@ -892,3 +1006,80 @@ def test_a_job_taken_up_again_asks_only_as_often_as_its_spent_replies_leave(
     run()
     assert [row[1:3] for row in structure_jobs(saver)] == [("failed", "invalid_output")]
     assert (current_of(saver, url), len(fake.calls)) == (before, asked)
+
+
+@pytest.mark.parametrize("via", ["session", "token"])
+@pytest.mark.parametrize("when", ["before the call", "while the model answers"])
+def test_a_save_cancelled_while_in_progress_stops_the_structure_job_of_what_it_made(
+    saver: Saver, site: Site, run: Callable[..., None], fake: Model, via: str, when: str
+) -> None:
+    """R3-F01, ADR-040: a save of two pages, one read into its version (its structure job queued), the other waiting
+    for another attempt, is cancelled, by a browser session (what it made goes to the trash) or by a token that may
+    only save (what it made stays). The structure job of the page it made, that save its one source, does nothing:
+    the model is not asked (cancelled before the call), or its result is not made current (cancelled while the model
+    answers); no version is written."""
+    site.routes["/a"] = reply(200, ARTICLE, HTML)
+    site.routes["/b"] = reply(503, b"", HTML)
+    url = link(site, "/a")
+    receipt = saver.save(f"{url} {link(site, '/b')}")
+    run(structured=False)
+    assert saver.status(receipt["ingestion_id"])["status"] == "processing"
+    rules, _ = current_of(saver, url)
+    headers = issue(saver, ["ingest:write"])[1] if via == "token" else None
+
+    def cancelled() -> None:
+        fake.after = None
+        assert cancel(saver, receipt["ingestion_id"], headers).status_code == 200
+
+    fake.reply_for("structure", answer({"op": "fold", "block_ids": ["b_2"]}, version=rules))
+    if when == "before the call":
+        cancelled()
+    else:
+        fake.after = cancelled
+    run()
+    assert [row[1:3] for row in structure_jobs(saver)] == [("succeeded", None)]
+    assert (current_of(saver, url)[0], len(fake.calls)) == (rules, 0 if when == "before the call" else 1)
+    assert [row[0] for row in versions(saver)] == [rules]
+
+
+def test_a_resource_another_save_points_to_is_structured_though_one_save_is_cancelled(
+    saver: Saver, site: Site, run: Callable[..., None], fake: Model
+) -> None:
+    """R3-F01, ADR-040: a page saved once and read into its version, then saved again with a page that waits for
+    another attempt (the first page merged into its resource: two saves point to it), and that second save cancelled:
+    the first save still points to the resource, so its structure job asks the model and makes the result current."""
+    url = saved(saver, site, run)
+    site.routes["/b"] = reply(503, b"", HTML)
+    receipt = saver.save(f"{url} {link(site, '/b')}")
+    run(structured=False)
+    assert saver.status(receipt["ingestion_id"])["status"] == "processing"
+    rules, revision = current_of(saver, url)  # after the merge, which writes the resource too
+    sources = """SELECT count(*) FROM resource_sources s JOIN resources r ON r.workspace_id = s.workspace_id
+                                                                AND r.id = s.resource_id
+                 WHERE r.workspace_id = %s AND r.original_url = %s"""
+    assert saver.rows(sources, saver.account.workspace_id, url) == [(2,)]
+    assert cancel(saver, receipt["ingestion_id"], issue(saver, ["ingest:write"])[1]).status_code == 200
+    fake.reply_for("structure", answer({"op": "fold", "block_ids": ["b_2"]}, version=rules))
+    run()
+    assert [row[1:3] for row in structure_jobs(saver)] == [("succeeded", None)]
+    current, now = current_of(saver, url)
+    assert (current != rules, now, len(fake.calls)) == (True, revision + 1, 1)
+
+
+def test_the_write_back_waits_for_a_cancel_that_holds_the_save_s_row(
+    saver: Saver, site: Site, run: Callable[..., None], fake: Model
+) -> None:
+    """R3-F01: the write-back takes the rows of the saves the resource came from (FOR SHARE) before the resource's, as
+    a cancel takes them: a transaction that holds the save's row and cancels it is waited for, and the write-back, the
+    save cancelled once that committed, makes nothing current. Read without the lock, the result would be made
+    current."""
+    url = saved(saver, site, run)
+    rules, _ = current_of(saver, url)
+    ((ingestion,),) = saver.rows("SELECT id FROM ingestions WHERE workspace_id = %s", saver.account.workspace_id)
+    fake.reply_for("structure", answer({"op": "fold", "block_ids": ["b_2"]}, version=rules))
+    with saver.db.admin() as holder, holder.transaction():
+        holder.execute("UPDATE ingestions SET state = 'cancelled' WHERE id = %s", (ingestion,))
+        structuring_run = behind(saver, holder, run)
+    structuring_run.finish()
+    assert [row[1:3] for row in structure_jobs(saver)] == [("succeeded", None)]
+    assert ((current_of(saver, url)[0], len(fake.calls)), [row[0] for row in versions(saver)]) == ((rules, 1), [rules])
