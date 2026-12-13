@@ -684,10 +684,10 @@ def _merge(
     (merged_policy; ADR-060 point 7: the resource's, while it may still be kept as a link, the stricter of an
     article's and a website's; this save's content, as it would be alone, the same when it is an article its request
     did not name one (`named`: /网页) and the page is still read (policy.BEING_READ), whatever other saves named; a
-    save naming an article ends the first, so the policy the resource had is written on it when what it would inherit
-    after is looser), the members' preferences held before the row is locked (policy.HOLD_PREFERENCES); its revisions
-    up, as for any change; its times those of this statement, after the row's lock (now() is the transaction's start,
-    which may come before the resource was made)."""
+    save naming an article ends the first; when what the resource would inherit after is looser than the stricter of
+    the two sides' policies, that one is written on it), the members' preferences held before the row is locked
+    (policy.HOLD_PREFERENCES); its revisions up, as for any change; its times those of this statement, after the row's
+    lock (now() is the transaction's start, which may come before the resource was made)."""
     w.execute(policy.HOLD_PREFERENCES, {"ws": ws})
     held = w.execute(  # the row first, locked: merges of one resource take turns
         text("SELECT id FROM resources WHERE workspace_id = :ws AND id = :id FOR UPDATE"), {"ws": ws, "id": resource}
@@ -714,13 +714,16 @@ def _merge(
         made["type"] == row.type,
     )
     # Once this save has joined, one naming the resource an article (policy.NAMED_ARTICLE) ends SETTLING: the page is
-    # no longer kept as a link, and what it inherits is an article's alone. When that is looser than the policy it had,
-    # the policy it had is written on it (docs/12 section 3: no automatic rule makes content easier to send).
+    # no longer kept as a link, and what it inherits is an article's alone. When that is looser than the policy either
+    # side's content had (the resource's; this save's as it would be alone, which a remote_allowed of the resource's
+    # own does not stand for: merged_policy then leaves it inheriting), the stricter of the two is written on it
+    # (docs/12 section 3: no automatic rule makes content easier to send).
     after = policy.effective_from_rows(
         [(row.id, row.type, merged, row.preferences, row.settling and not named)], {row.id}
     )[row.id].policy
-    if policy.STRICTNESS[effective[row.id].policy] > policy.STRICTNESS[after]:
-        merged = effective[row.id].policy
+    floor = max(effective[row.id].policy, effective[this_save].policy, key=policy.STRICTNESS.__getitem__)
+    if policy.STRICTNESS[floor] > policy.STRICTNESS[after]:
+        merged = floor
     w.execute(
         text(
             """UPDATE resources SET updated_at = statement_timestamp(), deleted_at = NULL,

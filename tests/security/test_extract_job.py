@@ -807,6 +807,49 @@ def test_two_saves_of_a_page_that_may_be_kept_as_a_link_count_its_two_types_in_e
     assert effective_of(engine, saver, url) == (policy_after, policy_after)
 
 
+BLOCKED = "http://[2001:db8::1]/a"  # its fetch blocked (needs_action): 2001:db8::/32 is no public address
+
+
+@pytest.mark.parametrize("website", ["local_only", "disabled"])
+@pytest.mark.parametrize("blocked", [False, True], ids=["its page being read", "its fetch blocked"])
+@pytest.mark.parametrize("saves", [[NAMING_ITS_OWN, {}], [{}, NAMING_ITS_OWN]], ids=["named first", "named second"])
+def test_a_save_naming_none_merged_with_one_naming_an_article_with_its_own_remote_allowed_keeps_the_stricter(
+    saver: Saver,
+    site: Site,
+    run: Callable[..., None],
+    engine: Engine,
+    website: str,
+    blocked: bool,
+    saves: list[dict[str, Any]],
+) -> None:
+    """R5-F01, ADR-060 point 7 (docs/12 section 3): an article's default lets content out, a website's is stricter.
+    Two saves of one link, one naming the page an article (/网页) with remote_allowed of its own, the other naming
+    none and inheriting, the second merged while the page is still read or its fetch blocked. Alone, the one naming
+    none would count as the stricter of an article's and a website's default; the other's explicit remote_allowed
+    grants its content nothing (merged_policy: the resource then inherits), and the page, named an article, inherits
+    an article's default alone. So the stricter is written on the resource, in either order, and stays once the page
+    is read (an article: it was named one)."""
+    prefer(saver, website=website)
+    url = BLOCKED
+    if not blocked:
+        site.routes["/a"] = reply(200, SHORT, HTML)
+        url = link(site, "/a")
+    first, second = saves
+    saver.save(url, **first)
+    run(extracts_run=0)
+    made = resource(saver, url)[0]
+    assert saver.rows("SELECT state FROM ingestion_items WHERE resource_id = %s", made) == [
+        ("needs_action" if blocked else "processing",)
+    ]
+    assert effective_of(engine, saver, url) == (("remote_allowed",) * 2 if first else ("inherit", website))
+    saver.save(url, **second)
+    run(extracts_run=0)
+    assert effective_of(engine, saver, url) == (website, website)
+    run()
+    assert kept(saver, url)[:2] == ("article", None)
+    assert effective_of(engine, saver, url) == (website, website)
+
+
 def test_a_save_merged_after_the_page_is_read_counts_as_its_type(
     saver: Saver, site: Site, run: Callable[..., None], engine: Engine
 ) -> None:
