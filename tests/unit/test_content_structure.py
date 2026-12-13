@@ -476,8 +476,28 @@ def test_a_merge_that_makes_one_number_of_two_is_not_taken(monkeypatch: pytest.M
 
 @pytest.mark.parametrize(
     "html",
-    ["<p>共 10</p><p>20 项</p>", "<p>共１０</p><p>２０项</p>", "<p>1</p><p>.5</p>", "<p>1</p><p>,000</p>"],
-    ids=["two numbers", "two full-width numbers", "a decimal", "a thousands separator"],
+    [
+        "<p>共 10</p><p>20 项</p>",
+        "<p>共１０</p><p>２０项</p>",
+        "<p>1</p><p>.5</p>",
+        "<p>1</p><p>,000</p>",
+        "<p>1</p><p>e5</p>",
+        "<p>0</p><p>xFF</p>",
+        "<p>1</p><p>NOT</p>",
+        "<p>1</p><p>_000</p>",
+        "<p>obj.</p><p>method</p>",
+    ],
+    ids=[
+        "two numbers",
+        "two full-width numbers",
+        "a decimal",
+        "a thousands separator",
+        "an exponent",
+        "a hex number",
+        "a number and a negation",
+        "an underscore",
+        "an identifier and its member",
+    ],
 )
 def test_the_words_are_checked_whatever_the_rule_of_the_joint_says(monkeypatch: pytest.MonkeyPatch, html: str) -> None:
     """R2-04: the words are a check of their own: had the rule of the joint itself taken digits for a wide script, the
@@ -497,6 +517,21 @@ def test_merge_adjacent_adds_nothing_next_to_an_empty_text(at: int, joined: str)
     found = structure.applied(given, structure.parsed(ops, VERSION))
     assert (found.applied, found.refused) == ([0], [])
     assert shape(found) == [("b_1", "paragraph", joined)]
+
+
+@pytest.mark.parametrize(
+    ("html", "joined", "at"),
+    [("<p>ｶ</p><p><a href='/x'>ﾀ</a></p>", "ｶ ﾀ", 2), ("<p>カ</p><p><a href='/x'>タ</a></p>", "カタ", 1)],
+    ids=["half-width katakana", "full-width katakana"],
+)
+def test_merge_adjacent_joins_with_nothing_only_what_is_wide_as_written(html: str, joined: str, at: int) -> None:
+    """R3-03: a character is of a wide script when it is wide as written and still so as NFKC has it (ADR-061 point
+    3): half-width katakana are narrow as written (NFKC makes them wide), so a space joins them, and the later
+    paragraph's link moves past it."""
+    found = run(html, {"op": "merge_adjacent", "block_ids": ["b_1", "b_2"]})
+    assert shape(found) == [("b_1", "paragraph", joined)]
+    link = found.document["blocks"][0]["attrs"]["marks"][0]
+    assert (link["type"], link["start"], link["end"]) == ("link", at, at + 1)
 
 
 def test_merge_adjacent_keeps_a_space_between_full_width_digits() -> None:
@@ -618,6 +653,73 @@ def test_an_operation_that_breaks_what_the_next_names_gives_no_result_and_no_oth
     assert caught.value.code == structure.REVIEW
 
 
+@pytest.mark.parametrize(
+    "spoil",
+    [
+        lambda place: place.siblings.remove(place.block),
+        lambda place: place.block.update(attrs=None),
+        lambda place: place.block.update(attrs=["folded"]),
+    ],
+    ids=["taken out of its place", "its attributes none", "its attributes a list"],
+)
+def test_an_operation_that_breaks_what_a_later_merge_names_gives_no_result_and_no_other_error(
+    monkeypatch: pytest.MonkeyPatch, spoil: Any
+) -> None:
+    """R3-01: an operation applied wrongly may take a paragraph a later merge names out of where it was, or leave it no
+    attributes to read: checking that merge finds it so (REVIEW), no other error (StopIteration, AttributeError)."""
+    real = structure._apply
+
+    def breaking(operation: structure.Operation, places: Any) -> None:
+        real(operation, places)
+        if operation.op == "fold":
+            spoil(places["b_2"])
+
+    monkeypatch.setattr(structure, "_apply", breaking)
+    with pytest.raises(Invalid) as caught:
+        run("<p>a</p><p>b</p><p>c</p>", {"op": "fold", "block_ids": ["b_1"]},
+            {"op": "merge_adjacent", "block_ids": ["b_2", "b_3"]})  # fmt: skip
+    assert caught.value.code == structure.REVIEW
+
+
+def test_blocks_that_share_their_attributes_are_changed_one_at_a_time() -> None:
+    """R3-04: canonical.checked takes a document held in memory whose blocks share one attrs object; an operation on one
+    of them changes that one only (the copy the operations are applied to shares nothing): the other's attributes and
+    hash as they were, and the document given as it was."""
+
+    def share(blocks: list[dict[str, Any]]) -> None:
+        blocks[1]["attrs"] = blocks[0]["attrs"]
+
+    given = edited("<p>a</p><p>b</p><p>c</p>", share)
+    assert given["blocks"][1]["attrs"] is given["blocks"][0]["attrs"]
+    before = copy.deepcopy(given)
+    found = structure.applied(given, structure.parsed(reply({"op": "fold", "block_ids": ["b_1"]}), VERSION), ["b_1"])
+    assert (found.applied, found.refused) == ([0], [])
+    assert found.document["blocks"][0]["attrs"] == {**before["blocks"][0]["attrs"], "folded": True}
+    assert found.document["blocks"][1:] == before["blocks"][1:]  # attrs, hash and all
+    assert given == before
+
+
+def test_the_words_are_read_only_where_a_merge_joined_texts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """R3-05: the words are compared where a merge joined texts, not over the whole document twice (every other block's
+    text is compared whole already): two lists of every word of a document of many blocks would be held at once."""
+    real = structure.WORD
+    read: list[int] = []
+
+    class Counting:
+        def findall(self, text: str) -> list[str]:
+            read.append(len(text))
+            return real.findall(text)
+
+    monkeypatch.setattr(structure, "WORD", Counting())
+    given = document("".join(f"<p>{n} {'id ' * 500}</p>" for n in range(20)))
+    texts = [block["text"] for block in given["blocks"]]
+    structure.applied(given, structure.parsed(reply({"op": "fold", "block_ids": ["b_9"]}), VERSION))
+    assert read == []
+    ops = reply({"op": "merge_adjacent", "block_ids": ["b_1", "b_2"]})
+    assert structure.applied(given, structure.parsed(ops, VERSION)).applied == [0]
+    assert 0 < sum(read) <= 2 * (len(texts[0]) + len(texts[1]) + 1)
+
+
 MARKED = "<p>see</p><p><a href='/x'>A</a>B <math><mi>y</mi></math></p><p>c</p>"
 
 
@@ -634,8 +736,12 @@ def moved(blocks: list[dict[str, Any]]) -> None:
         (lambda blocks: blocks[1]["attrs"]["marks"][1].update(mathml="<math><mi>z</mi></math>"),
          {"op": "fold", "block_ids": ["b_3"]}),
         (lambda blocks: blocks[1]["attrs"]["marks"][0].update(type="code"), {"op": "fold", "block_ids": ["b_3"]}),
+        (lambda blocks: blocks[1]["attrs"]["marks"][0].update(href="/y"), {"op": "fold", "block_ids": ["b_3"]}),
+        (lambda blocks: blocks[0]["attrs"]["marks"][0].update(href="/y"),
+         {"op": "merge_adjacent", "block_ids": ["b_1", "b_2"]}),
     ],
-    ids=["a link moved onto other text", "a formula dropped", "a formula's MathML changed", "a mark's type changed"],
+    ids=["a link moved onto other text", "a formula dropped", "a formula's MathML changed", "a mark's type changed",
+         "a link's address changed", "a link's address changed once merged"],
 )  # fmt: skip
 def test_a_result_whose_marks_changed_is_not_taken(monkeypatch: pytest.MonkeyPatch, spoil: Any, operation: Any) -> None:
     """R2-02: each block keeps its marks, as they were (type, place, address, MathML); a paragraph merged into, each

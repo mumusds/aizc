@@ -24,13 +24,15 @@ The result is then checked whole, or none of it is taken (REVIEW, docs/05: a bro
 canonical.checked (each changed block's hash made anew first), every block of the version still there or merged into
 one before it by a merge the document allowed (as it was named then, not as applying it left it), each block's text
 and marks as they were (a paragraph others merged into: worked out anew from theirs, the joints as the rule has them,
-each one's marks where its text now is), the frozen blocks and the text kept (fidelity.preserved), and the words in
-order (numbers with their decimal points, code identifiers, negations: docs/10 section 5). Marks (attrs.marks: attrs
-is open in the contract) are read only in the shape the cleaning writes them; any other, or any error applying the
-operations or checking the result (a field gone, a value JSON has not, a tree that cannot be walked), is REVIEW too.
+each one's marks where its text now is), the words where a merge joined texts (numbers with their decimal points,
+code identifiers, negations: docs/10 section 5), and the frozen blocks and the text kept (fidelity.preserved). Marks
+(attrs.marks: attrs is open in the contract) are read only in the shape the cleaning writes them; any other, or any
+error applying the operations or checking the result (a field gone, a value JSON has not, a tree that cannot be
+walked, a block a later operation names broken by one before), is REVIEW too. The operations are applied to a copy
+that shares nothing, not even what the document given shares between its blocks.
 """
 
-import copy
+import json
 import math
 import re
 import unicodedata
@@ -54,12 +56,15 @@ TEXT = frozenset({"paragraph", "heading"})  # what set_heading makes a heading
 HIDDEN = ("folded", "excluded")  # the attributes fold and exclude_suggestion set
 WIDE = frozenset({"W", "F"})  # East Asian width of a script written with no space between its words
 LANGUAGE = re.compile(r"[a-z0-9+#.-]{1,30}")
-WORD = re.compile(r"\d+(?:[.,]\d+)*|\w+")  # in a text with its wide characters made spaces (_words)
+WORD = re.compile(r"\w+(?:[.,]\w+)*")  # in a text with its wide characters made spaces (_words)
 
 
 def _wide(char: str) -> bool:
-    """Of a script written with no space between its words: East Asian wide, and still so as NFKC has it (full-width
-    digits and Latin letters are wide, but words of a script written with spaces)."""
+    """Of a script written with no space between its words: East Asian wide as written, and still so as NFKC has it
+    (ADR-061 point 3: full-width digits and Latin letters are wide as written, but words of a script written with
+    spaces; half-width katakana are narrow as written)."""
+    if unicodedata.east_asian_width(char) not in WIDE:
+        return False
     return all(unicodedata.east_asian_width(found) in WIDE for found in unicodedata.normalize("NFKC", char))
 
 
@@ -163,6 +168,8 @@ def _refused(
     if len(set(ids)) < len(ids) or named & set(ids):
         return NAMED
     blocks = [places[block_id].block for block_id in ids]
+    if any(not isinstance(block["attrs"], dict) for block in blocks):
+        raise Invalid(REVIEW)  # broken by an operation before, applied wrongly: none of its attributes can be read
     if operation.op == "set_code_language":
         return None if blocks[0]["type"] == "code" else NOT_CODE
     if any(holds_frozen(block) for block in blocks):
@@ -175,7 +182,9 @@ def _refused(
         if len(blocks) < 2 or any(block["type"] != "paragraph" for block in blocks):
             return NOT_TEXT
         siblings = places[ids[0]].siblings
-        at = next(n for n, block in enumerate(siblings) if block is blocks[0])
+        at = next((n for n, block in enumerate(siblings) if block is blocks[0]), None)
+        if at is None:
+            raise Invalid(REVIEW)  # not where it was: an operation before took it out, applied wrongly
         following = siblings[at : at + len(blocks)]
         if len(following) < len(blocks) or any(
             found is not block for found, block in zip(following, blocks, strict=True)
@@ -256,16 +265,13 @@ def _apply(operation: Operation, places: Mapping[str, _Place]) -> None:
             block["attrs"][name] = True
 
 
-def _words(blocks: Sequence[Any]) -> list[str]:
-    """The words of the text, block by block in document order, as NFKC has it: runs of letters, digits and underscores,
-    a number with its decimal points or separators one, wide characters aside (a merge joins those with nothing between
+def _words(text: str) -> list[str]:
+    """The words of a text as NFKC has it: runs of letters, digits and underscores, a point or a comma between two of
+    them within the word (1.5, 1,000, obj.method), wide characters aside (a merge joins those with nothing between
     them). Numbers, code identifiers and negations (docs/10 section 5) are among them; one joined to another, or split,
     changes them."""
-    found: list[str] = []
-    for block in canonical.walk(blocks):
-        text = unicodedata.normalize("NFKC", block["text"])
-        found += WORD.findall("".join(" " if unicodedata.east_asian_width(char) in WIDE else char for char in text))
-    return found
+    text = unicodedata.normalize("NFKC", text)
+    return WORD.findall("".join(" " if unicodedata.east_asian_width(char) in WIDE else char for char in text))
 
 
 def _expected(parts: Sequence[Mapping[str, Any]]) -> tuple[str, list[dict[str, Any]]]:
@@ -286,8 +292,10 @@ def _expected(parts: Sequence[Mapping[str, Any]]) -> tuple[str, list[dict[str, A
 def _faithful(before: Sequence[Any], after: Sequence[Any], merges: Mapping[str, Sequence[str]]) -> bool:
     """Whether `after` keeps `before`: every block still there, in its order, but those `merges` (each paragraph's id,
     and those the document allowed to be merged into it) took out; each block's text and marks (_expected: so the
-    links keep their text and addresses, the formulas their MathML); the frozen blocks and the text
-    (fidelity.preserved); the words. Strings are compared, nothing compiled from them."""
+    links keep their text and addresses, the formulas their MathML); where a merge joined texts, their words (a check
+    of their own: the rule of the joint may be wrong; every other block's text is the same whole, its words too); the
+    frozen blocks and the text (fidelity.preserved). Strings are compared, nothing compiled from them, and no list of
+    every word of the document is made."""
     gone = {block_id for merged in merges.values() for block_id in merged}
     old = {block["id"]: block for block in canonical.walk(before)}
     made = list(canonical.walk(after))
@@ -297,7 +305,9 @@ def _faithful(before: Sequence[Any], after: Sequence[Any], merges: Mapping[str, 
         parts = [old[block["id"]], *(old[block_id] for block_id in merges.get(block["id"], ()))]
         if (block["text"], _marks(block)) != _expected(parts):
             return False
-    return fidelity.preserved(before, after) and _words(before) == _words(after)
+        if len(parts) > 1 and [word for part in parts for word in _words(part["text"])] != _words(block["text"]):
+            return False
+    return fidelity.preserved(before, after)
 
 
 def applied(document: Mapping[str, Any], reply: Reply, offered: Collection[str] | None = None) -> Applied:
@@ -310,7 +320,9 @@ def applied(document: Mapping[str, Any], reply: Reply, offered: Collection[str] 
     # it is applied (whatever applying it did, to the document or to the operation); no other operation takes one out.
     merges: dict[str, tuple[str, ...]] = {}
     try:
-        made = copy.deepcopy(dict(document))
+        # The JSON the document is, read back: a copy that shares nothing, not even an attrs object blocks of the
+        # document given share in memory (canonical.checked takes it): an operation changes the blocks it names only.
+        made = json.loads(json.dumps(dict(document), allow_nan=False))
         places = _places(made["blocks"])
         for n, operation in enumerate(reply.operations):
             code = _refused(operation, places, named, offered)
