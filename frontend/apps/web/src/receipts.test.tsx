@@ -528,6 +528,645 @@ test('a read begun before the one that gave a resource its tags, answered after 
     [tagged('ai'), tagged('rust')],
     [tagged('ai'), tagged('rust')],
   ]);
+  await page.wait(60_000);
+  assert.equal(page.gets.length, 2, 'the two overlapped, the same title: neither is read again');
+});
+
+test("a resource's title read with a later read shows on its rows in every receipt (ADR-059)", async (t) => {
+  const link = 'https://e.org/a';
+  const page = await home(t, {
+    post: (_, n) => {
+      const ingestion = n === 1 ? ID : OTHER;
+      return json(202, { ...RECEIPT, ingestion_id: ingestion, status_url: `/api/v1/ingestions/${ingestion}` });
+    },
+    statuses: [
+      status('processing', [
+        item({ status: 'processing', resource_id: resource(1), resource_type: 'article', title: link }),
+      ]),
+      {
+        ...status('completed', [
+          item({ id: 'b', status: 'duplicate', resource_id: resource(1), resource_type: 'article', title: link }),
+        ]),
+        id: OTHER,
+      },
+      status('completed', [
+        item({ status: 'succeeded', resource_id: resource(1), resource_type: 'article', title: '页的标题' }),
+      ]),
+    ],
+  });
+  await page.type(link);
+  await page.enter();
+  await page.wait(0);
+  await page.type(link);
+  await page.enter();
+  await page.wait(0);
+  assert.deepEqual(
+    page.rows().map((row) => row.title),
+    [link, link],
+  ); // the second save merged and ended: read no more
+  await page.wait(POLL_FIRST_MS); // the first save is read again: its page was read, the article titled by it
+  assert.deepEqual(
+    page.rows().map((row) => row.title),
+    ['页的标题', '页的标题'],
+  );
+  await page.wait(60_000);
+  assert.deepEqual(
+    page.gets,
+    [`/ingestions/${ID}`, `/ingestions/${OTHER}`, `/ingestions/${ID}`],
+    'none overlapped: none read again',
+  );
+});
+
+test('a read begun before the one that gave a resource its title, answered after it, takes it back on no row', async (t) => {
+  let release = () => {};
+  const first = new Promise<void>((resolve) => (release = resolve));
+  const third = new Promise<void>(() => {}); // the read once more, never answered here
+  const link = 'https://e.org/a';
+  const page = await home(t, {
+    post: (_, n) => {
+      const ingestion = n === 1 ? ID : OTHER;
+      return json(202, { ...RECEIPT, ingestion_id: ingestion, status_url: `/api/v1/ingestions/${ingestion}` });
+    },
+    // the first save's read, begun before the second's, answers last
+    held: (n) => (n === 1 ? first : n === 3 ? third : undefined),
+    statuses: [
+      status('completed', [
+        item({ status: 'succeeded', resource_id: resource(1), resource_type: 'article', title: link }),
+      ]),
+      {
+        ...status('completed', [
+          item({ id: 'b', status: 'duplicate', resource_id: resource(1), resource_type: 'article', title: '页的标题' }),
+        ]),
+        id: OTHER,
+      },
+    ],
+  });
+  await page.type(link);
+  await page.enter();
+  await page.wait(0);
+  await page.type(link);
+  await page.enter();
+  await page.wait(0);
+  release();
+  await page.wait(0);
+  await page.wait(0);
+  // the two overlapped and differ: the later-begun one's shows while the latest save is read once more (R2-F01)
+  assert.deepEqual(
+    page.rows().map((row) => row.title),
+    ['页的标题', '页的标题'],
+  );
+  assert.deepEqual(page.gets, [`/ingestions/${ID}`, `/ingestions/${OTHER}`, `/ingestions/${OTHER}`]);
+});
+
+for (const order of ['the later-begun first', 'the earlier-begun first']) {
+  test(`reads that overlapped and gave a resource two titles are settled by one begun after both: ${order}`, async (t) => {
+    // R2-F01: the first save's read, begun first, reads the database once the page is read; the second save's, begun
+    // while it was under way, read it before: answered in either order, neither is the newer by when it began
+    const later = order === 'the later-begun first';
+    let releaseFirst = () => {};
+    let releaseSecond = () => {};
+    const first = new Promise<void>((resolve) => (releaseFirst = resolve));
+    const second = new Promise<void>((resolve) => (releaseSecond = resolve));
+    const link = 'https://e.org/a';
+    const page = await home(t, {
+      post: (_, n) => {
+        const ingestion = n === 1 ? ID : OTHER;
+        return json(202, { ...RECEIPT, ingestion_id: ingestion, status_url: `/api/v1/ingestions/${ingestion}` });
+      },
+      held: (n) => (n === 1 ? first : n === 2 ? second : undefined),
+      statuses: [
+        status('completed', [
+          item({ status: 'succeeded', resource_id: resource(1), resource_type: 'article', title: '页的标题' }),
+        ]),
+        {
+          ...status('completed', [
+            item({ id: 'b', status: 'duplicate', resource_id: resource(1), resource_type: 'article', title: link }),
+          ]),
+          id: OTHER,
+        },
+        // read once more, after both: the latest save that shows the resource
+        {
+          ...status('completed', [
+            item({
+              id: 'b',
+              status: 'duplicate',
+              resource_id: resource(1),
+              resource_type: 'article',
+              title: '页的标题',
+            }),
+          ]),
+          id: OTHER,
+        },
+      ],
+    });
+    await page.type(link);
+    await page.enter();
+    await page.wait(0);
+    await page.type(link);
+    await page.enter();
+    await page.wait(0);
+    (later ? releaseSecond : releaseFirst)();
+    await page.wait(0);
+    (later ? releaseFirst : releaseSecond)();
+    await page.wait(0);
+    await page.wait(0);
+    assert.deepEqual(
+      page.rows().map((row) => row.title),
+      ['页的标题', '页的标题'],
+    );
+    await page.wait(60_000);
+    assert.deepEqual(
+      page.gets,
+      [`/ingestions/${ID}`, `/ingestions/${OTHER}`, `/ingestions/${OTHER}`],
+      'read once more, once',
+    );
+  });
+}
+
+test('two titles left to settle while a save that shows the resource is still followed: its next read settles them', async (t) => {
+  // R3-F01: the first save, still under way (another item), is read again a second on: nothing is read once more
+  let releaseFirst = () => {};
+  let releaseSecond = () => {};
+  const first = new Promise<void>((resolve) => (releaseFirst = resolve));
+  const second = new Promise<void>((resolve) => (releaseSecond = resolve));
+  const link = 'https://e.org/a';
+  const titled = item({ status: 'succeeded', resource_id: resource(1), resource_type: 'article', title: '页的标题' });
+  const page = await home(t, {
+    post: (_, n) => {
+      const ingestion = n === 1 ? ID : OTHER;
+      return json(202, { ...RECEIPT, ingestion_id: ingestion, status_url: `/api/v1/ingestions/${ingestion}` });
+    },
+    held: (n) => (n === 1 ? first : n === 2 ? second : undefined),
+    statuses: [
+      status('processing', [titled, item({ id: 'x', status: 'processing', title: 'https://e.org/x' })]),
+      {
+        ...status('completed', [
+          item({ id: 'b', status: 'duplicate', resource_id: resource(1), resource_type: 'article', title: link }),
+        ]),
+        id: OTHER,
+      },
+      status('completed', [titled, item({ id: 'x', status: 'succeeded', title: 'https://e.org/x' })]),
+    ],
+  });
+  await page.type(`${link} https://e.org/x`);
+  await page.enter();
+  await page.wait(0);
+  await page.type(link);
+  await page.enter();
+  await page.wait(0);
+  releaseSecond();
+  await page.wait(0);
+  releaseFirst();
+  await page.wait(0);
+  await page.wait(0);
+  assert.deepEqual(
+    page.gets,
+    [`/ingestions/${ID}`, `/ingestions/${OTHER}`],
+    'the first save is read again in a second',
+  );
+  await page.wait(POLL_FIRST_MS);
+  await page.wait(60_000);
+  assert.deepEqual(page.gets, [`/ingestions/${ID}`, `/ingestions/${OTHER}`, `/ingestions/${ID}`]);
+  assert.deepEqual(
+    page.rows().map((row) => row.title),
+    ['页的标题', '页的标题', 'https://e.org/x'],
+  );
+});
+
+test('two titles left to settle when a 401 ends the session: the read once more is made when the same user is back', async (t) => {
+  // R3-F01: the first save's read, begun first, answers last with the page's title; the read once more meets a 401
+  const me = lin();
+  let releaseFirst = () => {};
+  let releaseSecond = () => {};
+  const first = new Promise<void>((resolve) => (releaseFirst = resolve));
+  const second = new Promise<void>((resolve) => (releaseSecond = resolve));
+  const link = 'https://e.org/a';
+  const page = await home(t, {
+    users: [me, me],
+    post: (_, n) => {
+      const ingestion = n === 1 ? ID : OTHER;
+      return json(202, { ...RECEIPT, ingestion_id: ingestion, status_url: `/api/v1/ingestions/${ingestion}` });
+    },
+    held: (n) => (n === 1 ? first : n === 2 ? second : undefined),
+    statuses: [
+      status('completed', [
+        item({ status: 'succeeded', resource_id: resource(1), resource_type: 'article', title: '页的标题' }),
+      ]),
+      {
+        ...status('completed', [
+          item({ id: 'b', status: 'duplicate', resource_id: resource(1), resource_type: 'article', title: link }),
+        ]),
+        id: OTHER,
+      },
+      {
+        ...status('completed', [
+          item({ id: 'b', status: 'duplicate', resource_id: resource(1), resource_type: 'article', title: '页的标题' }),
+        ]),
+        id: OTHER,
+      },
+    ],
+  });
+  await page.type(link);
+  await page.enter();
+  await page.wait(0);
+  await page.type(link);
+  await page.enter();
+  await page.wait(0);
+  releaseSecond();
+  await page.wait(0);
+  const original = globalThis.fetch;
+  let ended = false;
+  globalThis.fetch = (async (url: string, init?: RequestInit) =>
+    url.includes('/ingestions/') && !ended
+      ? ((ended = true), json(401, { error: { code: 'not_authenticated' } }))
+      : original(url, init)) as typeof fetch;
+  releaseFirst();
+  await page.wait(0);
+  await page.wait(0);
+  assert.ok(ended, 'read once more, and answered 401');
+  assert.equal(page.bar(), null, 'signed out');
+  await page.signIn();
+  await page.wait(0);
+  assert.deepEqual(
+    page.rows().map((row) => row.title),
+    ['页的标题', '页的标题'],
+  );
+  assert.deepEqual(page.gets, [`/ingestions/${ID}`, `/ingestions/${OTHER}`, `/ingestions/${OTHER}`]);
+});
+
+test('two titles left to settle when the receipt read once more is pushed out: one still showing the resource is read', async (t) => {
+  // R3-F01: the first save did not make all its items, so it stays however far back; the second, read once more, is
+  // pushed out by the saves after it before its read answers
+  let releaseFirst = () => {};
+  let releaseSecond = () => {};
+  const first = new Promise<void>((resolve) => (releaseFirst = resolve));
+  const second = new Promise<void>((resolve) => (releaseSecond = resolve));
+  const never = new Promise<void>(() => {});
+  const ingestion = (n: number) => (n === 1 ? ID : n === 2 ? OTHER : save(n));
+  const others = Array.from({ length: RECEIPTS_KEPT }, (_, i) => i + 3); // enough to push the second save out
+  const link = 'https://e.org/a';
+  const saved = (n: number) => ({
+    ...status('completed', [item({ status: 'succeeded', resource_id: resource(n), title: `https://e.org/${n}` })]),
+    id: save(n),
+  });
+  const failed = item({
+    id: 'x',
+    status: 'failed',
+    resource_id: null,
+    title: 'https://e.org/x',
+    warnings: ['ITEM_FAILED'],
+  });
+  const page = await home(t, {
+    post: (_, n) =>
+      json(202, { ...RECEIPT, ingestion_id: ingestion(n), status_url: `/api/v1/ingestions/${ingestion(n)}` }),
+    held: (n) => (n === 1 ? first : n === 2 ? second : n === 3 ? never : undefined),
+    statuses: [
+      status('partial', [
+        item({ status: 'succeeded', resource_id: resource(1), resource_type: 'article', title: '页的标题' }),
+        failed,
+      ]),
+      {
+        ...status('completed', [
+          item({ id: 'b', status: 'duplicate', resource_id: resource(1), resource_type: 'article', title: link }),
+        ]),
+        id: OTHER,
+      },
+      'fail', // the second save's read once more: never answered
+      ...others.slice(0, -1).map(saved),
+      // the first save read once more, as the twelfth save after the second pushes it out, before that save's read
+      status('partial', [
+        item({ status: 'succeeded', resource_id: resource(1), resource_type: 'article', title: '页的标题' }),
+        failed,
+      ]),
+      ...others.slice(-1).map(saved),
+    ],
+  });
+  await page.type(`${link} https://e.org/x`);
+  await page.enter();
+  await page.wait(0);
+  await page.type(link);
+  await page.enter();
+  await page.wait(0);
+  releaseSecond();
+  await page.wait(0);
+  releaseFirst();
+  await page.wait(0);
+  const titles = () => page.rows().map((row) => row.title);
+  assert.deepEqual(titles(), [link, link, 'https://e.org/x'], "the later-begun read's title, till settled");
+  for (const n of others) {
+    await page.type(`https://e.org/${n}`);
+    await page.enter();
+    await page.wait(0);
+  }
+  await page.wait(0);
+  // the second save, read once more, is pushed out with the twelfth save after it; the first, then, is read once more
+  // (its row of the resource is past the twelve shown by then: the title is settled for when it shows)
+  const read = (ingestion: string) => `/ingestions/${ingestion}`;
+  assert.deepEqual(page.gets, [
+    read(ID),
+    read(OTHER),
+    read(OTHER),
+    ...others.slice(0, -1).map((n) => read(save(n))),
+    read(ID),
+    read(save(others.at(-1) ?? 0)),
+  ]);
+  assert.deepEqual(titles().slice(-1), ['https://e.org/x'], 'its failed item still waits');
+  // R4-F02: the read once more was answered (each read given the answer lined up for it) and settled the title: an
+  // hour on, nothing was read again
+  const asked = page.gets.length;
+  await page.wait(POLL_FOR_MS);
+  assert.equal(page.gets.length, asked);
+});
+
+test('a title pending while the save that shows it has its next read due past its hour: the other save is read', async (t) => {
+  // R4-F01: the first save, under way (another item), is read in its last half minute: its next read would come past
+  // its hour, so it settles nothing; the second, ended, is read once more at once
+  let releaseFirst = () => {};
+  let releaseSecond = () => {};
+  const first = new Promise<void>((resolve) => (releaseFirst = resolve));
+  const second = new Promise<void>((resolve) => (releaseSecond = resolve));
+  const link = 'https://e.org/a';
+  const other = (status: 'processing' | 'succeeded') => item({ id: 'x', status, title: 'https://e.org/x' });
+  const article = (title: string) =>
+    item({ status: 'succeeded', resource_id: resource(1), resource_type: 'article', title });
+  const duplicate = (title: string) => ({
+    ...status('completed', [
+      item({ id: 'b', status: 'duplicate', resource_id: resource(1), resource_type: 'article', title }),
+    ]),
+    id: OTHER,
+  });
+  const page = await home(t, {
+    post: (_, n) => {
+      const ingestion = n === 1 ? ID : OTHER;
+      return json(202, { ...RECEIPT, ingestion_id: ingestion, status_url: `/api/v1/ingestions/${ingestion}` });
+    },
+    held: (n) => (n === 2 ? first : n === 3 ? second : undefined),
+    statuses: [
+      status('processing', [article(link), other('processing')]),
+      status('processing', [article('页的标题'), other('processing')]),
+      duplicate(link),
+      duplicate('页的标题'),
+    ],
+  });
+  await page.type(`${link} https://e.org/x`);
+  await page.enter();
+  await page.wait(0); // read once; the next a second on
+  await page.later(POLL_FOR_MS - 20_000);
+  await page.wait(POLL_FIRST_MS); // its next read, 19 seconds before its hour ends, held
+  await page.type(link);
+  await page.enter();
+  await page.wait(0);
+  releaseSecond();
+  await page.wait(0);
+  releaseFirst(); // still under way: read again in half a minute, past its hour
+  await page.wait(0);
+  await page.wait(0);
+  assert.deepEqual(page.gets, [
+    `/ingestions/${ID}`,
+    `/ingestions/${ID}`,
+    `/ingestions/${OTHER}`,
+    `/ingestions/${OTHER}`,
+  ]);
+  assert.deepEqual(
+    page.rows().map((row) => row.title),
+    ['页的标题', '页的标题', 'https://e.org/x'],
+  );
+  await page.wait(POLL_SLOW_MS);
+  assert.equal(page.gets.length, 4, 'nothing more: the first save is past its hour');
+});
+
+test('a title pending while the save that shows it has its next read due in its hour, that comes past it: the other save is read', async (t) => {
+  // R4-F01: the first save, under way, has its next read due in its hour, so it settles the title; the computer
+  // sleeps past that hour; when the read comes due it is past the hour and asks nothing: the second save is read
+  let releaseFirst = () => {};
+  let releaseSecond = () => {};
+  const first = new Promise<void>((resolve) => (releaseFirst = resolve));
+  const second = new Promise<void>((resolve) => (releaseSecond = resolve));
+  const link = 'https://e.org/a';
+  const other = item({ id: 'x', status: 'processing', title: 'https://e.org/x' });
+  const article = (title: string) =>
+    item({ status: 'succeeded', resource_id: resource(1), resource_type: 'article', title });
+  const duplicate = (title: string) => ({
+    ...status('completed', [
+      item({ id: 'b', status: 'duplicate', resource_id: resource(1), resource_type: 'article', title }),
+    ]),
+    id: OTHER,
+  });
+  const page = await home(t, {
+    post: (_, n) => {
+      const ingestion = n === 1 ? ID : OTHER;
+      return json(202, { ...RECEIPT, ingestion_id: ingestion, status_url: `/api/v1/ingestions/${ingestion}` });
+    },
+    held: (n) => (n === 2 ? first : n === 3 ? second : undefined),
+    statuses: [
+      status('processing', [article(link), other]),
+      status('processing', [article('页的标题'), other]),
+      duplicate(link),
+      duplicate('页的标题'),
+    ],
+  });
+  await page.type(`${link} https://e.org/x`);
+  await page.enter();
+  await page.wait(0); // read once; the next a second on
+  await page.later(POLL_FOR_MS - 60_000);
+  await page.wait(POLL_FIRST_MS); // its next read, 59 seconds before its hour ends, held
+  await page.type(link);
+  await page.enter();
+  await page.wait(0);
+  releaseSecond();
+  await page.wait(0);
+  releaseFirst(); // still under way: read again in half a minute, in its hour
+  await page.wait(0);
+  await page.wait(0);
+  assert.equal(page.gets.length, 3, "the title waits for the first save's next read");
+  await page.later(60_000); // the computer sleeps past the first save's hour
+  await page.wait(0); // the read due comes past it: nothing is asked of the first save; the second is read
+  await page.wait(0);
+  await page.wait(0);
+  assert.deepEqual(page.gets, [
+    `/ingestions/${ID}`,
+    `/ingestions/${ID}`,
+    `/ingestions/${OTHER}`,
+    `/ingestions/${OTHER}`,
+  ]);
+  assert.deepEqual(
+    page.rows().map((row) => row.title),
+    ['页的标题', '页的标题', 'https://e.org/x'],
+  );
+  await page.wait(POLL_SLOW_MS);
+  assert.equal(page.gets.length, 4, 'nothing more: the first save is past its hour');
+});
+
+test('a title pending while the save that shows it is being read as its hour ends: that read given up, the other save is read', async (t) => {
+  // R4-F01: the first save, under way, is read five seconds before its hour ends; the read has no answer and is given
+  // up as the hour ends: it is not asked again, and the second save is read for the title
+  let releaseFirst = () => {};
+  let releaseSecond = () => {};
+  const first = new Promise<void>((resolve) => (releaseFirst = resolve));
+  const second = new Promise<void>((resolve) => (releaseSecond = resolve));
+  const link = 'https://e.org/a';
+  const other = item({ id: 'x', status: 'processing', title: 'https://e.org/x' });
+  const article = (title: string) =>
+    item({ status: 'succeeded', resource_id: resource(1), resource_type: 'article', title });
+  const duplicate = (title: string) => ({
+    ...status('completed', [
+      item({ id: 'b', status: 'duplicate', resource_id: resource(1), resource_type: 'article', title }),
+    ]),
+    id: OTHER,
+  });
+  const page = await home(t, {
+    post: (_, n) => {
+      const ingestion = n === 1 ? ID : OTHER;
+      return json(202, { ...RECEIPT, ingestion_id: ingestion, status_url: `/api/v1/ingestions/${ingestion}` });
+    },
+    held: (n) => (n === 2 ? first : n === 3 ? second : undefined),
+    statuses: [
+      status('processing', [article(link), other]),
+      status('processing', [article('页的标题'), other]),
+      duplicate(link),
+      'fail', // the first save's read five seconds before its hour ends: never answered (hang)
+      duplicate('页的标题'),
+    ],
+  });
+  await page.type(`${link} https://e.org/x`);
+  await page.enter();
+  await page.wait(0); // read once; the next a second on
+  await page.later(POLL_FOR_MS - 36_000);
+  await page.wait(POLL_FIRST_MS); // its next read, 35 seconds before its hour ends, held
+  await page.type(link);
+  await page.enter();
+  await page.wait(0);
+  releaseSecond();
+  await page.wait(0);
+  releaseFirst(); // still under way: read again in half a minute, five seconds before its hour ends
+  await page.wait(0);
+  await page.wait(0);
+  page.hang(true);
+  await page.wait(POLL_SLOW_MS);
+  page.hang(false); // that read still never answers
+  assert.equal(page.gets.length, 4, 'the title waits for the read under way');
+  await page.wait(5000); // the hour ends: the read is given up
+  await page.wait(0);
+  await page.wait(0);
+  assert.deepEqual(page.gets, [
+    `/ingestions/${ID}`,
+    `/ingestions/${ID}`,
+    `/ingestions/${OTHER}`,
+    `/ingestions/${ID}`,
+    `/ingestions/${OTHER}`,
+  ]);
+  assert.deepEqual(
+    page.rows().map((row) => row.title),
+    ['页的标题', '页的标题', 'https://e.org/x'],
+  );
+  await page.wait(POLL_SLOW_MS);
+  assert.equal(page.gets.length, 5, 'nothing more: the first save is past its hour');
+});
+
+test('a title pending: a newer save whose row of the resource has no title is not read for it', async (t) => {
+  // R4-F01: the third save shows the resource with no title (read so): it is not the save read to settle the title,
+  // which no read of it would settle; the second is
+  let releaseFirst = () => {};
+  let releaseSecond = () => {};
+  const first = new Promise<void>((resolve) => (releaseFirst = resolve));
+  const second = new Promise<void>((resolve) => (releaseSecond = resolve));
+  const link = 'https://e.org/a';
+  const ingestion = (n: number) => (n === 1 ? ID : n === 2 ? OTHER : save(n));
+  const duplicate = (title: string | null, n: number) => ({
+    ...status('completed', [
+      item({ id: 'b', status: 'duplicate', resource_id: resource(1), resource_type: 'article', title }),
+    ]),
+    id: ingestion(n),
+  });
+  const page = await home(t, {
+    post: (_, n) =>
+      json(202, { ...RECEIPT, ingestion_id: ingestion(n), status_url: `/api/v1/ingestions/${ingestion(n)}` }),
+    held: (n) => (n === 1 ? first : n === 2 ? second : undefined),
+    statuses: [
+      status('completed', [
+        item({ status: 'succeeded', resource_id: resource(1), resource_type: 'article', title: '页的标题' }),
+      ]),
+      duplicate(link, 2),
+      duplicate(null, 3),
+      duplicate('页的标题', 2),
+    ],
+  });
+  for (let n = 0; n < 3; n += 1) {
+    await page.type(link);
+    await page.enter();
+    await page.wait(0);
+  }
+  releaseSecond();
+  await page.wait(0);
+  releaseFirst();
+  for (let i = 0; i < 4; i += 1) await page.wait(0);
+  assert.deepEqual(page.gets, [
+    `/ingestions/${ID}`,
+    `/ingestions/${OTHER}`,
+    `/ingestions/${save(3)}`,
+    `/ingestions/${OTHER}`,
+  ]);
+  assert.deepEqual(
+    page
+      .rows()
+      .map((row) => row.title)
+      .slice(1),
+    ['页的标题', '页的标题'],
+  );
+  await page.wait(POLL_FOR_MS);
+  assert.equal(page.gets.length, 4);
+});
+
+test('a title pending whose latest save is no longer there (404, the same session): another save that shows it is read', async (t) => {
+  // R4-F05: the second save, read once more, has no record for the browser's session now; the session is checked
+  // and is the same: that save is read no more, and the first is read once more
+  let releaseFirst = () => {};
+  let releaseSecond = () => {};
+  const first = new Promise<void>((resolve) => (releaseFirst = resolve));
+  const second = new Promise<void>((resolve) => (releaseSecond = resolve));
+  const link = 'https://e.org/a';
+  const article = (title: string) =>
+    status('completed', [item({ status: 'succeeded', resource_id: resource(1), resource_type: 'article', title })]);
+  const page = await home(t, {
+    post: (_, n) => {
+      const ingestion = n === 1 ? ID : OTHER;
+      return json(202, { ...RECEIPT, ingestion_id: ingestion, status_url: `/api/v1/ingestions/${ingestion}` });
+    },
+    held: (n) => (n === 1 ? first : n === 2 ? second : undefined),
+    statuses: [
+      article('页的标题'),
+      {
+        ...status('completed', [
+          item({ id: 'b', status: 'duplicate', resource_id: resource(1), resource_type: 'article', title: link }),
+        ]),
+        id: OTHER,
+      },
+      'gone',
+      article('页的标题'),
+    ],
+  });
+  await page.type(link);
+  await page.enter();
+  await page.wait(0);
+  await page.type(link);
+  await page.enter();
+  await page.wait(0);
+  releaseSecond();
+  await page.wait(0);
+  releaseFirst();
+  for (let i = 0; i < 4; i += 1) await page.wait(0);
+  assert.deepEqual(page.gets, [
+    `/ingestions/${ID}`,
+    `/ingestions/${OTHER}`,
+    `/ingestions/${OTHER}`,
+    `/ingestions/${ID}`,
+  ]);
+  assert.deepEqual(
+    page.rows().map((row) => row.title),
+    ['页的标题', '页的标题'],
+  );
+  await page.wait(POLL_FOR_MS);
+  assert.equal(page.gets.length, 4);
 });
 
 test("a resource's latest tags outlive the receipt that read them: a late read of an earlier one takes none back", async (t) => {

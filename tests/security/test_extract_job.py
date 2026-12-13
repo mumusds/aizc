@@ -4,7 +4,9 @@ ready and titled by its page when its title is still its link (ADR-059), or kept
 (ADR-060); the item waits for it and then ends succeeded, as the receipt shows; what the child or the store cannot do
 retries or fails the job, and a failure for good leaves the resource failed, its link and original kept."""
 
+import json
 import threading
+import uuid
 from collections.abc import Callable
 from datetime import timedelta
 from importlib.metadata import version
@@ -12,14 +14,15 @@ from typing import Any
 
 import pytest
 from sqlalchemy import Engine
-from test_cancel_retry_api import cancel
+from test_cancel_retry_api import behind, cancel
 from test_fetch import Site, reply
 from test_fetch_job import HTML, admin_job, alone, config, dns, engine, link, record_of, saver, site, sites
 from test_ingestions_api import Saver
 
 from app import extracting, fetching, jobs, pipeline, worker
 from app.config import AppConfig
-from app.content import canonical, sandbox
+from app.content import canonical, extract, page, sandbox
+from app.db import RuntimeRoleError
 
 __all__ = ["alone", "config", "dns", "engine", "saver", "site", "sites"]  # fixtures
 ARTICLE = (
@@ -145,7 +148,7 @@ def test_the_original_becomes_the_resource_s_first_version(
     assert ast["source"] == {"kind": "manual", "url": link(site, "/final"), "author": "作者",
                              "published_at": "2026-12-01T08:00:00Z", "captured_at": fields["WARC-Date"]}  # fmt: skip
     assert [(block["type"], block["text"]) for block in ast["blocks"]] == SHAPE
-    assert report["encoding"] == "utf-8"
+    assert report["encoding"] == "UTF-8"  # the WHATWG name (ADR-055 point 3)
     assert [removed["rule"] for removed in report["removed"]] == ["tag:nav"]
     assert (report["removed_more"], report["folded"]) == (0, [])
     assert saver.rows("SELECT version_id, artifact_id, role FROM version_artifacts WHERE version_id = %s", made_id) == [
@@ -207,6 +210,84 @@ def test_the_link_as_written_is_the_title_the_page_s_replaces(
     )
     assert original_url != url
     assert (title, state) == ("页的标题", "ready")
+
+
+def _long(site: Site, escape: str, kept: int) -> str:
+    """A path whose address is cut at the title's length (extract.TITLE_MAX) inside `escape`, `kept` of its characters
+    left."""
+    return "/" + "a" * (extract.TITLE_MAX - kept - len(link(site, "/"))) + escape + "b" * 100
+
+
+@pytest.mark.parametrize(
+    ("final", "tail", "cut"),
+    [
+        (lambda site: "/b%zz?q=%", "?q=%", False),
+        (lambda site: _long(site, "%41", 1), "a%", True),
+        (lambda site: _long(site, "%41", 2), "a%4", True),
+        (lambda site: _long(site, "%zz", 1), "a%", True),
+    ],
+    ids=["a lone %", "cut in an escape after its %", "cut in an escape after a hex digit", "cut after a lone %"],
+)
+def test_a_page_with_neither_keeps_its_link_whatever_its_address(
+    saver: Saver, site: Site, run: Callable[..., None], final: Callable[[Site], str], tail: str, cut: bool
+) -> None:
+    """ADR-059 point 1: cleaning titles a page with neither a title nor a heading by the record's address, cut to the
+    title's length, and the source has that address with each lone % written %25: the title is still the address
+    then, and the link stays (merge of slice 5's source address)."""
+    path = final(site)
+    site.routes["/a"] = reply(301, b"", ("Location", path))
+    site.routes[path] = reply(200, f"<html><body>{FILLER}</body></html>".encode(), HTML)
+    url = link(site, "/a")
+    saver.save(url)
+    run()
+    ((made_id, _, _, ast, *_),) = versions(saver)
+    assert ast["title"] == link(site, path)[: extract.TITLE_MAX]  # cleaning's (ADR-056)
+    assert (ast["title"].endswith(tail), len(ast["title"]) == extract.TITLE_MAX) == (True, cut)
+    assert ast["source"]["url"] == page.source_uri(link(site, path))
+    assert resource(saver, url)[1:3] + resource(saver, url)[5:6] == ("ready", made_id, url)
+
+
+@pytest.mark.parametrize(
+    ("title", "url", "page_s"),
+    [
+        ("页的标题", "http://e.org/a", True),
+        ("http://e.org/a", "http://e.org/a", False),
+        ("http://e.org/a%zz", "http://e.org/a%25zz", False),
+        ("http://e.org/a%25zz", "http://e.org/a%25zz", False),
+        ("http://e.org/b", "http://e.org/a", True),
+        ("http://e.org/" + "a" * 485 + "%4", "http://e.org/" + "a" * 485 + "%41b", False),
+        ("http://e.org/" + "a" * 486 + "%", "http://e.org/" + "a" * 486 + "%41b", False),
+        ("http://e.org/" + "a" * 485 + "%z", "http://e.org/" + "a" * 485 + "%25zz", False),
+        ("http://e.org/" + "a" * 487, "http://e.org/" + "a" * 490, False),
+        ("x" * 500, "http://e.org/" + "x" * 490, True),
+        ("http://e.org/a%4", "http://e.org/a%41b", True),
+        ("http://e.org/" + "a" * 485 + "%4", "http://e.org/" + "a" * 485, True),
+        ("http://e.org/" + "a" * 486 + "%", "http://e.org/" + "a" * 486, True),
+        ("http://e.org/" + "a" * 485 + "%4", "http://e.org/" + "a" * 485 + "article", True),
+        ("http://e.org/" + "a" * 485 + "%4", "http://e.org/" + "a" * 485 + "%5Ab", True),
+        ("http://e.org/" + "b" * 485 + "%4", "http://e.org/" + "a" * 485 + "%41b", True),
+    ],
+    ids=[
+        "the page's",
+        "the address",
+        "a lone %",
+        "an escape",
+        "another address",
+        "cut in an escape",
+        "cut after its %",
+        "cut after a lone %",
+        "cut",
+        "of the full length, not the address",
+        "short of the full length, a start of the address",
+        "of the full length, the address ending where the escape would be",
+        "of the full length after a %, the address ending there",
+        "of the full length, the address going on with no escape",
+        "of the full length, the address going on with another escape",
+        "of the full length, another address going on with the escape",
+    ],
+)
+def test_a_title_is_the_page_s_unless_it_is_the_address(title: str, url: str, page_s: bool) -> None:
+    assert extracting.page_titled(title, url) is page_s
 
 
 def page_of(body: str) -> bytes:
@@ -287,7 +368,77 @@ def test_a_page_kept_as_a_link_is_left_as_it_is_by_a_run_again(
     assert (kept(saver, url), versions(saver)) == (before, [])
 
 
-def test_a_run_again_makes_no_second_version(saver: Saver, site: Site, run: Callable[..., None]) -> None:
+TITLED_SHORT = "<html><head><title>短页</title></head><body><p>短</p></body></html>"
+
+
+@pytest.mark.parametrize(
+    ("body", "before", "language", "titled"),
+    [
+        ('<html lang="en"><head><title>短页</title></head><body><p>短</p></body></html>', None, "en", True),
+        (TITLED_SHORT, "UPDATE resources SET content_language = 'en' WHERE id = %s", "en", True),
+        (TITLED_SHORT, None, None, True),
+        ("<html><body><p>短</p></body></html>", None, None, False),
+        (TITLED_SHORT, "UPDATE resources SET title = '改过的' WHERE id = %s", None, False),
+    ],
+    ids=["the page's language", "none: the one set before", "none at all", "neither a title nor a heading", "retitled"],
+)
+def test_a_page_kept_as_a_link_takes_its_language_and_title_as_a_version_would_give_them(
+    saver: Saver,
+    site: Site,
+    run: Callable[..., None],
+    body: str,
+    before: str | None,
+    language: str | None,
+    titled: bool,
+) -> None:
+    """ADR-060 point 2 (merge of slice 6): kept as a link, the resource takes the page's language (when it names none,
+    its own stays), and the page's title as ADR-059 point 1 has it: only while its title is still the link the save
+    gave it, and not the address cleaning gives a page with neither a title nor a heading (the address the page was
+    fetched from, another than the link); its time is the write-back's."""
+    site.routes["/a"] = reply(301, b"", ("Location", "/b"))
+    site.routes["/b"] = reply(200, body.encode(), HTML)
+    url = link(site, "/a")
+    saver.save(url)
+    run(extracts_run=0)
+    made = resource(saver, url)[0]
+    if before is not None:
+        admin(saver, before, made)
+    title = resource(saver, url)[5]
+    ((stamp,),) = saver.rows("SELECT updated_at FROM resources WHERE id = %s", made)
+    run()
+    assert kept(saver, url)[:3] + kept(saver, url)[6:] == ("website", "bookmark", "ready", None)
+    assert resource(saver, url)[4:6] == (language, "短页" if titled else title)
+    assert saver.rows("SELECT updated_at > %s FROM resources WHERE id = %s", stamp, made) == [(True,)]
+
+
+def test_a_version_there_is_made_current_however_short_its_body(
+    saver: Saver, site: Site, run: Callable[..., None]
+) -> None:
+    """ADR-060 point 2 (merge of slice 5's reuse): the validated version of the same original, parser and pipeline is
+    made current as it is (ADR-058), its body not counted: the stage writes one only for a page long enough or saved as
+    an article."""
+    url = fetched(saver, site, run)
+    run()
+    ((job, *_),) = jobs_of(saver)
+    ((made_id, *_),) = versions(saver)
+    made = resource(saver, url)[0]
+    admin(saver, "UPDATE content_versions SET canonical_ast = jsonb_set(canonical_ast, '{blocks}', '[]') WHERE id = %s",
+          made_id)  # fmt: skip
+    admin(saver, "UPDATE resources SET current_version_id = NULL, processing_state = 'partial' WHERE id = %s", made)
+    admin(saver, "UPDATE jobs SET state = 'queued', next_run_at = now() WHERE id = %s", job)
+    run()
+    assert [row[0] for row in versions(saver)] == [made_id]
+    assert kept(saver, url)[:3] + kept(saver, url)[6:] == ("article", None, "ready", made_id)
+
+
+def test_a_run_again_makes_no_second_version(
+    saver: Saver,
+    site: Site,
+    run: Callable[..., None],
+    engine: Engine,
+    config: AppConfig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     url = fetched(saver, site, run)
     run()
     ((job, *_),) = jobs_of(saver)
@@ -295,8 +446,11 @@ def test_a_run_again_makes_no_second_version(saver: Saver, site: Site, run: Call
     made, *_ = resource(saver, url)
     again = "UPDATE jobs SET state = 'queued', next_run_at = now() WHERE id = %s"
     revision = resource(saver, url)[3]
-    admin(saver, again, job)  # the resource has its version: nothing is written
-    run()
+    admin(saver, again, job)  # the resource has its version: nothing is written, nothing read (R3-F07)
+    with monkeypatch.context() as patched:
+        patched.setattr(sandbox, "run", no_child)
+        assert worker.cycle(engine, unstored(engine, config), timedelta(seconds=30))
+    assert [row[1:4] for row in jobs_of(saver)] == [("succeeded", 2, None)]
     assert [row[0] for row in versions(saver)] == [made_id]
     assert resource(saver, url)[1:4] == ("ready", made_id, revision)
     admin(saver, "UPDATE resources SET current_version_id = NULL WHERE id = %s", made)
@@ -306,25 +460,49 @@ def test_a_run_again_makes_no_second_version(saver: Saver, site: Site, run: Call
     assert resource(saver, url)[1:3] == ("ready", made_id)
 
 
+NOT_AN_ARTICLE = "UPDATE resources SET type = 'website', subtype = 'bookmark' WHERE id = %s"
+
+
+def no_child(entry: str, data: bytes, wall_s: float) -> Any:
+    raise AssertionError("the page cleaned")
+
+
+def unstored(engine: Engine, config: AppConfig) -> dict[str, worker.Handler]:
+    """The extract handler with a store that cannot be read (no object_store_path)."""
+    return {extracting.EXTRACT: extracting.handler(config.model_copy(update={"object_store_path": None}), engine)}
+
+
 @pytest.mark.parametrize(
-    "changes",
+    "change",
     [
-        ["UPDATE resources SET type = 'website', subtype = 'bookmark' WHERE id = %s"],
-        ["UPDATE resources SET source_artifact_id = NULL WHERE id = %s"],
-        ["UPDATE ingestion_items SET resource_id = NULL WHERE resource_id = %s", "DELETE FROM resources WHERE id = %s"],
+        lambda saver, made, other: admin(saver, NOT_AN_ARTICLE, made),
+        lambda saver, made, other: admin(saver, REPOINT, None, made),
+        lambda saver, made, other: admin(saver, REPOINT, other, made),
+        lambda saver, made, other: gone(saver, made),
     ],
-    ids=["no longer an article", "another original", "gone"],
+    ids=["no longer an article", "no original", "another original", "gone"],
 )
 def test_a_resource_that_no_longer_wants_its_body_is_not_extracted(
-    saver: Saver, site: Site, run: Callable[..., None], changes: list[str]
+    saver: Saver,
+    site: Site,
+    run: Callable[..., None],
+    engine: Engine,
+    config: AppConfig,
+    monkeypatch: pytest.MonkeyPatch,
+    change: Callable[[Saver, Any, Any], Any],
 ) -> None:
+    """R3-F07: such an attempt ends before it reads the original (ADR-058 point 4): with a store that cannot be read
+    and no child that could run, its first attempt ends the item all the same."""
     url = fetched(saver, site, run)
     made, *_ = resource(saver, url)
-    for change in changes:
-        admin(saver, change, made)
-    run()
-    assert ([row[1] for row in jobs_of(saver)], versions(saver)) == (["succeeded"], [])
-    ended(saver)
+    other = another_original(saver, site, run)
+    change(saver, made, other)
+    monkeypatch.setattr(sandbox, "run", no_child)
+    assert worker.cycle(engine, unstored(engine, config), timedelta(seconds=30))
+    assert (jobs_of(saver)[0][1:3], versions(saver)) == (("succeeded", 1), [])
+    ((*_, ingestion, _, _, _), _) = jobs_of(saver)
+    status = saver.status(str(ingestion))
+    assert (status["status"], [item["status"] for item in status["items"]]) == ("completed", ["succeeded"])
 
 
 def test_a_resource_in_the_trash_is_extracted(saver: Saver, site: Site, run: Callable[..., None]) -> None:
@@ -434,18 +612,126 @@ def test_an_original_that_cannot_be_had_fails_the_job(
     failed_for_good(saver, url, code)
 
 
+def _attrs(block: dict[str, Any], attrs: dict[str, Any]) -> None:
+    """The block's attributes these, its hash made again: it passes canonical.checked."""
+    block["attrs"] = attrs
+    block["content_hash"] = canonical.block_hash(block)
+
+
+def _fold(found: dict[str, Any], index: int) -> None:
+    """The block folded (attrs.folded true, its hash made again), and listed in the report as folded."""
+    block = found["blocks"][index]
+    _attrs(block, block["attrs"] | {"folded": True})
+    found["report"]["folded"] = [block["id"]]
+
+
 @pytest.mark.parametrize(
     ("spoil", "code"),
     [
         (lambda found: found["blocks"][0].update(content_hash="0" * 64), "AST_HASH_MISMATCH"),
         (lambda found: found["blocks"][1].update(id="b_1"), "AST_DUPLICATE_ID"),
-        (lambda found: found.update(captured_at="yesterday"), "AST_INVALID"),
+        (lambda found: found.update(published_at="yesterday"), "AST_INVALID"),  # captured_at: the record's
         (lambda found: found.pop("report"), "PARSER_OUTPUT"),
         (lambda found: found.update(report=[]), "PARSER_OUTPUT"),
         (lambda found: found.update(encoding=None), "PARSER_OUTPUT"),
         (lambda found: found.update(more=1), "PARSER_OUTPUT"),
+        # R1-F05: the report as ADR-056 point 4 has it, the encoding the parent's, nothing jsonb cannot hold
+        (lambda found: found["report"].update(encoding=None), "PARSER_OUTPUT"),
+        (lambda found: found["report"].update(more=1), "PARSER_OUTPUT"),
+        (lambda found: found["report"].pop("folded"), "PARSER_OUTPUT"),
+        (lambda found: found["report"].update(removed={}), "PARSER_OUTPUT"),
+        (lambda found: found.update(report=["removed", "removed_more", "folded"]), "PARSER_OUTPUT"),
+        (lambda found: found["report"].update(removed=[["rule", "locator", "chars"]]), "PARSER_OUTPUT"),
+        (lambda found: found["report"]["removed"][0].update(rule="tag:p"), "PARSER_OUTPUT"),
+        (lambda found: found["report"]["removed"][0].update(locator="body\x00"), "PARSER_OUTPUT"),
+        (lambda found: found["report"]["removed"][0].update(chars="0"), "PARSER_OUTPUT"),
+        (lambda found: found["report"]["removed"][0].update(chars=-1), "PARSER_OUTPUT"),
+        (lambda found: found["report"]["removed"][0].update(more=1), "PARSER_OUTPUT"),
+        (lambda found: found["report"].update(removed_more=1), "PARSER_OUTPUT"),
+        (lambda found: found["report"].update(removed_more=False), "PARSER_OUTPUT"),
+        (lambda found: found["report"].update(removed=found["report"]["removed"] * 1001), "PARSER_OUTPUT"),
+        (
+            lambda found: found["report"].update(removed=found["report"]["removed"] * 1000, removed_more=-1),
+            "PARSER_OUTPUT",
+        ),
+        (lambda found: found["report"]["removed"][0].update(locator=1), "PARSER_OUTPUT"),
+        (lambda found: found.update(encoding="utf8"), "PARSER_OUTPUT"),  # a label: the name is UTF-8
+        (lambda found: _attrs(found["blocks"][1], {"x\x00": 1}), "PARSER_OUTPUT"),  # a paragraph
+        (lambda found: found["report"].update(folded=[found["blocks"][0]["id"]]), "PARSER_OUTPUT"),
+        (lambda found: found.update(title="页\x00"), "PARSER_OUTPUT"),
+        # R1-F06: the source is the record's, as the parent reads it from the original it checked
+        (lambda found: found.update(url="https://other.example/a"), "PARSER_OUTPUT"),
+        (lambda found: found.update(url=""), "PARSER_OUTPUT"),
+        (lambda found: found.update(captured_at="2000-01-01T00:00:00Z"), "PARSER_OUTPUT"),
+        (lambda found: found.update(captured_at=found["captured_at"].replace("Z", "+00:00")), "PARSER_OUTPUT"),
+        # R2-F03: a value JSON gives that is not text, where text is looked up
+        (lambda found: found.update(encoding=[]), "PARSER_OUTPUT"),
+        (lambda found: found.update(encoding={}), "PARSER_OUTPUT"),
+        (lambda found: found["report"]["removed"][0].update(rule=[]), "PARSER_OUTPUT"),
+        (lambda found: found["report"]["removed"][0].update(rule={}), "PARSER_OUTPUT"),
+        # R2-F04: a locator as extract writes one (ADR-056 point 6: its last 2048 characters), one UTF-8 can write
+        (lambda found: found["report"]["removed"][0].update(locator="\ud800"), "PARSER_OUTPUT"),
+        (lambda found: found["report"]["removed"][0].update(locator="body > \udfff"), "PARSER_OUTPUT"),
+        (lambda found: found["report"]["removed"][0].update(locator=""), "PARSER_OUTPUT"),
+        (lambda found: found["report"]["removed"][0].update(locator="x" * 2049), "PARSER_OUTPUT"),
+        # R3-F04: what jsonb cannot hold, in the document too, before the document is checked
+        (lambda found: found.update(title="页\ud800"), "PARSER_OUTPUT"),
+        (lambda found: found.update(author="\udfff"), "PARSER_OUTPUT"),
+        (lambda found: found["blocks"][1]["attrs"].update(x=["\ud800"]), "PARSER_OUTPUT"),  # no hash takes it
+        # R3-F05: only a paragraph folds, attrs.folded true, and it is in the report's list
+        (lambda found: _attrs(found["blocks"][1], {"folded": 1}), "PARSER_OUTPUT"),
+        (lambda found: _attrs(found["blocks"][1], {"folded": "yes"}), "PARSER_OUTPUT"),
+        (lambda found: _attrs(found["blocks"][1], {"folded": False}), "PARSER_OUTPUT"),
+        (lambda found: _fold(found, 2), "PARSER_OUTPUT"),  # the code block, listed as folded
     ],
-    ids=["hash", "duplicate id", "date", "no report", "report not an object", "no encoding", "more keys"],
+    ids=[
+        "hash",
+        "duplicate id",
+        "date",
+        "no report",
+        "report not an object",
+        "no encoding",
+        "more keys",
+        "encoding in the report",
+        "more in the report",
+        "no folded",
+        "removed not a list",
+        "a report of its keys",
+        "a removal of its keys",
+        "a rule not dropped",
+        "U+0000 in a locator",
+        "chars not a number",
+        "chars below 0",
+        "more in a removal",
+        "more past none left",
+        "more a boolean",
+        "past the bound",
+        "more below 0",
+        "locator not a string",
+        "an encoding's label",
+        "U+0000 in a key",
+        "folded not the folded",
+        "U+0000 in the title",
+        "another address",
+        "no address",
+        "another moment",
+        "the moment written otherwise",
+        "encoding a list",
+        "encoding an object",
+        "rule a list",
+        "rule an object",
+        "a lone high surrogate",
+        "a lone low surrogate",
+        "an empty locator",
+        "a locator past 2048",
+        "a lone surrogate in the title",
+        "a lone surrogate in the author",
+        "a lone surrogate in an attribute",
+        "folded 1",
+        "folded a string",
+        "folded false",
+        "a code block folded",
+    ],
 )
 def test_an_answer_that_is_not_a_document_is_not_trusted(
     saver: Saver,
@@ -579,3 +865,702 @@ def test_a_failure_for_good_fails_only_a_partial_resource_with_no_version(
         extracting._scope(conn, ws)
         jobs._when_failed(conn, extracting.EXTRACT, ws, payload, "PARSER_CRASHED")
     assert resource(saver, url)[1:3] == kept
+
+
+@pytest.mark.parametrize(
+    ("path", "source"),
+    [("/a%zz", "/a%25zz"), ("/100%?q=%", "/100%25?q=%25"), ("/%7?%%41", "/%257?%25%41"), ("/%", "/%25")],
+)
+def test_a_page_fetched_from_an_address_with_a_lone_percent_gets_its_version(
+    saver: Saver, site: Site, run: Callable[..., None], config: AppConfig, path: str, source: str
+) -> None:
+    """R1-F01: the fetch sends a % that starts no escape as the address had it, and the record keeps it (ADR-050 point
+    3); the version's source is that address with each such % written %25 (canonical.checked takes every % as an
+    escape), its escapes and its empty query as they are."""
+    site.routes[path] = reply(200, ARTICLE, HTML)
+    saver.save(link(site, path))
+    run()
+    ((_, job_state, _, code, payload, *_),) = jobs_of(saver)
+    assert (job_state, code) == ("succeeded", None)
+    _, fields, _ = record_of(saver, config, payload["artifact_id"])
+    assert fields["WARC-Target-URI"] == link(site, path)
+    ((_, _, _, ast, *_),) = versions(saver)
+    assert ast["source"]["url"] == link(site, source)
+
+
+@pytest.mark.parametrize("failing", ["NOT_HTML", "PARSER_TIMEOUT"])
+def test_a_lease_lost_while_the_child_failed_writes_nothing(
+    saver: Saver,
+    site: Site,
+    run: Callable[..., None],
+    engine: Engine,
+    config: AppConfig,
+    monkeypatch: pytest.MonkeyPatch,
+    failing: str,
+) -> None:
+    """R1-F02: the lease lost while the child ran, its failure is not written either (the job, the resource, the
+    item): the worker drops the attempt, whatever the child answered."""
+    if failing == "NOT_HTML":
+        url = fetched(saver, site, run, b"plain text", ("Content-Type", "text/plain"))
+    else:
+        url = fetched(saver, site, run)
+        monkeypatch.setattr(extracting, "WALL_S", 0.001)  # no child starts that soon
+    claimed = jobs.claim(engine, saver.account.workspace_id, [extracting.EXTRACT])
+    assert claimed is not None
+    lost, raised = threading.Event(), []
+    real = sandbox.run
+
+    def losing(entry: str, data: bytes, wall_s: float) -> Any:
+        lost.set()  # the heartbeat finds the lease lost while the child runs
+        try:
+            return real(entry, data, wall_s)
+        except sandbox.Failed as failed:
+            raised.append(failed.code)
+            raise
+
+    monkeypatch.setattr(sandbox, "run", losing)
+    assert isinstance(extracting.run(engine, config, claimed, lost), worker.Drop)
+    assert raised == [failing]
+    assert resource(saver, url)[1:3] == ("partial", None)
+
+
+REPOINT = "UPDATE resources SET source_artifact_id = %s WHERE id = %s"
+
+
+def gone(saver: Saver, made: Any) -> None:
+    """The resource deleted for good (its item no longer naming it)."""
+    admin(saver, "UPDATE ingestion_items SET resource_id = NULL WHERE resource_id = %s", made)
+    admin(saver, "DELETE FROM resources WHERE id = %s", made)
+
+
+def another_original(saver: Saver, site: Site, run: Callable[..., None]) -> Any:
+    """The original of another page of the workspace, saved apart (its hash not the first page's); its extract job
+    cancelled, so that it never runs."""
+    site.routes["/b"] = reply(200, ARTICLE, HTML)
+    receipt = saver.save(link(site, "/b"))
+    run(extracts_run=0)
+    ((job, artifact),) = saver.rows(
+        """SELECT j.id, r.source_artifact_id FROM jobs j JOIN ingestion_items i ON i.id = j.item_id
+           JOIN resources r ON r.id = i.resource_id WHERE j.ingestion_id = %s AND j.type = 'extract'""",
+        receipt["ingestion_id"],
+    )
+    admin_job(saver, job, "cancel")
+    return artifact
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda saver, made, other: admin(saver, REPOINT, other, made),
+        lambda saver, made, other: admin(saver, REPOINT, None, made),
+        lambda saver, made, other: gone(saver, made),
+    ],
+    ids=["another original", "no original", "gone"],
+)
+def test_the_receipt_and_the_cancel_find_an_extract_job_by_one_rule(
+    saver: Saver, site: Site, run: Callable[..., None], change: Callable[[Saver, Any, Any], Any]
+) -> None:
+    """R1-F03, R2-F07: both find an item's extract job by its key, the hash in it the original's its resource points
+    at now (ADR-058 point 3). Its resource pointing at another original (another hash), at none, or gone, and the job
+    cancelled by an administrator, neither finds it: the item shows processing, as its fetch left it, and the user's
+    cancel ends it."""
+    url = fetched(saver, site, run)
+    made, *_ = resource(saver, url)
+    other = another_original(saver, site, run)
+    ((job, *_, ingestion, _, _, _), _) = jobs_of(saver)
+    change(saver, made, other)
+    admin_job(saver, job, "cancel")
+    status = saver.status(str(ingestion))
+    assert (status["status"], [item["status"] for item in status["items"]]) == ("processing", ["processing"])
+    assert cancel(saver, str(ingestion)).status_code == 200
+    status = saver.status(str(ingestion))
+    assert (status["status"], [item["status"] for item in status["items"]]) == ("cancelled", ["cancelled"])
+
+
+UNUSABLE = {  # a version's document spoiled as no stage writes one: each a whole statement
+    "title false": "UPDATE content_versions SET canonical_ast = "
+    "jsonb_set(canonical_ast, '{title}', 'false') WHERE resource_id = %s",
+    "title an object": "UPDATE content_versions SET canonical_ast = "
+    "jsonb_set(canonical_ast, '{title}', '{}') WHERE resource_id = %s",
+    "title empty": "UPDATE content_versions SET canonical_ast = "
+    "jsonb_set(canonical_ast, '{title}', '\"\"') WHERE resource_id = %s",
+    "no title": "UPDATE content_versions SET canonical_ast = canonical_ast - 'title' WHERE resource_id = %s",
+    "url a number": "UPDATE content_versions SET canonical_ast = "
+    "jsonb_set(canonical_ast, '{source,url}', '7') WHERE resource_id = %s",
+    "url empty": "UPDATE content_versions SET canonical_ast = "
+    "jsonb_set(canonical_ast, '{source,url}', '\"\"') WHERE resource_id = %s",
+    "no source": "UPDATE content_versions SET canonical_ast = canonical_ast - 'source' WHERE resource_id = %s",
+    "title of 501 characters": "UPDATE content_versions SET canonical_ast = "
+    "jsonb_set(canonical_ast, '{title}', to_jsonb(repeat('题', 501))) WHERE resource_id = %s",
+}
+
+
+@pytest.mark.parametrize("spoil", UNUSABLE)
+def test_a_version_there_with_no_usable_title_titles_nothing(
+    saver: Saver, site: Site, run: Callable[..., None], spoil: str
+) -> None:
+    """R1-F05, R2-F05: the version there is made current as it is (only its status is checked), so its title is read as
+    JSON: one that is no text a resource can take, or no source address to tell it from, leaves the link (ADR-059 point
+    1); the version is made current all the same."""
+    url = fetched(saver, site, run)
+    run()
+    ((job, *_),) = jobs_of(saver)
+    ((made_id, *_),) = versions(saver)
+    made, *_ = resource(saver, url)
+    admin(saver, UNUSABLE[spoil], made)
+    admin(
+        saver,
+        "UPDATE resources SET current_version_id = NULL, processing_state = 'partial', title = %s WHERE id = %s",
+        url,
+        made,
+    )
+    revision = resource(saver, url)[3]
+    admin(saver, "UPDATE jobs SET state = 'queued', next_run_at = now() WHERE id = %s", job)
+    run()
+    assert [row[1:4] for row in jobs_of(saver)] == [("succeeded", 2, None)]
+    assert [row[0] for row in versions(saver)] == [made_id]
+    assert resource(saver, url)[1:4] + resource(saver, url)[5:6] == ("ready", made_id, revision + 1, url)
+
+
+def test_a_page_s_title_of_500_characters_is_the_resource_s_whole(
+    saver: Saver, site: Site, run: Callable[..., None]
+) -> None:
+    """A document's title is at most 500 characters, as a resource's is: one of the full length is taken whole."""
+    title = "题" * extract.TITLE_MAX
+    url = fetched(saver, site, run, f"<html><head><title>{title}</title></head><body><p>x</p></body></html>".encode())
+    run()
+    assert resource(saver, url)[5] == title
+
+
+def test_a_version_there_is_used_without_cleaning_the_page_again(
+    saver: Saver,
+    site: Site,
+    run: Callable[..., None],
+    engine: Engine,
+    config: AppConfig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R1-F04, R2-F08: the stage looks for the version of the same original, parser and pipeline first (docs/09
+    section 4), and makes it current with neither the child nor the store (neither could be had now); the resource
+    takes that version's language, and its title when its own is still the link (ADR-059)."""
+    url = fetched(saver, site, run)
+    run()
+    ((job, *_),) = jobs_of(saver)
+    ((made_id, *_),) = versions(saver)
+    made, *_ = resource(saver, url)
+    admin(
+        saver,
+        "UPDATE resources SET current_version_id = NULL, content_language = 'en', title = %s WHERE id = %s",
+        url,
+        made,
+    )
+    revision = resource(saver, url)[3]
+
+    def unused(entry: str, data: bytes, wall_s: float) -> Any:
+        raise AssertionError("the page cleaned again")
+
+    monkeypatch.setattr(sandbox, "run", unused)
+    admin(saver, "UPDATE jobs SET state = 'queued', next_run_at = now() WHERE id = %s", job)
+    unstored = {extracting.EXTRACT: extracting.handler(config.model_copy(update={"object_store_path": None}), engine)}
+    assert worker.cycle(engine, unstored, timedelta(seconds=30))
+    assert [row[1:4] for row in jobs_of(saver)] == [("succeeded", 2, None)]
+    assert [row[0] for row in versions(saver)] == [made_id]
+    assert resource(saver, url)[1:6] == ("ready", made_id, revision + 1, "zh-CN", "页的标题")
+
+
+@pytest.mark.parametrize("status", ["candidate", "rejected"])
+def test_a_version_there_that_is_not_validated_is_not_made_current(
+    saver: Saver, site: Site, run: Callable[..., None], status: str
+) -> None:
+    """R1-F04: a version of the same original, parser and pipeline that is not validated holds the key a new one would
+    take: it is not made current, and the job fails (version_not_validated), the resource failed."""
+    url = fetched(saver, site, run)
+    run()
+    ((job, *_),) = jobs_of(saver)
+    ((made_id, *_),) = versions(saver)
+    made, *_ = resource(saver, url)
+    admin(saver, "UPDATE resources SET current_version_id = NULL, processing_state = 'partial' WHERE id = %s", made)
+    admin(saver, "UPDATE content_versions SET status = %s WHERE id = %s", status, made_id)
+    admin(saver, "UPDATE jobs SET state = 'queued', next_run_at = now() WHERE id = %s", job)
+    run(extracts_run=1)
+    assert [row[1:4] for row in jobs_of(saver)] == [("failed", 2, "version_not_validated")]
+    assert [(row[0], row[10]) for row in versions(saver)] == [(made_id, status)]
+    assert resource(saver, url)[1:3] == ("failed", None)
+
+
+def test_the_write_back_checks_the_resource_under_its_lock(saver: Saver, site: Site, run: Callable[..., None]) -> None:
+    """R1-F07: another transaction holds the resource's row and points it at no original; the write-back waits for it
+    (FOR UPDATE), then reads it as committed: no version, the resource as the other left it. Read without the lock,
+    the write-back would see the row as it was, write the version and make it current once the other committed."""
+    url = fetched(saver, site, run)
+    made, *_ = resource(saver, url)
+    with saver.db.admin() as holder, holder.transaction():
+        holder.execute("SELECT 1 FROM resources WHERE id = %s FOR UPDATE", (made,))
+        holder.execute("UPDATE resources SET source_artifact_id = NULL WHERE id = %s", (made,))
+        extraction = behind(saver, holder, lambda: run(extracts_run=1))
+    extraction.finish()
+    assert ([row[1] for row in jobs_of(saver)], versions(saver)) == (["succeeded"], [])
+    assert resource(saver, url)[1:3] == ("partial", None)
+    ended(saver)
+
+
+def test_a_title_changed_while_the_write_back_waits_is_kept(saver: Saver, site: Site, run: Callable[..., None]) -> None:
+    """R3-F06: another transaction holds the resource's row and changes only its title, as a user's edit does; the
+    write-back waits for it (FOR UPDATE), then compares the title as committed (MAKE_CURRENT): the version is made
+    current, revision one more than the edit left it, the title the user's."""
+    url = fetched(saver, site, run)
+    made, *_ = resource(saver, url)
+    revision = resource(saver, url)[3]
+    with saver.db.admin() as holder, holder.transaction():
+        holder.execute("SELECT 1 FROM resources WHERE id = %s FOR UPDATE", (made,))
+        holder.execute(
+            "UPDATE resources SET title = %s, revision = revision + 1, user_revision = user_revision + 1 WHERE id = %s",
+            ("使用者的标题", made),
+        )
+        extraction = behind(saver, holder, lambda: run(extracts_run=1))
+    extraction.finish()
+    ((made_id, *_),) = versions(saver)
+    assert [row[1] for row in jobs_of(saver)] == ["succeeded"]
+    assert resource(saver, url)[1:4] + resource(saver, url)[5:6] == ("ready", made_id, revision + 2, "使用者的标题")
+    ended(saver)
+
+
+def test_a_page_with_no_language_leaves_the_resource_s_language_set_before(
+    saver: Saver, site: Site, run: Callable[..., None]
+) -> None:
+    """R1-F08: a language the resource had stays when the page names none."""
+    url = fetched(saver, site, run, FILLER.encode())
+    admin(saver, "UPDATE resources SET content_language = 'en' WHERE id = %s", resource(saver, url)[0])
+    revision = resource(saver, url)[3]
+    run()
+    ((made_id, *_),) = versions(saver)
+    assert resource(saver, url)[1:5] == ("ready", made_id, revision + 1, "en")
+
+
+def test_a_record_the_parent_cannot_read_is_not_trusted(
+    saver: Saver, site: Site, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R1-F06: the child answered, but the parent cannot read the record's head from the original it checked: the
+    child read another, or lied (PARSER_OUTPUT)."""
+    url = fetched(saver, site, run)
+
+    def unread(record: bytes) -> page.Captured:
+        raise page.NotAPage("WARC_INVALID")
+
+    monkeypatch.setattr(page, "read_record", unread)  # the parent's: the child reads with its own
+    run(extracts_run=1)
+    failed_for_good(saver, url, "PARSER_OUTPUT")
+
+
+def test_a_version_not_validated_written_meanwhile_is_not_made_current(
+    saver: Saver, site: Site, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R1-F04: while the child ran, the version of the same original, parser and pipeline was written, not validated:
+    the write-back finds it under the resource's lock and does not make it current; the attempt is tried again
+    (handler_error), and the next one fails the job (version_not_validated)."""
+    url = fetched(saver, site, run)
+    made, *_ = resource(saver, url)
+    real = sandbox.run
+
+    def meanwhile(entry: str, data: bytes, wall_s: float) -> Any:
+        found = real(entry, data, wall_s)
+        admin(
+            saver,
+            """INSERT INTO content_versions(workspace_id, resource_id, raw_artifact_id, canonical_ast, content_hash,
+                                            source_hash, parser_version, pipeline_version, status, author_kind)
+               SELECT r.workspace_id, r.id, a.id, '{}', repeat('0', 64), a.sha256, %s, %s, 'rejected', 'parser'
+               FROM resources r JOIN artifacts a ON a.id = r.source_artifact_id WHERE r.id = %s""",
+            extracting.PARSER_VERSION,
+            extracting.PIPELINE_VERSION,
+            made,
+        )
+        return found
+
+    monkeypatch.setattr(sandbox, "run", meanwhile)
+    run(extracts_run=1)
+    assert [row[1:4] for row in jobs_of(saver)] == [("retry_wait", 1, "handler_error")]
+    assert resource(saver, url)[1:3] == ("partial", None)
+    due_now(saver)
+    run(extracts_run=1)
+    assert [row[1:4] for row in jobs_of(saver)] == [("failed", 2, "version_not_validated")]
+    assert resource(saver, url)[1:3] == ("failed", None)
+
+
+@pytest.mark.parametrize("when", ["before", "while the page was cleaned", "while the write-back waited"])
+def test_a_resource_pointed_at_another_original_gets_no_version_of_this_one(
+    saver: Saver, site: Site, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch, when: str
+) -> None:
+    """R2-F07: the resource points at another original of the workspace (another hash) before the attempt, while the
+    child ran, or while the write-back waited for its row: this job's original is not made its version, and the item
+    ends all the same."""
+    url = fetched(saver, site, run)
+    made, *_ = resource(saver, url)
+    other = another_original(saver, site, run)
+    if when == "before":
+        admin(saver, REPOINT, other, made)
+        run()
+    elif when == "while the page was cleaned":
+        real = sandbox.run
+
+        def meanwhile(entry: str, data: bytes, wall_s: float) -> Any:
+            found = real(entry, data, wall_s)
+            admin(saver, REPOINT, other, made)
+            return found
+
+        monkeypatch.setattr(sandbox, "run", meanwhile)
+        run()
+    else:
+        with saver.db.admin() as holder, holder.transaction():
+            holder.execute("SELECT 1 FROM resources WHERE id = %s FOR UPDATE", (made,))
+            holder.execute(REPOINT, (other, made))
+            extraction = behind(saver, holder, lambda: run(extracts_run=1))
+        extraction.finish()
+    assert ([row[1] for row in jobs_of(saver)], versions(saver)) == (["succeeded", "cancelled"], [])
+    assert resource(saver, url)[1:3] + resource(saver, url)[6:] == ("partial", None, other)
+    ((*_, ingestion, _, _, _), _) = jobs_of(saver)
+    status = saver.status(str(ingestion))
+    assert (status["status"], [item["status"] for item in status["items"]]) == ("completed", ["succeeded"])
+
+
+def test_a_version_used_is_read_under_its_row_s_lock(saver: Saver, site: Site, run: Callable[..., None]) -> None:
+    """R2-F01: the version there is made current under its row's lock (FOR SHARE): another transaction that holds the
+    row and rejects the version is waited for, and the write-back reads it as committed: it is not made current, the
+    attempt is tried again (handler_error) and the next fails the job (version_not_validated). Read without the lock,
+    the write-back would not wait, and would make the rejected version current."""
+    url = fetched(saver, site, run)
+    run()
+    ((job, *_),) = jobs_of(saver)
+    ((made_id, *_),) = versions(saver)
+    made, *_ = resource(saver, url)
+    admin(saver, "UPDATE resources SET current_version_id = NULL, processing_state = 'partial' WHERE id = %s", made)
+    admin(saver, "UPDATE jobs SET state = 'queued', next_run_at = now() WHERE id = %s", job)
+    with saver.db.admin() as holder, holder.transaction():
+        holder.execute("UPDATE content_versions SET status = 'rejected' WHERE id = %s", (made_id,))
+        extraction = behind(saver, holder, lambda: run(extracts_run=1))
+    extraction.finish()
+    assert [row[1:4] for row in jobs_of(saver)] == [("retry_wait", 2, "handler_error")]
+    assert resource(saver, url)[1:3] == ("partial", None)
+    due_now(saver)
+    run(extracts_run=1)
+    assert [row[1:4] for row in jobs_of(saver)] == [("failed", 3, "version_not_validated")]
+    assert [(row[0], row[10]) for row in versions(saver)] == [(made_id, "rejected")]
+    assert resource(saver, url)[1:3] == ("failed", None)
+
+
+@pytest.mark.parametrize("where", ["reading the resource", "using the version there", "reading the store", "checking"])
+def test_a_lease_lost_anywhere_in_the_attempt_writes_nothing(
+    saver: Saver,
+    site: Site,
+    run: Callable[..., None],
+    engine: Engine,
+    config: AppConfig,
+    monkeypatch: pytest.MonkeyPatch,
+    where: str,
+) -> None:
+    """R2-F02: the heartbeat finds the lease lost (the database may still hold it) as the attempt reads the resource
+    (one that no longer wants its body), finds the version there, reads the store (it cannot), or checks the child's
+    answer: the attempt is dropped, whatever it came to (ADR-058 point 4)."""
+    url = fetched(saver, site, run)
+    made, *_ = resource(saver, url)
+    before = versions(saver)
+    lost, used = threading.Event(), config
+    if where == "reading the resource":
+        admin(saver, "UPDATE resources SET type = 'website', subtype = 'bookmark' WHERE id = %s", made)
+    elif where == "using the version there":
+        run()
+        ((job, *_),) = jobs_of(saver)
+        before = versions(saver)
+        admin(saver, "UPDATE resources SET current_version_id = NULL, processing_state = 'partial' WHERE id = %s", made)
+        admin(saver, "UPDATE jobs SET state = 'queued', next_run_at = now() WHERE id = %s", job)
+    elif where == "reading the store":
+        used = config.model_copy(update={"object_store_path": None})
+    if where == "checking":
+        real_read = page.read_record
+
+        def read(record: bytes) -> page.Captured:
+            lost.set()  # after the child answered
+            return real_read(record)
+
+        monkeypatch.setattr(page, "read_record", read)  # the parent's: the child reads with its own
+    else:
+        real_scope = extracting._scope
+
+        def scope(conn: Any, ws: Any) -> None:
+            lost.set()  # as the attempt begins to read
+            real_scope(conn, ws)
+
+        monkeypatch.setattr(extracting, "_scope", scope)
+    state = resource(saver, url)[1:4]
+    claimed = jobs.claim(engine, saver.account.workspace_id, [extracting.EXTRACT])
+    assert claimed is not None
+    assert isinstance(extracting.run(engine, used, claimed, lost), worker.Drop)
+    assert (versions(saver), resource(saver, url)[1:4]) == (before, state)
+
+
+@pytest.mark.parametrize(
+    ("comes_to", "waits_for"),
+    [("a version", "resources"), ("no version", "ingestions"), ("a version", "jobs"), ("no version", "jobs")],
+)
+def test_a_lease_lost_while_the_write_back_waited_writes_nothing(
+    saver: Saver,
+    site: Site,
+    run: Callable[..., None],
+    engine: Engine,
+    config: AppConfig,
+    comes_to: str,
+    waits_for: str,
+) -> None:
+    """R2-F02, R3-F01: the attempt came to a version, or to none (the resource no longer an article); its write-back
+    waits for a row another transaction holds (the resource's, the save's, or the job's, which the write-back takes
+    last), and the heartbeat finds the lease lost meanwhile: under the locks it waited for, the write-back sees it and
+    rolls back (LeaseLost: the worker writes nothing), the job and the item as the database has them."""
+    url = fetched(saver, site, run)
+    made, *_ = resource(saver, url)
+    ((*_, ingestion, _, _, _),) = jobs_of(saver)
+    if comes_to == "no version":
+        admin(saver, NOT_AN_ARTICLE, made)
+    claimed = jobs.claim(engine, saver.account.workspace_id, [extracting.EXTRACT])
+    assert claimed is not None
+    lost = threading.Event()
+    outcome = extracting.run(engine, config, claimed, lost)
+    assert isinstance(outcome, worker.Done)
+    lock = {
+        "resources": ("SELECT 1 FROM resources WHERE id = %s FOR UPDATE", made),
+        "ingestions": ("SELECT 1 FROM ingestions WHERE id = %s FOR UPDATE", ingestion),
+        "jobs": ("SELECT 1 FROM jobs WHERE id = %s FOR UPDATE", claimed.id),
+    }[waits_for]
+    with saver.db.admin() as holder, holder.transaction():
+        holder.execute(lock[0], (lock[1],))
+        written = behind(saver, holder, lambda: jobs.complete(engine, claimed, outcome.write))
+        lost.set()
+    with pytest.raises(jobs.LeaseLost):
+        written.finish()
+    assert ([row[1] for row in jobs_of(saver)], versions(saver)) == (["running"], [])
+    assert resource(saver, url)[1:3] == ("partial", None)
+    assert saver.status(str(ingestion))["status"] == "processing"
+
+
+def test_an_answer_for_an_original_that_is_not_a_page_is_not_trusted(
+    saver: Saver, site: Site, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R2-F05: the original is no page (text/plain); a child that answers a document for it all the same, of the
+    record's address and time, lied: the parent reads the record's media type itself (PARSER_OUTPUT)."""
+    url = fetched(saver, site, run, b"plain text", ("Content-Type", "text/plain"))
+    real = sandbox.run
+    plain, html = b"\r\nContent-Type: text/plain\r\n", b"\r\nContent-Type: text/html\r\n"
+
+    def as_html(entry: str, data: bytes, wall_s: float) -> Any:
+        assert data.count(plain) == 1
+        return real(entry, data.replace(plain, html), wall_s)
+
+    monkeypatch.setattr(sandbox, "run", as_html)
+    run(extracts_run=1)
+    failed_for_good(saver, url, "PARSER_OUTPUT")
+
+
+PICTURED = (
+    '<html lang="zh-CN"><body><article><h1>标题</h1><p>正文第一段。</p><img src="/i.png" alt="图">'
+    f'<blockquote><p>引用</p><img src="/j.png" alt="二"></blockquote>{FILLER}</article></body></html>'
+).encode()
+
+
+def test_a_page_s_images_are_missing_naming_no_artifact(saver: Saver, site: Site, run: Callable[..., None]) -> None:
+    """The stage archives no image (image localization is not this slice's): each is missing, naming no artifact."""
+    url = fetched(saver, site, run, PICTURED)
+    run()
+    ((made_id, _, _, ast, *_),) = versions(saver)
+    images = [block["attrs"] for block in canonical.walk(ast["blocks"]) if block["type"] == "image"]
+    assert [(image["image_state"], image["artifact_id"], image["alt"]) for image in images] == [
+        ("missing", None, "图"),
+        ("missing", None, "二"),
+    ]
+    assert resource(saver, url)[1:3] == ("ready", made_id)
+
+
+@pytest.mark.parametrize(
+    ("where", "state", "named"),
+    [
+        (lambda blocks: blocks[2], "archived", True),
+        (lambda blocks: blocks[3]["children"][1], "archived", True),
+        (lambda blocks: blocks[2], "missing", True),
+        (lambda blocks: blocks[3]["children"][1], "excluded", False),
+    ],
+    ids=["archived", "archived in a quote", "missing naming an artifact", "excluded"],
+)
+def test_an_image_the_stage_did_not_make_is_not_trusted(
+    saver: Saver,
+    site: Site,
+    run: Callable[..., None],
+    monkeypatch: pytest.MonkeyPatch,
+    where: Callable[[list[Any]], dict[str, Any]],
+    state: str,
+    named: bool,
+) -> None:
+    """R2-F06: an image that names an artifact would name one no version_artifacts row holds (docs/06), and one in
+    another state is not the stage's: the child lied (PARSER_OUTPUT), however well its hash is made."""
+    url = fetched(saver, site, run, PICTURED)
+    real = sandbox.run
+
+    def made_up(entry: str, data: bytes, wall_s: float) -> Any:
+        found = real(entry, data, wall_s)
+        image = where(found["blocks"])
+        assert image["type"] == "image"
+        _attrs(image, image["attrs"] | {"image_state": state, "artifact_id": str(uuid.uuid4()) if named else None})
+        return found
+
+    monkeypatch.setattr(sandbox, "run", made_up)
+    run(extracts_run=1)
+    failed_for_good(saver, url, "PARSER_OUTPUT")
+
+
+def test_a_locator_of_2048_characters_is_a_report_s(
+    saver: Saver, site: Site, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R2-F04: the bound is extract's own (a locator's last 2048 characters): one that long is kept."""
+    url = fetched(saver, site, run)
+    real = sandbox.run
+
+    def long(entry: str, data: bytes, wall_s: float) -> Any:
+        found = real(entry, data, wall_s)
+        found["report"]["removed"][0]["locator"] = "x" * 2048
+        return found
+
+    monkeypatch.setattr(sandbox, "run", long)
+    run()
+    ((made_id, *_, report, _, _),) = versions(saver)
+    assert report["removed"][0]["locator"] == "x" * 2048
+    assert resource(saver, url)[1:3] == ("ready", made_id)
+
+
+def test_an_attempt_that_raised_once_the_lease_was_lost_writes_nothing(
+    saver: Saver,
+    site: Site,
+    run: Callable[..., None],
+    engine: Engine,
+    config: AppConfig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R3-F02: the heartbeat finds the lease lost, and the attempt then raises (here the child cannot be started): the
+    worker writes nothing, not even at the job's last attempt (no handler_error, the resource not failed)."""
+    url = fetched(saver, site, run)
+    ((job, *_),) = jobs_of(saver)
+    admin(saver, "UPDATE jobs SET attempt = max_attempts - 1 WHERE id = %s", job)
+    events: list[threading.Event] = []
+
+    def unstartable(entry: str, data: bytes, wall_s: float) -> Any:
+        events[0].set()  # the worker's own event: its heartbeat finds the lease lost
+        raise OSError("the child cannot be started")
+
+    def handled(claimed: jobs.Claimed, lost: threading.Event) -> worker.Outcome:
+        events.append(lost)
+        return extracting.run(engine, config, claimed, lost)
+
+    monkeypatch.setattr(sandbox, "run", unstartable)
+    assert worker.cycle(engine, {extracting.EXTRACT: worker.Handler(handled)}, timedelta(seconds=30))
+    assert [row[1:4] for row in jobs_of(saver)] == [("running", 3, None)]
+    assert resource(saver, url)[1:3] == ("partial", None)
+
+
+def test_an_unsafe_role_found_is_raised_though_the_lease_was_lost(
+    saver: Saver,
+    site: Site,
+    run: Callable[..., None],
+    engine: Engine,
+    config: AppConfig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R3-F02: the worker stops on a role that could bypass row-level security, wherever it is found: that error is
+    not dropped with the attempt."""
+    fetched(saver, site, run)
+    claimed = jobs.claim(engine, saver.account.workspace_id, [extracting.EXTRACT])
+    assert claimed is not None
+    lost = threading.Event()
+
+    def unsafe(entry: str, data: bytes, wall_s: float) -> Any:
+        lost.set()
+        raise RuntimeRoleError("found")
+
+    monkeypatch.setattr(sandbox, "run", unsafe)
+    with pytest.raises(RuntimeRoleError):
+        extracting.run(engine, config, claimed, lost)
+
+
+@pytest.mark.parametrize("ends", ["with its version", "failed for good"])
+def test_the_resource_is_never_dated_before_what_its_write_back_waited_for(
+    saver: Saver, site: Site, run: Callable[..., None], ends: str
+) -> None:
+    """R3-F06: the write-back waits for the resource's row, which another transaction holds and dates (a save merging
+    into it does so); the resource's updated_at is never before that date: it is taken once the row is locked, with
+    its version and when the extraction fails for good."""
+    if ends == "with its version":
+        url = fetched(saver, site, run)
+    else:
+        url = fetched(saver, site, run, b"plain text", ("Content-Type", "text/plain"))
+    made, *_ = resource(saver, url)
+    with saver.db.admin() as holder, holder.transaction():
+        holder.execute("SELECT 1 FROM resources WHERE id = %s FOR UPDATE", (made,))
+        extraction = behind(saver, holder, lambda: run(extracts_run=1))
+        dated = holder.execute(
+            "UPDATE resources SET updated_at = clock_timestamp() WHERE id = %s RETURNING updated_at", (made,)
+        ).fetchone()
+    assert dated is not None
+    extraction.finish()
+    ((state, changed),) = saver.rows(
+        "SELECT processing_state, updated_at FROM resources WHERE workspace_id = %s AND id = %s",
+        saver.account.workspace_id,
+        made,
+    )
+    assert (state, changed >= dated[0]) == ("ready" if ends == "with its version" else "failed", True)
+
+
+@pytest.mark.parametrize("titled", [False, True], ids=["no title", "its own title"])
+def test_a_version_written_meanwhile_is_used(
+    saver: Saver, site: Site, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch, titled: bool
+) -> None:
+    """R3-F08: while the child ran, another run wrote the validated version of the same original, parser and pipeline
+    (its language another): the write-back finds it (the key's conflict) and makes it current at once. The job
+    succeeds at its first attempt, no second version, the original its source once, the resource's revision one more,
+    its language that version's, and its title (ADR-059: a version with none titles nothing); the item ends."""
+    url = fetched(saver, site, run)
+    made, *_ = resource(saver, url)
+    revision = resource(saver, url)[3]
+    real = sandbox.run
+    ast = {"language": "en"} | ({"title": "另一次的标题", "source": {"url": url}} if titled else {})
+
+    def meanwhile(entry: str, data: bytes, wall_s: float) -> Any:
+        found = real(entry, data, wall_s)
+        admin(
+            saver,
+            """INSERT INTO content_versions(workspace_id, resource_id, raw_artifact_id, canonical_ast, content_hash,
+                                            source_hash, parser_version, pipeline_version, status, author_kind)
+               SELECT r.workspace_id, r.id, a.id, CAST(%s AS jsonb), repeat('0', 64), a.sha256, %s, %s,
+                      'validated', 'parser'
+               FROM resources r JOIN artifacts a ON a.id = r.source_artifact_id WHERE r.id = %s""",
+            json.dumps(ast),
+            extracting.PARSER_VERSION,
+            extracting.PIPELINE_VERSION,
+            made,
+        )
+        return found
+
+    monkeypatch.setattr(sandbox, "run", meanwhile)
+    run(extracts_run=1)
+    ((there, *_),) = versions(saver)
+    assert [row[1:4] for row in jobs_of(saver)] == [("succeeded", 1, None)]
+    assert resource(saver, url)[1:6] == ("ready", there, revision + 1, "en", "另一次的标题" if titled else url)
+    sources = "SELECT version_id, artifact_id, role FROM version_artifacts WHERE workspace_id = %s"
+    assert saver.rows(sources, saver.account.workspace_id) == [(there, resource(saver, url)[6], "source")]
+    ended(saver)
+
+
+def test_a_folded_promotion_is_kept_in_the_version(saver: Saver, site: Site, run: Callable[..., None]) -> None:
+    """ADR-056 point 10: a follow promotion is kept folded (a paragraph, attrs.folded true), listed in the report."""
+    body = f"<article><h1>标题</h1><p>正文第一段，足够长的正文。</p>{FILLER}<p>欢迎关注我们</p></article>".encode()
+    url = fetched(saver, site, run, body)
+    run()
+    ((made_id, _, _, ast, *_, report, _, _),) = versions(saver)
+    folded = [(block["type"], block["text"], block["id"]) for block in canonical.walk(ast["blocks"])
+              if "folded" in block["attrs"]]  # fmt: skip
+    assert [kind_text for *kind_text, _ in folded] == [["paragraph", "欢迎关注我们"]]
+    assert report["folded"] == [folded[0][2]]
+    assert resource(saver, url)[1:3] == ("ready", made_id)
