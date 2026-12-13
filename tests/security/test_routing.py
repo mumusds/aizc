@@ -14,6 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from typing import Any
 
+import psycopg
 import pytest
 import test_egress
 from conftest import Account, LiveDatabase
@@ -502,3 +503,43 @@ def test_an_article_that_may_still_be_kept_as_a_link_is_sent_as_the_stricter_of_
     during.append(lambda: prefer(live_db, account.workspace_id, account.user_id, website="local_only"))
     assert refused(engine, config, call(account, to_model, article)) == reason  # at the last
     assert (len(looked_up), len(endpoint.requests)) == (2, 1)
+
+
+def test_an_article_read_while_the_last_decision_waits_for_it_is_sent_as_its_type(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    recorders: Callable[..., Recorder], remote_allowed: None, monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """R3-F02, ADR-031 points 1 and 2, ADR-060 point 7: a website's default local_only, an article's remote_allowed;
+    generation_private names a model on this host, generation_public none. An article whose save's item is processing
+    may still be kept as a link: its content goes to the private slot (positive control). While the model's name is
+    looked up (the first decision passed, the run recorded), another transaction locks the article's row (FOR UPDATE,
+    as the extraction's write-back does) and ends the item (the page read, an article). The last decision waits for
+    that row; once the other commits, it reads the item as committed, not as it was when its statement began: the
+    article's own policy, whose slot names no model. Not routed, and the model gets nothing more."""
+    account = make_account()
+    settings(live_db, account)
+    endpoint = recorders()
+    address = f"http://models.test:{endpoint.port}/v1"
+    during = name_lookups(monkeypatch)
+    model = HostModel(base_url=address, provider_type=ADAPTER, role="generation", model_name="m")
+    config = cfg(live_config, model, allowed=allow(endpoint))
+    to_model = entry(live_db, account, "host", address)
+    routing(live_db, account, generation_public=None, generation_private=to_model)
+    prefer(live_db, account.workspace_id, account.user_id, website="local_only")
+    article = add_resource(live_db, account, "article")
+    item = saved(live_db, account, article, "processing")
+    assert send(engine, config, call(account, to_model, article), timeout=5).status == 200
+    assert len(endpoint.requests) == 1
+    with psycopg.connect(live_db.admin_url) as holder, ThreadPoolExecutor(1) as pool:
+
+        def hold() -> None:
+            holder.execute("SELECT 1 FROM resources WHERE id = %s FOR UPDATE", (article,))
+            holder.execute("UPDATE ingestion_items SET state = 'succeeded' WHERE id = %s", (item,))
+
+        during.append(hold)
+        sending = pool.submit(refused, engine, config, call(account, to_model, article))
+        assert waiting_on_a_lock(live_db, "FROM resources"), "the last decision did not wait"
+        holder.commit()
+        assert sending.result(timeout=10) == "not_routed"
+    assert len(endpoint.requests) == 1
+    assert runs(live_db, account)[-1] == ("failed", {"error": "not_routed"})

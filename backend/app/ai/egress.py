@@ -186,7 +186,10 @@ INSTANCE_FOR_SHARE = "SELECT value FROM instance_settings WHERE key = 'allow_rem
 # ordered by its row; a writer of members' preferences or of memberships takes the workspace row FOR NO KEY UPDATE
 # first, which waits for a request being written (FOR SHARE), while foreign key checks (FOR KEY SHARE) do not.
 WORKSPACE_FOR_SHARE = "SELECT 1 FROM workspaces WHERE id = :ws FOR SHARE"
-POLICIES_FOR_SHARE = policy.READ_CALLABLE + " ORDER BY r.id FOR SHARE OF r"  # a resource in the trash: not found
+# The last decision's resources: their rows locked first, in id order, then read by a statement of their own
+# (READ_CALLABLE: a resource in the trash is not found), whose snapshot comes after the locks. What a writer that held
+# one committed is seen then, its save's item ended too (policy.SETTLING reads the items, which no lock here covers).
+RESOURCES_FOR_SHARE = "SELECT id FROM resources WHERE workspace_id = :ws AND id = ANY(:ids) ORDER BY id FOR SHARE"
 # What changes the day's spending, or checks it, is ordered by the workspace's settings row (ADR-036 point 5): recording
 # a remote run (its budget checked and its ceiling reserved), taking it before the entry as setAISettings does, and
 # settling one. The last decision holds it FOR SHARE while the request is written, so neither comes in between.
@@ -890,8 +893,10 @@ def _decided_again(
                 if generation:
                     _bound(conn, end)
                     conn.execute(text(WORKSPACE_FOR_SHARE), params)
+                    _bound(conn, end)
+                    conn.execute(text(RESOURCES_FOR_SHARE), ids)
                 _bound(conn, end)
-                resources = conn.execute(text(POLICIES_FOR_SHARE if generation else policy.READ_CALLABLE), ids).all()
+                resources = conn.execute(text(policy.READ_CALLABLE), ids).all()
                 day = None
                 if remote:  # under the settings row, so no reservation or settlement comes in between
                     _bound(conn, end)

@@ -683,9 +683,10 @@ def _merge(
     prototype does (design/web/app.js); an AI policy no looser for this save's content or the resource's
     (merged_policy; while the resource may still be kept as a link, its own and that of this save's content, an
     article none of its requests named one (`named`: /网页), the stricter of an article's and a website's: ADR-060
-    point 7), the members' preferences held before the row is locked (policy.HOLD_PREFERENCES); its revisions up, as
-    for any change; its times those of this statement, after the row's lock (now() is the transaction's start, which
-    may come before the resource was made)."""
+    point 7; a save naming an article ends that, so the policy the resource had is written on it when what it would
+    inherit after is looser), the members' preferences held before the row is locked (policy.HOLD_PREFERENCES); its
+    revisions up, as for any change; its times those of this statement, after the row's lock (now() is the
+    transaction's start, which may come before the resource was made)."""
     w.execute(policy.HOLD_PREFERENCES, {"ws": ws})
     held = w.execute(  # the row first, locked: merges of one resource take turns
         text("SELECT id FROM resources WHERE workspace_id = :ws AND id = :id FOR UPDATE"), {"ws": ws, "id": resource}
@@ -707,6 +708,14 @@ def _merge(
         effective[this_save],
         made["type"] == row.type,
     )
+    # Once this save has joined, one naming the resource an article (policy.NAMED_ARTICLE) ends SETTLING: the page is
+    # no longer kept as a link, and what it inherits is an article's alone. When that is looser than the policy it had,
+    # the policy it had is written on it (docs/12 section 3: no automatic rule makes content easier to send).
+    after = policy.effective_from_rows(
+        [(row.id, row.type, merged, row.preferences, row.settling and not named)], {row.id}
+    )[row.id].policy
+    if policy.STRICTNESS[effective[row.id].policy] > policy.STRICTNESS[after]:
+        merged = effective[row.id].policy
     w.execute(
         text(
             """UPDATE resources SET updated_at = statement_timestamp(), deleted_at = NULL,

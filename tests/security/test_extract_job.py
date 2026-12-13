@@ -561,14 +561,21 @@ def test_while_a_page_may_be_kept_as_a_link_its_policy_is_the_stricter_of_the_tw
 
 
 @pytest.mark.parametrize(
-    ("preferred", "after"),
+    ("preferred", "own", "after"),
     [
-        ({"article": "local_only"}, ("local_only", "local_only")),
-        ({"article": "disabled", "website": "local_only"}, ("disabled", "disabled")),
-        ({}, ("inherit", "remote_allowed")),
-        ({"website": "local_only"}, ("inherit", "local_only")),
+        ({"article": "local_only"}, None, ("local_only", "local_only")),
+        ({"article": "disabled", "website": "local_only"}, None, ("disabled", "disabled")),
+        ({}, None, ("inherit", "remote_allowed")),
+        ({"website": "local_only"}, None, ("inherit", "local_only")),
+        ({"article": "local_only", "website": "remote_allowed"}, "disabled", ("disabled", "disabled")),
     ],
-    ids=["an article's stricter", "an article's stricter still", "the same", "a website's stricter"],
+    ids=[
+        "an article's stricter",
+        "an article's stricter still",
+        "the same",
+        "a website's stricter",
+        "its own disabled",
+    ],
 )
 def test_a_page_kept_as_a_link_is_sent_no_more_easily_than_before(
     saver: Saver,
@@ -576,15 +583,19 @@ def test_a_page_kept_as_a_link_is_sent_no_more_easily_than_before(
     run: Callable[..., None],
     engine: Engine,
     preferred: dict[str, str],
+    own: str | None,
     after: tuple[str, str],
 ) -> None:
     """R1-F01 (docs/12 section 3: an automatic rule leaves no content easier to send than before it ran): kept as a
     link, a page whose policy is inherited keeps the stricter one it had while it might stay an article, written on it
-    when a website's default is looser; a website's default when that is as strict."""
+    when a website's default is looser; a website's default when that is as strict. R3-F04: a page saved with a policy
+    of its own (disabled) keeps it, above both defaults (docs/12 section 3), before and after: an article's default
+    (local_only), stricter than a website's, is not written over it."""
     prefer(saver, **preferred)
     site.routes["/a"] = reply(200, SHORT, HTML)
     url = link(site, "/a")
-    saver.save(url)
+    fields: dict[str, Any] = {"options": {"ai_policy": own}} if own else {}
+    saver.save(url, **fields)
     run(extracts_run=0)
     during = effective_of(engine, saver, url)[1]
     run()
@@ -625,6 +636,56 @@ def test_a_save_of_another_type_merged_while_a_page_may_be_kept_as_a_link_takes_
     run()
     assert kept(saver, url)[:2] == ("website", "bookmark")
     assert effective_of(engine, saver, url) == ("disabled", "disabled")
+
+
+NAMING = {"hints": {"type_hint": "article"}}  # a save naming its page an article (/网页)
+NAMING_ITS_OWN = {**NAMING, "options": {"ai_policy": "remote_allowed"}}  # and with a policy of its own
+
+
+@pytest.mark.parametrize(
+    ("website", "second", "after", "kind"),
+    [
+        ("local_only", NAMING, ("local_only", "local_only"), ("article", None)),
+        ("disabled", NAMING, ("disabled", "disabled"), ("article", None)),
+        ("disabled", NAMING_ITS_OWN, ("disabled", "disabled"), ("article", None)),
+        ("remote_allowed", NAMING, ("inherit", "remote_allowed"), ("article", None)),
+        ("local_only", {}, ("inherit", "local_only"), ("website", "bookmark")),
+    ],
+    ids=[
+        "a website's local_only", "a website's disabled", "the second its own remote_allowed", "as strict",
+        "the second naming none",
+    ],
+)  # fmt: skip
+def test_a_save_merged_while_a_page_may_be_kept_as_a_link_leaves_it_no_easier_to_send(
+    saver: Saver,
+    site: Site,
+    run: Callable[..., None],
+    engine: Engine,
+    website: str,
+    second: dict[str, Any],
+    after: tuple[str, str],
+    kind: tuple[str, str | None],
+) -> None:
+    """R3-F01 (docs/12 section 3: an automatic rule leaves no content easier to send than before it ran), ADR-060
+    point 7: an article's default lets content out. A page saved inheriting may still be kept as a link, so its content
+    has the stricter of an article's and a website's default. A second save of its link naming it an article (/网页),
+    inheriting or with remote_allowed of its own, is merged: the page is an article from then on (point 3), and what it
+    inherits an article's alone, so the stricter it had is written on it. The first save's content is sent no more
+    easily than before the merge, and stays so once the page is read (an article: the merge named it one). A website's
+    default as loose as an article's, nothing is written (inherit, as before); a second save naming no type settles
+    nothing, and writes nothing either: the page, kept as a link, inherits a website's default."""
+    prefer(saver, website=website)
+    site.routes["/a"] = reply(200, SHORT, HTML)
+    url = link(site, "/a")
+    saver.save(url)
+    run(extracts_run=0)
+    assert effective_of(engine, saver, url) == ("inherit", website)
+    saver.save(url, **second)
+    run(extracts_run=0)
+    assert effective_of(engine, saver, url) == after
+    run()
+    assert kept(saver, url)[:2] == kind
+    assert effective_of(engine, saver, url) == after
 
 
 def writing(writer: Any, saver: Saver, **by_type: str) -> None:
@@ -751,6 +812,30 @@ def test_a_preference_written_before_a_save_is_merged_is_read_as_committed(
         merging = behind(saver, holder, lambda: run(extracts_run=0))
     merging.finish()
     assert effective_of(engine, saver, url) == ("disabled", "disabled")
+
+
+def test_a_preference_written_while_a_save_is_merged_waits_for_it(
+    saver: Saver, site: Site, run: Callable[..., None], engine: Engine
+) -> None:
+    """R3-F03, a merge, the other order: a page saved with local_only of its own may still be kept as a link; another
+    transaction holds its resource's row when a second save of its link, inheriting, is merged. The merge has taken the
+    workspace row (FOR SHARE) before it waits for the resource's, so a preference writer making a website's default
+    disabled waits for the merge to commit: the merge read the preferences as they were (both defaults letting content
+    out), and the resource keeps its own local_only, the stricter of the two saves'."""
+    site.routes["/a"] = reply(200, SHORT, HTML)
+    url = link(site, "/a")
+    saver.save(url, **OWN)
+    run(extracts_run=0)
+    made, *_ = resource(saver, url)
+    saver.save(url)
+    with saver.db.admin() as holder, holder.transaction():
+        holder.execute("SELECT 1 FROM resources WHERE id = %s FOR UPDATE", (made,))
+        merging = behind(saver, holder, lambda: run(extracts_run=0))
+        writer = Background(lambda: tighten(saver, website="disabled"))
+        assert waits(saver, "workspaces", "NO KEY UPDATE"), "the preference writer did not wait"
+    merging.finish()
+    writer.finish()
+    assert effective_of(engine, saver, url) == ("local_only", "local_only")
 
 
 def test_a_save_naming_an_article_merged_while_the_page_is_read_keeps_it_one(
