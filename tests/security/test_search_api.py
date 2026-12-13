@@ -189,6 +189,7 @@ def test_scope_urls_finds_a_link_by_the_words_it_holds_escaped(searcher: Searche
         ("https://e.org/100%25%E6%9C%89%E6%95%88", "100%有效", True),
         ("https://e.org/a%41b", "a%41b", True),  # an escape is one as written
         ("https://e.org/a%2541b", "a%41b", False),  # the link has "%41" as text: "%2541"
+        ("https://e.org/a%254z", "a%4z", True),  # one hex digit makes no escape
         ("https://e.org/a.b(c)", "a.b(c)", True),  # a URI's own characters are as they are, not a pattern's
         ("https://e.org/axb(c)", "a.b(c)", False),
         ("https://e.org/abbc", "ab+c", False),
