@@ -71,9 +71,12 @@ RESOURCE = """SELECT type, source_artifact_id, current_version_id, source_kind F
 READ = text(RESOURCE)
 LOCK_RESOURCE = text(RESOURCE + " FOR UPDATE")
 LINK = text("SELECT input_url FROM ingestion_items WHERE workspace_id = :ws AND id = :id")  # as written
+# A version's title and source address, each only when it is a JSON string (->> writes any other value as text).
 TITLED = text(
-    """SELECT canonical_ast->>'title' AS title, canonical_ast->'source'->>'url' AS url FROM content_versions
-       WHERE workspace_id = :ws AND id = :id"""
+    """SELECT CASE WHEN jsonb_typeof(canonical_ast->'title') = 'string' THEN canonical_ast->>'title' END AS title,
+              CASE WHEN jsonb_typeof(canonical_ast->'source'->'url') = 'string' THEN canonical_ast->'source'->>'url'
+              END AS url
+       FROM content_versions WHERE workspace_id = :ws AND id = :id"""
 )
 CUT_ESCAPE = re.compile(r"%[0-9A-Fa-f]?\Z")  # an escape a title cut at its length split
 # A run again of the same original, parser and pipeline uses the version there (docs/06: the same content reuses it).
@@ -304,12 +307,13 @@ def _kept(
 
 def _titles(w: jobs.Writes, ws: UUID, item: UUID, version: UUID) -> dict[str, Any]:
     """MAKE_CURRENT's `saved`, the title the save gave the resource (pipeline._resource: its item's link as written),
-    and `page`, whether the version's title is the page's (ADR-059 point 1). A version with no title a resource can
-    take (1 to TITLE_MAX characters) or no source address, as no version this stage writes is, titles nothing."""
+    and `page`, whether the version's title is the page's (ADR-059 point 1). A version made current is read as it is
+    (one there, only its status checked): one with no title a resource can take (a JSON string of 1 to TITLE_MAX
+    characters) or no source address (a JSON string, not empty), as no version this stage writes is, titles nothing."""
     link = w.execute(LINK, {"ws": ws, "id": item}).scalar_one_or_none()
     found = w.execute(TITLED, {"ws": ws, "id": version}).one()
     title, url = found.title, found.url
-    fit = isinstance(title, str) and 0 < len(title) <= extract.TITLE_MAX and isinstance(url, str)
+    fit = isinstance(title, str) and 0 < len(title) <= extract.TITLE_MAX and isinstance(url, str) and url != ""
     return {
         "saved": None if link is None else pipeline.title_of({}, "", link),
         "page": fit and page_titled(title, url),

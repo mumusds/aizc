@@ -151,6 +151,9 @@ const store = {
   // each resource's user tags on the receipts, as the latest-begun status read that gave them has them (share); kept
   // until the receipts go (forget), even for a resource no receipt shows now: a read begun before may still answer
   tags: new Map<string, { begun: number; tags: string[] }>(),
+  // each resource's title on the receipts, kept as its tags are: a save that ended shows its page's title once a later
+  // read of the resource gives it (ADR-059 point 2)
+  titles: new Map<string, { begun: number; title: string }>(),
 };
 
 function change(next: Receipt[]) {
@@ -170,6 +173,7 @@ function stop(id: number) {
 function forget() {
   for (const id of [...store.timers.keys(), ...store.reads.keys()]) stop(id);
   store.tags.clear();
+  store.titles.clear();
   change([]);
 }
 /**
@@ -303,28 +307,39 @@ function follow(id: number, ingestion: string, wait: number, session = store.cur
 }
 
 /**
- * A resource's user tags as the latest-begun status read gave them, on its rows in every receipt of the page (ADR-044
- * point 2: a row shows its resource's tags as they are now). A save that ended is read no more, so a later save merged
- * into its resource, or one read since, tells it; a read begun before the one that gave a resource's tags, answered
- * after it, takes them back on no row, its own included. A row the server gave no tags (null) is left so.
+ * A resource's user tags and title as the latest-begun status read gave them, on its rows in every receipt of the page
+ * (ADR-044 point 2: a row shows its resource's tags as they are now; ADR-059 point 2: its title, the page's once
+ * read). A save that ended is read no more, so a later save merged into its resource, or a read since of one still
+ * under way, tells it; a read begun before the one that gave a resource's tags or title, answered after it, takes them
+ * back on no row, its own included. A row the server gave no tags (null), or no title, is left so.
  */
 function share(status: IngestionStatus, number: number) {
   for (const item of status.items) {
-    if (item.resource_id === null || item.tags === null) continue;
+    if (item.resource_id === null) continue;
     const known = store.tags.get(item.resource_id);
-    if (!known || known.begun < number) store.tags.set(item.resource_id, { begun: number, tags: item.tags });
+    if (item.tags !== null && (!known || known.begun < number)) {
+      store.tags.set(item.resource_id, { begun: number, tags: item.tags });
+    }
+    const titled = store.titles.get(item.resource_id);
+    if (item.title !== null && (!titled || titled.begun < number)) {
+      store.titles.set(item.resource_id, { begun: number, title: item.title });
+    }
   }
   let changed = false;
   const next = store.receipts.map((r) => {
     if (r.status === null) return r;
     let mine = false;
     const items = r.status.items.map((item) => {
-      const tags = item.resource_id === null || item.tags === null ? undefined : store.tags.get(item.resource_id)?.tags;
-      if (tags === undefined || (tags.length === item.tags?.length && tags.every((t, i) => t === item.tags?.[i]))) {
-        return item;
-      }
+      if (item.resource_id === null) return item;
+      const known = item.tags === null ? undefined : store.tags.get(item.resource_id)?.tags;
+      const tags =
+        known === undefined || (known.length === item.tags?.length && known.every((t, i) => t === item.tags?.[i]))
+          ? item.tags
+          : known;
+      const title = item.title === null ? null : (store.titles.get(item.resource_id)?.title ?? item.title);
+      if (tags === item.tags && title === item.title) return item;
       mine = true;
-      return { ...item, tags };
+      return { ...item, tags, title };
     });
     if (!mine) return r;
     changed = true;

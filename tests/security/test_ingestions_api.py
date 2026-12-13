@@ -373,14 +373,21 @@ def test_where_it_came_from_a_type_named_by_the_request_and_a_link_at_the_end_of
     ) == [("bookmark", "https://github.com/a/b", "extension")]  # the full stop after it is the sentence's
 
 
-def test_a_title_is_at_most_500_characters(saver: Saver, run_saves: Callable[[], None]) -> None:
-    """The title the save gives (an article's is its page's once read, ADR-059)."""
+def test_a_title_is_at_most_500_characters(
+    saver: Saver, run_saves: Callable[[], None], run_jobs: Callable[[], None]
+) -> None:
+    """The title the save gives, cut with an ellipsis; an article's is its page's once read all the same (ADR-059: the
+    save's title, cut, is the one the page's replaces; R1-F06)."""
     long_link = "https://example.com/" + "a" * 600
     receipt = saver.save(long_link)
     run_saves()
     (item,) = saver.status(receipt["ingestion_id"])["items"]
     ((title, url),) = saver.rows("SELECT title, original_url FROM resources WHERE id = %s", item["resource_id"])
     assert (len(title), title[-1], url) == (500, "…", long_link)
+    run_jobs()
+    (item,) = saver.status(receipt["ingestion_id"])["items"]
+    assert saver.rows("SELECT title FROM resources WHERE id = %s", item["resource_id"]) == [(PAGE_TITLE,)]
+    assert (item["status"], item["title"]) == ("succeeded", PAGE_TITLE)
 
 
 def test_the_first_job_run_again_makes_nothing_more(

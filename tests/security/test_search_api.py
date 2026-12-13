@@ -178,6 +178,39 @@ def test_scope_urls_finds_a_link_by_the_words_it_holds_escaped(searcher: Searche
     assert all(hit["match_reasons"] == ["original_url"] for hit in hits)
 
 
+@pytest.mark.parametrize(
+    ("link", "word", "found"),
+    [
+        ("https://e.org/%C3%89cole", "école", True),  # the link keeps É as written: either case is looked for
+        ("https://e.org/%C3%89cole", "École", True),
+        ("https://e.org/%C3%A9cole", "ÉCOLE", True),
+        ("https://e.org/%C3%9Cber", "über", True),
+        ("https://e.org/100%25off", "100%off", True),  # a lone % is %25 in the link (links.openable)
+        ("https://e.org/100%25%E6%9C%89%E6%95%88", "100%有效", True),
+        ("https://e.org/a%41b", "a%41b", True),  # an escape is one as written
+        ("https://e.org/a%2541b", "a%41b", False),  # the link has "%41" as text: "%2541"
+        ("https://e.org/a.b(c)", "a.b(c)", True),  # a URI's own characters are as they are, not a pattern's
+        ("https://e.org/axb(c)", "a.b(c)", False),
+        ("https://e.org/abbc", "ab+c", False),
+    ],
+)
+def test_scope_urls_finds_a_link_s_escaped_words_in_either_case_and_its_lone_percents(
+    searcher: Searcher, link: str, word: str, found: bool
+) -> None:
+    """R1-F01, R1-F02: a link holds a character as written, escaped as UTF-8 (its case kept), and a lone % as %25."""
+    linked = searcher.seed("page", type="article", original_url=link)
+    assert searcher.ids(word, scope="urls") == ([linked] if found else [])
+
+
+def test_a_link_s_snippet_is_cut_around_the_first_word_found_escaped(searcher: Searcher) -> None:
+    """R1-F04: a link found by a word's escapes is shown around where they are, not from its start."""
+    link = "https://e.org/" + "a" * 170 + "/%E6%89%8B%E5%86%8C"
+    searcher.seed("page", type="article", original_url=link)
+    (hit,) = searcher.search("手册", scope="urls")["results"]
+    assert hit["match_reasons"] == ["original_url"]
+    assert hit["snippet"].endswith("/%E6%89%8B%E5%86%8C") and not hit["snippet"].startswith("https://")
+
+
 def test_scope_urls_looks_for_the_escaped_words_in_the_link_alone(searcher: Searcher) -> None:
     """A note is text as written: escapes in it are not the words they escape."""
     noted = searcher.seed("备注", type="website", original_url="https://e.org/a", user_note="%E4%B8%AD%E6%96%87")

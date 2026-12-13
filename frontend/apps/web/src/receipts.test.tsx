@@ -530,6 +530,81 @@ test('a read begun before the one that gave a resource its tags, answered after 
   ]);
 });
 
+test("a resource's title read with a later read shows on its rows in every receipt (ADR-059)", async (t) => {
+  const link = 'https://e.org/a';
+  const page = await home(t, {
+    post: (_, n) => {
+      const ingestion = n === 1 ? ID : OTHER;
+      return json(202, { ...RECEIPT, ingestion_id: ingestion, status_url: `/api/v1/ingestions/${ingestion}` });
+    },
+    statuses: [
+      status('processing', [
+        item({ status: 'processing', resource_id: resource(1), resource_type: 'article', title: link }),
+      ]),
+      {
+        ...status('completed', [
+          item({ id: 'b', status: 'duplicate', resource_id: resource(1), resource_type: 'article', title: link }),
+        ]),
+        id: OTHER,
+      },
+      status('completed', [
+        item({ status: 'succeeded', resource_id: resource(1), resource_type: 'article', title: '页的标题' }),
+      ]),
+    ],
+  });
+  await page.type(link);
+  await page.enter();
+  await page.wait(0);
+  await page.type(link);
+  await page.enter();
+  await page.wait(0);
+  assert.deepEqual(
+    page.rows().map((row) => row.title),
+    [link, link],
+  ); // the second save merged and ended: read no more
+  await page.wait(POLL_FIRST_MS); // the first save is read again: its page was read, the article titled by it
+  assert.deepEqual(
+    page.rows().map((row) => row.title),
+    ['页的标题', '页的标题'],
+  );
+});
+
+test('a read begun before the one that gave a resource its title, answered after it, takes it back on no row', async (t) => {
+  let release = () => {};
+  const first = new Promise<void>((resolve) => (release = resolve));
+  const link = 'https://e.org/a';
+  const page = await home(t, {
+    post: (_, n) => {
+      const ingestion = n === 1 ? ID : OTHER;
+      return json(202, { ...RECEIPT, ingestion_id: ingestion, status_url: `/api/v1/ingestions/${ingestion}` });
+    },
+    held: (n) => (n === 1 ? first : undefined), // the first save's read, begun before the second's, answers last
+    statuses: [
+      status('completed', [
+        item({ status: 'succeeded', resource_id: resource(1), resource_type: 'article', title: link }),
+      ]),
+      {
+        ...status('completed', [
+          item({ id: 'b', status: 'duplicate', resource_id: resource(1), resource_type: 'article', title: '页的标题' }),
+        ]),
+        id: OTHER,
+      },
+    ],
+  });
+  await page.type(link);
+  await page.enter();
+  await page.wait(0);
+  await page.type(link);
+  await page.enter();
+  await page.wait(0);
+  release();
+  await page.wait(0);
+  assert.deepEqual(
+    page.rows().map((row) => row.title),
+    ['页的标题', '页的标题'],
+  );
+});
+
 test("a resource's latest tags outlive the receipt that read them: a late read of an earlier one takes none back", async (t) => {
   let release = () => {};
   const first = new Promise<void>((resolve) => (release = resolve));

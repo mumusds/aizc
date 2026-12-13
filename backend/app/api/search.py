@@ -56,16 +56,24 @@ HOST = (
 # The words, numbered, lower-cased in the database as the texts are. Only fixed expressions go into the statements;
 # what the caller sent is always a bound parameter.
 # The words, lower-cased by the database as the texts are, each once (Go and go are one word), numbered in order; and
-# each as a link holds it (links.openable): a character a URI does not hold as it is, percent-escaped as UTF-8 (lower
-# case, as a lower-cased link has it), so an article's link is still found by the words in its path once its title is
-# no longer the link (ADR-059).
-WORDS = """SELECT word, row_number() OVER (ORDER BY first) AS i,
-                  (SELECT string_agg(CASE WHEN c ~ '[a-z0-9._~!$&''()*+,;=:@/?#%-]' THEN c
-                                          ELSE regexp_replace(encode(convert_to(c, 'UTF8'), 'hex'), '(..)', '%\\1', 'g')
+# each as a pattern of the link that holds it (links.openable), to match the link lower-cased: a letter or digit of
+# ASCII, and a character a URI holds as it is, as it is (in brackets: a pattern's own characters are none); a % that
+# starts no escape as %25, as the link writes it; and any other character its UTF-8 escape, of its lower case or of
+# its upper case (the link keeps the case it was written in). So an article's link is still found by the words in its
+# path once its title is no longer the link (ADR-059). The pattern has no repetition: it takes time linear in the link.
+_ESCAPED = "regexp_replace(encode(convert_to({c}, 'UTF8'), 'hex'), '(..)', '%\\1', 'g')"
+WORDS = f"""SELECT word, row_number() OVER (ORDER BY first) AS i,
+                  (SELECT string_agg(CASE WHEN c ~ '[a-z0-9]' THEN c
+                                          WHEN c ~ '[._~!$&''()*+,;=:@/?#-]' THEN '[' || c || ']'
+                                          WHEN c = '%'
+                                          THEN CASE WHEN substr(word, CAST(k AS integer) + 1, 2) ~ '^[0-9a-f]{{2}}$'
+                                                    THEN '%' ELSE '%25' END
+                                          ELSE '(?:' || {_ESCAPED.format(c="lower(c)")} || '|'
+                                               || {_ESCAPED.format(c="upper(c)")} || ')'
                                      END, '' ORDER BY k)
                    FROM regexp_split_to_table(word, '') WITH ORDINALITY t(c, k)) AS escaped
            FROM (SELECT lower(w.word) AS word, min(w.n) AS first
-                 FROM unnest(CAST(:words AS text[])) WITH ORDINALITY w(word, n) GROUP BY lower(w.word)) d"""
+                 FROM unnest(CAST(:words AS text[])) WITH ORDINALITY w(word, n) GROUP BY lower(w.word)) d"""  # noqa: S608
 COUNT = "(SELECT count(*) FROM words)"
 # A link the response may show: absolute, a scheme and something after it (OpenAPI's uri); anything else is no link.
 # A link the response may show, and scope=urls may find: a URI by RFC 3986's grammar (scheme, then an authority with a
@@ -104,7 +112,7 @@ def _found_in_link(column: str) -> str:
     lowered = f"lower(coalesce({column}, ''))"
     return (
         f"ARRAY(SELECT words.i FROM words"  # noqa: S608
-        f" WHERE strpos({lowered}, words.word) > 0 OR strpos({lowered}, words.escaped) > 0)"
+        f" WHERE strpos({lowered}, words.word) > 0 OR {lowered} ~ words.escaped)"
     )
 
 
@@ -116,12 +124,14 @@ FIELDS = {
 }
 
 
-def _excerpt(column: str, name: str) -> str:
-    """A window of a column of the page's rows, around the first word in it, or its start: `name_seen` says which."""
-    at = (
-        f"(SELECT min(x.at) FROM words, LATERAL (SELECT strpos(lower(coalesce({column}, '')), words.word) AS at) x"  # noqa: S608
-        f" WHERE x.at > 0)"
-    )
+def _excerpt(column: str, name: str, *, link: bool = False) -> str:
+    """A window of a column of the page's rows, around the first word in it, or its start: `name_seen` says which. In a
+    link (`link`), a word is found as _found_in_link finds it, as written or escaped, the earlier of the two."""
+    lowered = f"lower(coalesce({column}, ''))"
+    found = f"SELECT strpos({lowered}, words.word) AS at"
+    if link:
+        found += f" UNION ALL SELECT regexp_instr({lowered}, words.escaped)"
+    at = f"(SELECT min(x.at) FROM words, LATERAL ({found}) x WHERE x.at > 0)"  # noqa: S608
     return (
         f"{at} IS NOT NULL AS {name}_seen, substring(coalesce({column}, '')"
         f" from greatest(coalesce({at}, 1) - {SNIPPET_LEAD}, 1) for {SNIPPET_CHARS}) AS {name}_excerpt"
@@ -135,7 +145,7 @@ WINDOWS = {  # only the constants above are put in
     "all": """SELECT DISTINCT ON (m.resource_id) m.resource_id AS id, m.raw_input_seen, m.raw_input_excerpt
               FROM matched m JOIN page ON page.id = m.resource_id
               ORDER BY m.resource_id, m.raw_input_seen DESC, m.captured_at, m.id""",
-    "urls": f"""SELECT page.id, {_excerpt("page.original_url", "original_url")},
+    "urls": f"""SELECT page.id, {_excerpt("page.original_url", "original_url", link=True)},
                        {_excerpt("page.user_note", "user_note")}
                 FROM page WHERE page.type <> 'secret'""",  # noqa: S608
 }
