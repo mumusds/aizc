@@ -36,6 +36,12 @@ from uuid import UUID
 
 from sqlalchemy import Connection, text
 
+# The members' preferences held as read until the transaction ends. Their writer (setPreferences) takes the workspace
+# row FOR NO KEY UPDATE first, and the egress's last decision takes it FOR SHARE (ADR-031 point 2). A writer that fixes
+# a resource's ai_policy from what it inherits now (pipeline._merge, app.extracting's _pinned) takes it FOR SHARE too,
+# before the resource's row as the egress does, and reads the preferences after it: none changes them before it
+# commits, and one that changed them before is read as committed.
+HOLD_PREFERENCES = text("SELECT 1 FROM workspaces WHERE id = :ws FOR SHARE")
 # A save of the resource `r` named it an article (/网页, hints.type_hint), one merged later too (ADR-060 point 3).
 NAMED_ARTICLE = """EXISTS (SELECT 1 FROM ingestion_items n
                            JOIN ingestions g ON g.workspace_id = n.workspace_id AND g.id = n.ingestion_id

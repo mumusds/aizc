@@ -425,11 +425,6 @@ def saved(
     return uuid.UUID(str(item[0]))
 
 
-def in_state(live_db: LiveDatabase, item: uuid.UUID, state: str) -> None:
-    with live_db.admin() as su:
-        su.execute("UPDATE ingestion_items SET state = %s WHERE id = %s", (state, item))
-
-
 @pytest.mark.parametrize(
     ("kind", "state", "hints", "slot"),
     [
@@ -470,35 +465,40 @@ def test_an_article_that_may_still_be_kept_as_a_link_is_routed_as_the_stricter_o
     assert routed(engine, account, "generation", named) == public
 
 
+@pytest.mark.parametrize("location", ["host", "remote"])
+@pytest.mark.parametrize("state", ["processing", "needs_action"], ids=["its page being read", "its fetch blocked"])
 def test_an_article_that_may_still_be_kept_as_a_link_is_sent_as_the_stricter_of_the_two_types(
     engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
-    recorders: Callable[..., Recorder], remote_allowed: None, monkeypatch: pytest.MonkeyPatch,
+    recorders: Callable[..., Recorder], remote_allowed: None, monkeypatch: pytest.MonkeyPatch, location: str,
+    state: str,
 ) -> None:  # fmt: skip
-    """ADR-060 point 7 (R1-F01): only generation_public names the host model; a website's default is local_only. An
-    article whose page was read reaches it (positive control). Its item processing (as while its page is read), the
-    egress's first decision routes it as the stricter of an article and a website, to generation_private, which names no
-    entry: the call is refused (`not_routed`) before the model's name is looked up. Made so while the name is looked
-    up, the last decision refuses it; the host model gets nothing more."""
+    """ADR-060 point 7 (R1-F01, R2-F04): only generation_public names the model, on this host or remote (a recorder
+    reached under the egress's test allowance); an article on inherit whose save's item is processing, or whose fetch
+    was blocked, may still be kept as a link. Both types' defaults letting it out, its content reaches the model
+    (positive control). A website's default made local_only before the call, the egress's first decision takes the
+    stricter of an article and a website, and refuses before the model's name is looked up: not routed (its slot,
+    generation_private, names no entry), and for a remote model also local_only content. Made so while the name is
+    looked up, the last decision refuses it too; the model gets nothing more."""
     account = make_account()
     settings(live_db, account)
     endpoint = recorders()
-    model = HostModel(base_url=f"http://models.test:{endpoint.port}/v1", provider_type=ADAPTER, role="generation",
-                      model_name="m")  # fmt: skip
-    config = cfg(live_config, model, allowed=allow(endpoint))
-    to_host = entry(live_db, account, "host", model.base_url)
-    routing(live_db, account, generation_public=to_host, generation_private=None)
-    prefer(live_db, account.workspace_id, account.user_id, website="local_only")
+    address = f"http://models.test:{endpoint.port}/v1"
+    model = HostModel(base_url=address, provider_type=ADAPTER, role="generation", model_name="m")
+    config = cfg(live_config, *([model] if location == "host" else []), allowed=allow(endpoint))
+    to_model = entry(live_db, account, location, address)
+    routing(live_db, account, generation_public=to_model, generation_private=None)
     article = add_resource(live_db, account, "article")
-    item = saved(live_db, account, article, "succeeded")
+    saved(live_db, account, article, state)
+    reason = "not_routed" if location == "host" else "policy_forbids_remote"
     looked_up: list[int] = []
     during = name_lookups(monkeypatch)
     during.append(lambda: looked_up.append(1))
-    assert send(engine, config, call(account, to_host, article), timeout=5).status == 200
-    assert len(looked_up) == 1
-    in_state(live_db, item, "processing")
-    assert refused(engine, config, call(account, to_host, article)) == "not_routed"
+    assert send(engine, config, call(account, to_model, article), timeout=5).status == 200
+    assert (len(looked_up), len(endpoint.requests)) == (1, 1)
+    prefer(live_db, account.workspace_id, account.user_id, website="local_only")
+    assert refused(engine, config, call(account, to_model, article)) == reason
     assert len(looked_up) == 1  # refused at the first decision
-    in_state(live_db, item, "succeeded")
-    during.append(lambda: in_state(live_db, item, "processing"))
-    assert refused(engine, config, call(account, to_host, article)) == "not_routed"  # at the last
+    prefer(live_db, account.workspace_id, account.user_id)  # no preference: both defaults let it out
+    during.append(lambda: prefer(live_db, account.workspace_id, account.user_id, website="local_only"))
+    assert refused(engine, config, call(account, to_model, article)) == reason  # at the last
     assert (len(looked_up), len(endpoint.requests)) == (2, 1)

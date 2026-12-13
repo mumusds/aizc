@@ -547,7 +547,7 @@ def _join(
 ) -> UUID:
     """An item whose link's resource is there already: that one given what this save brings (_merge), its source
     recorded, the item marked duplicate."""
-    _merge(w, ws, resource, made, raw.get("options") or {})
+    _merge(w, ws, resource, made, raw.get("options") or {}, (raw.get("hints") or {}).get("type_hint") == "article")
     _source(w, ws, ingestion, raw, capture, item, resource, "duplicate")
     return resource
 
@@ -674,23 +674,29 @@ def _repository(host: str | None, port: int | None, segments: list[str]) -> str 
     return f"{owner}/{name}"
 
 
-def _merge(w: jobs.Writes, ws: UUID, resource: UUID, made: Mapping[str, Any], options: Mapping[str, Any]) -> None:
+def _merge(
+    w: jobs.Writes, ws: UUID, resource: UUID, made: Mapping[str, Any], options: Mapping[str, Any], named: bool
+) -> None:
     """The resource a link already has, given what this save brings (docs/02 section 2.3, docs/06 section 3): its note
     after what is there unless it is there already as a whole (nothing is overwritten); read later when asked, again if
     it was read; back in the library (saved) whatever state it was in, deleted, archived or only discovered, as the
     prototype does (design/web/app.js); an AI policy no looser for this save's content or the resource's
-    (merged_policy; the resource's, while it may still be kept as a link, the stricter of an article's and a website's:
-    ADR-060 point 7); its revisions up, as for any change; its times those of this statement, after the row's lock
-    (now() is the transaction's start, which may come before the resource was made)."""
+    (merged_policy; while the resource may still be kept as a link, its own and that of this save's content, an
+    article none of its requests named one (`named`: /网页), the stricter of an article's and a website's: ADR-060
+    point 7), the members' preferences held before the row is locked (policy.HOLD_PREFERENCES); its revisions up, as
+    for any change; its times those of this statement, after the row's lock (now() is the transaction's start, which
+    may come before the resource was made)."""
+    w.execute(policy.HOLD_PREFERENCES, {"ws": ws})
     held = w.execute(  # the row first, locked: merges of one resource take turns
         text("SELECT id FROM resources WHERE workspace_id = :ws AND id = :id FOR UPDATE"), {"ws": ws, "id": resource}
     ).one()
     row = w.execute(text(policy.READ_POLICIES), {"ws": ws, "ids": [held.id]}).one()
     this_save = uuid.uuid4()  # this save's own policy, worked out as if it made a resource of its own
+    settles = row.settling and made["type"] == "article" and not named  # kept as a link with it, as it would be alone
     effective = policy.effective_from_rows(
         [
             (row.id, row.type, row.ai_policy, row.preferences, row.settling),
-            (this_save, made["type"], options.get("ai_policy", "inherit"), row.preferences, False),
+            (this_save, made["type"], options.get("ai_policy", "inherit"), row.preferences, settles),
         ],
         {row.id, this_save},
     )

@@ -23,10 +23,12 @@ there), so the receipt follows the save until the page is read (ADR-058 point 2)
    processing, no save of it named it an article and no version of it was written meanwhile (ADR-060; a version
    there, made current at step 2, is not counted: the stage writes one only for a page long enough or saved as an
    article), its AI policy kept as strict as it was (ADR-060 point 7). The item ends, in the transaction that ends
-   the job: the save's row first (the order a fetch and a cancel take), then the resource's, which is checked again
-   under its lock, and a version there read under its own. A child out of time (PARSER_TIMEOUT) and a store that
-   cannot be read are tried again; any other failure fails the job with its code, and an extraction failed for good
-   leaves the resource failed (when_failed), its link and original kept, and ends the item.
+   the job: the save's row first (the order a fetch and a cancel take), the workspace's FOR SHARE (the members'
+   preferences, which a page kept as a link takes its policy from: policy.HOLD_PREFERENCES), then the resource's,
+   which is checked again under its lock, and a version there read under its own. A child out of time
+   (PARSER_TIMEOUT) and a store that cannot be read are tried again; any other failure fails the job with its code,
+   and an extraction failed for good leaves the resource failed (when_failed), its link and original kept, and ends
+   the item.
 
 The lease lost (the `lost` event: the database may still hold it), nothing is written: the attempt is dropped whatever
 it came to (an error it raised too), and a write-back that sees it last, under the locks it waited for (the job's row
@@ -317,10 +319,12 @@ def _kept(
     held: Callable[[jobs.Writes], None],
 ) -> jobs.WriteBack:
     """The resource given its body (`keep`: a version made current, or the page kept as a link) when it still wants it
-    (wanted); the item ends either way."""
+    (wanted); the item ends either way. The members' preferences are held before the resource's row is locked
+    (policy.HOLD_PREFERENCES): a page kept as a link takes its policy from them (_pinned)."""
 
     def write(w: jobs.Writes) -> None:
         pipeline.lock_save(w, ws, item)
+        w.execute(policy.HOLD_PREFERENCES, {"ws": ws})
         if wanted(w.execute(LOCK_RESOURCE, {"ws": ws, "id": resource}).one_or_none(), artifact):
             keep(w)
         pipeline.end_fetch(w, ws, item, resource, blocked=False)
@@ -377,11 +381,12 @@ def _as_link(ws: UUID, item: UUID, resource: UUID, made: dict[str, Any]) -> Call
 
 
 def _pinned(w: jobs.Writes, ws: UUID, resource: UUID) -> str | None:
-    """The AI policy a page kept as a link is given (ADR-060 point 7), read under the resource's lock: while it might
-    stay an article, the policy it inherited was the stricter of an article's and a website's (policy.SETTLING); when
-    that is stricter than a website's alone, it is written on it, explicit, as merging a save of another type writes
-    one (pipeline.merged_policy): no automatic rule leaves content easier to send than before (docs/12 section 3).
-    None: the policy stays as it is (its own, or inherited and no looser as a website's)."""
+    """The AI policy a page kept as a link is given (ADR-060 point 7), read under the resource's lock, the members'
+    preferences held (_kept): while it might stay an article, the policy it inherited was the stricter of an article's
+    and a website's (policy.SETTLING); when that is stricter than a website's alone, it is written on it, explicit, as
+    merging a save of another type writes one (pipeline.merged_policy): no automatic rule leaves content easier to
+    send than before (docs/12 section 3). None: the policy stays as it is (its own, or inherited and no looser as a
+    website's)."""
     row = w.execute(text(policy.READ_POLICIES), {"ws": ws, "ids": [resource]}).one()
     had, has = (
         policy.effective_from_rows([(row.id, kind, row.ai_policy, row.preferences, settling)], {row.id})[row.id].policy

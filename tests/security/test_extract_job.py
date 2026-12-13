@@ -6,6 +6,7 @@ retries or fails the job, and a failure for good leaves the resource failed, its
 
 import json
 import threading
+import time
 import uuid
 from collections.abc import Callable
 from datetime import timedelta
@@ -14,7 +15,7 @@ from typing import Any
 
 import pytest
 from sqlalchemy import Engine
-from test_cancel_retry_api import behind, cancel
+from test_cancel_retry_api import Background, behind, cancel
 from test_fetch import Site, reply
 from test_fetch_job import HTML, admin_job, alone, config, dns, engine, link, record_of, saver, site, sites
 from test_ingestions_api import Saver
@@ -359,7 +360,7 @@ def test_a_page_kept_as_a_link_is_left_as_it_is_by_a_run_again(
 ) -> None:
     site.routes["/a"] = reply(200, page_of("<p>短</p>"), HTML)
     url = link(site, "/a")
-    saver.save(url)
+    receipt = saver.save(url)
     run()
     before = kept(saver, url)
     assert before[:2] == ("website", "bookmark")
@@ -369,6 +370,9 @@ def test_a_page_kept_as_a_link_is_left_as_it_is_by_a_run_again(
     run()
     assert [row[1:4] for row in jobs_of(saver)] == [("succeeded", 2, None)]
     assert (kept(saver, url), versions(saver), whole(saver, url)) == (before, [], rest)
+    items = saver.status(receipt["ingestion_id"])["items"]
+    shown = [(i["resource_id"], i["resource_type"], i["resource_subtype"]) for i in items]
+    assert shown == [(str(resource(saver, url)[0]), "website", "bookmark")]
 
 
 TITLED_SHORT = "<html><head><title>短页</title></head><body><p>短</p></body></html>"
@@ -438,19 +442,16 @@ SHORT = page_of("<p>短</p>")
 
 
 def whole(saver: Saver, url: str) -> tuple[Any, ...]:
-    """The resource's row whole, and its saves' items and saves: what a run again must leave as it is."""
+    """The resource's row whole, and its saves' items and saves whole: what a run again must leave as it is."""
     ((*row,),) = saver.rows(
         "SELECT to_jsonb(r) FROM resources r WHERE workspace_id = %s AND original_url = %s",
         saver.account.workspace_id,
         url,
     )
-    items = saver.rows(
-        """SELECT i.state, i.error_code, g.state FROM ingestion_items i
-           JOIN ingestions g ON g.workspace_id = i.workspace_id AND g.id = i.ingestion_id
-           WHERE i.workspace_id = %s ORDER BY i.created_at""",
-        saver.account.workspace_id,
-    )
-    return (*row, items)
+    ws = saver.account.workspace_id
+    items = saver.rows("SELECT to_jsonb(i) FROM ingestion_items i WHERE workspace_id = %s ORDER BY id", ws)
+    saves = saver.rows("SELECT to_jsonb(g) FROM ingestions g WHERE workspace_id = %s ORDER BY id", ws)
+    return (*row, items, saves)
 
 
 # R1-F05: the threshold and what is counted, as ADR-060 point 1 states them: a character of the supplementary planes is
@@ -624,6 +625,181 @@ def test_a_save_of_another_type_merged_while_a_page_may_be_kept_as_a_link_takes_
     run()
     assert kept(saver, url)[:2] == ("website", "bookmark")
     assert effective_of(engine, saver, url) == ("disabled", "disabled")
+
+
+def writing(writer: Any, saver: Saver, **by_type: str) -> None:
+    """The saver's preferences written on the writer's connection as setPreferences writes them: the workspace row
+    first (FOR NO KEY UPDATE, ADR-031 point 2); committed when the writer's transaction is."""
+    writer.execute("SELECT 1 FROM workspaces WHERE id = %s FOR NO KEY UPDATE", (saver.account.workspace_id,))
+    writer.execute(
+        "INSERT INTO user_settings(workspace_id, user_id, default_ai_policy) VALUES (%s, %s, %s)"
+        " ON CONFLICT (workspace_id, user_id) DO UPDATE SET default_ai_policy = EXCLUDED.default_ai_policy",
+        (saver.account.workspace_id, saver.account.user_id, json.dumps(by_type)),
+    )
+
+
+def tighten(saver: Saver, **by_type: str) -> None:
+    with saver.db.admin() as writer, writer.transaction():
+        writing(writer, saver, **by_type)
+
+
+def waits(saver: Saver, *fragments: str) -> bool:
+    """Whether, within ten seconds, a session whose statement holds every fragment waits on a lock."""
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        found = saver.rows("SELECT query FROM pg_stat_activity WHERE wait_event_type = 'Lock'")
+        if any(all(fragment in query for fragment in fragments) for (query,) in found):
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def test_a_preference_written_before_a_page_is_kept_as_a_link_is_read_as_committed(
+    saver: Saver, site: Site, run: Callable[..., None], engine: Engine
+) -> None:
+    """R2-F01, ADR-060 point 7 (ADR-031 point 2): a preference writer holds the workspace row (FOR NO KEY UPDATE, as
+    setPreferences takes it first) and has written, not committed, an article's default stricter than a website's.
+    The write-back that keeps the page as a link takes that row FOR SHARE and waits; once the writer commits, it reads
+    the preferences as committed and writes the stricter policy on the page."""
+    url = fetched(saver, site, run, SHORT)
+    with saver.db.admin() as holder, holder.transaction():
+        writing(holder, saver, article="local_only")
+        extraction = behind(saver, holder, lambda: run(extracts_run=1))
+    extraction.finish()
+    assert kept(saver, url)[:2] == ("website", "bookmark")
+    assert effective_of(engine, saver, url) == ("local_only", "local_only")
+
+
+def test_a_preference_written_while_a_page_is_kept_as_a_link_waits_for_it(
+    saver: Saver, site: Site, run: Callable[..., None], engine: Engine
+) -> None:
+    """R2-F01, the other order: the write-back holds the workspace row (FOR SHARE) and waits for the resource's, which
+    another transaction holds; a preference writer making an article's default stricter waits for the write-back, so
+    the policy it writes on the page rests on preferences no writer changes before it commits. Kept as a link first,
+    the page is a website then: an article's default is none of its own."""
+    url = fetched(saver, site, run, SHORT)
+    made, *_ = resource(saver, url)
+    with saver.db.admin() as holder, holder.transaction():
+        holder.execute("SELECT 1 FROM resources WHERE id = %s FOR UPDATE", (made,))
+        extraction = behind(saver, holder, lambda: run(extracts_run=1))
+        writer = Background(lambda: tighten(saver, article="local_only"))
+        assert waits(saver, "workspaces", "NO KEY UPDATE"), "the preference writer did not wait"
+    extraction.finish()
+    writer.finish()
+    assert kept(saver, url)[:2] == ("website", "bookmark")
+    assert effective_of(engine, saver, url) == ("inherit", "remote_allowed")
+
+
+OWN: dict[str, Any] = {"options": {"ai_policy": "local_only"}}  # a save's own policy, explicit
+LINKED = ("website", "bookmark")
+
+
+@pytest.mark.parametrize(
+    ("saves", "policy_after", "kind"),
+    [
+        ([OWN, {}], "disabled", LINKED),
+        ([{}, OWN], "disabled", LINKED),
+        ([OWN, {"hints": {"type_hint": "article"}}], "local_only", ("article", None)),
+        ([OWN, {"hints": {"type_hint": "document"}}], "local_only", LINKED),
+    ],
+    ids=[
+        "its own local_only first", "its own local_only second", "the second named an article", "the second a document",
+    ],
+)  # fmt: skip
+def test_two_saves_of_a_page_that_may_be_kept_as_a_link_count_its_two_types_in_either_order(
+    saver: Saver,
+    site: Site,
+    run: Callable[..., None],
+    engine: Engine,
+    saves: list[dict[str, Any]],
+    policy_after: str,
+    kind: tuple[str, str | None],
+) -> None:
+    """R2-F02, ADR-060 point 7: an article's default lets content out, a website's is disabled. Two saves of one link,
+    one with local_only of its own, the other inheriting, the second merged while the page may still be kept as a link:
+    the inheriting save's content counts as the stricter of an article's and a website's, as it would alone, in either
+    order, so the resource is disabled before the page is read and once it is kept as a link. A second save naming it
+    an article (/网页) settles nothing: its content counts as an article's, and the page stays one; one naming another
+    type (a document, local_only by default) counts as that type's."""
+    prefer(saver, website="disabled")
+    site.routes["/a"] = reply(200, SHORT, HTML)
+    url = link(site, "/a")
+    for fields in saves:
+        saver.save(url, **fields)
+        run(extracts_run=0)
+    assert effective_of(engine, saver, url) == (policy_after, policy_after)
+    run()
+    assert kept(saver, url)[:2] == kind
+    assert effective_of(engine, saver, url) == (policy_after, policy_after)
+
+
+def test_a_preference_written_before_a_save_is_merged_is_read_as_committed(
+    saver: Saver, site: Site, run: Callable[..., None], engine: Engine
+) -> None:
+    """R2-F01, a merge: a page saved with local_only of its own may still be kept as a link, and a second save of its
+    link, inheriting, waits for its save job. A preference writer holds the workspace row and has written, not
+    committed, a website's default disabled. The merge takes that row FOR SHARE before the resource's and waits; once
+    the writer commits, it reads the preferences as committed: the second save's content counts as the stricter of an
+    article's and a website's, and the resource is disabled."""
+    site.routes["/a"] = reply(200, SHORT, HTML)
+    url = link(site, "/a")
+    saver.save(url, **OWN)
+    run(extracts_run=0)
+    saver.save(url)
+    with saver.db.admin() as holder, holder.transaction():
+        writing(holder, saver, website="disabled")
+        merging = behind(saver, holder, lambda: run(extracts_run=0))
+    merging.finish()
+    assert effective_of(engine, saver, url) == ("disabled", "disabled")
+
+
+def test_a_save_naming_an_article_merged_while_the_page_is_read_keeps_it_one(
+    saver: Saver, site: Site, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R2-F03, ADR-060 points 2 and 3: while the child reads the page, after the attempt read the resource, a save of
+    the same link naming it an article (/网页) is merged (its save job run): the write-back reads the saves under its
+    locks, so the short page stays an article, its version current."""
+    url = fetched(saver, site, run, SHORT)
+    real = sandbox.run
+
+    def meanwhile(entry: str, data: bytes, wall_s: float) -> Any:
+        found = real(entry, data, wall_s)
+        saver.save(url, hints={"type_hint": "article"})
+        run(extracts_run=0)
+        return found
+
+    monkeypatch.setattr(sandbox, "run", meanwhile)
+    run(extracts_run=1)
+    ((made_id, *_),) = versions(saver)
+    assert kept(saver, url)[:3] + kept(saver, url)[6:] == ("article", None, "ready", made_id)
+
+
+def test_a_save_naming_an_article_merged_while_the_write_back_waits_keeps_it_one(
+    saver: Saver, site: Site, run: Callable[..., None]
+) -> None:
+    """R2-F03: another transaction holds the resource's row, as a save merging into it does, and records a save of the
+    same link naming it an article, its item joined to the resource as _join writes it; the write-back waits for the
+    row, then reads the saves as committed: the short page stays an article, its version current."""
+    url = fetched(saver, site, run, SHORT)
+    made, *_ = resource(saver, url)
+    ws = saver.account.workspace_id
+    with saver.db.admin() as holder, holder.transaction():
+        holder.execute("SELECT 1 FROM resources WHERE id = %s FOR UPDATE", (made,))
+        named = holder.execute(
+            "INSERT INTO ingestions(workspace_id, idempotency_key, payload_hash, raw_payload, created_by)"
+            " VALUES (%s, %s, repeat('0', 64), %s, %s) RETURNING id",
+            (ws, str(uuid.uuid4()), json.dumps({"hints": {"type_hint": "article"}}), saver.account.user_id),
+        ).fetchone()
+        assert named is not None
+        holder.execute(
+            "INSERT INTO ingestion_items(workspace_id, ingestion_id, ordinal, resource_id, state)"
+            " VALUES (%s, %s, 0, %s, 'duplicate')",
+            (ws, named[0], made),
+        )
+        extraction = behind(saver, holder, lambda: run(extracts_run=1))
+    extraction.finish()
+    ((made_id, *_),) = versions(saver)
+    assert kept(saver, url)[:3] + kept(saver, url)[6:] == ("article", None, "ready", made_id)
 
 
 def test_an_administrator_s_retry_after_its_save_ended_keeps_a_short_page_an_article(
