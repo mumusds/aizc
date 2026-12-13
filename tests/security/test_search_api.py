@@ -210,6 +210,13 @@ def test_scope_urls_finds_a_link_by_the_words_it_holds_escaped(searcher: Searche
         ("https://e.org/a#p?%23top", "a#p?#top", True),  # in a fragment a ? stays, a later # is %23
         ("https://e.org/a#p%23top", "a#p?#top", False),
         ("https://e.org/a?q=p#top", "a?q=p?#top", False),  # in a query a ? stays
+        ("https://e.org/a?q=p#top", "p?#top", False),  # in the link's query too
+        ("https://e.org/a?q=p?#top", "p?#top", True),
+        ("https://e.org/p#top", "p?#top", True),
+        ("https://e.org/%E4%B8%AD%41", "中%4", True),  # a word may end within an escape
+        ("https://e.org/%E4%B8%AD%254", "中%4", True),  # or after a lone %
+        ("https://e.org/%E4%B8%AD%41", "中%", True),
+        ("https://e.org/%E4%B8%AD%2541", "中%41", False),  # %41 whole is an escape
         ("https://e.org/x%23b#c", "x#b#c", False),  # a # after one is %23
     ],
 )

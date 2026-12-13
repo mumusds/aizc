@@ -147,7 +147,7 @@ const store = {
   visits: 0, // the home page's visits, numbered: a receipt made in this visit shows before the check
   verified: null as number | null, // the session the server last said these receipts belong to
   current: null as (() => number) | null, // the page's session, to tie each status read to the one it was made in
-  timers: new Map<number, { timer: ReturnType<typeof setTimeout>; session: number }>(),
+  timers: new Map<number, { timer: ReturnType<typeof setTimeout>; session: number; due: number }>(),
   reads: new Map<number, { read: AbortController; session: number }>(),
   // each resource's user tags on the receipts, as the latest-begun status read that gave them has them (share); kept
   // until the receipts go (forget), even for a resource no receipt shows now: a read begun before may still answer
@@ -156,6 +156,8 @@ const store = {
   // read of the resource gives it (ADR-059 point 2); `ended` is the number last begun when the read that gave it ended,
   // `pending` the one last begun when two reads that overlapped gave it two titles, till a read begun after it settles
   titles: new Map<string, { begun: number; ended: number; title: string; pending: number | null }>(),
+  // receipts whose save the server no longer has for this session (404, the session checked): not read for a title
+  unreadable: new Set<number>(),
 };
 
 function change(next: Receipt[]) {
@@ -176,6 +178,7 @@ function forget() {
   for (const id of [...store.timers.keys(), ...store.reads.keys()]) stop(id);
   store.tags.clear();
   store.titles.clear();
+  store.unreadable.clear();
   change([]);
 }
 /**
@@ -247,7 +250,11 @@ function follow(id: number, ingestion: string, wait: number, session = store.cur
   const timer = setTimeout(() => {
     store.timers.delete(id);
     const receipt = find(id);
-    if (!receipt || Date.now() >= receipt.deadline || !store.call) return;
+    if (!receipt || !store.call) return;
+    if (Date.now() >= receipt.deadline) {
+      settleTitles(session); // past its hour: a title it was to settle is read through another save
+      return;
+    }
     const stage = receipt.recheck; // a read begun once its job was read after a retry ends the recheck
     // the session it was following in has ended (a 401 anywhere, a sign-out): nothing is asked until the same user is
     // back in the same workspace, when the home page resumes it
@@ -259,7 +266,11 @@ function follow(id: number, ingestion: string, wait: number, session = store.cur
     const number = (begun += 1);
     const again = () => {
       const now = find(id);
-      if (!now || Date.now() >= now.deadline) return; // cleared, pushed out, or past its hour
+      if (!now) return; // cleared, or pushed out
+      if (Date.now() >= now.deadline) {
+        settleTitles(session); // past its hour: a title it was to settle is read through another save
+        return;
+      }
       const since = Date.now() - (now.deadline - POLL_FOR_MS);
       const wait = since < 10 * POLL_FIRST_MS ? POLL_FIRST_MS : since < POLL_FAST_FOR_MS ? POLL_LATER_MS : POLL_SLOW_MS;
       follow(id, ingestion, wait, session);
@@ -295,7 +306,11 @@ function follow(id: number, ingestion: string, wait: number, session = store.cur
             // tab), or its record is gone. The session is checked: another account's, this account's receipts go;
             // this one's, following stops; no answer, it is read again in its hour.
             store.confirm?.(
-              () => {},
+              () => {
+                // its record is gone: a title it was to settle is read through another save
+                store.unreadable.add(id);
+                settleTitles(session);
+              },
               (unanswered) => {
                 if (unanswered) again();
               },
@@ -307,7 +322,7 @@ function follow(id: number, ingestion: string, wait: number, session = store.cur
       )
       .finally(() => clearTimeout(limit));
   }, wait);
-  store.timers.set(id, { timer, session });
+  store.timers.set(id, { timer, session, due: Date.now() + wait });
 }
 
 /**
@@ -366,15 +381,21 @@ function share(status: IngestionStatus, number: number) {
 
 /**
  * A resource's pending title (share) is read once more through the latest receipt that shows it, in its hour, unless
- * one that shows it is read now or due to be (that read settles it, or ends and comes back here): after a read, when
- * the following resumes (a 401 stopped it), and once a receipt is pushed out (its read stopped with it). With none
- * left in its hour, it is given up.
+ * one that shows it is read now or due to be in its hour (that read settles it, or ends and comes back here): after a
+ * read, when the following resumes (a 401 stopped it), once a receipt is pushed out (its read stopped with it), past a
+ * receipt's hour, and once a receipt's save is gone for the session (404; read no more). With none left in its hour,
+ * it is given up.
  */
 function settleTitles(session = store.current?.() ?? -1) {
   for (const [resource, titled] of store.titles) {
     if (titled.pending === null) continue;
-    const showing = store.receipts.filter((r) => r.status?.items.some((item) => item.resource_id === resource));
-    if (showing.some((r) => store.reads.has(r.id) || store.timers.has(r.id))) continue;
+    const showing = store.receipts.filter(
+      (r) =>
+        !store.unreadable.has(r.id) &&
+        r.status?.items.some((item) => item.resource_id === resource && item.title !== null),
+    );
+    const due = (r: Receipt) => store.reads.has(r.id) || (store.timers.get(r.id)?.due ?? Infinity) < r.deadline;
+    if (showing.some(due)) continue;
     const next = showing.find((r) => r.ingestion !== null && Date.now() < r.deadline);
     if (next?.ingestion) follow(next.id, next.ingestion, 0, session);
     else store.titles.set(resource, { ...titled, pending: null });
@@ -432,7 +453,7 @@ function readJob(id: number, session: number) {
             // not past its hour (a page held asleep meanwhile reads nothing): else when the home page shows
             if (still && Date.now() < still.deadline) readJob(id, session);
           }, POLL_LATER_MS);
-          store.timers.set(id, { timer, session });
+          store.timers.set(id, { timer, session, due: Date.now() + POLL_LATER_MS });
         };
         if (failure instanceof ApiFailure && failure.status === 404) {
           // No such job for the browser's session: its row was cleared (only saving again is left), or the browser is

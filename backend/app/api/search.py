@@ -60,21 +60,23 @@ HOST = (
 # written: a letter or digit of ASCII as it is (lower-cased); a character a URI holds as it is, as it is (in brackets: a
 # pattern's own characters are none); a [ or ] as it is (an IPv6 host's) or escaped; a # as it is or %23 (the first in a
 # link starts its fragment), one after a # in the word %23 alone; a ? as it is, or none where it may be the empty query
-# a link leaves out (the word's first ? and no # before it, a # starting the fragment right after it); a % that starts
-# no escape as %25, as the link writes it; and any other character the UTF-8 escape of it as written, of its lower case
-# or of its upper case, a case that is a letter of ASCII also as it is (the link keeps the case it was written in, and
-# some lower cases lose a character: the Kelvin sign's is k). So an article's link is still found by the words in its
-# path once its title is no longer the link (ADR-059). The pattern repeats nothing: it takes time linear in the link.
+# a link leaves out (the word's first ? and no # before it; in the link a # starting the fragment right after it, and
+# no ? before); a % that starts no escape as %25, as the link writes it, or as an escape's start (the word may end
+# within one; any % a link holds starts one); and any other character the UTF-8 escape of it as written, of its lower
+# case or of its upper case, a case that is a letter of ASCII also as it is (the link keeps the case it was written in,
+# and some lower cases lose a character: the Kelvin sign's is k). So an article's link is still found by the words in
+# its path once its title is no longer the link (ADR-059). The pattern repeats nothing but the look back from a # a ?
+# may be left out before (a link holds one # as it is at most): it takes time linear in the link.
 _ESCAPED = "regexp_replace(encode(convert_to({c}, 'UTF8'), 'hex'), '(..)', '%\\1', 'g')"
 _LETTER = f"""CASE WHEN t.c ~ '[A-Za-z0-9]' THEN lower(t.c)
                     WHEN t.c = '[' THEN '(?:[[]|%5b)'
                     WHEN t.c = ']' THEN '(?:[]]|%5d)'
                     WHEN t.c = '#' THEN CASE WHEN strpos(left(w.word, t.k - 1), '#') > 0 THEN '%23' ELSE '(?:#|%23)' END
                     WHEN t.c = '?' THEN CASE WHEN substr(w.word, t.k + 1, 1) = '#' AND left(w.word, t.k - 1) !~ '[?#]'
-                                             THEN '(?:[?]|(?=#))' ELSE '[?]' END
+                                             THEN '(?:[?]|(?=#)(?<=^[^?]*))' ELSE '[?]' END
                     WHEN t.c ~ '[._~!$&''()*+,;=:@/-]' THEN '[' || t.c || ']'
-                    WHEN t.c = '%' THEN CASE WHEN substr(w.word, t.k + 1, 2) ~ '^[0-9A-Fa-f]{{2}}$'
-                                             THEN '%' ELSE '%25' END
+                    WHEN t.c = '%' THEN CASE WHEN substr(w.word, t.k + 1, 2) ~ '^[0-9A-Fa-f]{{2}}$' THEN '%'
+                                             ELSE '(?:%25|%)' END
                     ELSE (SELECT '(?:' || string_agg(DISTINCT e.y, '|') || ')'
                           FROM (SELECT {_ESCAPED.format(c="x")} AS y FROM unnest(ARRAY[t.c, lower(t.c), upper(t.c)]) x
                                 UNION ALL

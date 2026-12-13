@@ -210,18 +210,24 @@ def test_the_link_as_written_is_the_title_the_page_s_replaces(
     assert (title, state) == ("页的标题", "ready")
 
 
-def _long(site: Site, escape: str) -> str:
-    """A path whose address is cut at the title's length (extract.TITLE_MAX) inside `escape`, after its %."""
-    return "/" + "a" * (extract.TITLE_MAX - 2 - len(link(site, "/"))) + escape + "b" * 100
+def _long(site: Site, escape: str, kept: int) -> str:
+    """A path whose address is cut at the title's length (extract.TITLE_MAX) inside `escape`, `kept` of its characters
+    left."""
+    return "/" + "a" * (extract.TITLE_MAX - kept - len(link(site, "/"))) + escape + "b" * 100
 
 
 @pytest.mark.parametrize(
-    "final",
-    [lambda site: "/b%zz?q=%", lambda site: _long(site, "%41"), lambda site: _long(site, "%zz")],
-    ids=["a lone %", "cut in an escape", "cut after a lone %"],
+    ("final", "tail", "cut"),
+    [
+        (lambda site: "/b%zz?q=%", "?q=%", False),
+        (lambda site: _long(site, "%41", 1), "a%", True),
+        (lambda site: _long(site, "%41", 2), "a%4", True),
+        (lambda site: _long(site, "%zz", 1), "a%", True),
+    ],
+    ids=["a lone %", "cut in an escape after its %", "cut in an escape after a hex digit", "cut after a lone %"],
 )
 def test_a_page_with_neither_keeps_its_link_whatever_its_address(
-    saver: Saver, site: Site, run: Callable[..., None], final: Callable[[Site], str]
+    saver: Saver, site: Site, run: Callable[..., None], final: Callable[[Site], str], tail: str, cut: bool
 ) -> None:
     """ADR-059 point 1: cleaning titles a page with neither a title nor a heading by the record's address, cut to the
     title's length, and the source has that address with each lone % written %25: the title is still the address
@@ -234,6 +240,7 @@ def test_a_page_with_neither_keeps_its_link_whatever_its_address(
     run()
     ((made_id, _, _, ast, *_),) = versions(saver)
     assert ast["title"] == link(site, path)[: extract.TITLE_MAX]  # cleaning's (ADR-056)
+    assert (ast["title"].endswith(tail), len(ast["title"]) == extract.TITLE_MAX) == (True, cut)
     assert ast["source"]["url"] == page.source_uri(link(site, path))
     assert resource(saver, url)[1:3] + resource(saver, url)[5:6] == ("ready", made_id, url)
 
