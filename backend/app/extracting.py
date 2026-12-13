@@ -7,23 +7,33 @@ there), so the receipt follows the save until the page is read (ADR-058 point 2)
 
 1. reads the resource: one gone, no longer an article, pointing at another original, or with a content version
    already, is not extracted (one in the trash is: it may be restored), and only the item ends;
-2. reads the original (storage.read: its size and hash checked) and hands it to the parsing child's `extract` entry
+2. looks for the version of the same original, parser and pipeline (docs/09 section 4): a validated one is made
+   current with no child; one not validated holds the key a new one would take, and the job fails
+   (version_not_validated);
+3. reads the original (storage.read: its size and hash checked) and hands it to the parsing child's `extract` entry
    (app.content.sandbox; ADR-055 to ADR-057), outside any transaction;
-3. makes the document of the child's answer, its source the record's (the URI the final request was for, WARC-Date as
-   the time it was captured) with the resource's source kind, and checks it whole (canonical.checked): the child's
-   answer is not trusted;
-4. ends. The version is written (validated, by the parser), the original its source artifact, and made the resource's
+4. makes the document of the child's answer, its source the record's as the parent reads it from the original it
+   checked (page.read_record: the URI the final request was for, a lone % in it written %25, and WARC-Date as the
+   time it was captured; the child's must be the same; its media type a page's) with the resource's source kind, and
+   checks it whole (canonical.checked), its images none the stage archived, and the cleaning report as ADR-056 point 4
+   has it, nothing in either that jsonb cannot hold: the child's answer is not trusted;
+5. ends. The version is written (validated, by the parser), the original its source artifact, and made the resource's
    current one, the resource ready and titled by the page (ADR-059: when its title is still the link the save gave
    it), and the item ends, in the transaction that ends the job: the save's row first (the order a fetch and a cancel
-   take), then the resource's, which is checked again under its lock. A child out of time
-   (PARSER_TIMEOUT) and a store that cannot be read are tried again; any other failure fails the job with its code,
-   and an extraction failed for good leaves the resource failed (when_failed), its link and original kept, and ends
-   the item.
+   take), then the resource's, which is checked again under its lock, and a version there read under its own. A
+   child out of time (PARSER_TIMEOUT) and a store that cannot be read are tried again; any other failure fails the
+   job with its code, and an extraction failed for good leaves the resource failed (when_failed), its link and
+   original kept, and ends the item.
+
+The lease lost (the `lost` event: the database may still hold it), nothing is written: the attempt is dropped whatever
+it came to (an error it raised too), and a write-back that sees it last, under the locks it waited for (the job's row
+the last of them), rolls back (ADR-058 point 4).
 """
 
 import json
+import re
 import threading
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from importlib.metadata import version
 from typing import Any
 from uuid import UUID
@@ -32,9 +42,9 @@ from sqlalchemy import Connection, Engine, text
 
 from app import jobs, pipeline, storage, worker
 from app.config import AppConfig
-from app.content import canonical, sandbox
+from app.content import canonical, extract, page, sandbox
 from app.content.canonical import Invalid
-from app.db import WORKSPACE_SETTING
+from app.db import WORKSPACE_SETTING, RuntimeRoleError
 
 EXTRACT = "extract"
 EXTRACT_VERSION = 1  # the dedupe key's pipeline version (docs/09 section 3), and the parser's
@@ -45,16 +55,27 @@ RETRIED = frozenset({"PARSER_TIMEOUT"})
 STORAGE_UNAVAILABLE = "storage_unavailable"
 ORIGINAL_UNAVAILABLE = "original_unavailable"
 ORIGINAL_CORRUPT = "original_corrupt"
+NOT_VALIDATED = "version_not_validated"
 OUTPUT = "PARSER_OUTPUT"  # an answer that is not what the entry gives (sandbox.answer's code for it)
 ANSWER = frozenset(
     {"url", "captured_at", "encoding", "title", "language", "author", "published_at", "blocks", "report"}
 )  # what child._extract answers
+REPORT = frozenset({"removed", "removed_more", "folded"})  # the cleaning report (ADR-056 point 4)
+REMOVAL = frozenset({"rule", "locator", "chars"})
+LOCATOR_MAX = 2048  # extract keeps a locator's last 2048 characters (ADR-056 point 6, as an origin's)
+RULES = frozenset({f"tag:{name}" for name in extract.DROPPED - extract.SILENT} | {"hidden", "advertising",
+                                                                                   "tracking_pixel"})  # fmt: skip
 
 RESOURCE = """SELECT type, source_artifact_id, current_version_id, source_kind FROM resources
               WHERE workspace_id = :ws AND id = :id"""
 READ = text(RESOURCE)
 LOCK_RESOURCE = text(RESOURCE + " FOR UPDATE")
 LINK = text("SELECT input_url FROM ingestion_items WHERE workspace_id = :ws AND id = :id")  # as written
+TITLED = text(
+    """SELECT canonical_ast->>'title' AS title, canonical_ast->'source'->>'url' AS url FROM content_versions
+       WHERE workspace_id = :ws AND id = :id"""
+)
+CUT_ESCAPE = re.compile(r"%[0-9A-Fa-f]?\Z")  # an escape a title cut at its length split
 # A run again of the same original, parser and pipeline uses the version there (docs/06: the same content reuses it).
 ADD_VERSION = text(
     """INSERT INTO content_versions(workspace_id, resource_id, raw_artifact_id, canonical_ast, content_hash,
@@ -64,27 +85,33 @@ ADD_VERSION = text(
        ON CONFLICT (workspace_id, resource_id, source_hash, parser_version, pipeline_version) DO NOTHING
        RETURNING id"""
 )
-SAME_VERSION = text(
-    """SELECT id FROM content_versions
-       WHERE workspace_id = :ws AND resource_id = :resource AND source_hash = :source
-         AND parser_version = :parser AND pipeline_version = :pipeline"""
-)
+# The version of an original (by its hash), the parser and the pipeline, whatever its status; the write-back reads it
+# under its row's lock, held to the commit: its status is what it makes current.
+SAME = """SELECT v.id, v.status FROM content_versions v
+          JOIN artifacts a ON a.workspace_id = v.workspace_id AND a.id = :artifact
+          WHERE v.workspace_id = :ws AND v.resource_id = :resource AND v.source_hash = a.sha256
+            AND v.parser_version = :parser AND v.pipeline_version = :pipeline"""
+SAME_VERSION = text(SAME)
+LOCK_SAME_VERSION = text(SAME + " FOR SHARE OF v")
 ADD_SOURCE = text(
     """INSERT INTO version_artifacts(workspace_id, version_id, artifact_id, role)
        VALUES (:ws, :version, :artifact, 'source') ON CONFLICT DO NOTHING"""
 )
-# docs/06: a version made current in one transaction, the resource's revision one more. Its title becomes the page's
-# when it is still the one the save gave it, the link as written (ADR-059).
+# docs/06: a version made current in one transaction, the resource's revision one more, its language the version's
+# (none: the resource's as it was), its title the version's when the page gave one (`page`) and the resource's is
+# still the one the save gave it (`saved`, ADR-059). Run once the resource's row is locked: its time is after whatever
+# that waited for.
 MAKE_CURRENT = text(
-    """UPDATE resources SET current_version_id = :version, processing_state = 'ready', revision = revision + 1,
-                            content_language = COALESCE(NULLIF(:language, ''), content_language),
-                            title = CASE WHEN title = CAST(:saved AS text) THEN COALESCE(CAST(:title AS text), title)
-                                         ELSE title END,
-                            updated_at = now()
-       WHERE workspace_id = :ws AND id = :id"""
+    """UPDATE resources r SET current_version_id = v.id, processing_state = 'ready', revision = r.revision + 1,
+                              content_language = COALESCE(NULLIF(v.canonical_ast->>'language', ''), r.content_language),
+                              title = CASE WHEN CAST(:page AS boolean) AND r.title = CAST(:saved AS text)
+                                           THEN v.canonical_ast->>'title' ELSE r.title END,
+                              updated_at = statement_timestamp()
+       FROM content_versions v
+       WHERE r.workspace_id = :ws AND r.id = :id AND v.workspace_id = :ws AND v.id = :version"""
 )
 FAIL_RESOURCE = text(
-    """UPDATE resources SET processing_state = 'failed', updated_at = now()
+    """UPDATE resources SET processing_state = 'failed', updated_at = statement_timestamp()
        WHERE workspace_id = :ws AND id = :id AND current_version_id IS NULL AND processing_state = 'partial'"""
 )
 
@@ -95,6 +122,7 @@ def _failed(w: jobs.Writes, ws: UUID, payload: Mapping[str, Any], code: str) -> 
     succeeded, its link and original there."""
     item, resource = UUID(str(payload["item_id"])), UUID(str(payload["resource_id"]))
     pipeline.lock_save(w, ws, item)
+    w.execute(LOCK_RESOURCE, {"ws": ws, "id": resource})  # first: its time is after whatever this waited for
     w.execute(FAIL_RESOURCE, {"ws": ws, "id": resource})
     pipeline.end_fetch(w, ws, item, resource, blocked=False)
 
@@ -135,97 +163,233 @@ def wanted(row: Any, artifact: UUID) -> bool:
     )
 
 
-def _ended(ws: UUID, item: UUID, resource: UUID) -> jobs.WriteBack:
+def _ended(ws: UUID, item: UUID, resource: UUID, held: Callable[[jobs.Writes], None]) -> jobs.WriteBack:
     """The item ended with no version written: succeeded, its link and original there."""
-    return lambda w: pipeline.end_fetch(w, ws, item, resource, blocked=False)
+
+    def write(w: jobs.Writes) -> None:
+        pipeline.end_fetch(w, ws, item, resource, blocked=False)
+        held(w)
+
+    return write
+
+
+def _held(job: jobs.Claimed, lost: threading.Event) -> Callable[[jobs.Writes], None]:
+    """A write-back's last check: the job's row taken (jobs takes it next, after the write-back, and then waits for no
+    other row), the lease lost, the write-back rolls back (LeaseLost: the worker writes nothing)."""
+
+    def check(w: jobs.Writes) -> None:
+        w.execute(jobs.LOCK, {"id": job.id, "ws": job.workspace_id})
+        if lost.is_set():
+            raise jobs.LeaseLost("lease lost while the write-back waited")
+
+    return check
 
 
 def _scope(conn: Connection, ws: UUID) -> None:
     conn.execute(text("SELECT set_config(:name, :ws, true)"), {"name": WORKSPACE_SETTING, "ws": str(ws)})
 
 
-def document(found: Any, kind: str) -> tuple[dict[str, Any], dict[str, Any]]:
-    """The child's answer as a document checked whole (canonical.checked), and the cleaning report; Invalid with
-    PARSER_OUTPUT for an answer not of the entry's shape, with the check's code for a document that fails it."""
+def document(found: Any, kind: str, record: page.Captured) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The child's answer as a document checked whole (canonical.checked), and the cleaning report with the encoding;
+    Invalid with PARSER_OUTPUT for an answer not of the entry's shape (its source not the record's, its report not as
+    ADR-056 point 4 has it, its images not extract's, U+0000 or a lone surrogate anywhere: jsonb cannot hold them),
+    with the check's code for a document that fails it. The source is the record's (`record`, read by the parent from
+    the original it checked)."""
     if (
-        not isinstance(found, dict)
+        record.media_type not in page.HTML  # the child's NOT_HTML: an answer for it is a lie
+        or not isinstance(found, dict)
         or set(found) != ANSWER
-        or not isinstance(found["report"], dict)
-        or not isinstance(found["encoding"], str)
+        or type(found["encoding"]) is not str
+        or found["encoding"] not in page.ENCODINGS
+        or (found["url"], found["captured_at"]) != (record.url, record.captured_at)
     ):
         raise Invalid(OUTPUT)
-    source = {"kind": kind, "url": found["url"], "author": found["author"], "published_at": found["published_at"],
-              "captured_at": found["captured_at"]}  # fmt: skip
+    source = {"kind": kind, "url": page.source_uri(record.url), "author": found["author"],
+              "published_at": found["published_at"], "captured_at": record.captured_at}  # fmt: skip
     made = {"schema_version": "1.0", "title": found["title"], "language": found["language"], "source": source,
             "blocks": found["blocks"]}  # fmt: skip
+    if not _storable(made) or not _storable(found["report"]):  # first: a lone surrogate fails the check too
+        raise Invalid(OUTPUT)
     canonical.checked(made)
-    return made, {"encoding": found["encoding"], **found["report"]}
+    if not _reported(found["report"], made) or not _unarchived(made):
+        raise Invalid(OUTPUT)
+    return made, {**found["report"], "encoding": found["encoding"]}
 
 
-def page_title(made: Mapping[str, Any]) -> str | None:
-    """The document's title when the page gave one: not its address, which cleaning puts there for a page with no title
-    and no heading (ADR-056; ADR-059 point 1)."""
-    title: str = made["title"]
-    return None if title == made["source"]["url"] else title
+def _reported(report: Any, made: dict[str, Any]) -> bool:
+    """Whether `report` is a cleaning report as ADR-056 point 4 has it: each removal (at most REPORT_MAX) a rule the
+    cleaning records, a locator, a count of characters; how many more were removed, when the list is full; the ids of
+    the document's folded blocks, in its order, each a paragraph with attrs.folded true (ADR-056 point 10)."""
+    if type(report) is not dict or set(report) != REPORT:
+        return False
+    removed, more = report["removed"], report["removed_more"]
+    if type(removed) is not list or len(removed) > extract.REPORT_MAX or type(more) is not int or more < 0:
+        return False
+    if more and len(removed) < extract.REPORT_MAX:
+        return False
+    for removal in removed:
+        if type(removal) is not dict or set(removal) != REMOVAL:
+            return False
+        rule, locator, chars = removal["rule"], removal["locator"], removal["chars"]
+        if type(rule) is not str or rule not in RULES or type(locator) is not str:
+            return False
+        if not 0 < len(locator) <= LOCATOR_MAX or type(chars) is not int or chars < 0:
+            return False
+    folded = []
+    for block in canonical.walk(made["blocks"]):
+        if "folded" in block["attrs"]:
+            if block["attrs"]["folded"] is not True or block["type"] != "paragraph":
+                return False  # only a paragraph folds, as extract marks it
+            folded.append(block["id"])
+    return bool(report["folded"] == folded)
+
+
+def _unarchived(made: dict[str, Any]) -> bool:
+    """Whether each image of the document is as extract makes it: missing, naming no artifact. The stage archives none;
+    one that names an artifact would name one no version_artifacts row holds (docs/06)."""
+    return all(
+        block["attrs"]["image_state"] == "missing" and block["attrs"]["artifact_id"] is None
+        for block in canonical.walk(made["blocks"])
+        if block["type"] == "image"
+    )
+
+
+def _storable(value: Any) -> bool:
+    """Whether jsonb holds `value` (JSON as json.loads gives it): no U+0000 and no lone surrogate (json.loads gives one
+    for its escape; UTF-8 cannot write it) in any of its strings, keys too."""
+    stack = [value]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, str):
+            if "\x00" in node or not _utf8(node):
+                return False
+        elif isinstance(node, dict):
+            stack.extend(node)
+            stack.extend(node.values())
+        elif isinstance(node, list):
+            stack.extend(node)
+    return True
+
+
+def _utf8(value: str) -> bool:
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
 
 
 def _kept(
     ws: UUID,
     item: UUID,
     resource: UUID,
-    original: storage.Stored,
-    made: dict[str, Any],
-    report: dict[str, Any],
-    saved: str | None,
+    artifact: UUID,
+    version: Callable[[jobs.Writes], UUID],
+    held: Callable[[jobs.Writes], None],
 ) -> jobs.WriteBack:
-    """The version written and made the resource's current one, when the resource still wants it (wanted); the item
-    ends either way. `saved`: the title the save gave the resource (its link's)."""
+    """The version (`version` writes or finds it) made the resource's current one, the original its source, when the
+    resource still wants it (wanted); the item ends either way."""
 
     def write(w: jobs.Writes) -> None:
         pipeline.lock_save(w, ws, item)
-        if wanted(w.execute(LOCK_RESOURCE, {"ws": ws, "id": resource}).one_or_none(), original.id):
-            _version(w, ws, resource, original, made, report, saved)
+        if wanted(w.execute(LOCK_RESOURCE, {"ws": ws, "id": resource}).one_or_none(), artifact):
+            current = version(w)
+            w.execute(ADD_SOURCE, {"ws": ws, "version": current, "artifact": artifact})
+            w.execute(MAKE_CURRENT, {"ws": ws, "id": resource, "version": current, **_titles(w, ws, item, current)})
         pipeline.end_fetch(w, ws, item, resource, blocked=False)
+        held(w)
 
     return write
 
 
-def _version(
-    w: jobs.Writes,
-    ws: UUID,
-    resource: UUID,
-    original: storage.Stored,
-    made: dict[str, Any],
-    report: dict[str, Any],
-    saved: str | None,
-) -> None:
-    """A version of the checked document, the original its source, made the resource's current one (docs/06), the
-    resource titled by the page when its title is still `saved` (ADR-059)."""
-    params = {"ws": ws, "resource": resource, "artifact": original.id, "source": original.sha256,
-              "parser": PARSER_VERSION, "pipeline": PIPELINE_VERSION}  # fmt: skip
-    made_id = w.execute(
-        ADD_VERSION,
-        params | {"ast": json.dumps(made), "hash": canonical.document_hash(made), "report": json.dumps(report)},
-    ).scalar_one_or_none()
-    current = made_id if made_id is not None else w.execute(SAME_VERSION, params).scalar_one()
-    w.execute(ADD_SOURCE, {"ws": ws, "version": current, "artifact": original.id})
-    w.execute(
-        MAKE_CURRENT,
-        {"ws": ws, "id": resource, "version": current, "language": made["language"], "saved": saved,
-         "title": page_title(made)},
-    )  # fmt: skip
+def _titles(w: jobs.Writes, ws: UUID, item: UUID, version: UUID) -> dict[str, Any]:
+    """MAKE_CURRENT's `saved`, the title the save gave the resource (pipeline._resource: its item's link as written),
+    and `page`, whether the version's title is the page's (ADR-059 point 1). A version with no title a resource can
+    take (1 to TITLE_MAX characters) or no source address, as no version this stage writes is, titles nothing."""
+    link = w.execute(LINK, {"ws": ws, "id": item}).scalar_one_or_none()
+    found = w.execute(TITLED, {"ws": ws, "id": version}).one()
+    title, url = found.title, found.url
+    fit = isinstance(title, str) and 0 < len(title) <= extract.TITLE_MAX and isinstance(url, str)
+    return {
+        "saved": None if link is None else pipeline.title_of({}, "", link),
+        "page": fit and page_titled(title, url),
+    }
+
+
+def page_titled(title: str, url: str) -> bool:
+    """Whether a document's title is the page's: not the address cleaning gives a page with neither a title nor a
+    heading (ADR-056), which is the record's URI cut to extract.TITLE_MAX characters. `url` is the source's: that URI
+    with each lone % written %25 (page.source_uri), so the title is compared written so too; one of the full length is
+    a cut URI's start, an escape the cut split left out."""
+    if len(title) < extract.TITLE_MAX:
+        return page.source_uri(title) != url
+    return not url.startswith(page.source_uri(CUT_ESCAPE.sub("", title)))
+
+
+def _content(made: dict[str, Any], report: dict[str, Any]) -> dict[str, Any]:
+    return {"ast": json.dumps(made), "hash": canonical.document_hash(made), "report": json.dumps(report)}
+
+
+def _same(ws: UUID, resource: UUID, artifact: UUID) -> dict[str, Any]:
+    return {"ws": ws, "resource": resource, "artifact": artifact, "parser": PARSER_VERSION,
+            "pipeline": PIPELINE_VERSION}  # fmt: skip
+
+
+def _validated(w: jobs.Writes, same: dict[str, Any]) -> UUID:
+    """The validated version of the original, parser and pipeline, under the resource's lock and its own (held to the
+    commit). One that is not validated (made so after the attempt looked) raises: the attempt is tried again, and the
+    next one fails the job (NOT_VALIDATED)."""
+    row = w.execute(LOCK_SAME_VERSION, same).one()
+    if row.status != "validated":
+        raise RuntimeError(f"the version of this original, parser and pipeline is {row.status}")
+    return UUID(str(row.id))
+
+
+def _written(
+    ws: UUID, resource: UUID, original: storage.Stored, made: dict[str, Any], report: dict[str, Any]
+) -> Callable[[jobs.Writes], UUID]:
+    """A version of the checked document (docs/06); one of the same original, parser and pipeline already there (a
+    run that raced this one), that one."""
+
+    def write(w: jobs.Writes) -> UUID:
+        same = _same(ws, resource, original.id)
+        made_id = w.execute(
+            ADD_VERSION, same | {"source": original.sha256, **_content(made, report)}
+        ).scalar_one_or_none()
+        return UUID(str(made_id)) if made_id is not None else _validated(w, same)
+
+    return write
 
 
 def run(engine: Engine, config: AppConfig, job: jobs.Claimed, lost: threading.Event) -> worker.Outcome:
-    ws = job.workspace_id
+    try:
+        outcome = _attempt(engine, config, job, lost)
+    except RuntimeRoleError:
+        raise  # the worker stops on it, wherever it is found
+    except Exception as error:
+        if lost.is_set():  # no handler_error written for it either (nor, at the last attempt, the job failed)
+            return worker.Drop(f"lease lost; the attempt raised {type(error).__name__}")
+        raise
+    if lost.is_set():  # whatever the attempt came to (a failure too: the database may still hold the lease)
+        return worker.Drop("lease lost while the page was read")
+    return outcome
+
+
+def _attempt(engine: Engine, config: AppConfig, job: jobs.Claimed, lost: threading.Event) -> worker.Outcome:
+    ws, held = job.workspace_id, _held(job, lost)
     resource, item = UUID(str(job.payload["resource_id"])), UUID(str(job.payload["item_id"]))
     artifact = UUID(str(job.payload["artifact_id"]))
     with engine.begin() as conn:
         _scope(conn, ws)
         row = conn.execute(READ, {"ws": ws, "id": resource}).one_or_none()
         if row is None or not wanted(row, artifact):
-            return worker.Done(write=_ended(ws, item, resource))
-        written = conn.execute(LINK, {"ws": ws, "id": item}).scalar_one_or_none()
+            return worker.Done(write=_ended(ws, item, resource, held))
+        there = conn.execute(SAME_VERSION, _same(ws, resource, artifact)).one_or_none()
+        if there is not None:  # made before (docs/09 section 4): used as it is, or none is made
+            if there.status != "validated":
+                return worker.Fail(NOT_VALIDATED)
+            used = _kept(ws, item, resource, artifact, lambda w: _validated(w, _same(ws, resource, artifact)), held)
+            return worker.Done(write=used)
         try:
             original, data = storage.read(conn, config, ws, artifact)
         except storage.StorageUnavailable:
@@ -238,14 +402,15 @@ def run(engine: Engine, config: AppConfig, job: jobs.Claimed, lost: threading.Ev
         found = sandbox.run("extract", data, WALL_S)
     except sandbox.Failed as failed:
         return worker.Retry(failed.code) if failed.code in RETRIED else worker.Fail(failed.code)
-    if lost.is_set():
-        return worker.Drop("lease lost while the page was cleaned")
     try:
-        made, report = document(found, row.source_kind)
+        record = page.read_record(data)  # the record's head, as the child read it: a child that read none lied
+    except page.NotAPage:
+        return worker.Fail(OUTPUT)
+    try:
+        made, report = document(found, row.source_kind, record)
     except Invalid as wrong:
         return worker.Fail(wrong.code)
-    saved = None if written is None else pipeline.title_of({}, "", written)  # the save's title (pipeline._resource)
-    return worker.Done(write=_kept(ws, item, resource, original, made, report, saved))
+    return worker.Done(write=_kept(ws, item, resource, artifact, _written(ws, resource, original, made, report), held))
 
 
 def handler(config: AppConfig, engine: Engine | None = None) -> worker.Handler:

@@ -312,3 +312,19 @@ def test_marked_out_links_and_host_dots_are_found_in_linear_time(text: str) -> N
 def test_markdown_links_whose_labels_are_links_count_once(link: str) -> None:
     text = " ".join(link for _ in range(101))
     assert len(links.links_in(text, 200)) == 101  # a batch within the limit stays within it
+
+
+@pytest.mark.parametrize(
+    ("base", "reference", "target"),
+    [
+        ("http://a/b/c/d;p?q", "///x", "http:///x"),  # an empty authority is one: not the base's (fetch, extract)
+        ("http://a/b/c/d;p?q", "//", "http://"),
+        ("http://a/b/c/d;p?q", "//?y", "http://?y"),
+        ("http://a", "g", "http://a/g"),  # an authority and no path: the merge begins with "/"
+        ("http://a/b/c/d;p?q", "images//cover.png", "http://a/b/c/images//cover.png"),
+    ],
+)
+def test_resolve_takes_an_empty_authority_as_given(base: str, reference: str, target: str) -> None:
+    """RFC 3986 section 5.2.2, strictly: a reference that begins with // names its authority, even an empty one; the
+    other cases section 5.2.3 merges (shared by fetch's redirects and the extract entry)."""
+    assert links.resolve(base, reference) == target
