@@ -679,7 +679,8 @@ def _merge(w: jobs.Writes, ws: UUID, resource: UUID, made: Mapping[str, Any], op
     after what is there unless it is there already as a whole (nothing is overwritten); read later when asked, again if
     it was read; back in the library (saved) whatever state it was in, deleted, archived or only discovered, as the
     prototype does (design/web/app.js); an AI policy no looser for this save's content or the resource's
-    (merged_policy); its revisions up, as for any change; its times those of this statement, after the row's lock
+    (merged_policy; the resource's, while it may still be kept as a link, the stricter of an article's and a website's:
+    ADR-060 point 7); its revisions up, as for any change; its times those of this statement, after the row's lock
     (now() is the transaction's start, which may come before the resource was made)."""
     held = w.execute(  # the row first, locked: merges of one resource take turns
         text("SELECT id FROM resources WHERE workspace_id = :ws AND id = :id FOR UPDATE"), {"ws": ws, "id": resource}
@@ -688,8 +689,8 @@ def _merge(w: jobs.Writes, ws: UUID, resource: UUID, made: Mapping[str, Any], op
     this_save = uuid.uuid4()  # this save's own policy, worked out as if it made a resource of its own
     effective = policy.effective_from_rows(
         [
-            (row.id, row.type, row.ai_policy, row.preferences),
-            (this_save, made["type"], options.get("ai_policy", "inherit"), row.preferences),
+            (row.id, row.type, row.ai_policy, row.preferences, row.settling),
+            (this_save, made["type"], options.get("ai_policy", "inherit"), row.preferences, False),
         ],
         {row.id, this_save},
     )

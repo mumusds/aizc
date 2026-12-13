@@ -20,9 +20,10 @@ from test_fetch_job import HTML, admin_job, alone, config, dns, engine, link, re
 from test_ingestions_api import Saver
 
 from app import extracting, fetching, jobs, pipeline, worker
+from app.ai import policy
 from app.config import AppConfig
 from app.content import canonical, extract, page, sandbox
-from app.db import RuntimeRoleError
+from app.db import RuntimeRoleError, set_context
 
 __all__ = ["alone", "config", "dns", "engine", "saver", "site", "sites"]  # fixtures
 ARTICLE = (
@@ -31,7 +32,7 @@ ARTICLE = (
     "<body><nav>菜单</nav><article><h1>标题</h1><p>正文第一段。</p><pre>code  kept</pre>"
     f"<p>{'第二段' * 165}</p></article></body></html>"
 ).encode()  # 2 + 6 + 10 + 495 characters of body: just over SHORT_CHARS (ADR-060)
-FILLER = f"<p>{'字' * extracting.SHORT_CHARS}</p>"  # body enough for an article (ADR-060)
+FILLER = f"<p>{'字' * 500}</p>"  # body enough for an article (ADR-060)
 SHAPE = [("heading", "标题"), ("paragraph", "正文第一段。"), ("code", "code  kept"), ("paragraph", "第二段" * 165)]
 
 
@@ -307,7 +308,7 @@ def kept(saver: Saver, url: str) -> tuple[Any, ...]:
 
 @pytest.mark.parametrize(
     ("length", "kind"),
-    [(extracting.SHORT_CHARS - 1, ("website", "bookmark")), (extracting.SHORT_CHARS, ("article", None))],
+    [(499, ("website", "bookmark")), (500, ("article", None))],
     ids=["one short", "just enough"],
 )
 def test_a_page_with_too_little_body_is_kept_as_a_link(
@@ -334,7 +335,7 @@ def test_a_page_with_too_little_body_is_kept_as_a_link(
 
 
 def test_the_body_counted_is_every_block_s_nested_ones_too(saver: Saver, site: Site, run: Callable[..., None]) -> None:
-    half = extracting.SHORT_CHARS // 2
+    half = 250  # 250 and 250: 500 only when the nested item is counted
     site.routes["/a"] = reply(200, page_of(f"<ul><li>{'甲' * half}<ul><li>{'乙' * half}</li></ul></li></ul>"), HTML)
     url = link(site, "/a")
     saver.save(url)
@@ -362,10 +363,12 @@ def test_a_page_kept_as_a_link_is_left_as_it_is_by_a_run_again(
     run()
     before = kept(saver, url)
     assert before[:2] == ("website", "bookmark")
+    rest = whole(saver, url)
     ((job, *_),) = jobs_of(saver)
     admin(saver, "UPDATE jobs SET state = 'queued', next_run_at = now() WHERE id = %s", job)
     run()
-    assert (kept(saver, url), versions(saver)) == (before, [])
+    assert [row[1:4] for row in jobs_of(saver)] == [("succeeded", 2, None)]
+    assert (kept(saver, url), versions(saver), whole(saver, url)) == (before, [], rest)
 
 
 TITLED_SHORT = "<html><head><title>短页</title></head><body><p>短</p></body></html>"
@@ -428,6 +431,218 @@ def test_a_version_there_is_made_current_however_short_its_body(
     admin(saver, "UPDATE jobs SET state = 'queued', next_run_at = now() WHERE id = %s", job)
     run()
     assert [row[0] for row in versions(saver)] == [made_id]
+    assert kept(saver, url)[:3] + kept(saver, url)[6:] == ("article", None, "ready", made_id)
+
+
+SHORT = page_of("<p>短</p>")
+
+
+def whole(saver: Saver, url: str) -> tuple[Any, ...]:
+    """The resource's row whole, and its saves' items and saves: what a run again must leave as it is."""
+    ((*row,),) = saver.rows(
+        "SELECT to_jsonb(r) FROM resources r WHERE workspace_id = %s AND original_url = %s",
+        saver.account.workspace_id,
+        url,
+    )
+    items = saver.rows(
+        """SELECT i.state, i.error_code, g.state FROM ingestion_items i
+           JOIN ingestions g ON g.workspace_id = i.workspace_id AND g.id = i.ingestion_id
+           WHERE i.workspace_id = %s ORDER BY i.created_at""",
+        saver.account.workspace_id,
+    )
+    return (*row, items)
+
+
+# R1-F05: the threshold and what is counted, as ADR-060 point 1 states them: a character of the supplementary planes is
+# one (two UTF-16 code units); the text of code, of a table (its tabs and newlines between cells), of a formula and of
+# a quote's own are counted, each sample 500 with them and 499 with one character less.
+ASTRAL = "\U00020000"  # one character, two UTF-16 code units
+COUNTED = [
+    (f"<p>{ASTRAL * 499}</p>", ("website", "bookmark")),
+    (f"<p>{ASTRAL * 500}</p>", ("article", None)),
+    (f"<p>{'字' * 489}</p><pre>code  kept</pre>", ("website", "bookmark")),
+    (f"<p>{'字' * 490}</p><pre>code  kept</pre>", ("article", None)),
+    (
+        f"<p>{'字' * 492}</p><table><tr><td>a</td><td>b</td></tr><tr><td>c</td><td>d</td></tr></table>",
+        ("website", "bookmark"),
+    ),
+    (
+        f"<p>{'字' * 493}</p><table><tr><td>a</td><td>b</td></tr><tr><td>c</td><td>d</td></tr></table>",
+        ("article", None),
+    ),
+    (f'<p>{"字" * 496}</p><math display="block"><mi>x</mi><mo>=</mo><mn>1</mn></math>', ("website", "bookmark")),
+    (f'<p>{"字" * 497}</p><math display="block"><mi>x</mi><mo>=</mo><mn>1</mn></math>', ("article", None)),
+    (f"<p>{'字' * 491}</p><blockquote>said<p>more</p></blockquote>", ("website", "bookmark")),
+    (f"<p>{'字' * 492}</p><blockquote>said<p>more</p></blockquote>", ("article", None)),
+]
+
+
+@pytest.mark.parametrize(
+    ("body", "kind"),
+    COUNTED,
+    ids=[
+        "499 of a supplementary plane",
+        "500 of a supplementary plane",
+        "499 with code",
+        "500 with code",
+        "499 with a table",
+        "500 with a table",
+        "499 with a formula",
+        "500 with a formula",
+        "499 with a quote's own",
+        "500 with a quote's own",
+    ],
+)
+def test_the_body_counted_is_every_character_of_every_block(
+    saver: Saver, site: Site, run: Callable[..., None], body: str, kind: tuple[str, str | None]
+) -> None:
+    site.routes["/a"] = reply(200, page_of(body), HTML)
+    url = link(site, "/a")
+    saver.save(url)
+    run()
+    assert kept(saver, url)[:2] == kind
+    assert len(versions(saver)) == (1 if kind[0] == "article" else 0)
+
+
+def prefer(saver: Saver, **by_type: str) -> None:
+    """The saver's own default AI policy by type (docs/12 section 3: the workspace takes its members' strictest)."""
+    admin(
+        saver,
+        "INSERT INTO user_settings(workspace_id, user_id, default_ai_policy) VALUES (%s, %s, %s)"
+        " ON CONFLICT (workspace_id, user_id) DO UPDATE SET default_ai_policy = EXCLUDED.default_ai_policy",
+        saver.account.workspace_id,
+        saver.account.user_id,
+        json.dumps(by_type),
+    )
+
+
+def effective_of(engine: Engine, saver: Saver, url: str) -> tuple[str, str]:
+    """The resource's ai_policy as stored and its effective policy, as routing and the egress read it."""
+    made = resource(saver, url)[0]
+    with engine.begin() as conn:
+        set_context(conn, workspace_id=saver.account.workspace_id, user_id=saver.account.user_id)
+        found = policy.effective_policies(conn, saver.account.workspace_id, [made])[made].policy
+    ((stored,),) = saver.rows("SELECT ai_policy FROM resources WHERE id = %s", made)
+    return stored, found
+
+
+@pytest.mark.parametrize(
+    ("body", "hints", "during", "after"),
+    [
+        (SHORT, None, "local_only", "local_only"),
+        (ARTICLE, None, "local_only", "remote_allowed"),
+        (SHORT, {"type_hint": "article"}, "remote_allowed", "remote_allowed"),
+    ],
+    ids=["kept as a link", "an article", "named an article"],
+)
+def test_while_a_page_may_be_kept_as_a_link_its_policy_is_the_stricter_of_the_two(
+    saver: Saver,
+    site: Site,
+    run: Callable[..., None],
+    engine: Engine,
+    body: bytes,
+    hints: dict[str, str] | None,
+    during: str,
+    after: str,
+) -> None:
+    """R1-F01 (docs/12 section 3: a policy holds before any model first reads the content): a website's default stricter
+    than an article's. While the page's type may still change (no version, its save waiting for it, no save naming it
+    an article), the inherited policy is the stricter of the two; once read, its type's."""
+    prefer(saver, website="local_only")
+    site.routes["/a"] = reply(200, body, HTML)
+    url = link(site, "/a")
+    named: dict[str, Any] = {"hints": hints} if hints else {}
+    saver.save(url, **named)
+    run(extracts_run=0)
+    assert effective_of(engine, saver, url) == ("inherit", during)
+    run()
+    assert effective_of(engine, saver, url) == ("inherit", after)
+
+
+@pytest.mark.parametrize(
+    ("preferred", "after"),
+    [
+        ({"article": "local_only"}, ("local_only", "local_only")),
+        ({"article": "disabled", "website": "local_only"}, ("disabled", "disabled")),
+        ({}, ("inherit", "remote_allowed")),
+        ({"website": "local_only"}, ("inherit", "local_only")),
+    ],
+    ids=["an article's stricter", "an article's stricter still", "the same", "a website's stricter"],
+)
+def test_a_page_kept_as_a_link_is_sent_no_more_easily_than_before(
+    saver: Saver,
+    site: Site,
+    run: Callable[..., None],
+    engine: Engine,
+    preferred: dict[str, str],
+    after: tuple[str, str],
+) -> None:
+    """R1-F01 (docs/12 section 3: an automatic rule leaves no content easier to send than before it ran): kept as a
+    link, a page whose policy is inherited keeps the stricter one it had while it might stay an article, written on it
+    when a website's default is looser; a website's default when that is as strict."""
+    prefer(saver, **preferred)
+    site.routes["/a"] = reply(200, SHORT, HTML)
+    url = link(site, "/a")
+    saver.save(url)
+    run(extracts_run=0)
+    during = effective_of(engine, saver, url)[1]
+    run()
+    assert kept(saver, url)[:2] == ("website", "bookmark")
+    assert effective_of(engine, saver, url) == after
+    assert policy.STRICTNESS[after[1]] >= policy.STRICTNESS[during]
+
+
+def test_a_page_another_save_named_an_article_stays_one_however_short(
+    saver: Saver, site: Site, run: Callable[..., None]
+) -> None:
+    """R1-F01, ADR-060 point 3: a save that named the page an article (/网页), merged while the page was read, keeps it
+    one."""
+    site.routes["/a"] = reply(200, SHORT, HTML)
+    url = link(site, "/a")
+    saver.save(url)
+    run(extracts_run=0)
+    saver.save(url, hints={"type_hint": "article"})
+    run()
+    ((made_id, *_),) = versions(saver)
+    assert kept(saver, url)[:3] + kept(saver, url)[6:] == ("article", None, "ready", made_id)
+
+
+def test_a_save_of_another_type_merged_while_a_page_may_be_kept_as_a_link_takes_the_stricter_of_its_two(
+    saver: Saver, site: Site, run: Callable[..., None], engine: Engine
+) -> None:
+    """R1-F01, ADR-060 point 7: merged while the page may still be kept as a link, a save of another type (a document)
+    makes the resource's policy explicit (pipeline.merged_policy) from the page's as it is then, the stricter of an
+    article's and a website's (a website's disabled here), not an article's alone; kept as a link, it stays so."""
+    prefer(saver, website="disabled", document="remote_allowed")
+    site.routes["/a"] = reply(200, SHORT, HTML)
+    url = link(site, "/a")
+    saver.save(url)
+    run(extracts_run=0)
+    saver.save(url, hints={"type_hint": "document"})
+    run(extracts_run=0)
+    assert effective_of(engine, saver, url) == ("disabled", "disabled")
+    run()
+    assert kept(saver, url)[:2] == ("website", "bookmark")
+    assert effective_of(engine, saver, url) == ("disabled", "disabled")
+
+
+def test_an_administrator_s_retry_after_its_save_ended_keeps_a_short_page_an_article(
+    saver: Saver, site: Site, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R1-F02 (docs/02 section 1, ADR-058 point 3): the extraction failed for good, its item and its save ended; an
+    administrator's retry that then reads the page writes its version: the type stays the one the save ended with."""
+    url = fetched(saver, site, run, SHORT)
+    wall = extracting.WALL_S
+    monkeypatch.setattr(extracting, "WALL_S", 0.001)
+    for _ in range(3):
+        run(extracts_run=1)
+        due_now(saver)
+    failed_for_good(saver, url, "PARSER_TIMEOUT")
+    monkeypatch.setattr(extracting, "WALL_S", wall)  # its time back alone (undo() would take the dns stub away too)
+    ((job, *_),) = jobs_of(saver)
+    admin_job(saver, job, "retry")
+    run()
+    ((made_id, *_),) = versions(saver)
     assert kept(saver, url)[:3] + kept(saver, url)[6:] == ("article", None, "ready", made_id)
 
 
@@ -1022,13 +1237,17 @@ def test_a_version_there_with_no_usable_title_titles_nothing(
     assert resource(saver, url)[1:4] + resource(saver, url)[5:6] == ("ready", made_id, revision + 1, url)
 
 
+@pytest.mark.parametrize("body", [FILLER, "<p>x</p>"], ids=["an article", "kept as a link"])
 def test_a_page_s_title_of_500_characters_is_the_resource_s_whole(
-    saver: Saver, site: Site, run: Callable[..., None]
+    saver: Saver, site: Site, run: Callable[..., None], body: str
 ) -> None:
-    """A document's title is at most 500 characters, as a resource's is: one of the full length is taken whole."""
+    """A document's title is at most 500 characters, as a resource's is: one of the full length is taken whole, by an
+    article's version made current and by a page kept as a link alike (R1-F07)."""
     title = "题" * extract.TITLE_MAX
-    url = fetched(saver, site, run, f"<html><head><title>{title}</title></head><body><p>x</p></body></html>".encode())
+    url = fetched(saver, site, run, f"<html><head><title>{title}</title></head><body>{body}</body></html>".encode())
     run()
+    made = versions(saver)
+    assert (kept(saver, url)[0], len(made)) == (("article", 1) if body == FILLER else ("website", 0))
     assert resource(saver, url)[5] == title
 
 
@@ -1152,13 +1371,14 @@ def test_a_record_the_parent_cannot_read_is_not_trusted(
     failed_for_good(saver, url, "PARSER_OUTPUT")
 
 
+@pytest.mark.parametrize("body", [ARTICLE, SHORT], ids=["an article", "a short page"])
 def test_a_version_not_validated_written_meanwhile_is_not_made_current(
-    saver: Saver, site: Site, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+    saver: Saver, site: Site, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch, body: bytes
 ) -> None:
     """R1-F04: while the child ran, the version of the same original, parser and pipeline was written, not validated:
     the write-back finds it under the resource's lock and does not make it current; the attempt is tried again
     (handler_error), and the next one fails the job (version_not_validated)."""
-    url = fetched(saver, site, run)
+    url = fetched(saver, site, run, body)
     made, *_ = resource(saver, url)
     real = sandbox.run
 
@@ -1513,15 +1733,16 @@ def test_the_resource_is_never_dated_before_what_its_write_back_waited_for(
     assert (state, changed >= dated[0]) == ("ready" if ends == "with its version" else "failed", True)
 
 
+@pytest.mark.parametrize("body", [ARTICLE, SHORT], ids=["an article", "a short page"])
 @pytest.mark.parametrize("titled", [False, True], ids=["no title", "its own title"])
 def test_a_version_written_meanwhile_is_used(
-    saver: Saver, site: Site, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch, titled: bool
+    saver: Saver, site: Site, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch, titled: bool, body: bytes
 ) -> None:
     """R3-F08: while the child ran, another run wrote the validated version of the same original, parser and pipeline
     (its language another): the write-back finds it (the key's conflict) and makes it current at once. The job
     succeeds at its first attempt, no second version, the original its source once, the resource's revision one more,
     its language that version's, and its title (ADR-059: a version with none titles nothing); the item ends."""
-    url = fetched(saver, site, run)
+    url = fetched(saver, site, run, body)
     made, *_ = resource(saver, url)
     revision = resource(saver, url)[3]
     real = sandbox.run

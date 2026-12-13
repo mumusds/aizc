@@ -152,10 +152,11 @@ const store = {
   // each resource's user tags on the receipts, as the latest-begun status read that gave them has them (share); kept
   // until the receipts go (forget), even for a resource no receipt shows now: a read begun before may still answer
   tags: new Map<string, { begun: number; tags: string[] }>(),
-  // each resource's title on the receipts, kept as its tags are: a save that ended shows its page's title once a later
-  // read of the resource gives it (ADR-059 point 2); `ended` is the number last begun when the read that gave it ended,
-  // `pending` the one last begun when two reads that overlapped gave it two titles, till a read begun after it settles
-  titles: new Map<string, { begun: number; ended: number; title: string; pending: number | null }>(),
+  // each resource's title, type and subtype on the receipts, kept as its tags are: a save that ended shows its page's
+  // title, and a link's type once the page is kept as one, when a later read of the resource gives them (ADR-059 point
+  // 2, ADR-060 point 4); `ended` is the number last begun when the read that gave them ended, `pending` the one last
+  // begun when two reads that overlapped gave it two of them, till a read begun after it settles
+  titles: new Map<string, Seen & { begun: number; ended: number; pending: number | null }>(),
   // receipts whose save the server no longer has for this session (404, the session checked): not read for a title
   unreadable: new Set<number>(),
 };
@@ -165,6 +166,13 @@ function change(next: Receipt[]) {
   for (const listener of store.changed) listener();
 }
 const find = (id: number) => store.receipts.find((r) => r.id === id);
+/** A resource as a status read gave it on the receipts' rows (share). */
+interface Seen {
+  title: string;
+  type: IngestionItem['resource_type'];
+  subtype: IngestionItem['resource_subtype'];
+}
+const same = (a: Seen, b: Seen) => a.title === b.title && a.type === b.type && a.subtype === b.subtype;
 function update(id: number, edit: (r: Receipt) => Partial<Receipt>) {
   change(store.receipts.map((r) => (r.id === id ? { ...r, ...edit(r) } : r)));
 }
@@ -326,15 +334,16 @@ function follow(id: number, ingestion: string, wait: number, session = store.cur
 }
 
 /**
- * A resource's user tags and title as the latest-begun status read gave them, on its rows in every receipt of the page
- * (ADR-044 point 2: a row shows its resource's tags as they are now; ADR-059 point 2: its title, the page's once
- * read). A save that ended is read no more, so a later save merged into its resource, or a read since of one still
- * under way, tells it; a read begun before the one that gave a resource's tags or title, answered after it, takes them
- * back on no row, its own included. A row the server gave no tags (null), or no title, is left so.
+ * A resource's user tags, and its title, type and subtype, as the latest-begun status read gave them, on its rows in
+ * every receipt of the page (ADR-044 point 2: a row shows its resource's tags as they are now; ADR-059 point 2: its
+ * title, the page's once read; ADR-060 point 4: its type, a link's once the page is kept as one). A save that ended is
+ * read no more, so a later save merged into its resource, or a read since of one still under way, tells it; a read
+ * begun before the one that gave a resource's tags, title or type, answered after it, takes them back on no row, its
+ * own included. A row the server gave no tags (null), or no title, is left so.
  *
  * Two reads that overlapped (one begun before the other ended) may have read the server in either order: when they
- * gave a resource two titles, the one begun later shows, and the title is pending (settleTitles) till a read begun
- * after both ended gives it.
+ * gave a resource two titles, or two types or subtypes, the one begun later shows, and it is pending (settleTitles)
+ * till a read begun after both ended gives it.
  */
 function share(status: IngestionStatus, number: number) {
   for (const item of status.items) {
@@ -345,14 +354,13 @@ function share(status: IngestionStatus, number: number) {
     }
     const titled = store.titles.get(item.resource_id);
     if (item.title !== null) {
+      const seen = { title: item.title, type: item.resource_type, subtype: item.resource_subtype };
       // a read begun after the two ended settles it; two more that overlapped and differ leave it pending again
       let pending = titled && titled.pending !== null && number <= titled.pending ? titled.pending : null;
-      if (titled && titled.title !== item.title && number <= titled.ended) pending = begun;
+      if (titled && !same(titled, seen) && number <= titled.ended) pending = begun;
       store.titles.set(
         item.resource_id,
-        !titled || titled.begun < number
-          ? { begun: number, ended: begun, title: item.title, pending }
-          : { ...titled, pending },
+        !titled || titled.begun < number ? { ...seen, begun: number, ended: begun, pending } : { ...titled, pending },
       );
     }
   }
@@ -367,10 +375,18 @@ function share(status: IngestionStatus, number: number) {
         known === undefined || (known.length === item.tags?.length && known.every((t, i) => t === item.tags?.[i]))
           ? item.tags
           : known;
-      const title = item.title === null ? null : (store.titles.get(item.resource_id)?.title ?? item.title);
-      if (tags === item.tags && title === item.title) return item;
+      const seen = item.title === null ? undefined : store.titles.get(item.resource_id);
+      const shown = seen ?? { title: item.title, type: item.resource_type, subtype: item.resource_subtype };
+      const { title, type, subtype } = shown;
+      if (
+        tags === item.tags &&
+        title === item.title &&
+        type === item.resource_type &&
+        subtype === item.resource_subtype
+      )
+        return item;
       mine = true;
-      return { ...item, tags, title };
+      return { ...item, tags, title, resource_type: type, resource_subtype: subtype };
     });
     if (!mine) return r;
     changed = true;

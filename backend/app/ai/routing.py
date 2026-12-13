@@ -46,7 +46,7 @@ READ_SETTINGS = f"""
            COALESCE(s.remote_content_policy, 'disabled') AS remote_content_policy,
            s.routing_generation_public, s.routing_generation_private, s.routing_embedding, s.routing_rerank,
            (SELECT value FROM instance_settings WHERE key = 'allow_remote_providers') AS allow_remote,
-           (SELECT COALESCE(json_agg(json_build_array(r.id, r.type, r.ai_policy, r.preferences)), '[]')
+           (SELECT COALESCE(json_agg(json_build_array(r.id, r.type, r.ai_policy, r.preferences, r.settling)), '[]')
             FROM ({policy.READ_CALLABLE}) r) AS resources,
            -- the slots' entries, in the same statement: a route never pairs a slot with an entry as it was at
            -- another moment (T053 R1-03)
@@ -76,7 +76,7 @@ def route(conn: Connection, ws: UUID, role: Role, resource_ids: Sequence[UUID]) 
     when a resource is not one of the workspace's, as the egress would refuse the whole call."""
     wanted = set(resource_ids)
     settings = conn.execute(text(READ_SETTINGS), {"ws": ws, "ids": list(wanted)}).one()
-    rows = [(UUID(r[0]), r[1], r[2], r[3]) for r in settings.resources]
+    rows = [(UUID(r[0]), r[1], r[2], r[3], r[4]) for r in settings.resources]
     contents = policy.effective_from_rows(rows, wanted).values()
     allow_remote = settings.allow_remote is True  # never set reads as false
     if role == "generation":

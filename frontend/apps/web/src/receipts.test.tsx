@@ -577,6 +577,122 @@ test("a resource's title read with a later read shows on its rows in every recei
   );
 });
 
+for (const [name, title] of [
+  ['titled by its page', '短页'],
+  ['its title still the link', 'https://e.org/a'],
+] as const) {
+  test(`a resource kept as a link shows its type on its rows in every receipt, ${name} (ADR-060, R1-F04)`, async (t) => {
+    const link = 'https://e.org/a';
+    const page = await home(t, {
+      post: (_, n) => {
+        const ingestion = n === 1 ? ID : OTHER;
+        return json(202, { ...RECEIPT, ingestion_id: ingestion, status_url: `/api/v1/ingestions/${ingestion}` });
+      },
+      statuses: [
+        status('processing', [
+          item({ status: 'processing', resource_id: resource(1), resource_type: 'article', title: link }),
+        ]),
+        {
+          ...status('completed', [
+            item({ id: 'b', status: 'duplicate', resource_id: resource(1), resource_type: 'article', title: link }),
+          ]),
+          id: OTHER,
+        },
+        status('completed', [
+          item({
+            status: 'succeeded',
+            resource_id: resource(1),
+            resource_type: 'website',
+            resource_subtype: 'bookmark',
+            title,
+          }),
+        ]),
+      ],
+    });
+    await page.type(link);
+    await page.enter();
+    await page.wait(0);
+    await page.type(link);
+    await page.enter();
+    await page.wait(0);
+    // the second save merged and ended: read no more
+    assert.deepEqual(
+      page.rows().map((row) => row.mark),
+      [zh['type.article'], zh['type.article']],
+    );
+    await page.wait(POLL_FIRST_MS); // the first save is read again: the page kept as a link
+    assert.deepEqual(
+      page.rows().map((row) => row.mark),
+      [zh['type.website.bookmark'], zh['type.website.bookmark']],
+      "the first save's row and the merged save's show a website's bookmark",
+    );
+    assert.deepEqual(
+      page.rows().map((row) => row.title),
+      [title, title],
+    );
+  });
+}
+
+for (const [name, type, subtype, mark] of [
+  ['two types', 'article', null, 'type.article'],
+  ['two subtypes', 'website', 'video', 'type.website.video'],
+] as const) {
+  test(`reads that overlapped and gave a resource ${name} show the later-begun one's till one begun after both (ADR-060, R1-F04)`, async (t) => {
+    let release = () => {};
+    const first = new Promise<void>((resolve) => (release = resolve));
+    const third = new Promise<void>(() => {}); // the read once more, never answered here
+    const link = 'https://e.org/a';
+    const page = await home(t, {
+      post: (_, n) => {
+        const ingestion = n === 1 ? ID : OTHER;
+        return json(202, { ...RECEIPT, ingestion_id: ingestion, status_url: `/api/v1/ingestions/${ingestion}` });
+      },
+      // the first save's read, begun before the second's, answers last: the page kept as a link, its title the same
+      held: (n) => (n === 1 ? first : n === 3 ? third : undefined),
+      statuses: [
+        status('completed', [
+          item({
+            status: 'succeeded',
+            resource_id: resource(1),
+            resource_type: 'website',
+            resource_subtype: 'bookmark',
+            title: link,
+          }),
+        ]),
+        {
+          ...status('completed', [
+            item({
+              id: 'b',
+              status: 'duplicate',
+              resource_id: resource(1),
+              resource_type: type,
+              resource_subtype: subtype,
+              title: link,
+            }),
+          ]),
+          id: OTHER,
+        },
+      ],
+    });
+    await page.type(link);
+    await page.enter();
+    await page.wait(0);
+    await page.type(link);
+    await page.enter();
+    await page.wait(0);
+    release();
+    await page.wait(0);
+    await page.wait(0);
+    // the two overlapped and differ in the type or subtype alone: the later-begun one's shows while the latest save is
+    // read once more
+    assert.deepEqual(
+      page.rows().map((row) => row.mark),
+      [zh[mark], zh[mark]],
+    );
+    assert.deepEqual(page.gets, [`/ingestions/${ID}`, `/ingestions/${OTHER}`, `/ingestions/${OTHER}`]);
+  });
+}
+
 test('a read begun before the one that gave a resource its title, answered after it, takes it back on no row', async (t) => {
   let release = () => {};
   const first = new Promise<void>((resolve) => (release = resolve));

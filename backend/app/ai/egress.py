@@ -229,7 +229,7 @@ READ_DECISION = f"""
            (SELECT value FROM instance_settings WHERE key = 'allow_remote_providers') AS allow_remote,
            (e.secret_ciphertext IS NOT NULL OR e.capabilities->'key_mac' IS NOT NULL) AS keyed,
            e.base_url AS stored_base_url, {fingerprint.stored("e.")},  -- what a probe's version is compared with
-           (SELECT COALESCE(json_agg(json_build_array(r.id, r.type, r.ai_policy, r.preferences)), '[]')
+           (SELECT COALESCE(json_agg(json_build_array(r.id, r.type, r.ai_policy, r.preferences, r.settling)), '[]')
             FROM ({policy.READ_CALLABLE}) r) AS resources
     -- :settings false: the settings row was to be locked and there was none, so a row saved since does not count
     FROM provider_configs e LEFT JOIN ai_settings s ON s.workspace_id = e.workspace_id AND CAST(:settings AS boolean)
@@ -478,7 +478,7 @@ def _decision(conn: Connection, call: Call, *, settings: bool) -> tuple[Any, str
     row = conn.execute(text(READ_DECISION), params).one_or_none()
     if row is None:
         return None, "entry_not_found"
-    resources = [(UUID(r[0]), r[1], r[2], r[3]) for r in row.resources]
+    resources = [(UUID(r[0]), r[1], r[2], r[3], r[4]) for r in row.resources]
     verdict = _verdict(call, row, row.workspace_enabled, row.remote_content_policy, row.allow_remote, resources, row)
     return row, verdict
 
@@ -920,7 +920,7 @@ def _decided_again(
                 enabled, policy_name = (
                     (settings.enabled, settings.remote_content_policy) if settings else (False, "disabled")
                 )
-                rows = [(r.id, r.type, r.ai_policy, r.preferences) for r in resources]
+                rows = [(r.id, r.type, r.ai_policy, r.preferences, r.settling) for r in resources]
                 reason = _verdict(call, entry, enabled, policy_name, allow_remote, rows, settings)
                 if reason is None and remote and probe is not None and runs is not None:
                     with localcontext(adapter.EXACT):
