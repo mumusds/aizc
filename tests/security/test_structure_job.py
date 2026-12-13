@@ -297,10 +297,9 @@ def test_a_result_not_faithful_fails_the_job_and_keeps_the_rules_version(
     before = current_of(saver, url)
     real = structure._apply
 
-    def wrong(operation: Any, places: Any) -> list[str]:
-        merged = real(operation, places)
+    def wrong(operation: Any, places: Any) -> None:
+        real(operation, places)
         places["b_2"].block["text"] = "改写过的正文"
-        return merged
 
     monkeypatch.setattr(structure, "_apply", wrong)
     fake.reply_for("structure", answer({"op": "fold", "block_ids": ["b_2"]}, version=before[0]))
