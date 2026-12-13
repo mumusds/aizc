@@ -954,6 +954,27 @@ def test_the_write_back_checks_the_resource_under_its_lock(saver: Saver, site: S
     ended(saver)
 
 
+def test_a_title_changed_while_the_write_back_waits_is_kept(saver: Saver, site: Site, run: Callable[..., None]) -> None:
+    """R3-F06: another transaction holds the resource's row and changes only its title, as a user's edit does; the
+    write-back waits for it (FOR UPDATE), then compares the title as committed (MAKE_CURRENT): the version is made
+    current, revision one more than the edit left it, the title the user's."""
+    url = fetched(saver, site, run)
+    made, *_ = resource(saver, url)
+    revision = resource(saver, url)[3]
+    with saver.db.admin() as holder, holder.transaction():
+        holder.execute("SELECT 1 FROM resources WHERE id = %s FOR UPDATE", (made,))
+        holder.execute(
+            "UPDATE resources SET title = %s, revision = revision + 1, user_revision = user_revision + 1 WHERE id = %s",
+            ("使用者的标题", made),
+        )
+        extraction = behind(saver, holder, lambda: run(extracts_run=1))
+    extraction.finish()
+    ((made_id, *_),) = versions(saver)
+    assert [row[1] for row in jobs_of(saver)] == ["succeeded"]
+    assert resource(saver, url)[1:4] + resource(saver, url)[5:6] == ("ready", made_id, revision + 2, "使用者的标题")
+    ended(saver)
+
+
 def test_a_page_with_no_language_leaves_the_resource_s_language_set_before(
     saver: Saver, site: Site, run: Callable[..., None]
 ) -> None:

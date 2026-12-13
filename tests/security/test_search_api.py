@@ -197,10 +197,20 @@ def test_scope_urls_finds_a_link_by_the_words_it_holds_escaped(searcher: Searche
         ("https://e.org/%C4%B0stanbul", "\u0130stanbul", True),  # İ's lower case is i
         ("https://e.org/%C7%85uro", "\u01c5uro", True),  # ǅ is neither its lower case nor its upper case
         ("https://e.org/%E2%84%AAelvin", "KELVIN \u212aelvin", True),  # one word written two ways: each looked for
+        ("https://e.org/%6Belvin", "\u212aelvin", True),  # its lower case k escaped too
+        ("https://e.org/k%C3%B6", "\u212a\u00f6", True),  # and as it is, beside an escape
+        ("https://[2001:db8::1]/%E4%B8%AD%E6%96%87", "https://[2001:db8::1]/中文", True),  # a host's brackets as is
+        ("https://e.org/a?x=%5B1%5D", "x=[1]", True),  # in a query escaped
+        ("https://e.org/a1b", "a[1]b", False),
         ("https://e.org/doc#C%23%E6%8C%87%E5%8D%97", "C#指南", True),  # a # in the fragment is %23
         ("https://e.org/a#top", "a?#top", True),  # an empty query is left out
         ("https://e.org/abc", "c#", False),  # a # the word ends with is not one left out
         ("https://e.org/ab", "a?b", False),  # nor a ? before no #
+        ("https://e.org/a%23top", "a?#top", False),  # nor one before a # the fragment holds (%23)
+        ("https://e.org/a#p?%23top", "a#p?#top", True),  # in a fragment a ? stays, a later # is %23
+        ("https://e.org/a#p%23top", "a#p?#top", False),
+        ("https://e.org/a?q=p#top", "a?q=p?#top", False),  # in a query a ? stays
+        ("https://e.org/x%23b#c", "x#b#c", False),  # a # after one is %23
     ],
 )
 def test_scope_urls_finds_a_link_s_escaped_words_in_either_case_and_its_lone_percents(

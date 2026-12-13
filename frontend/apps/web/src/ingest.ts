@@ -153,8 +153,9 @@ const store = {
   // until the receipts go (forget), even for a resource no receipt shows now: a read begun before may still answer
   tags: new Map<string, { begun: number; tags: string[] }>(),
   // each resource's title on the receipts, kept as its tags are: a save that ended shows its page's title once a later
-  // read of the resource gives it (ADR-059 point 2); `ended` is the number last begun when the read that gave it ended
-  titles: new Map<string, { begun: number; ended: number; title: string }>(),
+  // read of the resource gives it (ADR-059 point 2); `ended` is the number last begun when the read that gave it ended,
+  // `pending` the one last begun when two reads that overlapped gave it two titles, till a read begun after it settles
+  titles: new Map<string, { begun: number; ended: number; title: string; pending: number | null }>(),
 };
 
 function change(next: Receipt[]) {
@@ -210,6 +211,7 @@ function resume() {
     if (goingOn) follow(receipt.id, ingestion, 0);
     else readJob(receipt.id, session);
   }
+  settleTitles(session);
 }
 /**
  * Not settled: its outcome or its draft still waits for the user; so does a saved one still in progress (it may yet
@@ -277,12 +279,11 @@ function follow(id: number, ingestion: string, wait: number, session = store.cur
               ? { status, recheck, refreshing }
               : { status, recheck, refreshing, jobState: null };
           });
-          const unsure = share(status, number);
+          share(status, number);
           if (!ENDED.has(status.status)) again();
           // whether its job can be retried, unless it was just read as failed for good, or as no longer there
           else if (status.status === 'failed' && !jobRead(find(id))) readJob(id, session);
-          // a read that overlapped this one gave a resource of it another title: once more, begun after both ended
-          else if (unsure) follow(id, ingestion, 0, session);
+          settleTitles(session);
         },
         (failure: unknown) => {
           if (!mine()) return;
@@ -317,11 +318,10 @@ function follow(id: number, ingestion: string, wait: number, session = store.cur
  * back on no row, its own included. A row the server gave no tags (null), or no title, is left so.
  *
  * Two reads that overlapped (one begun before the other ended) may have read the server in either order: when they
- * gave a resource two titles, the one begun later shows until a read begun after both ended gives it (R2-F01). Says
- * whether this read is such a one; a save still followed is read again anyway, one that ended is read once more.
+ * gave a resource two titles, the one begun later shows, and the title is pending (settleTitles) till a read begun
+ * after both ended gives it.
  */
-function share(status: IngestionStatus, number: number): boolean {
-  let unsure = false;
+function share(status: IngestionStatus, number: number) {
   for (const item of status.items) {
     if (item.resource_id === null) continue;
     const known = store.tags.get(item.resource_id);
@@ -330,10 +330,15 @@ function share(status: IngestionStatus, number: number): boolean {
     }
     const titled = store.titles.get(item.resource_id);
     if (item.title !== null) {
-      if (titled && titled.title !== item.title && number <= titled.ended) unsure = true;
-      if (!titled || titled.begun < number) {
-        store.titles.set(item.resource_id, { begun: number, ended: begun, title: item.title });
-      }
+      // a read begun after the two ended settles it; two more that overlapped and differ leave it pending again
+      let pending = titled && titled.pending !== null && number <= titled.pending ? titled.pending : null;
+      if (titled && titled.title !== item.title && number <= titled.ended) pending = begun;
+      store.titles.set(
+        item.resource_id,
+        !titled || titled.begun < number
+          ? { begun: number, ended: begun, title: item.title, pending }
+          : { ...titled, pending },
+      );
     }
   }
   let changed = false;
@@ -357,7 +362,23 @@ function share(status: IngestionStatus, number: number): boolean {
     return { ...r, status: { ...r.status, items } };
   });
   if (changed) change(next);
-  return unsure;
+}
+
+/**
+ * A resource's pending title (share) is read once more through the latest receipt that shows it, in its hour, unless
+ * one that shows it is read now or due to be (that read settles it, or ends and comes back here): after a read, when
+ * the following resumes (a 401 stopped it), and once a receipt is pushed out (its read stopped with it). With none
+ * left in its hour, it is given up.
+ */
+function settleTitles(session = store.current?.() ?? -1) {
+  for (const [resource, titled] of store.titles) {
+    if (titled.pending === null) continue;
+    const showing = store.receipts.filter((r) => r.status?.items.some((item) => item.resource_id === resource));
+    if (showing.some((r) => store.reads.has(r.id) || store.timers.has(r.id))) continue;
+    const next = showing.find((r) => r.ingestion !== null && Date.now() < r.deadline);
+    if (next?.ingestion) follow(next.id, next.ingestion, 0, session);
+    else store.titles.set(resource, { ...titled, pending: null });
+  }
 }
 
 /** Of a failed save, an item its job's failure marked (not one that failed for its own data). */
@@ -394,6 +415,7 @@ function readJob(id: number, session: number) {
         // queued again elsewhere, or done since the save was read: the save is read again
         if (now?.ingestion && (now.recheck || AGAIN.has(jobState.state) || stale(now)))
           follow(id, now.ingestion, now.recheck ? 0 : POLL_LATER_MS, session);
+        settleTitles(session);
       },
       (failure: unknown) => {
         if (!mine()) return;
@@ -676,6 +698,7 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
       const kept = next.filter((r, i) => i < RECEIPTS_KEPT || unsettled(r));
       for (const gone of next) if (!kept.includes(gone)) stop(gone.id);
       change(kept);
+      settleTitles();
       send(receipt);
     },
     [send, current],
