@@ -56,24 +56,33 @@ HOST = (
 # The words, numbered, lower-cased in the database as the texts are. Only fixed expressions go into the statements;
 # what the caller sent is always a bound parameter.
 # The words, lower-cased by the database as the texts are, each once (Go and go are one word), numbered in order; and
-# each as a pattern of the link that holds it (links.openable), to match the link lower-cased: a letter or digit of
-# ASCII, and a character a URI holds as it is, as it is (in brackets: a pattern's own characters are none); a % that
-# starts no escape as %25, as the link writes it; and any other character its UTF-8 escape, of its lower case or of
-# its upper case (the link keeps the case it was written in). So an article's link is still found by the words in its
-# path once its title is no longer the link (ADR-059). The pattern has no repetition: it takes time linear in the link.
+# each as a pattern of the link that holds it (links.openable), to match the link lower-cased, one per way the word was
+# written: a letter or digit of ASCII as it is (lower-cased); a character a URI holds as it is, as it is (in brackets: a
+# pattern's own characters are none); a # as it is, or %23 (the fragment's first starts it, any later one is escaped),
+# and a ? just before one maybe left out (an empty query is); a % that starts no escape as %25, as the link writes it;
+# and any other character the UTF-8 escape of it as written, of its lower case or of its upper case (the link keeps the
+# case it was written in, and some lower cases lose a character: the Kelvin sign's is k). So an article's link is still
+# found by the words in its path once its title is no longer the link (ADR-059). The pattern repeats nothing: it takes
+# time linear in the link.
 _ESCAPED = "regexp_replace(encode(convert_to({c}, 'UTF8'), 'hex'), '(..)', '%\\1', 'g')"
-WORDS = f"""SELECT word, row_number() OVER (ORDER BY first) AS i,
-                  (SELECT string_agg(CASE WHEN c ~ '[a-z0-9]' THEN c
-                                          WHEN c ~ '[._~!$&''()*+,;=:@/?#-]' THEN '[' || c || ']'
-                                          WHEN c = '%'
-                                          THEN CASE WHEN substr(word, CAST(k AS integer) + 1, 2) ~ '^[0-9a-f]{{2}}$'
-                                                    THEN '%' ELSE '%25' END
-                                          ELSE '(?:' || {_ESCAPED.format(c="lower(c)")} || '|'
-                                               || {_ESCAPED.format(c="upper(c)")} || ')'
-                                     END, '' ORDER BY k)
-                   FROM regexp_split_to_table(word, '') WITH ORDINALITY t(c, k)) AS escaped
-           FROM (SELECT lower(w.word) AS word, min(w.n) AS first
-                 FROM unnest(CAST(:words AS text[])) WITH ORDINALITY w(word, n) GROUP BY lower(w.word)) d"""  # noqa: S608
+_LETTER = f"""CASE WHEN t.c ~ '[A-Za-z0-9]' THEN lower(t.c)
+                    WHEN t.c = '#' THEN '(?:#|%23)'
+                    WHEN t.c = '?' THEN CASE WHEN substr(w.word, t.k + 1, 1) = '#' THEN '[?]?' ELSE '[?]' END
+                    WHEN t.c ~ '[._~!$&''()*+,;=:@/-]' THEN '[' || t.c || ']'
+                    WHEN t.c = '%' THEN CASE WHEN substr(w.word, t.k + 1, 2) ~ '^[0-9A-Fa-f]{{2}}$'
+                                             THEN '%' ELSE '%25' END
+                    ELSE (SELECT '(?:' || string_agg(DISTINCT CASE WHEN x ~ '^[A-Za-z0-9]$' THEN lower(x)
+                                                                   ELSE {_ESCAPED.format(c="x")} END, '|') || ')'
+                          FROM unnest(ARRAY[t.c, lower(t.c), upper(t.c)]) x)
+               END"""  # noqa: S608
+WORDS = f"""SELECT d.word, row_number() OVER (ORDER BY min(d.n)) AS i,
+                  '(?:' || string_agg(DISTINCT d.escaped, '|') || ')' AS escaped
+           FROM (SELECT lower(w.word) AS word, w.n,
+                        (SELECT string_agg({_LETTER}, '' ORDER BY t.k)
+                         FROM (SELECT s.c, CAST(s.k AS integer) AS k
+                               FROM regexp_split_to_table(w.word, '') WITH ORDINALITY s(c, k)) t) AS escaped
+                 FROM unnest(CAST(:words AS text[])) WITH ORDINALITY w(word, n)) d
+           GROUP BY d.word"""  # noqa: S608
 COUNT = "(SELECT count(*) FROM words)"
 # A link the response may show: absolute, a scheme and something after it (OpenAPI's uri); anything else is no link.
 # A link the response may show, and scope=urls may find: a URI by RFC 3986's grammar (scheme, then an authority with a

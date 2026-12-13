@@ -252,6 +252,11 @@ def test_a_page_with_neither_keeps_its_link_whatever_its_address(
         ("http://e.org/" + "a" * 487, "http://e.org/" + "a" * 490, False),
         ("x" * 500, "http://e.org/" + "x" * 490, True),
         ("http://e.org/a%4", "http://e.org/a%41b", True),
+        ("http://e.org/" + "a" * 485 + "%4", "http://e.org/" + "a" * 485, True),
+        ("http://e.org/" + "a" * 486 + "%", "http://e.org/" + "a" * 486, True),
+        ("http://e.org/" + "a" * 485 + "%4", "http://e.org/" + "a" * 485 + "article", True),
+        ("http://e.org/" + "a" * 485 + "%4", "http://e.org/" + "a" * 485 + "%5Ab", True),
+        ("http://e.org/" + "b" * 485 + "%4", "http://e.org/" + "a" * 485 + "%41b", True),
     ],
     ids=[
         "the page's",
@@ -265,6 +270,11 @@ def test_a_page_with_neither_keeps_its_link_whatever_its_address(
         "cut",
         "of the full length, not the address",
         "short of the full length, a start of the address",
+        "of the full length, the address ending where the escape would be",
+        "of the full length after a %, the address ending there",
+        "of the full length, the address going on with no escape",
+        "of the full length, the address going on with another escape",
+        "of the full length, another address going on with the escape",
     ],
 )
 def test_a_title_is_the_page_s_unless_it_is_the_address(title: str, url: str, page_s: bool) -> None:
@@ -830,6 +840,8 @@ UNUSABLE = {  # a version's document spoiled as no stage writes one: each a whol
     "url empty": "UPDATE content_versions SET canonical_ast = "
     "jsonb_set(canonical_ast, '{source,url}', '\"\"') WHERE resource_id = %s",
     "no source": "UPDATE content_versions SET canonical_ast = canonical_ast - 'source' WHERE resource_id = %s",
+    "title of 501 characters": "UPDATE content_versions SET canonical_ast = "
+    "jsonb_set(canonical_ast, '{title}', to_jsonb(repeat('题', 501))) WHERE resource_id = %s",
 }
 
 
@@ -837,18 +849,27 @@ UNUSABLE = {  # a version's document spoiled as no stage writes one: each a whol
 def test_a_version_there_with_no_usable_title_titles_nothing(
     saver: Saver, site: Site, run: Callable[..., None], spoil: str
 ) -> None:
-    """R1-F05: the version there is made current as it is (only its status is checked), so its title is read as JSON:
-    one that is no text a resource can take, or no source address to tell it from, leaves the link (ADR-059 point 1)."""
+    """R1-F05, R2-F05: the version there is made current as it is (only its status is checked), so its title is read as
+    JSON: one that is no text a resource can take, or no source address to tell it from, leaves the link (ADR-059 point
+    1); the version is made current all the same."""
     url = fetched(saver, site, run)
     run()
     ((job, *_),) = jobs_of(saver)
+    ((made_id, *_),) = versions(saver)
     made, *_ = resource(saver, url)
     admin(saver, UNUSABLE[spoil], made)
-    admin(saver, "UPDATE resources SET current_version_id = NULL, title = %s WHERE id = %s", url, made)
+    admin(
+        saver,
+        "UPDATE resources SET current_version_id = NULL, processing_state = 'partial', title = %s WHERE id = %s",
+        url,
+        made,
+    )
+    revision = resource(saver, url)[3]
     admin(saver, "UPDATE jobs SET state = 'queued', next_run_at = now() WHERE id = %s", job)
     run()
     assert [row[1:4] for row in jobs_of(saver)] == [("succeeded", 2, None)]
-    assert resource(saver, url)[1] == "ready" and resource(saver, url)[5] == url
+    assert [row[0] for row in versions(saver)] == [made_id]
+    assert resource(saver, url)[1:4] + resource(saver, url)[5:6] == ("ready", made_id, revision + 1, url)
 
 
 def test_a_page_s_title_of_500_characters_is_the_resource_s_whole(

@@ -193,12 +193,21 @@ def test_scope_urls_finds_a_link_by_the_words_it_holds_escaped(searcher: Searche
         ("https://e.org/a.b(c)", "a.b(c)", True),  # a URI's own characters are as they are, not a pattern's
         ("https://e.org/axb(c)", "a.b(c)", False),
         ("https://e.org/abbc", "ab+c", False),
+        ("https://e.org/%E2%84%AAelvin", "\u212aelvin", True),  # as written: the Kelvin sign's lower case is k
+        ("https://e.org/%C4%B0stanbul", "\u0130stanbul", True),  # İ's lower case is i
+        ("https://e.org/%C7%85uro", "\u01c5uro", True),  # ǅ is neither its lower case nor its upper case
+        ("https://e.org/%E2%84%AAelvin", "KELVIN \u212aelvin", True),  # one word written two ways: each looked for
+        ("https://e.org/doc#C%23%E6%8C%87%E5%8D%97", "C#指南", True),  # a # in the fragment is %23
+        ("https://e.org/a#top", "a?#top", True),  # an empty query is left out
+        ("https://e.org/abc", "c#", False),  # a # the word ends with is not one left out
+        ("https://e.org/ab", "a?b", False),  # nor a ? before no #
     ],
 )
 def test_scope_urls_finds_a_link_s_escaped_words_in_either_case_and_its_lone_percents(
     searcher: Searcher, link: str, word: str, found: bool
 ) -> None:
-    """R1-F01, R1-F02: a link holds a character as written, escaped as UTF-8 (its case kept), and a lone % as %25."""
+    """R1-F01, R1-F02, R2-F02, R2-F03: a link holds a character as written, escaped as UTF-8 (its case kept), a lone %
+    as %25, a # after the fragment's first as %23, and no empty query."""
     linked = searcher.seed("page", type="article", original_url=link)
     assert searcher.ids(word, scope="urls") == ([linked] if found else [])
 
@@ -210,6 +219,17 @@ def test_a_link_s_snippet_is_cut_around_the_first_word_found_escaped(searcher: S
     (hit,) = searcher.search("手册", scope="urls")["results"]
     assert hit["match_reasons"] == ["original_url"]
     assert hit["snippet"].endswith("/%E6%89%8B%E5%86%8C") and not hit["snippet"].startswith("https://")
+
+
+@pytest.mark.parametrize("escaped_first", [True, False], ids=["escaped first", "as written first"])
+def test_a_link_s_snippet_is_cut_at_the_earlier_of_a_word_s_two_hits(searcher: Searcher, escaped_first: bool) -> None:
+    """R2-F06: a word found in a link both as written (a%41 holds a%4) and escaped (a%254) is shown around the hit
+    nearer the link's start (ADR-059 point 3)."""
+    early, late = ("a%254", "a%41") if escaped_first else ("a%41", "a%254")
+    searcher.seed("page", type="article", original_url=f"https://e.org/{early}/{'b' * 200}/{late}")
+    (hit,) = searcher.search("a%4", scope="urls")["results"]
+    assert hit["match_reasons"] == ["original_url"]
+    assert early in hit["snippet"] and late not in hit["snippet"]
 
 
 def test_scope_urls_looks_for_the_escaped_words_in_the_link_alone(searcher: Searcher) -> None:

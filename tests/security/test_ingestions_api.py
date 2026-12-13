@@ -792,10 +792,13 @@ def test_a_link_in_another_script_is_saved_as_a_uri_the_search_gives_back(
     (item,) = saver.status(receipt["ingestion_id"])["items"]
     uri = "https://xn--fsqu00a.xn--0zwm56d/%E4%B8%AD%E6%96%87%E6%89%8B%E5%86%8C?q=%E5%80%BC"
     assert saver.rows("SELECT original_url FROM resources WHERE id = %s", item["resource_id"]) == [(uri,)]
+    # its page read (ADR-059): the title no longer holds the words, so scope=urls finds them in the link
+    assert (item["status"], item["title"]) == ("succeeded", PAGE_TITLE)
     for scope in ("all", "urls"):
         query = {"query": "中文手册", "mode": "keyword", "scope": scope}
         found = saver.page.post(SEARCH, json=query, headers=writes(saver.csrf)).json()["results"]
         assert [h["original_url"] for h in found] == [uri], scope
+    assert found[0]["match_reasons"] == ["original_url"]
 
 
 @pytest.mark.parametrize(

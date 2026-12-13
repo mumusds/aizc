@@ -131,7 +131,8 @@ export const blocked = (item: IngestionItem) => item.status === 'needs_action' &
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 let numbered = 0; // receipts are numbered across the page's sessions, so kept ones never meet another's number
-let begun = 0; // status reads are numbered as they begin: a later one's answer is as new as an earlier one's, or newer
+// status reads are numbered as they begin: one begun after another ended reads the server as new as it, or newer
+let begun = 0;
 
 /** The receipts of this page, for the user and workspace they belong to; a change of either empties it. */
 const store = {
@@ -152,8 +153,8 @@ const store = {
   // until the receipts go (forget), even for a resource no receipt shows now: a read begun before may still answer
   tags: new Map<string, { begun: number; tags: string[] }>(),
   // each resource's title on the receipts, kept as its tags are: a save that ended shows its page's title once a later
-  // read of the resource gives it (ADR-059 point 2)
-  titles: new Map<string, { begun: number; title: string }>(),
+  // read of the resource gives it (ADR-059 point 2); `ended` is the number last begun when the read that gave it ended
+  titles: new Map<string, { begun: number; ended: number; title: string }>(),
 };
 
 function change(next: Receipt[]) {
@@ -276,10 +277,12 @@ function follow(id: number, ingestion: string, wait: number, session = store.cur
               ? { status, recheck, refreshing }
               : { status, recheck, refreshing, jobState: null };
           });
-          share(status, number);
+          const unsure = share(status, number);
           if (!ENDED.has(status.status)) again();
           // whether its job can be retried, unless it was just read as failed for good, or as no longer there
           else if (status.status === 'failed' && !jobRead(find(id))) readJob(id, session);
+          // a read that overlapped this one gave a resource of it another title: once more, begun after both ended
+          else if (unsure) follow(id, ingestion, 0, session);
         },
         (failure: unknown) => {
           if (!mine()) return;
@@ -312,8 +315,13 @@ function follow(id: number, ingestion: string, wait: number, session = store.cur
  * read). A save that ended is read no more, so a later save merged into its resource, or a read since of one still
  * under way, tells it; a read begun before the one that gave a resource's tags or title, answered after it, takes them
  * back on no row, its own included. A row the server gave no tags (null), or no title, is left so.
+ *
+ * Two reads that overlapped (one begun before the other ended) may have read the server in either order: when they
+ * gave a resource two titles, the one begun later shows until a read begun after both ended gives it (R2-F01). Says
+ * whether this read is such a one; a save still followed is read again anyway, one that ended is read once more.
  */
-function share(status: IngestionStatus, number: number) {
+function share(status: IngestionStatus, number: number): boolean {
+  let unsure = false;
   for (const item of status.items) {
     if (item.resource_id === null) continue;
     const known = store.tags.get(item.resource_id);
@@ -321,8 +329,11 @@ function share(status: IngestionStatus, number: number) {
       store.tags.set(item.resource_id, { begun: number, tags: item.tags });
     }
     const titled = store.titles.get(item.resource_id);
-    if (item.title !== null && (!titled || titled.begun < number)) {
-      store.titles.set(item.resource_id, { begun: number, title: item.title });
+    if (item.title !== null) {
+      if (titled && titled.title !== item.title && number <= titled.ended) unsure = true;
+      if (!titled || titled.begun < number) {
+        store.titles.set(item.resource_id, { begun: number, ended: begun, title: item.title });
+      }
     }
   }
   let changed = false;
@@ -346,6 +357,7 @@ function share(status: IngestionStatus, number: number) {
     return { ...r, status: { ...r.status, items } };
   });
   if (changed) change(next);
+  return unsure;
 }
 
 /** Of a failed save, an item its job's failure marked (not one that failed for its own data). */

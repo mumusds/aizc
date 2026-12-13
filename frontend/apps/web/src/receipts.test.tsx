@@ -589,6 +589,10 @@ test('a read begun before the one that gave a resource its title, answered after
         ]),
         id: OTHER,
       },
+      // the two overlapped and differ: the first save is read once more, after both (R2-F01)
+      status('completed', [
+        item({ status: 'succeeded', resource_id: resource(1), resource_type: 'article', title: '页的标题' }),
+      ]),
     ],
   });
   await page.type(link);
@@ -604,6 +608,69 @@ test('a read begun before the one that gave a resource its title, answered after
     ['页的标题', '页的标题'],
   );
 });
+
+for (const order of ['the later-begun first', 'the earlier-begun first']) {
+  test(`reads that overlapped and gave a resource two titles are settled by one begun after both: ${order}`, async (t) => {
+    // R2-F01: the first save's read, begun first, reads the database once the page is read; the second save's, begun
+    // while it was under way, read it before: answered in either order, neither is the newer by when it began
+    const later = order === 'the later-begun first';
+    let releaseFirst = () => {};
+    let releaseSecond = () => {};
+    const first = new Promise<void>((resolve) => (releaseFirst = resolve));
+    const second = new Promise<void>((resolve) => (releaseSecond = resolve));
+    const link = 'https://e.org/a';
+    const page = await home(t, {
+      post: (_, n) => {
+        const ingestion = n === 1 ? ID : OTHER;
+        return json(202, { ...RECEIPT, ingestion_id: ingestion, status_url: `/api/v1/ingestions/${ingestion}` });
+      },
+      held: (n) => (n === 1 ? first : n === 2 ? second : undefined),
+      statuses: [
+        status('completed', [
+          item({ status: 'succeeded', resource_id: resource(1), resource_type: 'article', title: '页的标题' }),
+        ]),
+        {
+          ...status('completed', [
+            item({ id: 'b', status: 'duplicate', resource_id: resource(1), resource_type: 'article', title: link }),
+          ]),
+          id: OTHER,
+        },
+        // read once more, after both: the save whose read ended last
+        later
+          ? status('completed', [
+              item({ status: 'succeeded', resource_id: resource(1), resource_type: 'article', title: '页的标题' }),
+            ])
+          : {
+              ...status('completed', [
+                item({
+                  id: 'b',
+                  status: 'duplicate',
+                  resource_id: resource(1),
+                  resource_type: 'article',
+                  title: '页的标题',
+                }),
+              ]),
+              id: OTHER,
+            },
+      ],
+    });
+    await page.type(link);
+    await page.enter();
+    await page.wait(0);
+    await page.type(link);
+    await page.enter();
+    await page.wait(0);
+    (later ? releaseSecond : releaseFirst)();
+    await page.wait(0);
+    (later ? releaseFirst : releaseSecond)();
+    await page.wait(0);
+    await page.wait(0);
+    assert.deepEqual(
+      page.rows().map((row) => row.title),
+      ['页的标题', '页的标题'],
+    );
+  });
+}
 
 test("a resource's latest tags outlive the receipt that read them: a late read of an earlier one takes none back", async (t) => {
   let release = () => {};

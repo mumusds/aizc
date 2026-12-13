@@ -78,7 +78,7 @@ TITLED = text(
               END AS url
        FROM content_versions WHERE workspace_id = :ws AND id = :id"""
 )
-CUT_ESCAPE = re.compile(r"%[0-9A-Fa-f]?\Z")  # an escape a title cut at its length split
+CUT_ESCAPE = re.compile(r"%[0-9A-Fa-f]?\Z")  # what is left of an escape a title cut at its length split
 # A run again of the same original, parser and pipeline uses the version there (docs/06: the same content reuses it).
 ADD_VERSION = text(
     """INSERT INTO content_versions(workspace_id, resource_id, raw_artifact_id, canonical_ast, content_hash,
@@ -323,11 +323,20 @@ def _titles(w: jobs.Writes, ws: UUID, item: UUID, version: UUID) -> dict[str, An
 def page_titled(title: str, url: str) -> bool:
     """Whether a document's title is the page's: not the address cleaning gives a page with neither a title nor a
     heading (ADR-056), which is the record's URI cut to extract.TITLE_MAX characters. `url` is the source's: that URI
-    with each lone % written %25 (page.source_uri), so the title is compared written so too; one of the full length is
-    a cut URI's start, an escape the cut split left out."""
+    with each lone % written %25 (page.source_uri), so the title is compared written so too. One of the full length is
+    the address when it is the source's start; or when it ends in a % or a % and one hex digit the cut split from an
+    escape: the title before it is the source's start, and the source goes on there so (its every % starts an escape:
+    a lone one is %25)."""
+    written = page.source_uri(title)
     if len(title) < extract.TITLE_MAX:
-        return page.source_uri(title) != url
-    return not url.startswith(page.source_uri(CUT_ESCAPE.sub("", title)))
+        return written != url
+    if url.startswith(written):
+        return False
+    cut = CUT_ESCAPE.search(title)
+    if cut is None:
+        return True
+    start = page.source_uri(title[: cut.start()])
+    return not (url.startswith(start) and url.startswith(cut.group(), len(start)))
 
 
 def _content(made: dict[str, Any], report: dict[str, Any]) -> dict[str, Any]:
