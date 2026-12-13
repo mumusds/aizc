@@ -348,13 +348,19 @@ def test_a_result_not_faithful_fails_the_job_and_keeps_the_rules_version(
     ]  # not asked again
 
 
+@pytest.mark.parametrize(
+    "meanwhile", ["nothing", "another version current", "the key's version validated", "the key's version a candidate"]
+)
 @pytest.mark.parametrize("last", [False, True], ids=["attempts left", "the last attempt"])
 def test_a_result_not_faithful_ends_the_job_whoever_ends_it(
-    saver: Saver, site: Site, run: Callable[..., None], fake: Model, monkeypatch: pytest.MonkeyPatch, last: bool
-) -> None:
+    saver: Saver, site: Site, run: Callable[..., None], fake: Model, monkeypatch: pytest.MonkeyPatch, last: bool,
+    meanwhile: str,
+) -> None:  # fmt: skip
     """R1-F02: the lease lost once the reply was marked, before the failure was written back. Whoever ends the job
     after, as the run's record says: the next attempt (attempts left) or the reaper (the last lease) ends it
-    CONTENT_REVIEW_REQUIRED, the model not asked again, the rules version current."""
+    CONTENT_REVIEW_REQUIRED, the model not asked again, the rules version as it is. R2-F02: whatever came meanwhile,
+    before the version's checks (another version made current; the result's key taken by a version, validated or
+    not): the record is read first."""
     url = saved(saver, site, run)
     before = current_of(saver, url)
     ws = saver.account.workspace_id
@@ -375,11 +381,76 @@ def test_a_result_not_faithful_ends_the_job_whoever_ends_it(
     fake.reply_for("structure", answer({"op": "fold", "block_ids": ["b_2"]}, version=before[0]))
     run()
     assert [row[1] for row in structure_jobs(saver)] == ["running"]  # its failure not written back: the lease lost
+    current = before[0]
+    if meanwhile == "another version current":
+        current = another_version(saver, url, before[0])
+    elif meanwhile != "nothing":
+        key_version(saver, before[0], "validated" if meanwhile == "the key's version validated" else "candidate")
     admin(saver, """UPDATE jobs SET lease_expires_at = now() - interval '1 minute'
                     WHERE workspace_id = %s AND type = 'structure'""", ws)  # fmt: skip
     run()  # reaped: taken up again, or (the last lease) ended
     assert [row[1:3] for row in structure_jobs(saver)] == [("failed", structure.REVIEW)]
-    assert (current_of(saver, url), len(versions(saver)), len(fake.calls)) == (before, 1, 1)
+    assert (current_of(saver, url)[0], len(fake.calls)) == (current, 1)
+    assert len(versions(saver)) == (1 if meanwhile == "nothing" else 2)
+
+
+def test_a_reply_read_by_an_attempt_that_lost_its_lease_is_not_marked(
+    saver: Saver, site: Site, run: Callable[..., None], fake: Model, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R2-F03: an attempt read its reply, then lost its lease before it marked it (paused past it, say): it writes
+    nothing, neither the mark (here: its result not faithful) nor the job's end. Its run stays read and never checked,
+    a reply not taken; the next attempt asks once more and keeps a good reply."""
+    url = saved(saver, site, run)
+    before = current_of(saver, url)
+    ws = saver.account.workspace_id
+    real_apply, real_mark = structure._apply, structuring._mark
+
+    def wrong(operation: Any, places: Any) -> None:
+        real_apply(operation, places)
+        places["b_2"].block["text"] = "改写过的正文"
+
+    def late(*args: Any, **kwargs: Any) -> Any:  # the lease another's, then the mark
+        admin(saver, "UPDATE jobs SET lease_token = gen_random_uuid() WHERE workspace_id = %s AND type = 'structure'",
+              ws)  # fmt: skip
+        return real_mark(*args, **kwargs)
+
+    monkeypatch.setattr(structure, "_apply", wrong)
+    monkeypatch.setattr(structuring, "_mark", late)
+    fake.reply_for("structure", answer({"op": "fold", "block_ids": ["b_2"]}, version=before[0]))
+    run()
+    assert [row[1] for row in structure_jobs(saver)] == ["running"]
+    assert runs(saver) == [("structure", "structure-v2", "succeeded", None)]  # read, never checked
+    monkeypatch.setattr(structure, "_apply", real_apply)
+    monkeypatch.setattr(structuring, "_mark", real_mark)
+    admin(saver, """UPDATE jobs SET lease_expires_at = now() - interval '1 minute'
+                    WHERE workspace_id = %s AND type = 'structure'""", ws)  # fmt: skip
+    run()
+    assert [row[1:3] for row in structure_jobs(saver)] == [("succeeded", None)]
+    current, revision = current_of(saver, url)
+    assert (current != before[0], revision, len(fake.calls)) == (True, before[1] + 1, 2)
+    assert runs(saver) == [
+        ("structure", "structure-v2", "succeeded", None),
+        ("structure", "structure-v2", "succeeded", True),
+    ]
+
+
+def test_a_mark_waits_for_the_job_s_row_and_checks_the_lease_after_it(
+    saver: Saver, site: Site, run: Callable[..., None], engine: Engine
+) -> None:
+    """R2-F03: a mark takes the job's row lock first, then checks the lease: another transaction that holds the row
+    and ends the lease (as the reaper would) is waited for, and the mark, the lease gone once that committed, writes
+    nothing. Checked without the lock, it would read the lease as it was and write the mark."""
+    saved(saver, site, run)
+    ws = uuid.UUID(str(saver.account.workspace_id))
+    claimed = jobs.claim(engine, ws, [structuring.STRUCTURE])
+    assert claimed is not None
+    ((made,),) = saver.rows(RECORD, ws, claimed.id, "structure", *UNCHECKED)
+    with saver.db.admin() as holder, holder.transaction():
+        holder.execute("SELECT 1 FROM jobs WHERE id = %s FOR UPDATE", (claimed.id,))
+        holder.execute("UPDATE jobs SET lease_expires_at = now() - interval '1 minute' WHERE id = %s", (claimed.id,))
+        marking = behind(saver, holder, lambda: structuring._mark(engine, claimed, made, False))
+    assert marking.finish() is False
+    assert [row[2:] for row in runs(saver)] == [("succeeded", None)]
 
 
 @pytest.mark.parametrize(
@@ -602,9 +673,31 @@ def test_a_model_that_gives_no_reply_is_asked_again_later(
     )
     url = saved(saver, site, run)
     before = current_of(saver, url)
-    run()
-    assert [row[1:3] for row in structure_jobs(saver)] == [("retry_wait", "http_status")]
+    ((job, *_),) = structure_jobs(saver)
+    ((attempts,),) = saver.rows("SELECT max_attempts FROM jobs WHERE id = %s", job)
+    for attempt in range(1, attempts + 1):  # R2-F05: each attempt asks once more, its calls with no reply not counted
+        admin(saver, "UPDATE jobs SET next_run_at = now() WHERE id = %s", job)
+        run()
+        state = "retry_wait" if attempt < attempts else "failed"
+        assert [row[1:3] for row in structure_jobs(saver)] == [(state, "http_status")]
+        assert [row[2] for row in runs(saver)] == ["failed"] * attempt
     assert current_of(saver, url) == before
+
+
+def key_version(saver: Saver, rules: Any, status: str) -> Any:
+    """A version of the result's key (the rules version's input, parser, and pipeline with this prompt), a copy of the
+    rules version's body, `status`: its id."""
+    with saver.db.admin() as su:
+        row = su.execute(
+            """INSERT INTO content_versions(workspace_id, resource_id, raw_artifact_id, canonical_ast, content_hash,
+                                           source_hash, parser_version, pipeline_version, status, author_kind)
+               SELECT workspace_id, resource_id, raw_artifact_id, canonical_ast, content_hash, content_hash,
+                      parser_version, pipeline_version || ' structure-v2', %s, 'parser'
+               FROM content_versions WHERE id = %s RETURNING id""",
+            (status, rules),
+        ).fetchone()
+    assert row is not None
+    return row[0]
 
 
 def structured(saver: Saver, site: Site, run: Callable[..., None], fake: Model) -> tuple[str, Any, Any]:
@@ -676,6 +769,68 @@ def test_the_version_its_key_has_is_read_under_its_row_s_lock(
 DROPPED, UNCHECKED = ("succeeded", '{"output_valid": false}'), ("succeeded", "{}")
 
 
+@pytest.mark.parametrize("dropped", [False, True], ids=["the first reply", "after a dropped reply"])
+@pytest.mark.parametrize("last", [False, True], ids=["attempts left", "the last attempt"])
+def test_a_version_not_validated_that_takes_the_key_while_the_model_answers_fails_the_job(
+    saver: Saver, site: Site, run: Callable[..., None], fake: Model, last: bool, dropped: bool
+) -> None:
+    """R2-F04: another transaction writes the result's key as a candidate while the model answers. The write-back
+    finds it there and refuses it (it raises: its lease runs out); whoever ends the job after, the next attempt or the
+    reaper, ends it version_not_validated, before the replies' count (the reply whose write-back failed is not marked:
+    read and never checked)."""
+    url = saved(saver, site, run)
+    rules, _ = current_of(saver, url)
+    ((job, *_),) = structure_jobs(saver)
+    if dropped:
+        saver.rows(RECORD, saver.account.workspace_id, job, "structure", *DROPPED)
+    if last:
+        admin(saver, "UPDATE jobs SET attempt = max_attempts - 1 WHERE id = %s", job)
+
+    def taken() -> None:
+        fake.after = None
+        key_version(saver, rules, "candidate")
+
+    fake.after = taken
+    fake.reply_for("structure", answer({"op": "fold", "block_ids": ["b_2"]}, version=rules))
+    run()
+    assert ([row[1] for row in structure_jobs(saver)], current_of(saver, url)[0]) == (["running"], rules)
+    admin(saver, "UPDATE jobs SET lease_expires_at = now() - interval '1 minute' WHERE id = %s", job)
+    run()
+    assert [row[1:3] for row in structure_jobs(saver)] == [("failed", "version_not_validated")]
+    assert (current_of(saver, url)[0], len(fake.calls)) == (rules, 1)
+
+
+@pytest.mark.parametrize(
+    ("meanwhile", "end"),
+    [
+        ("another version current", ("succeeded", None)),
+        ("the key's version a candidate", ("failed", "version_not_validated")),
+        ("the key's version validated", ("failed", "lease_expired")),
+    ],
+)
+def test_a_job_whose_last_lease_ran_out_ends_as_its_version_says(
+    saver: Saver, site: Site, run: Callable[..., None], engine: Engine, meanwhile: str, end: tuple[str, Any]
+) -> None:
+    """R2: the reaper decides as the next attempt would, in the same order: after a result not faithful, the version
+    no longer current (nothing to do: succeeded), then the result's key (a version not validated: failed so; a
+    validated one, which the next attempt would make current, none left: lease_expired), and only then the replies'
+    count (two dropped here)."""
+    url = saved(saver, site, run)
+    rules, _ = current_of(saver, url)
+    ((job, *_),) = structure_jobs(saver)
+    ws = saver.account.workspace_id
+    for _ in range(2):
+        saver.rows(RECORD, ws, job, "structure", *DROPPED)
+    if meanwhile == "another version current":
+        another_version(saver, url, rules)
+    else:
+        key_version(saver, rules, "candidate" if meanwhile == "the key's version a candidate" else "validated")
+    admin(saver, """UPDATE jobs SET state = 'running', attempt = max_attempts, lease_token = gen_random_uuid(),
+                                    lease_expires_at = now() - interval '1 minute' WHERE id = %s""", job)  # fmt: skip
+    jobs.reap(engine, uuid.UUID(str(ws)))
+    assert [row[1:3] for row in structure_jobs(saver)] == [end]
+
+
 @pytest.mark.parametrize(
     ("records", "code"),
     [
@@ -713,15 +868,21 @@ def test_a_job_whose_last_lease_ran_out_after_its_replies_were_dropped_failed_fo
 
 @pytest.mark.parametrize(
     ("earlier", "asked"),
-    [([DROPPED], 1), ([UNCHECKED], 1), ([("running", "{}")], 1), ([DROPPED, DROPPED], 0)],
-    ids=["one dropped", "one never checked", "one in flight", "two dropped"],
-)
+    [
+        ([DROPPED], 1), ([UNCHECKED], 1), ([("running", "{}")], 2), ([("reserved", "{}")], 2),
+        ([("failed", '{"error": "timed_out"}')], 2), ([("unknown", '{"error": "interrupted"}')], 2),
+        ([DROPPED, DROPPED], 0),
+    ],
+    ids=["one dropped", "one never checked", "one in flight", "one reserved", "one failed", "one unknown",
+         "two dropped"],
+)  # fmt: skip
 def test_a_job_taken_up_again_asks_only_as_often_as_its_spent_replies_leave(
     saver: Saver, site: Site, run: Callable[..., None], fake: Model, earlier: list[tuple[str, str]], asked: int
 ) -> None:
-    """R1-F04: the worker counts the job's calls before each ask (as the intent job's): an earlier attempt's reply
-    dropped, or read and never checked, or a call still in flight (its reply may land yet), leaves one more ask; two
-    dropped leave none."""
+    """R1-F04: the worker counts the job's calls before each ask as the reaper does: an earlier attempt's reply
+    dropped, or read and never checked, leaves one more ask; two leave none. R2-F01, R2-F05: a call with no reply read,
+    in flight (its attempt's lease lost: its reply, should one come, is never marked) or ended without one, is not
+    counted: two more asks."""
     url = saved(saver, site, run)
     before = current_of(saver, url)
     ((job, *_),) = structure_jobs(saver)
