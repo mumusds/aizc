@@ -840,6 +840,38 @@ def test_a_cancel_by_a_caller_that_may_only_save_leaves_what_was_made(
     assert resource_of(saver, url)[3:] == ("saved", None)
 
 
+@pytest.mark.parametrize("ending", ["its fetch", "a cancel"], ids=["its fetch, a video", "a cancel by one who saves"])
+def test_an_item_ended_while_a_request_carrying_its_resource_is_written_waits_for_it(
+    saver: Saver, site: Site, run: Callable[..., None], ending: str
+) -> None:
+    """R6-F01, ADR-031 point 2, ADR-060 point 7: while a request carrying a resource is written, the egress's last
+    decision holds the resource's row (FOR SHARE, egress.RESOURCES_FOR_SHARE: held here by another transaction), and
+    it read the resource's items as they were once it had the row: an item still processing makes an article's policy
+    the stricter of an article's and a website's (policy.SETTLING). A writer ending that item changes the policy the
+    request was let out under: its fetch (the reply a video: its link only, D09), or a cancel by a caller that may
+    only save (the resource left as it is). Each takes the resource's row before the item, so it waits until the
+    request is written; the item ends after it."""
+    site.routes["/v"] = reply(200, b"\0" * 1024, ("Content-Type", "video/mp4"))
+    url = link(site, "/v")
+    ingestion = str(saver.save(url)["ingestion_id"])
+    run(fetches=0)
+    made, *_ = resource_of(saver, url)
+    headers = issue(saver, ["ingest:write"])[1]
+    items = "SELECT state FROM ingestion_items WHERE ingestion_id = %s"
+    with saver.db.admin() as holder, holder.transaction():
+        holder.execute("SELECT id FROM resources WHERE id = %s FOR SHARE", (made,))
+        row = holder.execute("SELECT pg_backend_pid()").fetchone()
+        assert row is not None
+        asked = Background(run if ending == "its fetch" else lambda: cancel(saver, ingestion, headers))
+        wait_until(lambda: any(row[0] in blockers(saver, pid) for pid in waiting(saver)), "the item's end never waited")
+        assert saver.rows(items, ingestion) == [("processing",)]
+    ended = asked.finish()
+    if ending == "a cancel":
+        assert ended.status_code == 200, ended.text
+    assert saver.rows(items, ingestion) == [("succeeded" if ending == "its fetch" else "cancelled",)]
+    assert resource_of(saver, url)[3:] == ("saved", None)
+
+
 def test_a_cancel_takes_back_everything_only_this_save_made_its_ended_items_kept(
     saver: Saver, site: Site, run: Callable[..., None]
 ) -> None:

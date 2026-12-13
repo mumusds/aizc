@@ -429,6 +429,17 @@ CANCEL_ITEMS = text(
          AND (state IN ('queued', 'processing') OR id = ANY(:again)
               OR (resource_id IS NULL AND state = 'failed' AND error_code IS DISTINCT FROM :own))"""
 )
+# The resources of the items a cancel by a caller that may only save ends, their rows locked first, in id order, as
+# an item's fetch takes its resource's (pipeline.HOLD_RESOURCE): a request carrying one is written before its item
+# ends (ADR-060 point 7). A caller that may delete locks them with the rest of what the save made (MADE), before its
+# end commits.
+ENDING = text(
+    """SELECT r.id FROM resources r
+       WHERE r.workspace_id = :ws
+         AND r.id IN (SELECT i.resource_id FROM ingestion_items i WHERE i.workspace_id = :ws AND i.ingestion_id = :id
+                      AND i.resource_id IS NOT NULL AND i.state IN ('processing', 'needs_action'))
+       ORDER BY r.id FOR NO KEY UPDATE"""
+)
 # What the save made goes to the trash, as a user's delete puts it there (ADR-040 point 1, ADR-050 point 5): each
 # resource one of its items made (not one it was merged into), whatever that item's state, only when this save is its
 # one source, no user has changed it (user_revision is still its first), and it has no annotation. Anything else stays.
@@ -499,6 +510,8 @@ def cancel_ingestion(
     shown_cancelled = first == "cancelled" and save.state in ("accepted", "processing", "failed")
     if not (in_progress or shown_cancelled):
         raise ApiError("invalid_state")  # ended, as getIngestion shows it, whatever another job of it does
+    if DELETE_SCOPE not in p.scopes:
+        conn.execute(ENDING, params)  # the resources of the items it ends, before them
     conn.execute(CANCEL_SAVE, params)
     conn.execute(CANCEL_JOBS, params)
     conn.execute(CANCEL_ITEMS, params | {"own": ITEM_FAILED, "again": again})

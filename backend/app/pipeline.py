@@ -182,6 +182,11 @@ REOPEN_SAVE = text(
     """UPDATE ingestions SET state = 'processing', updated_at = now()
        WHERE workspace_id = :ws AND id = :id AND state = 'partial'"""
 )
+# The resource's row, taken before its item ends: an item still processing or needing action makes an article's
+# policy the stricter of an article's and a website's (policy.SETTLING), and a request carrying the resource holds the
+# row until it is written (egress.RESOURCES_FOR_SHARE), so the item ends after it (ADR-060 point 7). A cancel by a
+# caller that may only save takes it the same way (api.ingestions.ENDING).
+HOLD_RESOURCE = text("SELECT id FROM resources WHERE workspace_id = :ws AND id = :id FOR NO KEY UPDATE")
 # The save's row locked before anything of it is written: the order its first job and cancelIngestion take (the save,
 # then its jobs, items and resources), so a fetch's write and a cancel never wait on each other in a circle.
 LOCK_SAVE_OF_ITEM = text(
@@ -207,8 +212,10 @@ def end_fetch(w: jobs.Writes, ws: UUID, item: UUID, resource: UUID, blocked: boo
     """A fetch's item ends (by the fetch job, or by the extract job after it once the page is kept: ADR-058):
     succeeded, or needs_action with FETCH_BLOCKED and its resource needs_action (docs/09 section 2: only the link, its
     body not to be had); its ingestion's state follows. An item a cancel ended first
-    stays as the cancel left it, and so do its resource and ingestion."""
+    stays as the cancel left it, and so do its resource and ingestion. The save's row first, then the resource's
+    (HOLD_RESOURCE), then the item."""
     lock_save(w, ws, item)
+    w.execute(HOLD_RESOURCE, {"ws": ws, "id": resource})
     state, code = ("needs_action", FETCH_BLOCKED) if blocked else ("succeeded", None)
     ended = w.execute(END_FETCH, {"ws": ws, "item": item, "state": state, "code": code}).one_or_none()
     if ended is None:

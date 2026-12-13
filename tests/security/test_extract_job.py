@@ -19,6 +19,7 @@ from test_cancel_retry_api import Background, behind, cancel
 from test_fetch import Site, reply
 from test_fetch_job import HTML, admin_job, alone, config, dns, engine, link, record_of, saver, site, sites
 from test_ingestions_api import Saver
+from test_refresh_api import refresh
 
 from app import extracting, fetching, jobs, pipeline, worker
 from app.ai import policy
@@ -807,9 +808,6 @@ def test_two_saves_of_a_page_that_may_be_kept_as_a_link_count_its_two_types_in_e
     assert effective_of(engine, saver, url) == (policy_after, policy_after)
 
 
-BLOCKED = "http://[2001:db8::1]/a"  # its fetch blocked (needs_action): 2001:db8::/32 is no public address
-
-
 @pytest.mark.parametrize("website", ["local_only", "disabled"])
 @pytest.mark.parametrize("blocked", [False, True], ids=["its page being read", "its fetch blocked"])
 @pytest.mark.parametrize("saves", [[NAMING_ITS_OWN, {}], [{}, NAMING_ITS_OWN]], ids=["named first", "named second"])
@@ -828,12 +826,13 @@ def test_a_save_naming_none_merged_with_one_naming_an_article_with_its_own_remot
     none would count as the stricter of an article's and a website's default; the other's explicit remote_allowed
     grants its content nothing (merged_policy: the resource then inherits), and the page, named an article, inherits
     an article's default alone. So the stricter is written on the resource, in either order, and stays once the page
-    is read (an article: it was named one)."""
+    is read (an article: it was named one). R6-F02: a page whose fetch was blocked (not found) is fetched again once
+    it is there (refreshResource), as a page being read is fetched: each is read, its first save's item succeeded,
+    its extraction done, the resource a ready article whose current version is the one written."""
     prefer(saver, website=website)
-    url = BLOCKED
+    url = link(site, "/a")  # not found until the page is put there
     if not blocked:
         site.routes["/a"] = reply(200, SHORT, HTML)
-        url = link(site, "/a")
     first, second = saves
     saver.save(url, **first)
     run(extracts_run=0)
@@ -845,8 +844,15 @@ def test_a_save_naming_none_merged_with_one_naming_an_article_with_its_own_remot
     saver.save(url, **second)
     run(extracts_run=0)
     assert effective_of(engine, saver, url) == (website, website)
+    if blocked:
+        site.routes["/a"] = reply(200, SHORT, HTML)  # the page is there now
+        assert refresh(saver, made).status_code == 202
     run()
-    assert kept(saver, url)[:2] == ("article", None)
+    states = saver.rows("SELECT state FROM ingestion_items WHERE resource_id = %s ORDER BY state", made)
+    assert states == [("duplicate",), ("succeeded",)]
+    assert [job[1] for job in jobs_of(saver)] == ["succeeded"]
+    ((version, *_),) = versions(saver)
+    assert kept(saver, url)[:3] + kept(saver, url)[6:] == ("article", None, "ready", version)
     assert effective_of(engine, saver, url) == (website, website)
 
 
@@ -895,13 +901,18 @@ def test_a_preference_written_while_a_save_is_merged_waits_for_it(
     transaction holds its resource's row when a second save of its link, inheriting, is merged. The merge has taken the
     workspace row (FOR SHARE) before it waits for the resource's, so a preference writer making a website's default
     disabled waits for the merge to commit: the merge read the preferences as they were (both defaults letting content
-    out), and the resource keeps its own local_only, the stricter of the two saves'."""
+    out), and the resource keeps its own local_only, the stricter of the two saves'. R6-F03: the merge is seen
+    committed, not rolled back (an item that fails is rolled back to its savepoint, and its save job still ends): the
+    second save completed, its item merged into the resource (duplicate), the resource's revisions one up; and the
+    writer's preference is written."""
     site.routes["/a"] = reply(200, SHORT, HTML)
     url = link(site, "/a")
     saver.save(url, **OWN)
     run(extracts_run=0)
     made, *_ = resource(saver, url)
-    saver.save(url)
+    revisions = "SELECT revision, user_revision FROM resources WHERE id = %s"
+    ((revision, user_revision),) = saver.rows(revisions, made)
+    second = saver.save(url)["ingestion_id"]
     with saver.db.admin() as holder, holder.transaction():
         holder.execute("SELECT 1 FROM resources WHERE id = %s FOR UPDATE", (made,))
         merging = behind(saver, holder, lambda: run(extracts_run=0))
@@ -909,6 +920,13 @@ def test_a_preference_written_while_a_save_is_merged_waits_for_it(
         assert waits(saver, "workspaces", "NO KEY UPDATE"), "the preference writer did not wait"
     merging.finish()
     writer.finish()
+    assert saver.rows("SELECT state FROM ingestions WHERE id = %s", second) == [("completed",)]
+    assert saver.rows("SELECT state, resource_id FROM ingestion_items WHERE ingestion_id = %s", second) == [
+        ("duplicate", made)
+    ]
+    assert saver.rows(revisions, made) == [(revision + 1, user_revision + 1)]
+    preferences = "SELECT default_ai_policy FROM user_settings WHERE workspace_id = %s AND user_id = %s"
+    assert saver.rows(preferences, saver.account.workspace_id, saver.account.user_id) == [({"website": "disabled"},)]
     assert effective_of(engine, saver, url) == ("local_only", "local_only")
 
 
