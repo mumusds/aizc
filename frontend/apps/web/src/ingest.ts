@@ -131,7 +131,8 @@ export const blocked = (item: IngestionItem) => item.status === 'needs_action' &
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 let numbered = 0; // receipts are numbered across the page's sessions, so kept ones never meet another's number
-let begun = 0; // status reads are numbered as they begin: a later one's answer is as new as an earlier one's, or newer
+// status reads are numbered as they begin: one begun after another ended reads the server as new as it, or newer
+let begun = 0;
 
 /** The receipts of this page, for the user and workspace they belong to; a change of either empties it. */
 const store = {
@@ -146,11 +147,18 @@ const store = {
   visits: 0, // the home page's visits, numbered: a receipt made in this visit shows before the check
   verified: null as number | null, // the session the server last said these receipts belong to
   current: null as (() => number) | null, // the page's session, to tie each status read to the one it was made in
-  timers: new Map<number, { timer: ReturnType<typeof setTimeout>; session: number }>(),
+  timers: new Map<number, { timer: ReturnType<typeof setTimeout>; session: number; due: number }>(),
   reads: new Map<number, { read: AbortController; session: number }>(),
   // each resource's user tags on the receipts, as the latest-begun status read that gave them has them (share); kept
   // until the receipts go (forget), even for a resource no receipt shows now: a read begun before may still answer
   tags: new Map<string, { begun: number; tags: string[] }>(),
+  // each resource's title, type and subtype on the receipts, kept as its tags are: a save that ended shows its page's
+  // title, and a link's type once the page is kept as one, when a later read of the resource gives them (ADR-059 point
+  // 2, ADR-060 point 4); `ended` is the number last begun when the read that gave them ended, `pending` the one last
+  // begun when two reads that overlapped gave it two of them, till a read begun after it settles
+  titles: new Map<string, Seen & { begun: number; ended: number; pending: number | null }>(),
+  // receipts whose save the server no longer has for this session (404, the session checked): not read for a title
+  unreadable: new Set<number>(),
 };
 
 function change(next: Receipt[]) {
@@ -158,6 +166,13 @@ function change(next: Receipt[]) {
   for (const listener of store.changed) listener();
 }
 const find = (id: number) => store.receipts.find((r) => r.id === id);
+/** A resource as a status read gave it on the receipts' rows (share). */
+interface Seen {
+  title: string;
+  type: IngestionItem['resource_type'];
+  subtype: IngestionItem['resource_subtype'];
+}
+const same = (a: Seen, b: Seen) => a.title === b.title && a.type === b.type && a.subtype === b.subtype;
 function update(id: number, edit: (r: Receipt) => Partial<Receipt>) {
   change(store.receipts.map((r) => (r.id === id ? { ...r, ...edit(r) } : r)));
 }
@@ -170,6 +185,8 @@ function stop(id: number) {
 function forget() {
   for (const id of [...store.timers.keys(), ...store.reads.keys()]) stop(id);
   store.tags.clear();
+  store.titles.clear();
+  store.unreadable.clear();
   change([]);
 }
 /**
@@ -205,6 +222,7 @@ function resume() {
     if (goingOn) follow(receipt.id, ingestion, 0);
     else readJob(receipt.id, session);
   }
+  settleTitles(session);
 }
 /**
  * Not settled: its outcome or its draft still waits for the user; so does a saved one still in progress (it may yet
@@ -240,7 +258,11 @@ function follow(id: number, ingestion: string, wait: number, session = store.cur
   const timer = setTimeout(() => {
     store.timers.delete(id);
     const receipt = find(id);
-    if (!receipt || Date.now() >= receipt.deadline || !store.call) return;
+    if (!receipt || !store.call) return;
+    if (Date.now() >= receipt.deadline) {
+      settleTitles(session); // past its hour: a title it was to settle is read through another save
+      return;
+    }
     const stage = receipt.recheck; // a read begun once its job was read after a retry ends the recheck
     // the session it was following in has ended (a 401 anywhere, a sign-out): nothing is asked until the same user is
     // back in the same workspace, when the home page resumes it
@@ -252,7 +274,11 @@ function follow(id: number, ingestion: string, wait: number, session = store.cur
     const number = (begun += 1);
     const again = () => {
       const now = find(id);
-      if (!now || Date.now() >= now.deadline) return; // cleared, pushed out, or past its hour
+      if (!now) return; // cleared, or pushed out
+      if (Date.now() >= now.deadline) {
+        settleTitles(session); // past its hour: a title it was to settle is read through another save
+        return;
+      }
       const since = Date.now() - (now.deadline - POLL_FOR_MS);
       const wait = since < 10 * POLL_FIRST_MS ? POLL_FIRST_MS : since < POLL_FAST_FOR_MS ? POLL_LATER_MS : POLL_SLOW_MS;
       follow(id, ingestion, wait, session);
@@ -276,6 +302,7 @@ function follow(id: number, ingestion: string, wait: number, session = store.cur
           if (!ENDED.has(status.status)) again();
           // whether its job can be retried, unless it was just read as failed for good, or as no longer there
           else if (status.status === 'failed' && !jobRead(find(id))) readJob(id, session);
+          settleTitles(session);
         },
         (failure: unknown) => {
           if (!mine()) return;
@@ -287,7 +314,11 @@ function follow(id: number, ingestion: string, wait: number, session = store.cur
             // tab), or its record is gone. The session is checked: another account's, this account's receipts go;
             // this one's, following stops; no answer, it is read again in its hour.
             store.confirm?.(
-              () => {},
+              () => {
+                // its record is gone: a title it was to settle is read through another save
+                store.unreadable.add(id);
+                settleTitles(session);
+              },
               (unanswered) => {
                 if (unanswered) again();
               },
@@ -299,38 +330,92 @@ function follow(id: number, ingestion: string, wait: number, session = store.cur
       )
       .finally(() => clearTimeout(limit));
   }, wait);
-  store.timers.set(id, { timer, session });
+  store.timers.set(id, { timer, session, due: Date.now() + wait });
 }
 
 /**
- * A resource's user tags as the latest-begun status read gave them, on its rows in every receipt of the page (ADR-044
- * point 2: a row shows its resource's tags as they are now). A save that ended is read no more, so a later save merged
- * into its resource, or one read since, tells it; a read begun before the one that gave a resource's tags, answered
- * after it, takes them back on no row, its own included. A row the server gave no tags (null) is left so.
+ * A resource's user tags, and its title, type and subtype, as the latest-begun status read gave them, on its rows in
+ * every receipt of the page (ADR-044 point 2: a row shows its resource's tags as they are now; ADR-059 point 2: its
+ * title, the page's once read; ADR-060 point 4: its type, a link's once the page is kept as one). A save that ended is
+ * read no more, so a later save merged into its resource, or a read since of one still under way, tells it; a read
+ * begun before the one that gave a resource's tags, title or type, answered after it, takes them back on no row, its
+ * own included. A row the server gave no tags (null), or no title, is left so.
+ *
+ * Two reads that overlapped (one begun before the other ended) may have read the server in either order: when they
+ * gave a resource two titles, or two types or subtypes, the one begun later shows, and it is pending (settleTitles)
+ * till a read begun after both ended gives it.
  */
 function share(status: IngestionStatus, number: number) {
   for (const item of status.items) {
-    if (item.resource_id === null || item.tags === null) continue;
+    if (item.resource_id === null) continue;
     const known = store.tags.get(item.resource_id);
-    if (!known || known.begun < number) store.tags.set(item.resource_id, { begun: number, tags: item.tags });
+    if (item.tags !== null && (!known || known.begun < number)) {
+      store.tags.set(item.resource_id, { begun: number, tags: item.tags });
+    }
+    const titled = store.titles.get(item.resource_id);
+    if (item.title !== null) {
+      const seen = { title: item.title, type: item.resource_type, subtype: item.resource_subtype };
+      // a read begun after the two ended settles it; two more that overlapped and differ leave it pending again
+      let pending = titled && titled.pending !== null && number <= titled.pending ? titled.pending : null;
+      if (titled && !same(titled, seen) && number <= titled.ended) pending = begun;
+      store.titles.set(
+        item.resource_id,
+        !titled || titled.begun < number ? { ...seen, begun: number, ended: begun, pending } : { ...titled, pending },
+      );
+    }
   }
   let changed = false;
   const next = store.receipts.map((r) => {
     if (r.status === null) return r;
     let mine = false;
     const items = r.status.items.map((item) => {
-      const tags = item.resource_id === null || item.tags === null ? undefined : store.tags.get(item.resource_id)?.tags;
-      if (tags === undefined || (tags.length === item.tags?.length && tags.every((t, i) => t === item.tags?.[i]))) {
+      if (item.resource_id === null) return item;
+      const known = item.tags === null ? undefined : store.tags.get(item.resource_id)?.tags;
+      const tags =
+        known === undefined || (known.length === item.tags?.length && known.every((t, i) => t === item.tags?.[i]))
+          ? item.tags
+          : known;
+      const seen = item.title === null ? undefined : store.titles.get(item.resource_id);
+      const shown = seen ?? { title: item.title, type: item.resource_type, subtype: item.resource_subtype };
+      const { title, type, subtype } = shown;
+      if (
+        tags === item.tags &&
+        title === item.title &&
+        type === item.resource_type &&
+        subtype === item.resource_subtype
+      )
         return item;
-      }
       mine = true;
-      return { ...item, tags };
+      return { ...item, tags, title, resource_type: type, resource_subtype: subtype };
     });
     if (!mine) return r;
     changed = true;
     return { ...r, status: { ...r.status, items } };
   });
   if (changed) change(next);
+}
+
+/**
+ * A resource's pending title (share) is read once more through the latest receipt that shows it, in its hour, unless
+ * one that shows it is read now or due to be in its hour (that read settles it, or ends and comes back here): after a
+ * read, when the following resumes (a 401 stopped it), once a receipt is pushed out (its read stopped with it), past a
+ * receipt's hour, and once a receipt's save is gone for the session (404; read no more). With none left in its hour,
+ * it is given up.
+ */
+function settleTitles(session = store.current?.() ?? -1) {
+  for (const [resource, titled] of store.titles) {
+    if (titled.pending === null) continue;
+    const showing = store.receipts.filter(
+      (r) =>
+        !store.unreadable.has(r.id) &&
+        r.status?.items.some((item) => item.resource_id === resource && item.title !== null),
+    );
+    const due = (r: Receipt) => store.reads.has(r.id) || (store.timers.get(r.id)?.due ?? Infinity) < r.deadline;
+    if (showing.some(due)) continue;
+    const next = showing.find((r) => r.ingestion !== null && Date.now() < r.deadline);
+    if (next?.ingestion) follow(next.id, next.ingestion, 0, session);
+    else store.titles.set(resource, { ...titled, pending: null });
+  }
 }
 
 /** Of a failed save, an item its job's failure marked (not one that failed for its own data). */
@@ -367,6 +452,7 @@ function readJob(id: number, session: number) {
         // queued again elsewhere, or done since the save was read: the save is read again
         if (now?.ingestion && (now.recheck || AGAIN.has(jobState.state) || stale(now)))
           follow(id, now.ingestion, now.recheck ? 0 : POLL_LATER_MS, session);
+        settleTitles(session);
       },
       (failure: unknown) => {
         if (!mine()) return;
@@ -383,7 +469,7 @@ function readJob(id: number, session: number) {
             // not past its hour (a page held asleep meanwhile reads nothing): else when the home page shows
             if (still && Date.now() < still.deadline) readJob(id, session);
           }, POLL_LATER_MS);
-          store.timers.set(id, { timer, session });
+          store.timers.set(id, { timer, session, due: Date.now() + POLL_LATER_MS });
         };
         if (failure instanceof ApiFailure && failure.status === 404) {
           // No such job for the browser's session: its row was cleared (only saving again is left), or the browser is
@@ -649,6 +735,7 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
       const kept = next.filter((r, i) => i < RECEIPTS_KEPT || unsettled(r));
       for (const gone of next) if (!kept.includes(gone)) stop(gone.id);
       change(kept);
+      settleTitles();
       send(receipt);
     },
     [send, current],
