@@ -7,6 +7,8 @@ it is."""
 
 import json
 import logging
+import threading
+import time
 import uuid
 from collections.abc import Callable
 from datetime import timedelta
@@ -15,7 +17,9 @@ from typing import Any
 import pytest
 from conftest import ROOT, LiveDatabase
 from sqlalchemy import Engine
-from test_egress import remote_allowed, routing, settings
+from test_ai_settings_api import add_connector
+from test_cancel_retry_api import Background, behind, blockers, waiting
+from test_egress import entry, remote_allowed, routing, settings
 from test_egress_settlement import add_entry
 from test_extract_job import ARTICLE, FILLER, admin, resource, versions
 from test_fetch import Site, reply
@@ -24,7 +28,7 @@ from test_ingestions_api import Saver
 from test_intent_job import RECORD, Recording
 
 from app import extracting, fetching, jobs, pipeline, structuring, worker
-from app.ai import outbound
+from app.ai import generate, outbound
 from app.ai.fake import Request
 from app.config import AppConfig
 from app.content import canonical, structure
@@ -172,6 +176,33 @@ def test_the_model_is_shown_the_first_blocks_only_in_document_order_with_their_p
     assert resource(saver, url)[2] == current  # b_5 was not shown: refused, nothing applied
 
 
+def test_the_model_is_shown_two_hundred_blocks_of_two_hundred_characters_at_most(
+    saver: Saver, site: Site, run: Callable[..., None], fake: Model
+) -> None:
+    """R1-F06: MAX_BLOCKS and CLIP as they are, not patched: a page of 201 paragraphs, the first of 201 characters.
+    The model is shown the first 200 blocks, the first one's first 200 characters; an operation on the 200th is
+    applied, one on the 201st refused (unknown_block: not shown)."""
+    paragraphs = ["字" * 201] + [f"这是第{n}段的正文。" for n in range(2, 202)]
+    page = "".join(["<html><body>", *(f"<p>{paragraph}</p>" for paragraph in paragraphs), "</body></html>"])
+    url = saved(saver, site, run, page.encode())
+    _, _, rules, *_ = resource(saver, url)
+    ((ast,),) = saver.rows("SELECT canonical_ast FROM content_versions WHERE id = %s", rules)
+    assert [(block["id"], block["text"]) for block in ast["blocks"]] == [
+        (f"b_{n}", paragraph) for n, paragraph in enumerate(paragraphs, 1)
+    ]
+    excluded = [{"op": "exclude_suggestion", "block_ids": [f"b_{n}"]} for n in (200, 201)]
+    fake.reply_for("structure", answer(*excluded, version=rules))
+    run()
+    ((sent,),) = [fake.bodies]
+    blocks = json.loads(sent["messages"][1]["content"])["blocks"]
+    assert [block["id"] for block in blocks] == [f"b_{n}" for n in range(1, 201)]
+    assert [block["text"] for block in blocks] == ["字" * 200, *paragraphs[1:200]]
+    current, _ = current_of(saver, url)
+    ((made, report),) = saver.rows("SELECT canonical_ast, cleaning_report FROM content_versions WHERE id = %s", current)
+    assert [block["id"] for block in made["blocks"] if block["attrs"].get("excluded")] == ["b_200"]
+    assert report["structure"]["refused"] == [{"at": 1, "code": structure.UNKNOWN}]
+
+
 def test_a_block_cleaning_folded_is_shown_as_folded(
     saver: Saver, site: Site, run: Callable[..., None], fake: Model
 ) -> None:
@@ -290,9 +321,12 @@ def test_a_reply_about_another_version_is_not_the_contract_s(
     assert (current != before[0], revision) == (True, before[1] + 1)
 
 
+@pytest.mark.parametrize("dropped", [False, True], ids=["first", "after a dropped reply"])
 def test_a_result_not_faithful_fails_the_job_and_keeps_the_rules_version(
-    saver: Saver, site: Site, run: Callable[..., None], fake: Model, monkeypatch: pytest.MonkeyPatch
+    saver: Saver, site: Site, run: Callable[..., None], fake: Model, monkeypatch: pytest.MonkeyPatch, dropped: bool
 ) -> None:
+    """Whether it is the first reply's or the second's (the first off the contract): the job fails for it, not for the
+    replies dropped, and asks nothing more."""
     url = saved(saver, site, run)
     before = current_of(saver, url)
     real = structure._apply
@@ -302,12 +336,50 @@ def test_a_result_not_faithful_fails_the_job_and_keeps_the_rules_version(
         places["b_2"].block["text"] = "改写过的正文"
 
     monkeypatch.setattr(structure, "_apply", wrong)
-    fake.reply_for("structure", answer({"op": "fold", "block_ids": ["b_2"]}, version=before[0]))
+    fake.answers.extend(  # each call's reply, in turn
+        answer({"op": op, "block_ids": ["b_2"]}, version=before[0]) for op in ["rewrite"] * dropped + ["fold"]
+    )
     run()
     assert [row[1:3] for row in structure_jobs(saver)] == [("failed", structure.REVIEW)]
     assert current_of(saver, url) == before
     assert len(versions(saver)) == 1
-    assert runs(saver) == [("structure", "structure-v2", "succeeded", True)]  # not asked again
+    assert runs(saver) == [("structure", "structure-v2", "succeeded", False)] * dropped + [
+        ("structure", "structure-v2", "succeeded", True)
+    ]  # not asked again
+
+
+@pytest.mark.parametrize("last", [False, True], ids=["attempts left", "the last attempt"])
+def test_a_result_not_faithful_ends_the_job_whoever_ends_it(
+    saver: Saver, site: Site, run: Callable[..., None], fake: Model, monkeypatch: pytest.MonkeyPatch, last: bool
+) -> None:
+    """R1-F02: the lease lost once the reply was marked, before the failure was written back. Whoever ends the job
+    after, as the run's record says: the next attempt (attempts left) or the reaper (the last lease) ends it
+    CONTENT_REVIEW_REQUIRED, the model not asked again, the rules version current."""
+    url = saved(saver, site, run)
+    before = current_of(saver, url)
+    ws = saver.account.workspace_id
+    real_apply, real_mark = structure._apply, structuring._mark
+
+    def wrong(operation: Any, places: Any) -> None:
+        real_apply(operation, places)
+        places["b_2"].block["text"] = "改写过的正文"
+
+    def lost(*args: Any, **kwargs: Any) -> None:  # marked, then the lease another's
+        real_mark(*args, **kwargs)
+        admin(saver, """UPDATE jobs SET lease_token = gen_random_uuid(),
+                                        attempt = CASE WHEN %s THEN max_attempts ELSE attempt END
+                        WHERE workspace_id = %s AND type = 'structure'""", last, ws)  # fmt: skip
+
+    monkeypatch.setattr(structure, "_apply", wrong)
+    monkeypatch.setattr(structuring, "_mark", lost)
+    fake.reply_for("structure", answer({"op": "fold", "block_ids": ["b_2"]}, version=before[0]))
+    run()
+    assert [row[1] for row in structure_jobs(saver)] == ["running"]  # its failure not written back: the lease lost
+    admin(saver, """UPDATE jobs SET lease_expires_at = now() - interval '1 minute'
+                    WHERE workspace_id = %s AND type = 'structure'""", ws)  # fmt: skip
+    run()  # reaped: taken up again, or (the last lease) ended
+    assert [row[1:3] for row in structure_jobs(saver)] == [("failed", structure.REVIEW)]
+    assert (current_of(saver, url), len(versions(saver)), len(fake.calls)) == (before, 1, 1)
 
 
 @pytest.mark.parametrize(
@@ -340,6 +412,62 @@ def test_with_no_model_nothing_is_asked_and_the_rules_version_stays(
     run()
     assert [row[1:3] for row in structure_jobs(saver)] == [("succeeded", None)]
     assert (current_of(saver, url), fake.calls, runs(saver)) == (before, [], [])
+
+
+@pytest.mark.parametrize("how", ["its own policy disabled", "generation off", "local_only, no private model"])
+def test_content_no_model_may_take_is_not_asked_about(
+    saver: Saver, site: Site, run: Callable[..., None], fake: Model, live_db: LiveDatabase, how: str
+) -> None:
+    """R1-F07: the version's content is routed as any generation's: the resource's own policy disabled, the workspace's
+    generation off, or local_only with nothing in the private slot: nothing is asked, the rules version stays."""
+    url = saved(saver, site, run)
+    before = current_of(saver, url)
+    made, *_ = resource(saver, url)
+    if how == "generation off":
+        settings(live_db, saver.account, enabled=False)
+    else:
+        admin(saver, "UPDATE resources SET ai_policy = %s WHERE id = %s",
+              "disabled" if how == "its own policy disabled" else "local_only", made)  # fmt: skip
+    fake.reply_for("structure", answer({"op": "fold", "block_ids": ["b_2"]}, version=before[0]))
+    run()
+    assert [row[1:3] for row in structure_jobs(saver)] == [("succeeded", None)]
+    assert (current_of(saver, url), fake.calls, runs(saver)) == (before, [], [])
+
+
+def test_content_for_a_connector_s_model_has_the_job_wait(
+    saver: Saver, site: Site, run: Callable[..., None], fake: Model, live_db: LiveDatabase
+) -> None:
+    """R1-F07: local_only content whose private slot is a connector's: the job waits for it (T052), nothing asked."""
+    url = saved(saver, site, run)
+    before = current_of(saver, url)
+    made, *_ = resource(saver, url)
+    admin(saver, "UPDATE resources SET ai_policy = 'local_only' WHERE id = %s", made)
+    lan = entry(live_db, saver.account, "connector", "", connector=add_connector(live_db, saver.account))
+    routing(live_db, saver.account, generation_private=lan)
+    run()
+    assert [row[1:3] for row in structure_jobs(saver)] == [("blocked", generate.WAITING_CONNECTOR)]
+    assert (current_of(saver, url), fake.calls, runs(saver)) == (before, [], [])
+
+
+def test_a_policy_tightened_after_a_reply_was_dropped_holds_for_the_next_ask(
+    saver: Saver, site: Site, run: Callable[..., None], fake: Model
+) -> None:
+    """R1-F07: the first reply off the contract; meanwhile the resource made local_only, nothing in the private slot:
+    the job routes again before it asks again, and asks nothing more."""
+    url = saved(saver, site, run)
+    before = current_of(saver, url)
+    made, *_ = resource(saver, url)
+
+    def tighten() -> None:
+        fake.after = None
+        admin(saver, "UPDATE resources SET ai_policy = 'local_only' WHERE id = %s", made)
+
+    fake.after = tighten
+    fake.reply_for("structure", answer({"op": "rewrite", "block_ids": ["b_2"]}, version=before[0]))
+    run()
+    assert [row[1:3] for row in structure_jobs(saver)] == [("succeeded", None)]
+    assert (current_of(saver, url), len(fake.calls)) == (before, 1)
+    assert runs(saver) == [("structure", "structure-v2", "succeeded", False)]
 
 
 def another_version(saver: Saver, url: str, current: Any) -> Any:
@@ -391,11 +519,55 @@ def test_a_version_made_current_while_the_model_was_asked_is_kept(
     assert runs(saver) == [("structure", "structure-v2", "succeeded", True)]
 
 
+def test_the_resource_s_time_is_the_write_back_s_after_its_lock(
+    saver: Saver, site: Site, run: Callable[..., None], fake: Model
+) -> None:
+    """R1-F05: another transaction holds the resource's row while the write-back waits for it, and sets the
+    resource's time then: the write-back's time is later than that (its statement's, after the lock), its revision one
+    more. The transaction's start, before the wait, would set the time back."""
+    url = saved(saver, site, run)
+    made, _, rules, revision, *_ = resource(saver, url)
+    stamped: list[Any] = []
+    locked = threading.Event()
+
+    def hold() -> None:
+        with saver.db.admin() as holder, holder.transaction():
+            holder.execute("SELECT 1 FROM resources WHERE id = %s FOR UPDATE", (made,))
+            ((pid,),) = holder.execute("SELECT pg_backend_pid()").fetchall()
+            locked.set()
+            deadline = time.monotonic() + 10
+            while not any(pid in blockers(saver, waiter) for waiter in waiting(saver)):
+                assert time.monotonic() < deadline, "the write-back never waited"
+                time.sleep(0.05)
+            stamped.extend(row[0] for row in holder.execute(
+                "UPDATE resources SET updated_at = clock_timestamp() WHERE id = %s RETURNING updated_at", (made,)
+            ).fetchall())  # fmt: skip
+
+    holding: list[Background] = []
+
+    def after() -> None:  # the call taken, the egress's locks let go: the row held before the reply is read
+        fake.after = None
+        holding.append(Background(hold))
+        assert locked.wait(10)
+
+    fake.after = after
+    fake.reply_for("structure", answer({"op": "fold", "block_ids": ["b_2"]}, version=rules))
+    run()
+    holding[0].finish()
+    assert len(stamped) == 1
+    ((updated, now, current),) = saver.rows(
+        "SELECT updated_at, revision, current_version_id FROM resources WHERE id = %s", made
+    )
+    assert (current != rules, updated > stamped[0], now) == (True, True, revision + 1)
+
+
+@pytest.mark.parametrize("valid", [True, False], ids=["the contract's", "off the contract"])
 def test_a_body_made_of_another_version_is_not_applied_to_this_one(
-    saver: Saver, site: Site, run: Callable[..., None], fake: Model, monkeypatch: pytest.MonkeyPatch
+    saver: Saver, site: Site, run: Callable[..., None], fake: Model, monkeypatch: pytest.MonkeyPatch, valid: bool
 ) -> None:
     """The version current when the job read it, another when the model was asked, and this one again by the time it
-    answered: the operations were proposed on the other's body."""
+    answered: the operations were proposed on the other's body. Whatever the reply (R1-F03: one off the contract too),
+    nothing of it is applied and the model is not asked again; its record says whether it passed."""
     url = saved(saver, site, run)
     rules, _ = current_of(saver, url)
     real = structuring._read
@@ -412,12 +584,14 @@ def test_a_body_made_of_another_version_is_not_applied_to_this_one(
 
     monkeypatch.setattr(structuring, "_read", read)
     fake.after = lambda: make_current(saver, url, rules)
-    fake.reply_for("structure", answer({"op": "fold", "block_ids": ["b_2"]}, version=rules))
+    fake.reply_for("structure", answer({"op": "fold" if valid else "rewrite", "block_ids": ["b_2"]}, version=rules))
+    _, revision = current_of(saver, url)
     run()
     ((sent,),) = [fake.bodies]
     assert json.loads(sent["messages"][1]["content"])["blocks"][1]["text"] == "另一个版本的正文"
     assert [row[1:3] for row in structure_jobs(saver)] == [("succeeded", None)]
-    assert (current_of(saver, url)[0], len(versions(saver))) == (rules, 2)
+    assert (current_of(saver, url), len(versions(saver))) == ((rules, revision + 2), 2)  # this test's two changes
+    assert runs(saver) == [("structure", "structure-v2", "succeeded", valid)]
 
 
 def test_a_model_that_gives_no_reply_is_asked_again_later(
@@ -433,34 +607,97 @@ def test_a_model_that_gives_no_reply_is_asked_again_later(
     assert current_of(saver, url) == before
 
 
-def test_a_run_again_takes_the_version_its_key_already_has(
-    saver: Saver, site: Site, run: Callable[..., None], fake: Model
-) -> None:
+def structured(saver: Saver, site: Site, run: Callable[..., None], fake: Model) -> tuple[str, Any, Any]:
+    """An article whose structure job made a version (b_2 folded), the rules version then made current again and the
+    job queued again (a run again): its link, the rules version and the one made."""
     url = saved(saver, site, run)
     rules, _ = current_of(saver, url)
     fake.reply_for("structure", answer({"op": "fold", "block_ids": ["b_2"]}, version=rules))
     run()
-    structured, _ = current_of(saver, url)
+    made, _ = current_of(saver, url)
     make_current(saver, url, rules)
     ((job, *_),) = structure_jobs(saver)
     admin(saver, "UPDATE jobs SET state = 'queued', attempt = 0, next_run_at = now() WHERE id = %s", job)
+    return url, rules, made
+
+
+def test_a_run_again_takes_the_version_its_key_already_has(
+    saver: Saver, site: Site, run: Callable[..., None], fake: Model
+) -> None:
+    """R1-F01: the version this one's key already has, validated, is made current, the model not asked (as an
+    extraction uses the version there, ADR-058 point 3)."""
+    url, _, made = structured(saver, site, run, fake)
+    _, revision = current_of(saver, url)
     run()
-    assert (current_of(saver, url)[0], len(versions(saver))) == (structured, 2)
-    assert len(fake.calls) == 2
+    assert [row[1:3] for row in structure_jobs(saver)] == [("succeeded", None)]
+    assert (current_of(saver, url), len(versions(saver))) == ((made, revision + 1), 2)
+    assert len(fake.calls) == 1
 
 
-@pytest.mark.parametrize(("dropped", "code"), [(2, "invalid_output"), (1, "lease_expired")])
+@pytest.mark.parametrize("status", ["candidate", "rejected"])
+def test_a_version_its_key_has_that_is_not_validated_is_not_made_current(
+    saver: Saver, site: Site, run: Callable[..., None], fake: Model, status: str
+) -> None:
+    """R1-F01: the version this one's key already has, not validated, holds the key a result would take: it is not
+    made current, and the job fails (version_not_validated), the model not asked, the rules version current."""
+    url, rules, made = structured(saver, site, run, fake)
+    before = current_of(saver, url)
+    admin(saver, "UPDATE content_versions SET status = %s WHERE id = %s", status, made)
+    run()
+    assert [row[1:3] for row in structure_jobs(saver)] == [("failed", "version_not_validated")]
+    assert current_of(saver, url) == before
+    assert sorted((row[0], row[10]) for row in versions(saver)) == sorted([(rules, "validated"), (made, status)])
+    assert len(fake.calls) == 1
+
+
+def test_the_version_its_key_has_is_read_under_its_row_s_lock(
+    saver: Saver, site: Site, run: Callable[..., None], fake: Model
+) -> None:
+    """R1-F01: the version its key has is made current under its row's lock (FOR SHARE): another transaction that
+    holds the row and rejects the version is waited for, and the write-back reads it as committed: it is not made
+    current, the write-back refused (its lease runs out), and the next attempt fails the job (version_not_validated).
+    Read without the lock, the write-back would make the rejected version current."""
+    url, rules, made = structured(saver, site, run, fake)
+    before = current_of(saver, url)
+    fake.reply_for("structure", answer({"op": "fold", "block_ids": ["b_2"]}, version=rules))
+    with saver.db.admin() as holder, holder.transaction():
+        holder.execute("UPDATE content_versions SET status = 'rejected' WHERE id = %s", (made,))
+        structuring_run = behind(saver, holder, run)
+    structuring_run.finish()
+    assert ([row[1] for row in structure_jobs(saver)], current_of(saver, url)) == (["running"], before)
+    admin(saver, """UPDATE jobs SET lease_expires_at = now() - interval '1 minute'
+                    WHERE workspace_id = %s AND type = 'structure'""", saver.account.workspace_id)  # fmt: skip
+    run()
+    assert [row[1:3] for row in structure_jobs(saver)] == [("failed", "version_not_validated")]
+    assert current_of(saver, url) == before
+    assert sorted((row[0], row[10]) for row in versions(saver)) == sorted([(rules, "validated"), (made, "rejected")])
+
+
+DROPPED, UNCHECKED = ("succeeded", '{"output_valid": false}'), ("succeeded", "{}")
+
+
+@pytest.mark.parametrize(
+    ("records", "code"),
+    [
+        ([DROPPED, DROPPED], "invalid_output"),
+        ([DROPPED], "lease_expired"),
+        ([DROPPED, UNCHECKED], "invalid_output"),  # R1-F04: a reply read and never checked, as the worker counts it
+        ([DROPPED, ("running", "{}")], "lease_expired"),  # in flight: no reply read
+    ],
+    ids=["two dropped", "one dropped", "one dropped, one never checked", "one dropped, one in flight"],
+)
 def test_a_job_whose_last_lease_ran_out_after_its_replies_were_dropped_failed_for_them(
     saver: Saver, site: Site, run: Callable[..., None], engine: Engine, caplog: pytest.LogCaptureFixture,
-    dropped: int, code: str,
+    records: list[tuple[str, str]], code: str,
 ) -> None:  # fmt: skip
-    """The reaper ends it as its records say (JobType.ends), as the intent job's: not lease_expired once both replies
-    were dropped, with the same warning."""
+    """The reaper ends it as its records say (JobType.ends): not lease_expired once both replies were dropped, or read
+    and never checked (its attempt's lease ran out: R1-F04, as the worker counts them before it asks), with the same
+    warning; a call in flight read no reply."""
     saved(saver, site, run)
     ((job, *_),) = structure_jobs(saver)
     ws = saver.account.workspace_id
-    for _ in range(dropped):
-        saver.rows(RECORD, ws, job, "structure", "succeeded", '{"output_valid": false}')
+    for state, result in records:
+        saver.rows(RECORD, ws, job, "structure", state, result)
     saver.rows(
         """UPDATE jobs SET state = 'running', attempt = max_attempts, lease_token = gen_random_uuid(),
                            lease_expires_at = now() - interval '1 minute'
@@ -472,3 +709,25 @@ def test_a_job_whose_last_lease_ran_out_after_its_replies_were_dropped_failed_fo
     assert [row[1:3] for row in structure_jobs(saver)] == [("failed", code)]
     discarded = f"structure reply discarded: not the contract's twice (job {job})"
     assert (discarded in caplog.messages) is (code == "invalid_output")
+
+
+@pytest.mark.parametrize(
+    ("earlier", "asked"),
+    [([DROPPED], 1), ([UNCHECKED], 1), ([("running", "{}")], 1), ([DROPPED, DROPPED], 0)],
+    ids=["one dropped", "one never checked", "one in flight", "two dropped"],
+)
+def test_a_job_taken_up_again_asks_only_as_often_as_its_spent_replies_leave(
+    saver: Saver, site: Site, run: Callable[..., None], fake: Model, earlier: list[tuple[str, str]], asked: int
+) -> None:
+    """R1-F04: the worker counts the job's calls before each ask (as the intent job's): an earlier attempt's reply
+    dropped, or read and never checked, or a call still in flight (its reply may land yet), leaves one more ask; two
+    dropped leave none."""
+    url = saved(saver, site, run)
+    before = current_of(saver, url)
+    ((job, *_),) = structure_jobs(saver)
+    for state, result in earlier:
+        saver.rows(RECORD, saver.account.workspace_id, job, "structure", state, result)
+    fake.reply_for("structure", answer({"op": "rewrite", "block_ids": ["b_2"]}, version=before[0]))
+    run()
+    assert [row[1:3] for row in structure_jobs(saver)] == [("failed", "invalid_output")]
+    assert (current_of(saver, url), len(fake.calls)) == (before, asked)
