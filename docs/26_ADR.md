@@ -2021,4 +2021,4 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
 - 同一原件、解析器、流水线的已验证版本，正文再短也设为当前版本，仍是文章。
 - 变更测试：去掉上面每一条规则，都有测试失败。
 
-**影响的文件。** `backend/app/extracting.py`、`backend/app/ai/policy.py`、`backend/app/ai/routing.py`、`backend/app/ai/egress.py`、`backend/app/pipeline.py`、`frontend/apps/web/src/ingest.ts`、`frontend/apps/web/src/receipts.test.tsx`、`tests/conftest.py`、`tests/security/test_extract_job.py`、`tests/security/test_fetch_job.py`、`tests/security/test_routing.py`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。
+**影响的文件。** `backend/app/extracting.py`、`backend/app/ai/policy.py`、`backend/app/ai/routing.py`、`backend/app/ai/egress.py`、`backend/app/pipeline.py`、`backend/app/api/ingestions.py`、`frontend/apps/web/src/ingest.ts`、`frontend/apps/web/src/receipts.test.tsx`、`tests/conftest.py`、`tests/security/test_extract_job.py`、`tests/security/test_fetch_job.py`、`tests/security/test_refresh_api.py`、`tests/security/test_routing.py`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。
