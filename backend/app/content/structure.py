@@ -11,8 +11,9 @@ own, with a code, and the others are applied:
   named once, by it alone (none an earlier operation named or merged away: UNKNOWN, NAMED);
 - `set_heading` makes a paragraph or a heading a heading of `level` (NOT_TEXT, NO_LEVEL);
 - `merge_adjacent` joins paragraphs that follow one another under one parent, in that order, none folded or excluded,
-  into the first: their texts joined (with nothing between two characters of a wide script, a space otherwise), their
-  marks moved along (NOT_TEXT, NOT_ADJACENT, FOLDED);
+  none but the last holding blocks (those would part the texts), into the first: their texts joined (with nothing
+  between two characters of a wide script, a space otherwise), their marks moved along, the blocks the last holds
+  moved to the first (NOT_TEXT, NOT_ADJACENT, FOLDED);
 - `fold` and `exclude_suggestion` mark a block `attrs.folded` or `attrs.excluded` (kept, shown on request: nothing is
   removed); never a frozen block or one holding one (FROZEN);
 - `set_code_language` sets a code block's `attrs.language`, its only change a model may make to a frozen block
@@ -21,7 +22,11 @@ own, with a code, and the others are applied:
 Code, math and table blocks are frozen wherever they sit: no other operation names them, or a block that holds one.
 The result is then checked whole, or none of it is taken (REVIEW, docs/05: a broken version is not made current):
 canonical.checked (each changed block's hash made anew first), the frozen blocks and the text kept (fidelity.preserved),
-every block of the version still there or merged into one before it, and the links the same, in the same order.
+each block's text as it was (a paragraph others merged into: their texts joined, nothing or a space at each joint), the
+words in order (numbers, code identifiers, negations: docs/10 section 5), every block of the version still there or
+merged into one before it by a merge the document allowed (not as applying it says), and the links the same, in the
+same order. Marks (attrs.marks: attrs is open in the contract) are read only in the shape the cleaning writes them;
+any other, or any error checking the result, is REVIEW too.
 """
 
 import copy
@@ -48,6 +53,13 @@ TEXT = frozenset({"paragraph", "heading"})  # what set_heading makes a heading
 HIDDEN = ("folded", "excluded")  # the attributes fold and exclude_suggestion set
 WIDE = frozenset({"W", "F"})  # East Asian width of a script written with no space between its words
 LANGUAGE = re.compile(r"[a-z0-9+#.-]{1,30}")
+WORD = re.compile(r"\w+")  # in a text with its wide characters made spaces (_words)
+
+
+def _wide(char: str) -> bool:
+    """Of a script written with no space between its words: East Asian wide, and still so as NFKC has it (full-width
+    digits and Latin letters are wide, but words of a script written with spaces)."""
+    return all(unicodedata.east_asian_width(found) in WIDE for found in unicodedata.normalize("NFKC", char))
 
 
 def _language(value: str) -> str:
@@ -168,6 +180,8 @@ def _refused(
             found is not block for found, block in zip(following, blocks, strict=True)
         ):
             return NOT_ADJACENT
+        if any(block["children"] for block in blocks[:-1]):
+            return NOT_ADJACENT  # blocks it holds come between its text and the next one's
         if any(block["attrs"].get(name) for block in blocks for name in HIDDEN):
             return FOLDED
     return None
@@ -177,27 +191,52 @@ def _joint(left: str, right: str) -> str:
     """What joins two texts merged: nothing between two characters of a wide script, a space otherwise."""
     if not left or not right:
         return ""
-    wide = unicodedata.east_asian_width(left[-1]) in WIDE and unicodedata.east_asian_width(right[0]) in WIDE
-    return "" if wide else " "
+    return "" if _wide(left[-1]) and _wide(right[0]) else " "
+
+
+def _offset(value: object) -> bool:
+    return type(value) is int and value >= 0
+
+
+def _marks(block: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """The block's marks as the cleaning writes them (extract): a list of objects, each with a type, a start and an end
+    in its text, a link's address a string. attrs is open in the contract, so a checked document may hold anything
+    there: REVIEW when it does, no other error."""
+    marks = block["attrs"].get("marks", [])
+    if not isinstance(marks, list):
+        raise Invalid(REVIEW)
+    for mark in marks:
+        if not (
+            isinstance(mark, dict)
+            and isinstance(mark.get("type"), str)
+            and _offset(mark.get("start"))
+            and _offset(mark.get("end"))
+            and mark["start"] <= mark["end"] <= len(block["text"])
+            and (mark["type"] != "link" or isinstance(mark.get("href"), str))
+        ):
+            raise Invalid(REVIEW)
+    return marks
 
 
 def _merge(blocks: list[dict[str, Any]]) -> None:
     """The paragraphs joined into the first (its id and origin kept), their marks moved along, in the order the
-    paragraphs had them; the caller takes the rest out."""
+    paragraphs had them, and the blocks the last holds moved to the first (none before it holds any); the caller takes
+    the rest out."""
     first = blocks[0]
-    text, marks = first["text"], list(first["attrs"].get("marks", []))
+    text, marks = first["text"], list(_marks(first))
     for block in blocks[1:]:
         text += _joint(text, block["text"])
         marks += [{**mark, "start": mark["start"] + len(text), "end": mark["end"] + len(text)}
-                  for mark in block["attrs"].get("marks", [])]  # fmt: skip
+                  for mark in _marks(block)]  # fmt: skip
         text += block["text"]
     first["text"] = text
     if marks:
         first["attrs"]["marks"] = marks
+    first["children"] = blocks[-1]["children"]  # the same list: where those blocks are stays true (_places)
 
 
-def _apply(operation: Operation, places: Mapping[str, _Place]) -> list[str]:
-    """`operation` applied in place; the ids it merged away."""
+def _apply(operation: Operation, places: Mapping[str, _Place]) -> None:
+    """`operation` applied in place."""
     blocks = [places[block_id].block for block_id in operation.block_ids]
     if operation.op == "set_heading":
         for block in blocks:
@@ -208,19 +247,52 @@ def _apply(operation: Operation, places: Mapping[str, _Place]) -> list[str]:
         siblings = places[operation.block_ids[0]].siblings
         gone = {id(block) for block in blocks[1:]}
         siblings[:] = [block for block in siblings if id(block) not in gone]
-        return operation.block_ids[1:]
     elif operation.op == "set_code_language":
         blocks[0]["attrs"]["language"] = operation.language
     else:
         name = "folded" if operation.op == "fold" else "excluded"
         for block in blocks:
             block["attrs"][name] = True
-    return []
 
 
 def _links(blocks: Sequence[Any]) -> list[str]:
-    return [mark["href"] for block in canonical.walk(blocks) for mark in block["attrs"].get("marks", [])
-            if mark.get("type") == "link"]  # fmt: skip
+    return [mark["href"] for block in canonical.walk(blocks) for mark in _marks(block)
+            if mark["type"] == "link"]  # fmt: skip
+
+
+def _words(blocks: Sequence[Any]) -> list[str]:
+    """The words of the text, block by block in document order, as NFKC has it: runs of letters, digits and underscores,
+    wide characters aside (a merge joins those with nothing between them). Numbers, code identifiers and negations
+    (docs/10 section 5) are among them; one joined to another, or split, changes them."""
+    found: list[str] = []
+    for block in canonical.walk(blocks):
+        text = unicodedata.normalize("NFKC", block["text"])
+        found += WORD.findall("".join(" " if unicodedata.east_asian_width(char) in WIDE else char for char in text))
+    return found
+
+
+def _joined(text: str, parts: Sequence[str]) -> bool:
+    """Whether `text` is `parts` in order, with nothing or one space at each joint."""
+    return re.fullmatch(" ?".join(re.escape(part) for part in parts), text) is not None
+
+
+def _faithful(before: Sequence[Any], after: Sequence[Any], merges: Mapping[str, Sequence[str]]) -> bool:
+    """Whether `after` keeps `before`: every block still there, in its order, but those `merges` (each paragraph's id,
+    and those the document allowed to be merged into it) took out; the frozen blocks and the text (fidelity.preserved);
+    each block's text, a paragraph merged into its texts joined; the words; the links."""
+    gone = {block_id for merged in merges.values() for block_id in merged}
+    old = {block["id"]: block for block in canonical.walk(before)}
+    made = list(canonical.walk(after))
+    if [block_id for block_id in old if block_id not in gone] != [block["id"] for block in made]:
+        return False
+    texts = (_joined(block["text"], [old[block["id"]]["text"], *(old[i]["text"] for i in merges.get(block["id"], ()))])
+             for block in made)  # fmt: skip
+    return (
+        fidelity.preserved(before, after)
+        and all(texts)
+        and _words(before) == _words(after)
+        and _links(before) == _links(after)
+    )
 
 
 def applied(document: Mapping[str, Any], reply: Reply, offered: Collection[str] | None = None) -> Applied:
@@ -231,27 +303,24 @@ def applied(document: Mapping[str, Any], reply: Reply, offered: Collection[str] 
     named: set[str] = set()
     done: list[int] = []
     refused: list[tuple[int, str]] = []
-    merged: list[str] = []
     for n, operation in enumerate(reply.operations):
         code = _refused(operation, places, named, offered)
         if code is not None:
             refused.append((n, code))
             continue
         named |= set(operation.block_ids)
-        merged += _apply(operation, places)
+        _apply(operation, places)
         done.append(n)
-    for block in canonical.walk(made["blocks"]):
-        block["content_hash"] = canonical.block_hash(block)  # type: ignore[index]
-    before = [block["id"] for block in canonical.walk(document["blocks"])]
-    after = [block["id"] for block in canonical.walk(made["blocks"])]
-    if (
-        [block_id for block_id in before if block_id not in set(merged)] != after
-        or not fidelity.preserved(document["blocks"], made["blocks"])
-        or _links(document["blocks"]) != _links(made["blocks"])
-    ):
-        raise Invalid(REVIEW)
+    # The blocks that may be gone: those each merge the document allowed names after its first, whatever applying it
+    # did; no other operation takes a block out.
+    merges = {operation.block_ids[0]: operation.block_ids[1:]
+              for operation in (reply.operations[n] for n in done) if operation.op == "merge_adjacent"}  # fmt: skip
     try:
-        canonical.checked(made)
+        for block in canonical.walk(made["blocks"]):
+            block["content_hash"] = canonical.block_hash(block)  # type: ignore[index]
+        canonical.checked(made)  # first: what follows reads a document in the contract's shape
+        if not _faithful(document["blocks"], made["blocks"], merges):
+            raise Invalid(REVIEW)
     except Invalid:
-        raise Invalid(REVIEW) from None
+        raise Invalid(REVIEW) from None  # a result it cannot walk, hash or check is not taken either
     return Applied(made, done, refused)
