@@ -21,12 +21,13 @@ own, with a code, and the others are applied:
 
 Code, math and table blocks are frozen wherever they sit: no other operation names them, or a block that holds one.
 The result is then checked whole, or none of it is taken (REVIEW, docs/05: a broken version is not made current):
-canonical.checked (each changed block's hash made anew first), the frozen blocks and the text kept (fidelity.preserved),
-each block's text as it was (a paragraph others merged into: their texts joined, nothing or a space at each joint), the
-words in order (numbers, code identifiers, negations: docs/10 section 5), every block of the version still there or
-merged into one before it by a merge the document allowed (not as applying it says), and the links the same, in the
-same order. Marks (attrs.marks: attrs is open in the contract) are read only in the shape the cleaning writes them;
-any other, or any error checking the result, is REVIEW too.
+canonical.checked (each changed block's hash made anew first), every block of the version still there or merged into
+one before it by a merge the document allowed (as it was named then, not as applying it left it), each block's text
+and marks as they were (a paragraph others merged into: worked out anew from theirs, the joints as the rule has them,
+each one's marks where its text now is), the frozen blocks and the text kept (fidelity.preserved), and the words in
+order (numbers with their decimal points, code identifiers, negations: docs/10 section 5). Marks (attrs.marks: attrs
+is open in the contract) are read only in the shape the cleaning writes them; any other, or any error applying the
+operations or checking the result (a field gone, a value JSON has not, a tree that cannot be walked), is REVIEW too.
 """
 
 import copy
@@ -53,7 +54,7 @@ TEXT = frozenset({"paragraph", "heading"})  # what set_heading makes a heading
 HIDDEN = ("folded", "excluded")  # the attributes fold and exclude_suggestion set
 WIDE = frozenset({"W", "F"})  # East Asian width of a script written with no space between its words
 LANGUAGE = re.compile(r"[a-z0-9+#.-]{1,30}")
-WORD = re.compile(r"\w+")  # in a text with its wide characters made spaces (_words)
+WORD = re.compile(r"\d+(?:[.,]\d+)*|\w+")  # in a text with its wide characters made spaces (_words)
 
 
 def _wide(char: str) -> bool:
@@ -255,15 +256,11 @@ def _apply(operation: Operation, places: Mapping[str, _Place]) -> None:
             block["attrs"][name] = True
 
 
-def _links(blocks: Sequence[Any]) -> list[str]:
-    return [mark["href"] for block in canonical.walk(blocks) for mark in _marks(block)
-            if mark["type"] == "link"]  # fmt: skip
-
-
 def _words(blocks: Sequence[Any]) -> list[str]:
     """The words of the text, block by block in document order, as NFKC has it: runs of letters, digits and underscores,
-    wide characters aside (a merge joins those with nothing between them). Numbers, code identifiers and negations
-    (docs/10 section 5) are among them; one joined to another, or split, changes them."""
+    a number with its decimal points or separators one, wide characters aside (a merge joins those with nothing between
+    them). Numbers, code identifiers and negations (docs/10 section 5) are among them; one joined to another, or split,
+    changes them."""
     found: list[str] = []
     for block in canonical.walk(blocks):
         text = unicodedata.normalize("NFKC", block["text"])
@@ -271,56 +268,67 @@ def _words(blocks: Sequence[Any]) -> list[str]:
     return found
 
 
-def _joined(text: str, parts: Sequence[str]) -> bool:
-    """Whether `text` is `parts` in order, with nothing or one space at each joint."""
-    return re.fullmatch(" ?".join(re.escape(part) for part in parts), text) is not None
+def _expected(parts: Sequence[Mapping[str, Any]]) -> tuple[str, list[dict[str, Any]]]:
+    """A block's text and marks once `parts` (the block, then those merged into it, as the version has them) are
+    joined, worked out anew, not taken from the merge: the texts with nothing between them only where both characters
+    are of a wide script (or one text is empty), a space otherwise; each one's marks, all they carry, moved to where its
+    text now starts. One part (a block nothing was merged into): its text and marks as they were."""
+    text, marks = "", []
+    for part in parts:
+        if text and part["text"] and not (_wide(text[-1]) and _wide(part["text"][0])):
+            text += " "
+        marks += [{**mark, "start": mark["start"] + len(text), "end": mark["end"] + len(text)}
+                  for mark in _marks(part)]  # fmt: skip
+        text += part["text"]
+    return text, marks
 
 
 def _faithful(before: Sequence[Any], after: Sequence[Any], merges: Mapping[str, Sequence[str]]) -> bool:
     """Whether `after` keeps `before`: every block still there, in its order, but those `merges` (each paragraph's id,
-    and those the document allowed to be merged into it) took out; the frozen blocks and the text (fidelity.preserved);
-    each block's text, a paragraph merged into its texts joined; the words; the links."""
+    and those the document allowed to be merged into it) took out; each block's text and marks (_expected: so the
+    links keep their text and addresses, the formulas their MathML); the frozen blocks and the text
+    (fidelity.preserved); the words. Strings are compared, nothing compiled from them."""
     gone = {block_id for merged in merges.values() for block_id in merged}
     old = {block["id"]: block for block in canonical.walk(before)}
     made = list(canonical.walk(after))
     if [block_id for block_id in old if block_id not in gone] != [block["id"] for block in made]:
         return False
-    texts = (_joined(block["text"], [old[block["id"]]["text"], *(old[i]["text"] for i in merges.get(block["id"], ()))])
-             for block in made)  # fmt: skip
-    return (
-        fidelity.preserved(before, after)
-        and all(texts)
-        and _words(before) == _words(after)
-        and _links(before) == _links(after)
-    )
+    for block in made:
+        parts = [old[block["id"]], *(old[block_id] for block_id in merges.get(block["id"], ()))]
+        if (block["text"], _marks(block)) != _expected(parts):
+            return False
+    return fidelity.preserved(before, after) and _words(before) == _words(after)
 
 
 def applied(document: Mapping[str, Any], reply: Reply, offered: Collection[str] | None = None) -> Applied:
     """The reply's operations applied to a copy of the checked `document` (see the module's docstring); REVIEW when the
-    result is not faithful to it."""
-    made = copy.deepcopy(dict(document))
-    places = _places(made["blocks"])
+    result is not faithful to it, or when applying them or checking it fails (ADR-061 point 4)."""
     named: set[str] = set()
     done: list[int] = []
     refused: list[tuple[int, str]] = []
-    for n, operation in enumerate(reply.operations):
-        code = _refused(operation, places, named, offered)
-        if code is not None:
-            refused.append((n, code))
-            continue
-        named |= set(operation.block_ids)
-        _apply(operation, places)
-        done.append(n)
-    # The blocks that may be gone: those each merge the document allowed names after its first, whatever applying it
-    # did; no other operation takes a block out.
-    merges = {operation.block_ids[0]: operation.block_ids[1:]
-              for operation in (reply.operations[n] for n in done) if operation.op == "merge_adjacent"}  # fmt: skip
+    # The blocks that may be gone: those each merge names after its first, taken when the document allowed it, before
+    # it is applied (whatever applying it did, to the document or to the operation); no other operation takes one out.
+    merges: dict[str, tuple[str, ...]] = {}
     try:
+        made = copy.deepcopy(dict(document))
+        places = _places(made["blocks"])
+        for n, operation in enumerate(reply.operations):
+            code = _refused(operation, places, named, offered)
+            if code is not None:
+                refused.append((n, code))
+                continue
+            named |= set(operation.block_ids)
+            if operation.op == "merge_adjacent":
+                merges[operation.block_ids[0]] = tuple(operation.block_ids[1:])
+            _apply(operation, places)
+            done.append(n)
         for block in canonical.walk(made["blocks"]):
             block["content_hash"] = canonical.block_hash(block)  # type: ignore[index]
         canonical.checked(made)  # first: what follows reads a document in the contract's shape
         if not _faithful(document["blocks"], made["blocks"], merges):
             raise Invalid(REVIEW)
-    except Invalid:
-        raise Invalid(REVIEW) from None  # a result it cannot walk, hash or check is not taken either
+    except (Invalid, KeyError, IndexError, TypeError, ValueError, RecursionError):
+        # A tree it cannot walk, a field gone, a value JSON has not (canonical_json: ValueError, TypeError): not taken
+        # either, whether applying an operation, checking a later one or checking the result met it.
+        raise Invalid(REVIEW) from None
     return Applied(made, done, refused)
