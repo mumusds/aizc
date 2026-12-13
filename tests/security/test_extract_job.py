@@ -561,13 +561,18 @@ def test_while_a_page_may_be_kept_as_a_link_its_policy_is_the_stricter_of_the_tw
 
 
 @pytest.mark.parametrize(
-    ("preferred", "own", "after"),
+    ("preferred", "own", "before", "after"),
     [
-        ({"article": "local_only"}, None, ("local_only", "local_only")),
-        ({"article": "disabled", "website": "local_only"}, None, ("disabled", "disabled")),
-        ({}, None, ("inherit", "remote_allowed")),
-        ({"website": "local_only"}, None, ("inherit", "local_only")),
-        ({"article": "local_only", "website": "remote_allowed"}, "disabled", ("disabled", "disabled")),
+        ({"article": "local_only"}, None, ("inherit", "local_only"), ("local_only", "local_only")),
+        ({"article": "disabled", "website": "local_only"}, None, ("inherit", "disabled"), ("disabled", "disabled")),
+        ({}, None, ("inherit", "remote_allowed"), ("inherit", "remote_allowed")),
+        ({"website": "local_only"}, None, ("inherit", "local_only"), ("inherit", "local_only")),
+        (
+            {"article": "local_only", "website": "remote_allowed"},
+            "disabled",
+            ("disabled", "disabled"),
+            ("disabled", "disabled"),
+        ),
     ],
     ids=[
         "an article's stricter",
@@ -584,24 +589,26 @@ def test_a_page_kept_as_a_link_is_sent_no_more_easily_than_before(
     engine: Engine,
     preferred: dict[str, str],
     own: str | None,
+    before: tuple[str, str],
     after: tuple[str, str],
 ) -> None:
     """R1-F01 (docs/12 section 3: an automatic rule leaves no content easier to send than before it ran): kept as a
     link, a page whose policy is inherited keeps the stricter one it had while it might stay an article, written on it
     when a website's default is looser; a website's default when that is as strict. R3-F04: a page saved with a policy
     of its own (disabled) keeps it, above both defaults (docs/12 section 3), before and after: an article's default
-    (local_only), stricter than a website's, is not written over it."""
+    (local_only), stricter than a website's, is not written over it. R4-F02: the policy before the page is read, stored
+    and effective (as routing and the egress read it: policy.effective_policies), is each sample's own, exactly."""
     prefer(saver, **preferred)
     site.routes["/a"] = reply(200, SHORT, HTML)
     url = link(site, "/a")
     fields: dict[str, Any] = {"options": {"ai_policy": own}} if own else {}
     saver.save(url, **fields)
     run(extracts_run=0)
-    during = effective_of(engine, saver, url)[1]
+    assert effective_of(engine, saver, url) == before
     run()
     assert kept(saver, url)[:2] == ("website", "bookmark")
     assert effective_of(engine, saver, url) == after
-    assert policy.STRICTNESS[after[1]] >= policy.STRICTNESS[during]
+    assert policy.STRICTNESS[after[1]] >= policy.STRICTNESS[before[1]]
 
 
 def test_a_page_another_save_named_an_article_stays_one_however_short(
@@ -762,9 +769,12 @@ LINKED = ("website", "bookmark")
         ([{}, OWN], "disabled", LINKED),
         ([OWN, {"hints": {"type_hint": "article"}}], "local_only", ("article", None)),
         ([OWN, {"hints": {"type_hint": "document"}}], "local_only", LINKED),
+        ([NAMING, {}], "disabled", ("article", None)),
+        ([{}, NAMING], "disabled", ("article", None)),
     ],
     ids=[
         "its own local_only first", "its own local_only second", "the second named an article", "the second a document",
+        "named an article first", "named an article second",
     ],
 )  # fmt: skip
 def test_two_saves_of_a_page_that_may_be_kept_as_a_link_count_its_two_types_in_either_order(
@@ -781,7 +791,10 @@ def test_two_saves_of_a_page_that_may_be_kept_as_a_link_count_its_two_types_in_e
     the inheriting save's content counts as the stricter of an article's and a website's, as it would alone, in either
     order, so the resource is disabled before the page is read and once it is kept as a link. A second save naming it
     an article (/网页) settles nothing: its content counts as an article's, and the page stays one; one naming another
-    type (a document, local_only by default) counts as that type's."""
+    type (a document, local_only by default) counts as that type's. R4-F01: two saves inheriting, one naming the page
+    an article, in either order: the one naming none counts as the stricter of the two as it would alone, its page
+    still read, whatever the other named; the one naming an article keeps it one, and the resource is disabled from the
+    second save on, whichever came first."""
     prefer(saver, website="disabled")
     site.routes["/a"] = reply(200, SHORT, HTML)
     url = link(site, "/a")
@@ -792,6 +805,24 @@ def test_two_saves_of_a_page_that_may_be_kept_as_a_link_count_its_two_types_in_e
     run()
     assert kept(saver, url)[:2] == kind
     assert effective_of(engine, saver, url) == (policy_after, policy_after)
+
+
+def test_a_save_merged_after_the_page_is_read_counts_as_its_type(
+    saver: Saver, site: Site, run: Callable[..., None], engine: Engine
+) -> None:
+    """R4-F01, ADR-060 point 7: a website's default disabled, an article's lets content out. A page long enough to be
+    an article, read: a second save of its link, naming none, is merged once the page is read, when it may no longer
+    be kept as a link; its content counts as an article's, as it would alone, and the resource still inherits."""
+    prefer(saver, website="disabled")
+    site.routes["/a"] = reply(200, ARTICLE, HTML)
+    url = link(site, "/a")
+    saver.save(url)
+    run()
+    assert effective_of(engine, saver, url) == ("inherit", "remote_allowed")
+    saver.save(url)
+    run(extracts_run=0)
+    assert kept(saver, url)[:2] == ("article", None)
+    assert effective_of(engine, saver, url) == ("inherit", "remote_allowed")
 
 
 def test_a_preference_written_before_a_save_is_merged_is_read_as_committed(

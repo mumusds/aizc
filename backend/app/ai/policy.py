@@ -47,15 +47,17 @@ NAMED_ARTICLE = """EXISTS (SELECT 1 FROM ingestion_items n
                            JOIN ingestions g ON g.workspace_id = n.workspace_id AND g.id = n.ingestion_id
                            WHERE n.workspace_id = r.workspace_id AND n.resource_id = r.id
                              AND g.raw_payload #>> '{hints,type_hint}' = 'article')"""
-# Whether the resource `r` is an article that may still be kept as a link (ADR-060 points 2, 3 and 7): an item of it
-# still processing, or one whose fetch was blocked (an administrator's retry takes it back: pipeline.REOPEN_ITEM), and
-# no save naming it an article.
+# Whether the page of the resource `r` is still read: an item of it still processing, or one whose fetch was blocked
+# (an administrator's retry takes it back: pipeline.REOPEN_ITEM).
+BEING_READ = """EXISTS (SELECT 1 FROM ingestion_items i
+                        WHERE i.workspace_id = r.workspace_id AND i.resource_id = r.id
+                          AND i.state IN ('processing', 'needs_action'))"""
+# Whether the resource `r` is an article that may still be kept as a link (ADR-060 points 2, 3 and 7): its page still
+# read, and no save naming it an article.
 SETTLING = f"""CASE WHEN r.type = 'article'
-                    THEN EXISTS (SELECT 1 FROM ingestion_items i
-                                 WHERE i.workspace_id = r.workspace_id AND i.resource_id = r.id
-                                   AND i.state IN ('processing', 'needs_action'))
+                    THEN {BEING_READ}
                          AND NOT {NAMED_ARTICLE}
-                    ELSE false END"""  # noqa: S608
+                    ELSE false END"""
 # One statement, so the resources and the members' preferences come from one snapshot: two statements could pair a
 # resource still on inherit with a preference loosened after the resource itself was tightened.
 READ_POLICIES = f"""

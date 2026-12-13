@@ -681,19 +681,24 @@ def _merge(
     after what is there unless it is there already as a whole (nothing is overwritten); read later when asked, again if
     it was read; back in the library (saved) whatever state it was in, deleted, archived or only discovered, as the
     prototype does (design/web/app.js); an AI policy no looser for this save's content or the resource's
-    (merged_policy; while the resource may still be kept as a link, its own and that of this save's content, an
-    article none of its requests named one (`named`: /网页), the stricter of an article's and a website's: ADR-060
-    point 7; a save naming an article ends that, so the policy the resource had is written on it when what it would
-    inherit after is looser), the members' preferences held before the row is locked (policy.HOLD_PREFERENCES); its
-    revisions up, as for any change; its times those of this statement, after the row's lock (now() is the
-    transaction's start, which may come before the resource was made)."""
+    (merged_policy; ADR-060 point 7: the resource's, while it may still be kept as a link, the stricter of an
+    article's and a website's; this save's content, as it would be alone, the same when it is an article its request
+    did not name one (`named`: /网页) and the page is still read (policy.BEING_READ), whatever other saves named; a
+    save naming an article ends the first, so the policy the resource had is written on it when what it would inherit
+    after is looser), the members' preferences held before the row is locked (policy.HOLD_PREFERENCES); its revisions
+    up, as for any change; its times those of this statement, after the row's lock (now() is the transaction's start,
+    which may come before the resource was made)."""
     w.execute(policy.HOLD_PREFERENCES, {"ws": ws})
     held = w.execute(  # the row first, locked: merges of one resource take turns
         text("SELECT id FROM resources WHERE workspace_id = :ws AND id = :id FOR UPDATE"), {"ws": ws, "id": resource}
     ).one()
     row = w.execute(text(policy.READ_POLICIES), {"ws": ws, "ids": [held.id]}).one()
+    reading = w.execute(
+        text(f"SELECT {policy.BEING_READ} FROM resources r WHERE r.workspace_id = :ws AND r.id = :id"),  # noqa: S608
+        {"ws": ws, "id": held.id},
+    ).scalar_one()
     this_save = uuid.uuid4()  # this save's own policy, worked out as if it made a resource of its own
-    settles = row.settling and made["type"] == "article" and not named  # kept as a link with it, as it would be alone
+    settles = reading and made["type"] == "article" and not named  # alone, it might be kept as a link
     effective = policy.effective_from_rows(
         [
             (row.id, row.type, row.ai_policy, row.preferences, row.settling),

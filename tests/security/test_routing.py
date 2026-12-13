@@ -505,6 +505,43 @@ def test_an_article_that_may_still_be_kept_as_a_link_is_sent_as_the_stricter_of_
     assert (len(looked_up), len(endpoint.requests)) == (2, 1)
 
 
+@pytest.mark.parametrize("location", ["host", "remote"])
+@pytest.mark.parametrize(
+    ("state", "hints"),
+    [("succeeded", None), ("processing", {"type_hint": "article"})],
+    ids=["its page read", "named an article"],
+)
+def test_an_article_no_longer_to_be_kept_as_a_link_is_sent_as_its_type(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    recorders: Callable[..., Recorder], remote_allowed: None, monkeypatch: pytest.MonkeyPatch, location: str,
+    state: str, hints: dict[str, str] | None,
+) -> None:  # fmt: skip
+    """R4-F03, ADR-060 point 7: a website's default local_only, an article's lets content out; only generation_public
+    names the model, on this host or remote. Beside an article whose page is still read in the same workspace (sent as
+    the stricter: refused at the first decision, a control), an article whose save's item ended, or whose save named it
+    an article, may no longer be kept as a link: both of the egress's decisions take its type's policy, and its content
+    reaches the model, a website's default made disabled while the model's name is looked up too."""
+    account = make_account()
+    settings(live_db, account)
+    endpoint = recorders()
+    address = f"http://models.test:{endpoint.port}/v1"
+    model = HostModel(base_url=address, provider_type=ADAPTER, role="generation", model_name="m")
+    config = cfg(live_config, *([model] if location == "host" else []), allowed=allow(endpoint))
+    to_model = entry(live_db, account, location, address)
+    routing(live_db, account, generation_public=to_model, generation_private=None)
+    prefer(live_db, account.workspace_id, account.user_id, website="local_only")
+    being_read, article = add_resource(live_db, account, "article"), add_resource(live_db, account, "article")
+    saved(live_db, account, being_read, "processing")
+    saved(live_db, account, article, state, hints)
+    during = name_lookups(monkeypatch)
+    reason = "not_routed" if location == "host" else "policy_forbids_remote"
+    assert refused(engine, config, call(account, to_model, being_read)) == reason
+    assert send(engine, config, call(account, to_model, article), timeout=5).status == 200
+    during.append(lambda: prefer(live_db, account.workspace_id, account.user_id, website="disabled"))
+    assert send(engine, config, call(account, to_model, article), timeout=5).status == 200
+    assert len(endpoint.requests) == 2
+
+
 def test_an_article_read_while_the_last_decision_waits_for_it_is_sent_as_its_type(
     engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
     recorders: Callable[..., Recorder], remote_allowed: None, monkeypatch: pytest.MonkeyPatch,
