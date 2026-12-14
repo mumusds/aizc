@@ -5,6 +5,7 @@ Every refusal is shown against an endpoint that also receives a positive control
 an endpoint nobody could reach.
 """
 
+import json
 import socket
 import time
 import uuid
@@ -13,11 +14,12 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from typing import Any
 
+import psycopg
 import pytest
 import test_egress
 from conftest import Account, LiveDatabase
 from sqlalchemy import Engine, event
-from test_ai_policy import add_resource
+from test_ai_policy import add_resource, prefer
 from test_ai_settings_api import AI as AI_SETTINGS
 from test_ai_settings_api import NO_ROUTING, add_connector, as_written, put, signed_in
 from test_ai_settings_api import settings as settings_body
@@ -402,3 +404,179 @@ def test_a_route_reads_its_slot_and_the_slot_s_entry_as_of_one_moment(
         event.remove(engine, "after_cursor_execute", save_after_the_route_s_read)
     assert got == none("entry_disabled") and saved == [True] and len(statements) == 1
     assert routed(engine, account, "rerank", note) == Route(b, "host", None)
+
+
+def saved(
+    live_db: LiveDatabase, account: Account, resource: uuid.UUID, state: str, hints: dict[str, str] | None = None
+) -> uuid.UUID:
+    """A save of the resource, its one item in `state`, its request naming a type when `hints` does: its item."""
+    with live_db.admin() as su:
+        made = su.execute(
+            "INSERT INTO ingestions(workspace_id, idempotency_key, payload_hash, raw_payload, created_by)"
+            " VALUES (%s, %s, repeat('0', 64), %s, %s) RETURNING id",
+            (account.workspace_id, str(uuid.uuid4()), json.dumps({"hints": hints} if hints else {}), account.user_id),
+        ).fetchone()
+        assert made is not None
+        item = su.execute(
+            "INSERT INTO ingestion_items(workspace_id, ingestion_id, ordinal, resource_id, state)"
+            " VALUES (%s, %s, 0, %s, %s) RETURNING id",
+            (account.workspace_id, made[0], resource, state),
+        ).fetchone()
+    assert item is not None
+    return uuid.UUID(str(item[0]))
+
+
+@pytest.mark.parametrize(
+    ("kind", "state", "hints", "slot"),
+    [
+        ("article", "processing", None, "private"),
+        ("article", "needs_action", None, "private"),
+        ("article", "succeeded", None, "public"),
+        ("article", "failed", None, "public"),
+        ("article", "processing", {"type_hint": "article"}, "public"),
+        ("project", "processing", None, "public"),
+    ],
+    ids=["its page being read", "its fetch blocked", "its page read", "its save failed", "named an article",
+         "a project"],
+)  # fmt: skip
+def test_an_article_that_may_still_be_kept_as_a_link_is_routed_as_the_stricter_of_the_two_types(
+    engine: Engine, live_db: LiveDatabase, make_account: Callable[..., Account], remote_allowed: None,
+    kind: str, state: str, hints: dict[str, str] | None, slot: str,
+) -> None:  # fmt: skip
+    """ADR-060 point 7 (R1-F01; docs/12 section 3: a policy holds before any model first reads the content): a website's
+    default (local_only) is stricter than an article's. An article on inherit with an item of a save still processing,
+    or whose fetch was blocked (an administrator's retry takes it back), and no save naming it an article, may still be
+    kept as a link: its content goes to the slot of the stricter of the two. Its item ended, or a save naming it an
+    article, its type's alone; a project is kept as nothing else. Another resource's items and saves count for none of
+    it."""
+    account = make_account()
+    settings(live_db, account)
+    to_remote = entry(live_db, account, "remote", "https://models.example/v1")
+    to_host = entry(live_db, account, "host", "http://127.0.0.1:9/v1", model="g")
+    routing(live_db, account, generation_public=to_remote, generation_private=to_host)
+    prefer(live_db, account.workspace_id, account.user_id, website="local_only")
+    public, private = Route(to_remote, "remote", None), Route(to_host, "host", None)
+    being_read, named = add_resource(live_db, account, "article"), add_resource(live_db, account, "article")
+    saved(live_db, account, being_read, "processing")
+    saved(live_db, account, named, "processing", {"type_hint": "article"})
+    made = add_resource(live_db, account, kind)
+    saved(live_db, account, made, state, hints)
+    assert routed(engine, account, "generation", made) == (private if slot == "private" else public)
+    assert routed(engine, account, "generation", being_read) == private
+    assert routed(engine, account, "generation", named) == public
+
+
+@pytest.mark.parametrize("location", ["host", "remote"])
+@pytest.mark.parametrize("state", ["processing", "needs_action"], ids=["its page being read", "its fetch blocked"])
+def test_an_article_that_may_still_be_kept_as_a_link_is_sent_as_the_stricter_of_the_two_types(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    recorders: Callable[..., Recorder], remote_allowed: None, monkeypatch: pytest.MonkeyPatch, location: str,
+    state: str,
+) -> None:  # fmt: skip
+    """ADR-060 point 7 (R1-F01, R2-F04): only generation_public names the model, on this host or remote (a recorder
+    reached under the egress's test allowance); an article on inherit whose save's item is processing, or whose fetch
+    was blocked, may still be kept as a link. Both types' defaults letting it out, its content reaches the model
+    (positive control). A website's default made local_only before the call, the egress's first decision takes the
+    stricter of an article and a website, and refuses before the model's name is looked up: not routed (its slot,
+    generation_private, names no entry), and for a remote model also local_only content. Made so while the name is
+    looked up, the last decision refuses it too; the model gets nothing more."""
+    account = make_account()
+    settings(live_db, account)
+    endpoint = recorders()
+    address = f"http://models.test:{endpoint.port}/v1"
+    model = HostModel(base_url=address, provider_type=ADAPTER, role="generation", model_name="m")
+    config = cfg(live_config, *([model] if location == "host" else []), allowed=allow(endpoint))
+    to_model = entry(live_db, account, location, address)
+    routing(live_db, account, generation_public=to_model, generation_private=None)
+    article = add_resource(live_db, account, "article")
+    saved(live_db, account, article, state)
+    reason = "not_routed" if location == "host" else "policy_forbids_remote"
+    looked_up: list[int] = []
+    during = name_lookups(monkeypatch)
+    during.append(lambda: looked_up.append(1))
+    assert send(engine, config, call(account, to_model, article), timeout=5).status == 200
+    assert (len(looked_up), len(endpoint.requests)) == (1, 1)
+    prefer(live_db, account.workspace_id, account.user_id, website="local_only")
+    assert refused(engine, config, call(account, to_model, article)) == reason
+    assert len(looked_up) == 1  # refused at the first decision
+    prefer(live_db, account.workspace_id, account.user_id)  # no preference: both defaults let it out
+    during.append(lambda: prefer(live_db, account.workspace_id, account.user_id, website="local_only"))
+    assert refused(engine, config, call(account, to_model, article)) == reason  # at the last
+    assert (len(looked_up), len(endpoint.requests)) == (2, 1)
+
+
+@pytest.mark.parametrize("location", ["host", "remote"])
+@pytest.mark.parametrize(
+    ("state", "hints"),
+    [("succeeded", None), ("processing", {"type_hint": "article"})],
+    ids=["its page read", "named an article"],
+)
+def test_an_article_no_longer_to_be_kept_as_a_link_is_sent_as_its_type(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    recorders: Callable[..., Recorder], remote_allowed: None, monkeypatch: pytest.MonkeyPatch, location: str,
+    state: str, hints: dict[str, str] | None,
+) -> None:  # fmt: skip
+    """R4-F03, ADR-060 point 7: a website's default local_only, an article's lets content out; only generation_public
+    names the model, on this host or remote. Beside an article whose page is still read in the same workspace (sent as
+    the stricter: refused at the first decision, a control), an article whose save's item ended, or whose save named it
+    an article, may no longer be kept as a link: both of the egress's decisions take its type's policy, and its content
+    reaches the model, a website's default made disabled while the model's name is looked up too."""
+    account = make_account()
+    settings(live_db, account)
+    endpoint = recorders()
+    address = f"http://models.test:{endpoint.port}/v1"
+    model = HostModel(base_url=address, provider_type=ADAPTER, role="generation", model_name="m")
+    config = cfg(live_config, *([model] if location == "host" else []), allowed=allow(endpoint))
+    to_model = entry(live_db, account, location, address)
+    routing(live_db, account, generation_public=to_model, generation_private=None)
+    prefer(live_db, account.workspace_id, account.user_id, website="local_only")
+    being_read, article = add_resource(live_db, account, "article"), add_resource(live_db, account, "article")
+    saved(live_db, account, being_read, "processing")
+    saved(live_db, account, article, state, hints)
+    during = name_lookups(monkeypatch)
+    reason = "not_routed" if location == "host" else "policy_forbids_remote"
+    assert refused(engine, config, call(account, to_model, being_read)) == reason
+    assert send(engine, config, call(account, to_model, article), timeout=5).status == 200
+    during.append(lambda: prefer(live_db, account.workspace_id, account.user_id, website="disabled"))
+    assert send(engine, config, call(account, to_model, article), timeout=5).status == 200
+    assert len(endpoint.requests) == 2
+
+
+def test_an_article_read_while_the_last_decision_waits_for_it_is_sent_as_its_type(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    recorders: Callable[..., Recorder], remote_allowed: None, monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """R3-F02, ADR-031 points 1 and 2, ADR-060 point 7: a website's default local_only, an article's remote_allowed;
+    generation_private names a model on this host, generation_public none. An article whose save's item is processing
+    may still be kept as a link: its content goes to the private slot (positive control). While the model's name is
+    looked up (the first decision passed, the run recorded), another transaction locks the article's row (FOR UPDATE,
+    as the extraction's write-back does) and ends the item (the page read, an article). The last decision waits for
+    that row; once the other commits, it reads the item as committed, not as it was when its statement began: the
+    article's own policy, whose slot names no model. Not routed, and the model gets nothing more."""
+    account = make_account()
+    settings(live_db, account)
+    endpoint = recorders()
+    address = f"http://models.test:{endpoint.port}/v1"
+    during = name_lookups(monkeypatch)
+    model = HostModel(base_url=address, provider_type=ADAPTER, role="generation", model_name="m")
+    config = cfg(live_config, model, allowed=allow(endpoint))
+    to_model = entry(live_db, account, "host", address)
+    routing(live_db, account, generation_public=None, generation_private=to_model)
+    prefer(live_db, account.workspace_id, account.user_id, website="local_only")
+    article = add_resource(live_db, account, "article")
+    item = saved(live_db, account, article, "processing")
+    assert send(engine, config, call(account, to_model, article), timeout=5).status == 200
+    assert len(endpoint.requests) == 1
+    with psycopg.connect(live_db.admin_url) as holder, ThreadPoolExecutor(1) as pool:
+
+        def hold() -> None:
+            holder.execute("SELECT 1 FROM resources WHERE id = %s FOR UPDATE", (article,))
+            holder.execute("UPDATE ingestion_items SET state = 'succeeded' WHERE id = %s", (item,))
+
+        during.append(hold)
+        sending = pool.submit(refused, engine, config, call(account, to_model, article))
+        assert waiting_on_a_lock(live_db, "FROM resources"), "the last decision did not wait"
+        holder.commit()
+        assert sending.result(timeout=10) == "not_routed"
+    assert len(endpoint.requests) == 1
+    assert runs(live_db, account)[-1] == ("failed", {"error": "not_routed"})

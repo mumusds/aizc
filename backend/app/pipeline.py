@@ -182,6 +182,11 @@ REOPEN_SAVE = text(
     """UPDATE ingestions SET state = 'processing', updated_at = now()
        WHERE workspace_id = :ws AND id = :id AND state = 'partial'"""
 )
+# The resource's row, taken before its item ends: an item still processing or needing action makes an article's
+# policy the stricter of an article's and a website's (policy.SETTLING), and a request carrying the resource holds the
+# row until it is written (egress.RESOURCES_FOR_SHARE), so the item ends after it (ADR-060 point 7). A cancel by a
+# caller that may only save takes it the same way (api.ingestions.ENDING).
+HOLD_RESOURCE = text("SELECT id FROM resources WHERE workspace_id = :ws AND id = :id FOR NO KEY UPDATE")
 # The save's row locked before anything of it is written: the order its first job and cancelIngestion take (the save,
 # then its jobs, items and resources), so a fetch's write and a cancel never wait on each other in a circle.
 LOCK_SAVE_OF_ITEM = text(
@@ -207,8 +212,10 @@ def end_fetch(w: jobs.Writes, ws: UUID, item: UUID, resource: UUID, blocked: boo
     """A fetch's item ends (by the fetch job, or by the extract job after it once the page is kept: ADR-058):
     succeeded, or needs_action with FETCH_BLOCKED and its resource needs_action (docs/09 section 2: only the link, its
     body not to be had); its ingestion's state follows. An item a cancel ended first
-    stays as the cancel left it, and so do its resource and ingestion."""
+    stays as the cancel left it, and so do its resource and ingestion. The save's row first, then the resource's
+    (HOLD_RESOURCE), then the item."""
     lock_save(w, ws, item)
+    w.execute(HOLD_RESOURCE, {"ws": ws, "id": resource})
     state, code = ("needs_action", FETCH_BLOCKED) if blocked else ("succeeded", None)
     ended = w.execute(END_FETCH, {"ws": ws, "item": item, "state": state, "code": code}).one_or_none()
     if ended is None:
@@ -547,7 +554,7 @@ def _join(
 ) -> UUID:
     """An item whose link's resource is there already: that one given what this save brings (_merge), its source
     recorded, the item marked duplicate."""
-    _merge(w, ws, resource, made, raw.get("options") or {})
+    _merge(w, ws, resource, made, raw.get("options") or {}, (raw.get("hints") or {}).get("type_hint") == "article")
     _source(w, ws, ingestion, raw, capture, item, resource, "duplicate")
     return resource
 
@@ -674,22 +681,35 @@ def _repository(host: str | None, port: int | None, segments: list[str]) -> str 
     return f"{owner}/{name}"
 
 
-def _merge(w: jobs.Writes, ws: UUID, resource: UUID, made: Mapping[str, Any], options: Mapping[str, Any]) -> None:
+def _merge(
+    w: jobs.Writes, ws: UUID, resource: UUID, made: Mapping[str, Any], options: Mapping[str, Any], named: bool
+) -> None:
     """The resource a link already has, given what this save brings (docs/02 section 2.3, docs/06 section 3): its note
     after what is there unless it is there already as a whole (nothing is overwritten); read later when asked, again if
     it was read; back in the library (saved) whatever state it was in, deleted, archived or only discovered, as the
     prototype does (design/web/app.js); an AI policy no looser for this save's content or the resource's
-    (merged_policy); its revisions up, as for any change; its times those of this statement, after the row's lock
-    (now() is the transaction's start, which may come before the resource was made)."""
+    (merged_policy; ADR-060 point 7: the resource's, while it may still be kept as a link, the stricter of an
+    article's and a website's; this save's content, as it would be alone, the same when it is an article its request
+    did not name one (`named`: /网页) and the page is still read (policy.BEING_READ), whatever other saves named; a
+    save naming an article ends the first; when what the resource would inherit after is looser than the stricter of
+    the two sides' policies, that one is written on it), the members' preferences held before the row is locked
+    (policy.HOLD_PREFERENCES); its revisions up, as for any change; its times those of this statement, after the row's
+    lock (now() is the transaction's start, which may come before the resource was made)."""
+    w.execute(policy.HOLD_PREFERENCES, {"ws": ws})
     held = w.execute(  # the row first, locked: merges of one resource take turns
         text("SELECT id FROM resources WHERE workspace_id = :ws AND id = :id FOR UPDATE"), {"ws": ws, "id": resource}
     ).one()
     row = w.execute(text(policy.READ_POLICIES), {"ws": ws, "ids": [held.id]}).one()
+    reading = w.execute(
+        text(f"SELECT {policy.BEING_READ} FROM resources r WHERE r.workspace_id = :ws AND r.id = :id"),  # noqa: S608
+        {"ws": ws, "id": held.id},
+    ).scalar_one()
     this_save = uuid.uuid4()  # this save's own policy, worked out as if it made a resource of its own
+    settles = reading and made["type"] == "article" and not named  # alone, it might be kept as a link
     effective = policy.effective_from_rows(
         [
-            (row.id, row.type, row.ai_policy, row.preferences),
-            (this_save, made["type"], options.get("ai_policy", "inherit"), row.preferences),
+            (row.id, row.type, row.ai_policy, row.preferences, row.settling),
+            (this_save, made["type"], options.get("ai_policy", "inherit"), row.preferences, settles),
         ],
         {row.id, this_save},
     )
@@ -700,6 +720,17 @@ def _merge(w: jobs.Writes, ws: UUID, resource: UUID, made: Mapping[str, Any], op
         effective[this_save],
         made["type"] == row.type,
     )
+    # Once this save has joined, one naming the resource an article (policy.NAMED_ARTICLE) ends SETTLING: the page is
+    # no longer kept as a link, and what it inherits is an article's alone. When that is looser than the policy either
+    # side's content had (the resource's; this save's as it would be alone, which a remote_allowed of the resource's
+    # own does not stand for: merged_policy then leaves it inheriting), the stricter of the two is written on it
+    # (docs/12 section 3: no automatic rule makes content easier to send).
+    after = policy.effective_from_rows(
+        [(row.id, row.type, merged, row.preferences, row.settling and not named)], {row.id}
+    )[row.id].policy
+    floor = max(effective[row.id].policy, effective[this_save].policy, key=policy.STRICTNESS.__getitem__)
+    if policy.STRICTNESS[floor] > policy.STRICTNESS[after]:
+        merged = floor
     w.execute(
         text(
             """UPDATE resources SET updated_at = statement_timestamp(), deleted_at = NULL,
