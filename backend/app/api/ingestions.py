@@ -428,7 +428,15 @@ MADE = text(
        ORDER BY r.id FOR UPDATE"""
 )
 TRASH = text(
-    """UPDATE resources r SET library_state = 'deleted', deleted_at = clock_timestamp(),
+    """WITH cited AS MATERIALIZED (
+           SELECT DISTINCT c.id FROM ingestions g
+           CROSS JOIN LATERAL jsonb_array_elements_text(
+               CASE WHEN jsonb_typeof(g.raw_payload -> 'generated_content' -> 'source_resource_ids') = 'array'
+                    THEN g.raw_payload -> 'generated_content' -> 'source_resource_ids' ELSE '[]' END) AS c(id)
+           WHERE g.workspace_id = :ws AND g.id <> :id AND g.state IN ('accepted', 'processing', 'failed')
+             AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.workspace_id = g.workspace_id
+                             AND j.dedupe_key = CAST(:ingest AS text) || ':' || g.id::text AND j.state = 'cancelled'))
+       UPDATE resources r SET library_state = 'deleted', deleted_at = clock_timestamp(),
                               updated_at = clock_timestamp(), revision = r.revision + 1
        WHERE r.workspace_id = :ws AND r.id = ANY(:made) AND r.deleted_at IS NULL
          AND r.user_revision = 1 + (SELECT count(*) FROM ingestion_items d WHERE d.workspace_id = r.workspace_id
@@ -438,18 +446,14 @@ TRASH = text(
          AND NOT EXISTS (SELECT 1 FROM annotations a WHERE a.workspace_id = r.workspace_id AND a.resource_id = r.id)
          AND NOT EXISTS (SELECT 1 FROM relations l WHERE l.workspace_id = r.workspace_id AND l.target_resource_id = r.id
                          AND NOT l.source_resource_id = ANY(:made))
-         AND NOT EXISTS (SELECT 1 FROM ingestions g WHERE g.workspace_id = r.workspace_id AND g.id <> :id
-                         AND g.state <> 'cancelled'
-                         AND NOT (g.state IN ('accepted', 'processing', 'failed')
-                                  AND EXISTS (SELECT 1 FROM jobs j WHERE j.workspace_id = g.workspace_id
-                                              AND j.dedupe_key = CAST(:ingest AS text) || ':' || g.id::text
-                                              AND j.state = 'cancelled'))
-                         AND g.raw_payload -> 'generated_content' -> 'source_resource_ids'
-                             @> jsonb_build_array(r.id::text))"""
-)  # another resource points at it (a generated article citing it, ADR-039), or another save not cancelled cites it
-# for the article its worker is still to make (the relation comes only then, pipeline._article; JC-1): another save's
-# hand in it (ADR-040), whichever runs first. A save counts as cancelled as getIngestion shows it: its own row, or its
-# first job (first_job_key) an administrator cancelled while the save had not caught up (accepted, processing, failed).
+         AND NOT EXISTS (SELECT 1 FROM cited WHERE cited.id = r.id::text)"""
+)  # another resource points at it (a generated article citing it, ADR-039), or another save cites it for the article
+# its worker is still to make (cited: the relation comes only then, pipeline._article; JC-1): another save's hand in it
+# (ADR-040), whichever runs first. Only saves still to make their article are read (accepted, processing, or failed: a
+# retry may still make it); once made, the relation decides. A save cancelled as getIngestion shows it is left out: its
+# own row, or its first job (first_job_key) an administrator cancelled while the save had not caught up. The ids are
+# taken once per cancel, not once per resource it made: a save's payload is read once (R2-01). raw_payload keeps them
+# as the request's schema wrote them (lower-case, hyphenated: schemas.Uuid), as r.id::text does.
 
 
 @router.post("/api/v1/ingestions/{id}/cancel", operation_id="cancelIngestion")

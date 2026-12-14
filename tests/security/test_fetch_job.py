@@ -1156,26 +1156,36 @@ def test_a_cancel_leaves_a_resource_someone_else_has_a_hand_in(
     assert resource_of(saver, url)[3:] == ("saved", None)
 
 
-def citing(saver: Saver, resource: Any) -> dict[str, Any]:
-    """A generated article's save citing `resource` (ADR-039), accepted: its article not made yet. Gives its receipt."""
-    cited = {"title": "引用", "markdown": "正文", "producer": "model", "source_resource_ids": [str(resource)]}
+def citing(saver: Saver, *resources: Any) -> dict[str, Any]:
+    """A generated article's save citing `resources` (ADR-039), accepted: its article not made yet. Gives its
+    receipt."""
+    ids = [str(resource) for resource in resources]
+    cited = {"title": "引用", "markdown": "正文", "producer": "model", "source_resource_ids": ids}
     answer = saver.post({"source_kind": "ai_generated", "client": "mcp", "generated_content": cited})
     assert answer.status_code == 202
     receipt: dict[str, Any] = answer.json()
     return receipt
 
 
+@pytest.mark.parametrize("its_job", ["queued", "retried after it failed for good"])
 def test_a_cancel_leaves_a_resource_a_save_cites_for_an_article_not_made_yet(
-    saver: Saver, site: Site, run: Callable[..., None]
+    saver: Saver, site: Site, run: Callable[..., None], engine: Engine, its_job: str
 ) -> None:
     """JC-1: a generated article's save accepted, its article not made (the derived_from relation comes only then):
     a cancel of the save that made the resource it cites leaves the resource, as it does once the article is made; the
-    article made after cites it, out of the trash. One outcome whichever runs first (ADR-040 point 1)."""
+    article made after cites it, out of the trash. One outcome whichever runs first (ADR-040 point 1). So too when the
+    citing save's job failed for good and was retried: its own row says failed, getIngestion shows it processing."""
     url = link(site, "/a")
     ingestion = cancel_while_fetching(saver, site, url)
     run(fetches=0)
     resource, *_ = resource_of(saver, url)
-    later = citing(saver, resource)["ingestion_id"]
+    receipt = citing(saver, resource)
+    later = receipt["ingestion_id"]
+    if its_job == "retried after it failed for good":
+        fail_for_good(engine, saver, receipt["job_id"])
+        assert retry(saver, receipt["job_id"]).status_code == 202
+        assert saver.rows("SELECT state FROM ingestions WHERE id = %s", later) == [("failed",)]
+        assert saver.status(later)["status"] == "processing"
     assert saver.rows("SELECT count(*) FROM relations WHERE target_resource_id = %s", resource) == [(0,)]
     assert cancel(saver, ingestion).status_code == 200
     assert resource_of(saver, url)[3:] == ("saved", None)
@@ -1186,7 +1196,13 @@ def test_a_cancel_leaves_a_resource_a_save_cites_for_an_article_not_made_yet(
 
 
 @pytest.mark.parametrize(
-    "ended", ["by its user", "its job by an administrator", "its job, retried, by an administrator"]
+    "ended",
+    [
+        "by its user",
+        "by its user, its job cleaned away since",
+        "its job by an administrator",
+        "its job, retried, by an administrator",
+    ],
 )
 def test_a_cancelled_save_citing_a_resource_does_not_keep_it_from_the_trash(
     saver: Saver, site: Site, run: Callable[..., None], engine: Engine, ended: str
@@ -1194,14 +1210,18 @@ def test_a_cancelled_save_citing_a_resource_does_not_keep_it_from_the_trash(
     """JC-1's control: the citing save cancelled before it made its article cites nothing any more, so the cancel of
     the save that made the resource puts it in the trash, as with no citing save. Cancelled as getIngestion shows it:
     by its user, or an administrator cancelled its first job (before it ran, or after a retry of it) and the save's own
-    row still says accepted or failed."""
+    row still says accepted or failed. Its own row alone says so once its jobs are cleaned away (docs/07 keeps them 7
+    days; the cleanup writes a cancelled job's end onto the save first)."""
     url = link(site, "/a")
     ingestion = cancel_while_fetching(saver, site, url)
     run(fetches=0)
     resource, *_ = resource_of(saver, url)
     later = citing(saver, resource)
-    if ended == "by its user":
+    if ended.startswith("by its user"):
         assert cancel(saver, later["ingestion_id"]).status_code == 200
+        if ended.endswith("cleaned away since"):
+            with saver.db.admin() as su:
+                assert su.execute("DELETE FROM jobs WHERE id = %s", (later["job_id"],)).rowcount == 1
     else:
         if ended == "its job, retried, by an administrator":
             fail_for_good(engine, saver, later["job_id"])
@@ -1216,17 +1236,17 @@ def test_a_cancelled_save_citing_a_resource_does_not_keep_it_from_the_trash(
 
 
 def test_a_cancel_keeps_only_the_resources_a_save_cites(saver: Saver, site: Site, run: Callable[..., None]) -> None:
-    """JC-1: a citation keeps only the resources it names. Of the two pages one save made, the one another save cites
-    for its article not made yet stays; the other goes to the trash."""
-    url, other = link(site, "/a"), link(site, "/b")
-    site.routes["/a"] = site.routes["/b"] = reply(200, PAGE, HTML)
-    ingestion = str(saver.save(f"{url} {other}")["ingestion_id"])
+    """JC-1: a citation keeps the resources it names, each of them, and only those. Of the three pages one save made,
+    the two another save cites (one article citing both, not made yet) stay; the third goes to the trash."""
+    urls = [link(site, path) for path in ("/a", "/b", "/c")]
+    site.routes["/a"] = site.routes["/b"] = site.routes["/c"] = reply(200, PAGE, HTML)
+    ingestion = str(saver.save(" ".join(urls))["ingestion_id"])
     run(fetches=0)
-    resource, *_ = resource_of(saver, url)
-    citing(saver, resource)
+    made = [resource_of(saver, url) for url in urls]
+    assert [row[3] for row in made] == ["saved", "saved", "saved"]
+    citing(saver, made[0][0], made[1][0])
     assert cancel(saver, ingestion).status_code == 200
-    assert resource_of(saver, url)[3:] == ("saved", None)
-    assert resource_of(saver, other)[3] == "deleted"
+    assert [resource_of(saver, url)[3] for url in urls] == ["saved", "saved", "deleted"]
 
 
 def test_a_cancel_leaves_a_resource_whose_new_source_commits_while_it_waits(
