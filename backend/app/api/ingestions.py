@@ -437,8 +437,14 @@ TRASH = text(
                          AND s.resource_id = r.id AND s.ingestion_id IS DISTINCT FROM :id)
          AND NOT EXISTS (SELECT 1 FROM annotations a WHERE a.workspace_id = r.workspace_id AND a.resource_id = r.id)
          AND NOT EXISTS (SELECT 1 FROM relations l WHERE l.workspace_id = r.workspace_id AND l.target_resource_id = r.id
-                         AND NOT l.source_resource_id = ANY(:made))"""
-)  # another resource points at it (a generated article citing it, ADR-039): another save's hand in it (ADR-040)
+                         AND NOT l.source_resource_id = ANY(:made))
+         AND NOT EXISTS (SELECT 1 FROM ingestions g WHERE g.workspace_id = r.workspace_id AND g.id <> :id
+                         AND g.state <> 'cancelled'
+                         AND g.raw_payload -> 'generated_content' -> 'source_resource_ids'
+                             @> jsonb_build_array(r.id::text))"""
+)  # another resource points at it (a generated article citing it, ADR-039), or another save not cancelled cites it
+# for the article its worker is still to make (the relation comes only then, pipeline._article; JC-1): another save's
+# hand in it (ADR-040), whichever runs first
 
 
 @router.post("/api/v1/ingestions/{id}/cancel", operation_id="cancelIngestion")

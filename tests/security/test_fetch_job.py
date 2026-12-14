@@ -1130,6 +1130,49 @@ def test_a_cancel_leaves_a_resource_someone_else_has_a_hand_in(
     assert resource_of(saver, url)[3:] == ("saved", None)
 
 
+def citing(saver: Saver, resource: Any) -> Any:
+    """A generated article's save citing `resource` (ADR-039), accepted: its article not made yet."""
+    cited = {"title": "引用", "markdown": "正文", "producer": "model", "source_resource_ids": [str(resource)]}
+    answer = saver.post({"source_kind": "ai_generated", "client": "mcp", "generated_content": cited})
+    assert answer.status_code == 202
+    return answer.json()["ingestion_id"]
+
+
+def test_a_cancel_leaves_a_resource_a_save_cites_for_an_article_not_made_yet(
+    saver: Saver, site: Site, run: Callable[..., None]
+) -> None:
+    """JC-1: a generated article's save accepted, its article not made (the derived_from relation comes only then):
+    a cancel of the save that made the resource it cites leaves the resource, as it does once the article is made; the
+    article made after cites it, out of the trash. One outcome whichever runs first (ADR-040 point 1)."""
+    url = link(site, "/a")
+    ingestion = cancel_while_fetching(saver, site, url)
+    run(fetches=0)
+    resource, *_ = resource_of(saver, url)
+    later = citing(saver, resource)
+    assert saver.rows("SELECT count(*) FROM relations WHERE target_resource_id = %s", resource) == [(0,)]
+    assert cancel(saver, ingestion).status_code == 200
+    assert resource_of(saver, url)[3:] == ("saved", None)
+    run(fetches=0)
+    assert saver.status(later)["status"] == "completed"
+    assert saver.rows("SELECT count(*) FROM relations WHERE target_resource_id = %s", resource) == [(1,)]
+    assert resource_of(saver, url)[3:] == ("saved", None)
+
+
+def test_a_cancelled_save_citing_a_resource_does_not_keep_it_from_the_trash(
+    saver: Saver, site: Site, run: Callable[..., None]
+) -> None:
+    """JC-1's control: the citing save cancelled before it made its article cites nothing any more, so the cancel of
+    the save that made the resource puts it in the trash, as with no citing save."""
+    url = link(site, "/a")
+    ingestion = cancel_while_fetching(saver, site, url)
+    run(fetches=0)
+    resource, *_ = resource_of(saver, url)
+    later = citing(saver, resource)
+    assert cancel(saver, later).status_code == 200
+    assert cancel(saver, ingestion).status_code == 200
+    assert resource_of(saver, url)[3] == "deleted"
+
+
 def test_a_cancel_leaves_a_resource_whose_new_source_commits_while_it_waits(
     saver: Saver, site: Site, run: Callable[..., None]
 ) -> None:
