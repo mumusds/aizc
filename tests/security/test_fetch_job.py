@@ -1167,28 +1167,35 @@ def citing(saver: Saver, *resources: Any) -> dict[str, Any]:
     return receipt
 
 
-@pytest.mark.parametrize("its_job", ["queued", "retried after it failed for good"])
+@pytest.mark.parametrize(
+    "its_job", ["queued", "retried after it failed for good", "failed for good, retried after the cancel"]
+)
 def test_a_cancel_leaves_a_resource_a_save_cites_for_an_article_not_made_yet(
     saver: Saver, site: Site, run: Callable[..., None], engine: Engine, its_job: str
 ) -> None:
     """JC-1: a generated article's save accepted, its article not made (the derived_from relation comes only then):
     a cancel of the save that made the resource it cites leaves the resource, as it does once the article is made; the
     article made after cites it, out of the trash. One outcome whichever runs first (ADR-040 point 1). So too when the
-    citing save's job failed for good and was retried: its own row says failed, getIngestion shows it processing."""
+    citing save's job failed for good and was retried (its own row says failed, getIngestion shows it processing), or
+    is retried only after the cancel (its job failed then, and a retry may still make the article)."""
     url = link(site, "/a")
     ingestion = cancel_while_fetching(saver, site, url)
     run(fetches=0)
     resource, *_ = resource_of(saver, url)
     receipt = citing(saver, resource)
     later = receipt["ingestion_id"]
-    if its_job == "retried after it failed for good":
+    if its_job != "queued":
         fail_for_good(engine, saver, receipt["job_id"])
-        assert retry(saver, receipt["job_id"]).status_code == 202
         assert saver.rows("SELECT state FROM ingestions WHERE id = %s", later) == [("failed",)]
+    if its_job == "retried after it failed for good":
+        assert retry(saver, receipt["job_id"]).status_code == 202
         assert saver.status(later)["status"] == "processing"
     assert saver.rows("SELECT count(*) FROM relations WHERE target_resource_id = %s", resource) == [(0,)]
     assert cancel(saver, ingestion).status_code == 200
     assert resource_of(saver, url)[3:] == ("saved", None)
+    if its_job == "failed for good, retried after the cancel":
+        assert saver.status(later)["status"] == "failed"
+        assert retry(saver, receipt["job_id"]).status_code == 202
     run(fetches=0)
     assert saver.status(later)["status"] == "completed"
     assert saver.rows("SELECT count(*) FROM relations WHERE target_resource_id = %s", resource) == [(1,)]

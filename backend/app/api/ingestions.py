@@ -430,9 +430,8 @@ MADE = text(
 TRASH = text(
     """WITH cited AS MATERIALIZED (
            SELECT DISTINCT c.id FROM ingestions g
-           CROSS JOIN LATERAL jsonb_array_elements_text(
-               CASE WHEN jsonb_typeof(g.raw_payload -> 'generated_content' -> 'source_resource_ids') = 'array'
-                    THEN g.raw_payload -> 'generated_content' -> 'source_resource_ids' ELSE '[]' END) AS c(id)
+           CROSS JOIN LATERAL jsonb_array_elements_text(g.raw_payload -> 'generated_content' -> 'source_resource_ids')
+               AS c(id)
            WHERE g.workspace_id = :ws AND g.id <> :id AND g.state IN ('accepted', 'processing', 'failed')
              AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.workspace_id = g.workspace_id
                              AND j.dedupe_key = CAST(:ingest AS text) || ':' || g.id::text AND j.state = 'cancelled'))
@@ -452,8 +451,9 @@ TRASH = text(
 # (ADR-040), whichever runs first. Only saves still to make their article are read (accepted, processing, or failed: a
 # retry may still make it); once made, the relation decides. A save cancelled as getIngestion shows it is left out: its
 # own row, or its first job (first_job_key) an administrator cancelled while the save had not caught up. The ids are
-# taken once per cancel, not once per resource it made: a save's payload is read once (R2-01). raw_payload keeps them
-# as the request's schema wrote them (lower-case, hyphenated: schemas.Uuid), as r.id::text does.
+# taken once per cancel, not once per resource it made (R2-01). raw_payload keeps them as the request's schema wrote
+# them (schemas.GeneratedContent: a list, absent when not sent, so a save without one gives none; lower-case,
+# hyphenated ids, schemas.Uuid), as r.id::text writes them.
 
 
 @router.post("/api/v1/ingestions/{id}/cancel", operation_id="cancelIngestion")
