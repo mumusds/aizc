@@ -1194,11 +1194,12 @@ def test_a_save_merged_and_cancelled_while_the_write_back_waits_leaves_its_job_s
     saver: Saver, site: Site, run: Callable[..., None], fake: Model
 ) -> None:
     """R4-F02, ADR-040: the write-back waits for a cancel that holds its job's save; meanwhile another save merges the
-    page into its resource. The first cancel commits (its jobs' part held a moment longer, so the write-back goes past
-    the resource's lock and waits at the job's row), and the other save is cancelled too, waiting for nothing: every
-    source of the resource cancelled. The job is the first save's: its cancel cleared its lease, so the write-back is
-    refused, nothing made current. Judged by the resource's sources (round 3), the save merged meanwhile was not among
-    those the write-back locked, yet counted as kept when the resource's row was read: the result was made current."""
+    page into its resource. The first cancel commits (its jobs' part held a moment longer, so the write-back, past the
+    save's row, waits at the job's row, which it takes before the resource's), and the other save is cancelled too,
+    waiting for nothing: every source of the resource cancelled. The job is the first save's: its cancel cleared its
+    lease, so the write-back is refused, nothing made current. Judged by the resource's sources (round 3), the save
+    merged meanwhile was not among those the write-back locked, yet counted as kept when the resource's row was read:
+    the result was made current."""
     site.routes["/a"] = reply(200, ARTICLE, HTML)
     site.routes["/b"] = reply(503, b"", HTML)
     site.routes["/c"] = reply(503, b"", HTML)
@@ -1304,6 +1305,38 @@ def test_the_write_back_takes_its_job_s_row_before_the_resource_s_as_an_egress_d
     structuring_run.finish()
     assert [row[1:3] for row in structure_jobs(saver)] == [("succeeded", None)]
     assert (current_of(saver, url)[0] != rules, len(fake.calls)) == (True, 1)
+
+
+def test_the_result_s_write_back_marks_its_run_before_it_takes_the_resource_s_row(
+    saver: Saver, site: Site, run: Callable[..., None], fake: Model, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R8-F02: the result's write-back marks its run (its save's and its job's rows taken first) before it takes the
+    resource's row (ADR-062 point 2, step 5). A transaction that holds the run's row once the egress settled it (as a
+    model entry's removal updates the runs that name it) is waited for with nothing of the resource held, so it takes
+    the resource's row without waiting; once it let go, the write-back goes on and the result is made current. Taking
+    the resource first, the write-back would hold it while it waits for the run's row: with an intent job's write-back
+    (its run's row, then the resources) and a model entry's removal (the runs), they could wait in a circle."""
+    url = saved(saver, site, run)
+    rules, _ = current_of(saver, url)
+    made, *_ = resource(saver, url)
+    ws = saver.account.workspace_id
+    ((job, *_),) = structure_jobs(saver)
+    fake.reply_for("structure", answer({"op": "fold", "block_ids": ["b_2"]}, version=rules))
+    real_applied = structure.applied
+    with saver.db.admin() as removing, removing.transaction():
+
+        def applied(*args: Any, **kwargs: Any) -> Any:  # the reply read and settled: its run's row held
+            removing.execute("SELECT 1 FROM ai_runs WHERE workspace_id = %s AND job_id = %s FOR UPDATE", (ws, job))
+            return real_applied(*args, **kwargs)
+
+        monkeypatch.setattr(structure, "applied", applied)
+        structuring_run = behind(saver, removing, run)
+        removing.execute("SELECT 1 FROM resources WHERE id = %s FOR UPDATE NOWAIT", (made,))
+    structuring_run.finish()
+    assert [row[1:3] for row in structure_jobs(saver)] == [("succeeded", None)]
+    assert (current_of(saver, url)[0] != rules, len(fake.calls)) == (True, 1)
+    marked = saver.rows("SELECT result->'output_valid' FROM ai_runs WHERE workspace_id = %s AND job_id = %s", ws, job)
+    assert marked == [(True,)]
 
 
 @pytest.mark.parametrize("held", ["its save's row", "its job's row"])

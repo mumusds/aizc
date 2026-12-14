@@ -1476,3 +1476,37 @@ def test_a_job_queued_unless_its_key_is_taken_neither_locks_nor_waits_for_the_jo
     thread.join(10)
     assert outcome == [[None, None]]
     assert count_key(live_db, key) == 1
+
+
+def test_a_job_queued_by_another_transaction_between_the_read_and_the_insert_is_left_as_it_is(
+    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID
+) -> None:
+    """T007 slice 9, R8-F01: enqueue_unless_taken reads the key and finds no job; before its insert, another
+    transaction queues one with that key (another payload) and commits. The insert inserts nothing (ON CONFLICT DO
+    NOTHING): the call returns None, raises nothing, and its transaction commits; the job there is the other's, its
+    payload as that one queued it."""
+    key, theirs = "raced", uuid.uuid4()
+    raced: list[uuid.UUID] = []
+
+    def scoped(conn: Any) -> Any:
+        conn.execute(text("SELECT set_config('app.workspace_id', :ws, true)"), {"ws": str(workspace)})
+        return conn
+
+    def meanwhile(conn: Any, cursor: Any, statement: str, *_: Any) -> None:
+        if statement.lstrip().startswith("INSERT INTO jobs") and not raced:  # read, not inserted yet
+            raced.append(theirs)  # once: the other's own insert passes here too
+            with engine.begin() as other:
+                payload = {"resource_id": theirs}
+                raced.append(jobs.enqueue(scoped(other), workspace, "test_fetch", payload, dedupe_key=key))
+
+    event.listen(engine, "before_cursor_execute", meanwhile)
+    try:
+        with engine.begin() as conn:
+            payload = {"resource_id": RESOURCE}
+            mine = jobs.enqueue_unless_taken(scoped(conn), workspace, "test_fetch", payload, dedupe_key=key)
+    finally:
+        event.remove(engine, "before_cursor_execute", meanwhile)
+    assert mine is None
+    assert len(raced) == 2
+    assert count_key(live_db, key) == 1
+    assert row(live_db, raced[1])["payload"] == {"resource_id": str(theirs)}
