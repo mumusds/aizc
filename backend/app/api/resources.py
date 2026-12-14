@@ -7,8 +7,12 @@ the attempts it made are kept, a round more is added, at most ATTEMPTS_MAX in al
 processing at once, and the worker takes the item, its resource and its save back when it runs the job
 (pipeline.reopen_fetch). An article whose page was kept but could not be read into a version (its extract job failed
 for good: ADR-058, the resource failed) has its latest extract job queued again, within the same bound (ADR-063); the
-resource stays failed until the job ends, ready with its version, or failed again. Every other target, and a resource
-with nothing to fetch or read again, is 409 invalid_state until the task that serves it (T017 and others).
+resource stays failed until the job ends, ready with its version, or failed again. Such an article is read once more
+under its job's row, and still has to be one to read again: a cancel of its save holds the save's jobs while it puts
+what the save made in the trash, and the worker reads an article in the trash (ADR-058). One whose save was cancelled
+by a caller that may only save (its failed job left as it was) is read again too, with no structure job after (ADR-062).
+Every other target, and a resource with nothing to fetch or read again, is 409 invalid_state until the task that
+serves it (T017 and others).
 """
 
 from typing import Annotated, Any
@@ -61,7 +65,9 @@ def refresh_resource(
     """The resource's latest fetch job queued again (ADR-052), or its latest extract job (ADR-063); another
     workspace's resource, or none, is not found.
     The resource is read before the job's row is locked, and only that row is locked (as retryJob does): a change to
-    the resource after the read is the worker's to find (ADR-050 point 5)."""
+    the resource after the read is the worker's to find (ADR-050 point 5). An article to be read again is read once
+    more after the lock, by a statement of its own: a cancel that put it in the trash while it held the job is seen
+    (ADR-063 point 1); the worker would read it there."""
     conn, p = ctx.conn, ctx.principal
     resource = conn.execute(RESOURCE, {"ws": p.workspace_id, "id": resource_id}).one_or_none()
     if resource is None:
@@ -78,5 +84,9 @@ def refresh_resource(
     still_signed_in(conn, p)  # after the lock it may have waited for, before anything found under it is answered
     if job is None or job.state not in ended or job.attempt >= ATTEMPTS_MAX:
         raise ApiError("invalid_state")
+    if stage == EXTRACT:  # as it is now, after the job's row: what a cancel holding the job committed is there
+        now = conn.execute(RESOURCE, {"ws": p.workspace_id, "id": resource_id}).one_or_none()
+        if now is None or not readable(now):
+            raise ApiError("invalid_state")
     conn.execute(REQUEUE, {"ws": p.workspace_id, "id": job.id, "round": ROUND, "most": ATTEMPTS_MAX})
     return schemas.JobReceipt(job_id=job.id, status_url=f"/api/v1/jobs/{job.id}")

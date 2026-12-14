@@ -494,11 +494,11 @@ def out_of_time(saver: Saver, run: Callable[..., None], monkeypatch: pytest.Monk
 
 
 def unread(
-    saver: Saver, site: Site, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+    saver: Saver, site: Site, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch, page: bytes = PAGE
 ) -> tuple[dict[str, Any], str, Any]:
     """A saved article whose page was kept and could not be read: its extract job failed for good (the parsing child
     out of time three times), the resource failed, the item succeeded."""
-    site.routes["/a"] = reply(200, PAGE, HTML)
+    site.routes["/a"] = reply(200, page, HTML)
     url = link(site, "/a")
     receipt = saver.save(url)
     out_of_time(saver, run, monkeypatch)
@@ -647,3 +647,122 @@ def test_a_failed_fetch_of_an_article_with_its_page_kept_is_not_fetched_again(
     assert refresh(saver, resource).status_code == 202
     assert extract_job(saver)[1] == "queued"
     assert job_row(saver)[0] == "failed"
+
+
+SHORT = "<html><head><title>短页</title></head><body><p>短</p></body></html>".encode()  # too little body (ADR-060)
+
+
+def extract_job_of(saver: Saver, resource: Any) -> tuple[Any, ...]:
+    """The resource's one extract job: id, state, attempt, max_attempts, error code, lease token, whether it is due."""
+    (row,) = saver.rows(
+        """SELECT id, state, attempt, max_attempts, error_code, lease_token, next_run_at <= clock_timestamp()
+           FROM jobs WHERE workspace_id = %s AND type = 'extract' AND payload->>'resource_id' = %s""",
+        saver.account.workspace_id,
+        str(resource),
+    )
+    return row
+
+
+def structure_jobs_of(saver: Saver, resource: Any) -> list[tuple[Any, ...]]:
+    """The states of the resource's structure jobs (ADR-062)."""
+    return saver.rows(
+        "SELECT state FROM jobs WHERE workspace_id = %s AND type = 'structure' AND payload->>'resource_id' = %s",
+        saver.account.workspace_id,
+        str(resource),
+    )
+
+
+def test_an_article_put_in_the_trash_while_its_refresh_waits_for_its_job_is_not_read_again(
+    saver: Saver, site: Site, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R1-F01: a cancel of a save in progress by a caller that may delete (ADR-040) holds every job of the save
+    (LOCK_JOBS, FOR UPDATE), the failed extract job of an article it made among them, then puts what the save made in
+    the trash (TRASH) and commits. A refresh of that article that read it before, not in the trash, and waited for the
+    job's row finds it in the trash once it has the row: 409, the job left failed, nothing read (the worker reads an
+    article in the trash: extracting.wanted, ADR-058). The cancel's two steps are taken here by a transaction of the
+    test's."""
+    _, url, resource = unread(saver, site, run, monkeypatch)
+    with saver.db.admin() as cancelling:
+        cancelling.autocommit = False
+        cancelling.execute("SELECT 1 FROM jobs WHERE id = %s FOR UPDATE", (extract_job(saver)[0],))
+        cancelling.execute(
+            """UPDATE resources SET library_state = 'deleted', deleted_at = clock_timestamp(), revision = revision + 1
+               WHERE id = %s""",
+            (resource,),
+        )
+        (asked,) = held(saver, cancelling, [lambda: refresh(saver, resource)])
+        cancelling.commit()
+    answered = code(asked.finish())
+    run()
+    assert (answered, extract_job(saver)[1:5], current_version(saver, resource)) == (
+        (409, "invalid_state"),
+        ("failed", 3, 3, "PARSER_TIMEOUT"),
+        None,
+    )
+    assert resource_of(saver, url)[1] == "failed"
+
+
+def test_an_article_of_a_save_cancelled_by_a_caller_that_may_only_save_is_read_again_with_no_structure_job(
+    saver: Saver, site: Site, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R1-F01: a cancel by a caller that may only save leaves what the save made (ADR-040), and the failed extract job
+    of an article among it (CANCEL_JOBS ends only jobs not ended). The article is read again (ADR-063 point 1) and made
+    ready with its version; its save cancelled, no structure job is queued for it (ADR-062, extracting.SAVER)."""
+    site.routes["/a"] = reply(200, PAGE, HTML)
+    receipt = saver.save(f"{link(site, '/a')} {link(site, '/b')}")  # /b not found: its item needs action
+    out_of_time(saver, run, monkeypatch)
+    resource, gone = resource_of(saver, link(site, "/a"))[0], resource_of(saver, link(site, "/b"))[0]
+    assert extract_job_of(saver, resource)[1:5] == ("failed", 3, 3, "PARSER_TIMEOUT")
+    assert code(refresh(saver, gone)) == (202, "")  # its page fetched again: the save in progress again
+    assert code(cancel(saver, str(receipt["ingestion_id"]), issue(saver, ["ingest:write"])[1])) == (200, "")
+    assert extract_job_of(saver, resource)[1:5] == ("failed", 3, 3, "PARSER_TIMEOUT")
+    assert code(refresh(saver, resource)) == (202, "")
+    assert extract_job_of(saver, resource)[1:4] == ("queued", 3, 6)
+    run()
+    assert extract_job_of(saver, resource)[1:3] == ("succeeded", 4)
+    assert (resource_of(saver, link(site, "/a"))[1], current_version(saver, resource) is not None) == ("ready", True)
+    assert structure_jobs_of(saver, resource) == []
+
+
+def test_a_short_page_read_again_after_its_item_ended_is_kept_as_an_article(
+    saver: Saver, site: Site, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R1-F02: a page with too little body is kept as a link only while its item is still processing (ADR-060 point
+    2, extracting.LINKABLE). Read again after its extraction failed for good, its item ended (succeeded), it is given
+    its version as an article is: still an article, ready, its version current, its structure job queued (its save not
+    cancelled, ADR-062); the receipt as it was."""
+    receipt, url, resource = unread(saver, site, run, monkeypatch, SHORT)
+    assert code(refresh(saver, resource)) == (202, "")
+    run()
+    ((kind,),) = saver.rows("SELECT type FROM resources WHERE id = %s", resource)
+    made = current_version(saver, resource) is not None
+    assert (kind, resource_of(saver, url)[1], made) == ("article", "ready", True)
+    assert structure_jobs_of(saver, resource) == [("queued",)]
+    assert item_of(saver, receipt) == ("completed", "succeeded", [])
+
+
+@pytest.mark.parametrize("tries", [3, 1])
+def test_only_the_article_s_own_extract_job_is_read_again(
+    saver: Saver, site: Site, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch, tries: int
+) -> None:
+    """R1-F03: the extract job queued again is the latest of the article's own (ADR-063 point 1), not the workspace's:
+    another article's, made later and read, is left as it is. A job that failed at its first try (as an original found
+    corrupt fails it; set so here) has a round added to that one attempt."""
+    _, _, resource = unread(saver, site, run, monkeypatch)
+    mine = extract_job_of(saver, resource)
+    if tries == 1:
+        with saver.db.admin() as su:
+            su.execute("UPDATE jobs SET attempt = 1, error_code = 'original_corrupt' WHERE id = %s", (mine[0],))
+    site.routes["/b"] = reply(200, PAGE, HTML)
+    saver.save(link(site, "/b"))
+    run()
+    other = resource_of(saver, link(site, "/b"))[0]
+    theirs = """SELECT id, state, attempt, max_attempts, error_code, payload, next_run_at, updated_at FROM jobs
+                WHERE workspace_id = %s AND type = 'extract' AND payload->>'resource_id' = %s"""
+    before = saver.rows(theirs, saver.account.workspace_id, str(other))
+    assert [row[1] for row in before] == ["succeeded"]
+    answered = refresh(saver, resource)
+    assert code(answered) == (202, "")
+    assert answered.json()["job_id"] == str(mine[0])
+    assert extract_job_of(saver, resource)[1:] == ("queued", tries, tries + 3, None, None, True)
+    assert saver.rows(theirs, saver.account.workspace_id, str(other)) == before
