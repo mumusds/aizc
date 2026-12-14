@@ -383,8 +383,9 @@ def test_a_handler_that_came_back_late_before_the_main_thread_ran_still_ends_the
         run_one(engine, workspace, worker.Handler(slow, step=timedelta(seconds=1)), timedelta(seconds=6))
 
 
+@pytest.mark.parametrize("outcome", ["done", "fail"])  # a success's write-back, a failure's write (T007 S9 R6-F04)
 def test_a_write_back_that_reaches_its_final_statements_past_the_step_time_is_rolled_back(
-    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID
+    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID, outcome: str
 ) -> None:
     job_id = put(engine, workspace, "finish")
 
@@ -393,7 +394,7 @@ def test_a_write_back_that_reaches_its_final_statements_past_the_step_time_is_ro
             jobs.enqueue(conn, job.workspace_id, "test_mark", {"attempt": job.attempt}, dedupe_key="late")
             time.sleep(1.5)  # past its 1 s step, well within its 6 s lease
 
-        return worker.Done(write)
+        return worker.Done(write) if outcome == "done" else worker.Fail("x", write=write)
 
     job, claimed_at = claim_one(engine, workspace, timedelta(seconds=6))
     with pytest.raises(worker._Stuck):
@@ -408,8 +409,9 @@ def test_a_write_back_that_reaches_its_final_statements_past_the_step_time_is_ro
     assert error_code(live_db, job_id) is None  # nothing recorded after the step time either
 
 
+@pytest.mark.parametrize("outcome", ["done", "fail"])  # a success's write-back, a failure's write (T007 S9 R6-F04)
 def test_the_final_statements_of_a_write_back_wait_no_longer_than_the_step_time(
-    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID, monkeypatch: pytest.MonkeyPatch
+    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID, monkeypatch: pytest.MonkeyPatch, outcome: str
 ) -> None:
     job_id = put(engine, workspace, "finish")
     job, claimed_at = claim_one(engine, workspace, timedelta(seconds=6))
@@ -420,7 +422,8 @@ def test_the_final_statements_of_a_write_back_wait_no_longer_than_the_step_time(
     with live_db.admin() as holder:  # the write-back's final row lock waits for this
         holder.autocommit = False
         holder.execute("SELECT 1 FROM jobs WHERE id = %s FOR UPDATE", (job_id,))
-        handler = worker.Handler(lambda claimed, lost: worker.Done(no_lock_timeout), step=timedelta(seconds=1))
+        ended = worker.Done(no_lock_timeout) if outcome == "done" else worker.Fail("x", write=no_lock_timeout)
+        handler = worker.Handler(lambda claimed, lost: ended, step=timedelta(seconds=1))
         started = spy_on_writes(monkeypatch)
         with contextlib.suppress(worker._Stuck):
             worker.run_job(engine, job, handler, timedelta(seconds=6), claimed_at)
@@ -430,7 +433,7 @@ def test_the_final_statements_of_a_write_back_wait_no_longer_than_the_step_time(
             assert not handler_thread.is_alive()
         time.sleep(1)  # still held past the step time, within the lease
         holder.rollback()
-    assert started == ["complete"]  # no second transaction to record handler_error after the step time
+    assert started == [{"done": "complete", "fail": "fail"}[outcome]]  # no second transaction: no handler_error
     assert state_of(live_db, job_id) == ("running", 1)  # cancelled at the step time, not committed once released
     assert error_code(live_db, job_id) is None
 

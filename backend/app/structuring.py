@@ -5,8 +5,9 @@ The extract job queues one structure job (queue) in the write-back that makes a 
 job of the save that read the page (jobs.ingestion_id): a cancel of that save (ADR-040) cancels it with the save's
 other jobs and clears its lease, so the egress sends nothing more for it and its write-back is refused; one that had
 failed for good, which a cancel leaves as it was, does nothing once retried (point 1), and none is queued for a
-cancelled save (an extraction an administrator retried). A version whose job another save queued keeps that job. An
-attempt:
+cancelled save (an extraction an administrator retried). A version whose job another save queued keeps that job, not
+read nor locked (jobs.enqueue_unless_taken: the extraction holds the resource, which that save's cancel takes after
+its jobs). An attempt:
 
 1. reads, before each call, what the job's runs say and its version, and decides in this order (_decided; the reaper
    ends a job whose last lease ran out in the same order): a result not faithful (point 4) fails the job
@@ -30,10 +31,13 @@ attempt:
    not asked again (its output still marked as passing: the reply was the contract's; and its result as not
    faithful, ai_runs.result.faithful, committed before the failure: whoever ends the job after, the lease lost in
    between, ends it so too, point 1; and written again with the failure, which carries it: worker.Fail.write);
-5. ends, under the locks of the job's save (FOR SHARE), of the job's row and of the resource, taken in that order: a
-   cancel takes its save's row, its jobs' and the resources it made, an egress the job's row and the resources it
-   asks about (a cancel that came first is waited for, and the write-back then refused; the next attempt's egress,
-   the lease taken over, is waited for holding nothing of the resource), while the version is still current: the
+5. ends, under the locks of the job's save (FOR SHARE), of the job's row, of the call's run and of the resource,
+   taken in that order (every write-back of the job takes the first three so: _noted): a cancel takes its save's row,
+   its jobs' and the resources it made, an egress the job's row and the resources it asks about, an intent job's
+   write-back its save's row, then its run's and its resources' (a cancel that came first is waited for, and the
+   write-back then refused; the next attempt's egress, the lease taken over, is waited for holding nothing of the
+   resource; a transaction that holds the save's row is waited for holding nothing of the run's, which removing a
+   model entry updates), while the version is still current: the
    result written as a new version (validated, by the parser, of the same original, its source hash the version's
    content hash, its pipeline the version's and this prompt's: the result's key; the version's cleaning report with
    what was applied and refused) and made current, the resource's revision one more, its time the write-back's after
@@ -50,7 +54,6 @@ mark's own writes, before its commit): an attempt that lost it writes nothing mo
 the database refused twice still fails the job (REVIEW), its failure written back under the lease with the mark.
 """
 
-import contextlib
 import functools
 import json
 import logging
@@ -108,7 +111,8 @@ VERSION_STATE = text("SELECT " + VERSION)  # as the reaper reads it: no body
 # The job's save, its row locked before the job's and the resource's (R4-F02): a cancel takes its save's row, then its
 # jobs' and the resources it made, so the write-back waits for a cancel that came first (then refused: the job's lease
 # cleared) and never holds the resource while a cancel holds the job. The job's row before the resource's (R5-F03), as
-# an egress takes them: an egress's last check holds the job's row while it locks the resources it asks about.
+# an egress takes them: an egress's last check holds the job's row while it locks the resources it asks about. Both
+# before the call's run (R6-F02), as an intent job's write-back takes its save's row before its run's: _noted.
 LOCK_SAVE = text(
     """SELECT g.id FROM ingestions g JOIN jobs j ON j.workspace_id = g.workspace_id AND j.ingestion_id = g.id
        WHERE j.workspace_id = :ws AND j.id = :job FOR SHARE OF g"""
@@ -209,9 +213,9 @@ def queue(w: jobs.Writes, ws: UUID, resource: UUID, version: UUID, requested_by:
     prompt's version (docs/09 section 3). A version whose job another save queued (or one for another user) keeps it:
     one job, one call, for one input."""
     payload = {"resource_id": str(resource), "version_id": str(version), "requested_by": str(requested_by)}
-    with contextlib.suppress(jobs.DuplicateJob):  # the key's job another save's: it stays, the extraction goes on
-        jobs.enqueue(w, ws, STRUCTURE, payload, dedupe_key=f"{STRUCTURE}:{version}:{PROMPT_VERSION}",
-                     ingestion_id=ingestion)  # fmt: skip
+    # The key's job another save's: it stays, unread and unlocked (R6-F03), and the extraction goes on.
+    jobs.enqueue_unless_taken(w, ws, STRUCTURE, payload, dedupe_key=f"{STRUCTURE}:{version}:{PROMPT_VERSION}",
+                              ingestion_id=ingestion)  # fmt: skip
 
 
 def shown(document: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -321,6 +325,14 @@ def _checked(w: jobs.Writes | Connection, ws: UUID, run: UUID | None, valid: boo
         w.execute(suggest.CHECKED if faithful else UNFAITHFUL, {"ws": ws, "run": run, "valid": valid})
 
 
+def _noted(w: jobs.Writes, ws: UUID, job: UUID, run: UUID | None, valid: bool, faithful: bool = True) -> None:
+    """The call's run marked (_checked) in a write-back of the job, its save's row and then its job's locked first
+    (module docstring, point 5), held to the commit: the job's end takes the job's again at once."""
+    w.execute(LOCK_SAVE, {"ws": ws, "job": job})
+    w.execute(jobs.LOCK, {"ws": ws, "id": job})
+    _checked(w, ws, run, valid, faithful)
+
+
 def _mark(engine: Engine, job: jobs.Claimed, run: UUID | None, valid: bool, *, faithful: bool = True) -> bool:
     """Whether a reply passed (and, `faithful` False, that its result was not faithful), in its run's record, before
     the job asks again or ends, while the attempt holds its lease (R2-F03): False, nothing written, when it is gone (the
@@ -372,11 +384,9 @@ def _store(
     report: dict[str, Any] | None,
 ) -> None:  # fmt: skip
     """The result kept as a new version, or (`document` None) the version its key already has, made current while the
-    version is still the resource's current one, its job's save and then its job's row locked first; the call's output
-    marked as passing either way (module docstring, point 5)."""
-    _checked(w, ws, run, True)
-    w.execute(LOCK_SAVE, {"ws": ws, "job": job})
-    w.execute(jobs.LOCK, {"ws": ws, "id": job})  # held to the commit: the job's end takes it again at once
+    version is still the resource's current one, its job's save, its job's row and its run locked first (_noted); the
+    call's output marked as passing either way (module docstring, point 5)."""
+    _noted(w, ws, job, run, True)
     if w.execute(LOCK_RESOURCE, {"ws": ws, "id": version.resource}).scalar_one_or_none() != version.id:
         return
     key = {"ws": ws, "resource": version.resource, "source": version.content_hash, "parser": version.parser,
@@ -423,7 +433,8 @@ def run(engine: Engine, config: AppConfig, job: jobs.Claimed, *, fake: Fake | No
         if not isinstance(got, Answer):
             return got
         if not got.shown.same:  # the body was made of another version than this one: nothing of the reply is applied
-            return worker.Done(write=functools.partial(_checked, ws=ws, run=got.run, valid=got.reply is not None))
+            return worker.Done(write=functools.partial(_noted, ws=ws, job=job.id, run=got.run,
+                                                       valid=got.reply is not None))  # fmt: skip
         if got.reply is None:
             if not _mark(engine, job, got.run, False):
                 return worker.Drop(LEASE_LOST)
@@ -436,10 +447,10 @@ def run(engine: Engine, config: AppConfig, job: jobs.Claimed, *, fake: Fake | No
                     return worker.Drop(LEASE_LOST)
             except (OperationalError, InterfaceError):  # refused twice: the result is still not faithful (R3-F03),
                 pass  # and the failure, written back under the lease, carries the mark
-            unfaithful = functools.partial(_checked, ws=ws, run=got.run, valid=True, faithful=False)
+            unfaithful = functools.partial(_noted, ws=ws, job=job.id, run=got.run, valid=True, faithful=False)
             return worker.Fail(structure.REVIEW, write=unfaithful)  # read by _ends as the failure is recorded (R5-F02)
         if canonical.document_hash(made.document) == version.content_hash:  # none applied, or none changed anything
-            return worker.Done(write=functools.partial(_checked, ws=ws, run=got.run, valid=True))
+            return worker.Done(write=functools.partial(_noted, ws=ws, job=job.id, run=got.run, valid=True))
         report = _report(version, got.run, got.reply, made)
         return worker.Done(write=functools.partial(_store, ws=ws, job=job.id, version=version, run=got.run,
                                                    document=made.document, report=report))  # fmt: skip

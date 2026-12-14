@@ -742,15 +742,9 @@ def test_the_resource_s_time_is_the_write_back_s_after_its_lock(
     assert (current != rules, updated > stamped[0], now) == (True, True, revision + 1)
 
 
-@pytest.mark.parametrize("valid", [True, False], ids=["the contract's", "off the contract"])
-def test_a_body_made_of_another_version_is_not_applied_to_this_one(
-    saver: Saver, site: Site, run: Callable[..., None], fake: Model, monkeypatch: pytest.MonkeyPatch, valid: bool
-) -> None:
-    """The version current when the job read it, another when the model was asked, and this one again by the time it
-    answered: the operations were proposed on the other's body. Whatever the reply (R1-F03: one off the contract too),
-    nothing of it is applied and the model is not asked again; its record says whether it passed."""
-    url = saved(saver, site, run)
-    rules, _ = current_of(saver, url)
+def another_body(saver: Saver, url: str, rules: Any, fake: Model, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The version current when the job read it, another (its body edited) when the model was asked, and this one
+    again by the time it answered."""
     real = structuring._read
     other = saver.rows("SELECT canonical_ast FROM content_versions WHERE id = %s", rules)[0][0]
     other["blocks"][1]["text"] = "另一个版本的正文"
@@ -765,6 +759,18 @@ def test_a_body_made_of_another_version_is_not_applied_to_this_one(
 
     monkeypatch.setattr(structuring, "_read", read)
     fake.after = lambda: make_current(saver, url, rules)
+
+
+@pytest.mark.parametrize("valid", [True, False], ids=["the contract's", "off the contract"])
+def test_a_body_made_of_another_version_is_not_applied_to_this_one(
+    saver: Saver, site: Site, run: Callable[..., None], fake: Model, monkeypatch: pytest.MonkeyPatch, valid: bool
+) -> None:
+    """The version current when the job read it, another when the model was asked, and this one again by the time it
+    answered: the operations were proposed on the other's body. Whatever the reply (R1-F03: one off the contract too),
+    nothing of it is applied and the model is not asked again; its record says whether it passed."""
+    url = saved(saver, site, run)
+    rules, _ = current_of(saver, url)
+    another_body(saver, url, rules, fake, monkeypatch)
     fake.reply_for("structure", answer({"op": "fold" if valid else "rewrite", "block_ids": ["b_2"]}, version=rules))
     _, revision = current_of(saver, url)
     run()
@@ -1298,3 +1304,89 @@ def test_the_write_back_takes_its_job_s_row_before_the_resource_s_as_an_egress_d
     structuring_run.finish()
     assert [row[1:3] for row in structure_jobs(saver)] == [("succeeded", None)]
     assert (current_of(saver, url)[0] != rules, len(fake.calls)) == (True, 1)
+
+
+@pytest.mark.parametrize("ending", ["the result", "its failure", "nothing changed", "another version's body"])
+def test_every_write_back_takes_its_save_s_and_its_job_s_rows_before_its_run_s(
+    saver: Saver, site: Site, run: Callable[..., None], fake: Model, monkeypatch: pytest.MonkeyPatch, ending: str
+) -> None:
+    """R6-F02: an intent job's write-back locks its save's row, then its run's (suggest._store); removing a model entry
+    updates the runs that name it (ai_runs.model_entry_id, ON DELETE SET NULL). Every write-back of the structure job
+    (the result kept; the failure, which carries the mark, R5-F02; only the run's mark: nothing changed, or the body
+    another version's) locks its job's save, then its job's row, before its run's: a transaction that holds the save's
+    row is waited for with nothing of the run's held, so the run's row is taken without waiting; once the holder let
+    go, the write-back goes on. Marking the run first, it would hold the run's row while it waits: with an intent
+    job's write-back and a model entry's removal, the three could wait for one another in a circle."""
+    url = saved(saver, site, run)
+    rules, _ = current_of(saver, url)
+    ws = saver.account.workspace_id
+    ((ingestion,),) = saver.rows("SELECT id FROM ingestions WHERE workspace_id = %s", ws)
+    ((job, *_),) = structure_jobs(saver)
+    if ending == "its failure":
+        real_apply = structure._apply
+
+        def wrong(operation: Any, places: Any) -> None:
+            real_apply(operation, places)
+            places["b_2"].block["text"] = "改写过的正文"
+
+        monkeypatch.setattr(structure, "_apply", wrong)
+    elif ending == "another version's body":
+        another_body(saver, url, rules, fake, monkeypatch)
+    operations = [] if ending == "nothing changed" else [{"op": "fold", "block_ids": ["b_2"]}]
+    fake.reply_for("structure", answer(*operations, version=rules))
+    with saver.db.admin() as holder, holder.transaction():
+        holder.execute("SELECT 1 FROM ingestions WHERE id = %s FOR UPDATE", (ingestion,))
+        structuring_run = behind(saver, holder, run)
+        ((made,),) = saver.rows("SELECT id FROM ai_runs WHERE workspace_id = %s AND job_id = %s", ws, job)
+        with saver.db.admin() as probe, probe.transaction():
+            probe.execute("SELECT 1 FROM ai_runs WHERE id = %s FOR UPDATE NOWAIT", (made,))
+    structuring_run.finish()
+    end = ("failed", structure.REVIEW) if ending == "its failure" else ("succeeded", None)
+    assert [row[1:3] for row in structure_jobs(saver)] == [end]
+    assert (current_of(saver, url)[0] == rules, len(fake.calls)) == (ending != "the result", 1)
+    marked = saver.rows("SELECT result->'output_valid', result->'faithful' FROM ai_runs WHERE id = %s", made)
+    assert marked == [(True, False if ending == "its failure" else None)]
+
+
+def done_or_behind(saver: Saver, holder: Any, call: Callable[[], Any]) -> Background:
+    """The call, started in a thread of its own, once it is done or waits on a lock the holder's connection has."""
+    holder_pid = int(holder.execute("SELECT pg_backend_pid()").fetchone()[0])
+    asked = Background(call)
+    deadline = time.monotonic() + 10
+    while asked.is_alive() and not any(holder_pid in blockers(saver, pid) for pid in waiting(saver)):
+        assert time.monotonic() < deadline, "neither done nor waiting"
+        time.sleep(0.05)
+    return asked
+
+
+def test_an_extraction_waits_on_no_structure_job_another_save_has_for_its_version(
+    saver: Saver, site: Site, run: Callable[..., None]
+) -> None:
+    """R6-F03, ADR-040: the extraction's write-back holds the resource (extracting._kept) when it queues the version's
+    structure job. That job another save's (made so as in R4-F01's test), whose cancel holds its jobs (LOCK_JOBS, FOR
+    UPDATE) and then takes the resources the save made (MADE): queuing reads and locks nothing of the job there
+    (jobs.enqueue_unless_taken), so the extraction does not wait on the cancel, which then takes the resource without
+    waiting, and the job stays as it is. Looking the job up (jobs.enqueue: FOR KEY SHARE), the extraction would wait
+    for the cancel, holding the resource the cancel takes next: each would wait for the other."""
+    url = saved(saver, site, run)
+    made, *_ = resource(saver, url)
+    ws = saver.account.workspace_id
+    site.routes["/c"] = reply(503, b"", HTML)
+    other = saver.save(link(site, "/c"))["ingestion_id"]
+    run(structured=False)
+    ((job, _, _, payload, *_),) = structure_jobs(saver)
+    admin(saver, "UPDATE jobs SET ingestion_id = %s WHERE id = %s", other, job)
+    admin(saver, "UPDATE resources SET current_version_id = NULL WHERE id = %s", made)
+    admin(
+        saver, "UPDATE jobs SET state = 'queued', next_run_at = now() WHERE workspace_id = %s AND type = 'extract'", ws
+    )
+    with saver.db.admin() as cancelling, cancelling.transaction():
+        cancelling.execute("SELECT 1 FROM jobs WHERE id = %s FOR UPDATE", (job,))
+        extraction = done_or_behind(saver, cancelling, lambda: run(structured=False))
+        cancelling.execute("SELECT 1 FROM resources WHERE id = %s FOR UPDATE NOWAIT", (made,))
+    extraction.finish()
+    assert saver.rows("SELECT state, error_code FROM jobs WHERE workspace_id = %s AND type = 'extract'", ws) == [
+        ("succeeded", None)
+    ]
+    assert [(row[0], row[1], row[3], str(row[5])) for row in structure_jobs(saver)] == [(job, "queued", payload, other)]
+    assert str(current_of(saver, url)[0]) == payload["version_id"]
