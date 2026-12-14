@@ -637,16 +637,32 @@ def test_an_article_with_nothing_to_read_again_is_invalid_state_and_left_as_it_i
 def test_a_failed_fetch_of_an_article_with_its_page_kept_is_not_fetched_again(
     saver: Saver, site: Site, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Its original there, a later fetch job of its failed: its extraction is what is done again, not a fetch."""
+    """Its original there, a later fetch job of its failed (R2-F02: made later than its extract job): its extraction
+    is what is done again, not a fetch; the fetch job is left as it is."""
     _, _, resource = unread(saver, site, run, monkeypatch)
+    extract = extract_job(saver)[0]
     with saver.db.admin() as su:
         su.execute(
-            "UPDATE jobs SET state = 'failed', error_code = 'fetch_failed' WHERE workspace_id = %s AND type = 'fetch'",
-            (saver.account.workspace_id,),
+            """UPDATE jobs SET state = 'failed', error_code = 'fetch_failed',
+                              created_at = (SELECT created_at FROM jobs WHERE id = %s) + interval '1 second'
+               WHERE workspace_id = %s AND type = 'fetch'""",
+            (extract, saver.account.workspace_id),
         )
-    assert refresh(saver, resource).status_code == 202
-    assert extract_job(saver)[1] == "queued"
-    assert job_row(saver)[0] == "failed"
+    fetches = """SELECT id, state, attempt, max_attempts, error_code, lease_token, next_run_at, created_at, updated_at
+                 FROM jobs WHERE workspace_id = %s AND type = 'fetch'"""
+    before = saver.rows(fetches, saver.account.workspace_id)
+    ((later,),) = saver.rows(
+        "SELECT f.created_at > e.created_at FROM jobs f, jobs e WHERE f.workspace_id = %s AND f.type = 'fetch'"
+        " AND e.id = %s",
+        saver.account.workspace_id,
+        extract,
+    )
+    assert later
+    answered = refresh(saver, resource)
+    assert code(answered) == (202, "")
+    assert answered.json()["job_id"] == str(extract)
+    assert extract_job(saver)[1:4] == ("queued", 3, 6)
+    assert saver.rows(fetches, saver.account.workspace_id) == before
 
 
 SHORT = "<html><head><title>短页</title></head><body><p>短</p></body></html>".encode()  # too little body (ADR-060)
@@ -679,18 +695,20 @@ def test_an_article_put_in_the_trash_while_its_refresh_waits_for_its_job_is_not_
     (LOCK_JOBS, FOR UPDATE), the failed extract job of an article it made among them, then puts what the save made in
     the trash (TRASH) and commits. A refresh of that article that read it before, not in the trash, and waited for the
     job's row finds it in the trash once it has the row: 409, the job left failed, nothing read (the worker reads an
-    article in the trash: extracting.wanted, ADR-058). The cancel's two steps are taken here by a transaction of the
-    test's."""
+    article in the trash: extracting.wanted, ADR-058). The cancel's steps are taken here by a transaction of the
+    test's, as the cancel takes them: the job's row first; once the refresh waits for it, the resource's row, which the
+    refresh does not hold (R2-F01: NOWAIT), put in the trash; then the commit."""
     _, url, resource = unread(saver, site, run, monkeypatch)
     with saver.db.admin() as cancelling:
         cancelling.autocommit = False
         cancelling.execute("SELECT 1 FROM jobs WHERE id = %s FOR UPDATE", (extract_job(saver)[0],))
+        (asked,) = held(saver, cancelling, [lambda: refresh(saver, resource)])
+        cancelling.execute("SELECT 1 FROM resources WHERE id = %s FOR UPDATE NOWAIT", (resource,))
         cancelling.execute(
             """UPDATE resources SET library_state = 'deleted', deleted_at = clock_timestamp(), revision = revision + 1
                WHERE id = %s""",
             (resource,),
         )
-        (asked,) = held(saver, cancelling, [lambda: refresh(saver, resource)])
         cancelling.commit()
     answered = code(asked.finish())
     run()
@@ -700,6 +718,35 @@ def test_an_article_put_in_the_trash_while_its_refresh_waits_for_its_job_is_not_
         None,
     )
     assert resource_of(saver, url)[1] == "failed"
+
+
+def done_or_waiting(saver: Saver, holder: Any, call: Callable[[], Any]) -> Background:
+    """The call, started in a thread of its own, once it is done or waits on a lock the holder's connection has."""
+    holder_pid = int(holder.execute("SELECT pg_backend_pid()").fetchone()[0])
+    asked = Background(call)
+    deadline = time.monotonic() + 10
+    while asked.is_alive() and not any(holder_pid in blockers(saver, pid) for pid in waiting(saver)):
+        assert time.monotonic() < deadline, "neither done nor waiting"
+        time.sleep(0.05)
+    return asked
+
+
+def test_a_refresh_reading_an_article_again_waits_for_no_one_holding_its_resource(
+    saver: Saver, site: Site, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R2-F01: refreshResource reads the resource, before the job's row and again after it, with no lock (ADR-063 point
+    1): a transaction that holds the resource's row (FOR UPDATE, as a cancel's MADE takes it) does not hold it up, and
+    the job is queued again. Locking the resource there, a refresh that held it would wait for the job's row a cancel
+    holds while the cancel waits for the resource: each for the other."""
+    _, _, resource = unread(saver, site, run, monkeypatch)
+    with saver.db.admin() as holding:
+        holding.autocommit = False
+        holding.execute("SELECT 1 FROM resources WHERE id = %s FOR UPDATE", (resource,))
+        asked = done_or_waiting(saver, holding, lambda: refresh(saver, resource))
+        waited = asked.is_alive()
+        holding.commit()
+    assert (waited, code(asked.finish())) == (False, (202, ""))
+    assert extract_job(saver)[1:4] == ("queued", 3, 6)
 
 
 def test_an_article_of_a_save_cancelled_by_a_caller_that_may_only_save_is_read_again_with_no_structure_job(
@@ -730,10 +777,22 @@ def test_a_short_page_read_again_after_its_item_ended_is_kept_as_an_article(
     """R1-F02: a page with too little body is kept as a link only while its item is still processing (ADR-060 point
     2, extracting.LINKABLE). Read again after its extraction failed for good, its item ended (succeeded), it is given
     its version as an article is: still an article, ready, its version current, its structure job queued (its save not
-    cancelled, ADR-062); the receipt as it was."""
+    cancelled, ADR-062). The receipt keeps its states and warnings while the job is queued and after (R2-F03); its
+    item's title is the link until the page is read, then the page's (ADR-059)."""
     receipt, url, resource = unread(saver, site, run, monkeypatch, SHORT)
+
+    def shown() -> tuple[Any, ...]:
+        status = saver.status(receipt["ingestion_id"])
+        (item,) = status["items"]
+        return status["status"], item["status"], item["warnings"], item["title"]
+
+    unread_receipt = shown()
+    assert unread_receipt[:3] == ("completed", "succeeded", []) and unread_receipt[3] != "短页"
     assert code(refresh(saver, resource)) == (202, "")
+    assert extract_job(saver)[1] == "queued"
+    assert shown() == unread_receipt  # queued: the receipt as it was
     run()
+    assert shown() == (*unread_receipt[:3], "短页")
     ((kind,),) = saver.rows("SELECT type FROM resources WHERE id = %s", resource)
     made = current_version(saver, resource) is not None
     assert (kind, resource_of(saver, url)[1], made) == ("article", "ready", True)
