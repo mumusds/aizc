@@ -119,3 +119,16 @@ Codex（GPT-6.2-Astra，只读，effort xhigh：工作区隔离与数据持久�
 **门禁**（`79c98ee`，即第二片合并第一片最终版本以后的提交；干净的独立检出，开发虚拟机，PostgreSQL 17 容器 `tv-pg17`）：`run_gates.py --established` 退出码 0，G0、G1、G2、G3、G4、G6 全部 PASS：G1 761 + 3，G2 786，G3 385，G4 187，G6 1777。`gates.json` 在 `reports/runtime/t006-slice2-gates-79c98ee/gates.json`（SHA-256 `c20650ee7da44f8469970e26eec7f3e79d9991ed1bda0bee775542a1e74cf3bb`），各档日志在同一目录。
 
 **合并前提。** T006 属于 M2。M1 硬检查点的批准还没有签名记录（main 仍是 `68d4c89`），批准生效之前不合并（docs/40 第 7 节第 4 条）。第二片的 PR 以第一片的分支（`agent/T006-fetch-archive`，PR #114）为基，第一片合并以后改以 main 为基。
+
+## 合并前的核对（2026-12-14）
+
+M1 已由所有者签名批准（main 上的 `04a1cdee`），上一节末尾“合并前提”那一条不再成立。第一片（#114）的最终版本 `b90828ca` 已合入本分支（`5d4db704`，只有 `MANIFEST.json` 的冲突，重新生成）；它已包含 main，所以本分支的内容就是 #114 合并以后 main 加上本片。
+
+**审核通过以后的改动。** `6658b6e` 之后本 PR 自己的提交只有审核记录 `ae678855`，其余都是合并第一片的提交（第一片的改动在 #114 里另行审核）；本片的代码与测试（`backend/app/storage.py`、`backend/app/config.py`、`tests/integration/test_storage.py`）在 `6658b6e` 之后没有改动。合并与记录属于 merge-pr 第 2 步不需要再审的提交，所以不再审核。
+
+**门禁**（`5d4db704`；开发虚拟机，PostgreSQL 17 容器 `tv-pg17`，工作树干净；脚本 `reports/runtime/t006s2-landing/final-gates.sh`，SHA-256 `7d9dd27cb49e65a0b37bba0e5269c0825294c907c35a6905bd487d109acbc12e`，输出 `final-gates.out`，SHA-256 `ff3c4d71b178bb45c4117abfda62909fd5405c0d79c0bf761c314f39d4056e63`）：
+- `verify.py` 六档：manifest、docs（551 通过）、reference（413）、design（50）、db（31）、prototype（56）都通过；`check_contract_adr.py --base origin/main` 通过。
+- `run_gates.py --established`：退出码 0，G0、G1、G2、G3、G4、G6 PASS（G1 761 + 3，G2 786，G3 385，G4 187，G6 1777；final-gates.sh 全程 1777 秒）；`gates.json` 的副本 `reports/runtime/t006s2-landing/gates-5d4db704.json`，SHA-256 `d8cfb9cae29cea4081c562e7b461c30511ef59e02530a2fe16740641a792f746`。
+- `approvals.py` 退出码 0（配置齐全，没有违规；merge_to_main 为 true，M1 已批准）；`checkpoint.py` 退出码 0（continue：M2 还有可以开工的任务）。
+
+这份记录只改本文件。#114 合并以后本分支再合并 main，改以 main 为基；最终候选提交上的 G0、规格校验与 GitHub CI 的结果写在 PR 的说明里。
