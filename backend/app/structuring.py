@@ -5,9 +5,9 @@ The extract job queues one structure job (queue) in the write-back that makes a 
 job of the save that read the page (jobs.ingestion_id): a cancel of that save (ADR-040) cancels it with the save's
 other jobs and clears its lease, so the egress sends nothing more for it and its write-back is refused; one that had
 failed for good, which a cancel leaves as it was, does nothing once retried (point 1), and none is queued for a
-cancelled save (an extraction an administrator retried). A version whose job another save queued keeps that job, not
-read nor locked (jobs.enqueue_unless_taken: the extraction holds the resource, which that save's cancel takes after
-its jobs). An attempt:
+cancelled save (an extraction an administrator retried). A version whose job another save queued keeps that job,
+neither locked nor waited for (jobs.enqueue_unless_taken, its key read first with no lock: the extraction holds the
+resource, which that save's cancel takes after it set its jobs cancelled). An attempt:
 
 1. reads, before each call, what the job's runs say and its version, and decides in this order (_decided; the reaper
    ends a job whose last lease ran out in the same order): a result not faithful (point 4) fails the job

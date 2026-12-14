@@ -1444,17 +1444,21 @@ def done_or_waiting(live_db: LiveDatabase, holder_pid: int, thread: threading.Th
             time.sleep(0.02)
 
 
-def test_a_job_queued_unless_its_key_is_taken_neither_reads_nor_locks_the_job_there(
-    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID
+@pytest.mark.parametrize("held", ["locked", "set cancelled"])
+def test_a_job_queued_unless_its_key_is_taken_neither_locks_nor_waits_for_the_job_there(
+    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID, held: str
 ) -> None:
-    """T007 slice 9, R6-F03: enqueue_unless_taken queues the job, its payload checked, when no job has its dedupe key;
-    when one has (the same job, or another), it returns None, queues nothing and raises nothing, and neither reads nor
-    locks the job there: one held FOR UPDATE (as a cancel holds its save's jobs) holds it up in no way."""
+    """T007 slice 9, R6-F03, R7-F01: enqueue_unless_taken queues the job, its payload checked, when no job has its
+    dedupe key; when one has (the same job, or another), it returns None, queues nothing and raises nothing, and neither
+    locks nor waits for the job there: one held FOR UPDATE (as a cancel holds its save's jobs), or set cancelled and not
+    committed yet (as a cancel then sets them; an insert that meets its key would wait for that commit), holds it up in
+    no way."""
+    key = f"free, {held}"  # one of its own: the database is the session's
 
     def put(payload: dict[str, Any]) -> uuid.UUID | None:
         with engine.begin() as conn:
             conn.execute(text("SELECT set_config('app.workspace_id', :ws, true)"), {"ws": str(workspace)})
-            return jobs.enqueue_unless_taken(conn, workspace, "test_fetch", payload, dedupe_key="free")
+            return jobs.enqueue_unless_taken(conn, workspace, "test_fetch", payload, dedupe_key=key)
 
     first = put({"resource_id": RESOURCE})
     assert first is not None
@@ -1463,10 +1467,12 @@ def test_a_job_queued_unless_its_key_is_taken_neither_reads_nor_locks_the_job_th
         put({"resource_id": RESOURCE, "body": 1})
     with live_db.admin() as holder, holder.transaction():
         holder.execute("SELECT 1 FROM jobs WHERE id = %s FOR UPDATE", (first,))
+        if held == "set cancelled":
+            holder.execute("UPDATE jobs SET state = 'cancelled', lease_token = NULL WHERE id = %s", (first,))
         holder_pid = holder.execute("SELECT pg_backend_pid()").fetchone()[0]  # type: ignore[index]
         thread, outcome = in_background(lambda: [put({"resource_id": RESOURCE}), put({"resource_id": uuid.uuid4()})])
         done_or_waiting(live_db, holder_pid, thread)
         assert not thread.is_alive(), "it waited for the job there"
     thread.join(10)
     assert outcome == [[None, None]]
-    assert count_key(live_db, "free") == 1
+    assert count_key(live_db, key) == 1

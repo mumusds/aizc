@@ -4,7 +4,8 @@ The transitions, each one short transaction timed by the database clock:
 
 - enqueue: inserts a queued job in the caller's transaction, so a job exists exactly when the data change that
   asked for it commits (docs/16 section 3). The same dedupe key returns the job already there.
-  enqueue_unless_taken queues it only when no job has its dedupe key, and neither reads nor locks the one that has.
+  enqueue_unless_taken queues it only when no job has its dedupe key, read first with no lock: it neither locks nor
+  waits for the job that has it.
 - claim: docs/16 section 2's statement for one workspace, limited to the job types the worker handles, locking
   with FOR NO KEY UPDATE SKIP LOCKED (the update changes no key column), so two workers never take the same job.
   It starts a lease: a fresh lease_token, and lease_expires_at = the database's current time + the lease.
@@ -311,13 +312,19 @@ def enqueue_unless_taken(
     ingestion_id: UUID | None = None,
     item_id: UUID | None = None,
 ) -> UUID | None:
-    """Queue a job, as enqueue does, unless a job has its dedupe key already, whichever job that is: None then. The job
-    there is neither read nor locked, so a caller that holds rows the job's owners take after the job (a cancel takes
-    its save's jobs, then the resources the save made) never waits for them: one job for one input, whoever queued it
-    (ADR-062 point 1)."""
+    """Queue a job, as enqueue does, unless a job has its dedupe key already, whichever job that is: None then. The key
+    is read first with no lock (TAKEN), and the job inserted only when no committed job has it (ON CONFLICT DO NOTHING
+    still for one queued after that read). The job there is neither locked nor waited for, even when another
+    transaction has changed it and not committed yet (an insert that meets its key would wait for that commit), so a
+    caller that holds rows the job's owners take after the job (a cancel takes its save's jobs and sets them
+    cancelled, then takes the resources the save made) never waits for them: one job for one input, whoever queued it
+    (ADR-062 point 1). A job queued after the read and not committed yet is still waited for by the insert: the caller
+    keeps those out (the structure job's extraction holds the resource every queuing of its version holds first)."""
     stored = check_payload(job_type, payload)
     params = _job(workspace_id, job_type, stored, dedupe_key, priority, max_attempts, ingestion_id, item_id, None)
-    new = conn.execute(INSERT_JOB, params).scalar_one_or_none()
+    if conn.execute(TAKEN, {"ws": workspace_id, "key": dedupe_key}).scalar_one_or_none() is not None:
+        return None  # a committed job has the key, read as it was committed: neither locked nor waited for
+    new = conn.execute(INSERT_JOB, params).scalar_one_or_none()  # one queued since the read: nothing inserted
     return None if new is None else UUID(str(new))
 
 
@@ -364,6 +371,9 @@ EXISTING_JOB = text("""
 SELECT id, type, payload, ingestion_id, item_id FROM jobs WHERE workspace_id = :ws AND dedupe_key = :key
 FOR KEY SHARE
 """)
+# Whether a committed job has the key (enqueue_unless_taken): a plain read, which neither locks the row nor waits for a
+# transaction that changed it and has not committed yet.
+TAKEN = text("SELECT 1 FROM jobs WHERE workspace_id = :ws AND dedupe_key = :key")
 
 
 CLAIM = text("""

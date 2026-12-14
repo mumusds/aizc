@@ -1306,17 +1306,26 @@ def test_the_write_back_takes_its_job_s_row_before_the_resource_s_as_an_egress_d
     assert (current_of(saver, url)[0] != rules, len(fake.calls)) == (True, 1)
 
 
+@pytest.mark.parametrize("held", ["its save's row", "its job's row"])
 @pytest.mark.parametrize("ending", ["the result", "its failure", "nothing changed", "another version's body"])
 def test_every_write_back_takes_its_save_s_and_its_job_s_rows_before_its_run_s(
-    saver: Saver, site: Site, run: Callable[..., None], fake: Model, monkeypatch: pytest.MonkeyPatch, ending: str
+    saver: Saver,
+    site: Site,
+    run: Callable[..., None],
+    fake: Model,
+    monkeypatch: pytest.MonkeyPatch,
+    ending: str,
+    held: str,
 ) -> None:
-    """R6-F02: an intent job's write-back locks its save's row, then its run's (suggest._store); removing a model entry
-    updates the runs that name it (ai_runs.model_entry_id, ON DELETE SET NULL). Every write-back of the structure job
-    (the result kept; the failure, which carries the mark, R5-F02; only the run's mark: nothing changed, or the body
-    another version's) locks its job's save, then its job's row, before its run's: a transaction that holds the save's
-    row is waited for with nothing of the run's held, so the run's row is taken without waiting; once the holder let
-    go, the write-back goes on. Marking the run first, it would hold the run's row while it waits: with an intent
-    job's write-back and a model entry's removal, the three could wait for one another in a circle."""
+    """R6-F02, R7-F02: an intent job's write-back locks its save's row, then its run's (suggest._store); removing a
+    model entry updates the runs that name it (ai_runs.provider_config_id, ON DELETE SET NULL). Every write-back of the
+    structure job (the result kept; the failure, which carries the mark, R5-F02; only the run's mark: nothing changed,
+    or the body another version's) locks its job's save, then its job's row, before its run's: a transaction that holds
+    the save's row, or the job's (FOR SHARE, as an egress holds it; taken as the write-back begins, after the failure's
+    own mark, which takes the job's row as well), is waited for with nothing of the run's held, so the run's row is
+    taken without waiting; once the holder let go, the write-back goes on. Marking the run first, it would hold the
+    run's row while it waits: with an intent job's write-back and a model entry's removal, the three could wait for one
+    another in a circle."""
     url = saved(saver, site, run)
     rules, _ = current_of(saver, url)
     ws = saver.account.workspace_id
@@ -1335,7 +1344,16 @@ def test_every_write_back_takes_its_save_s_and_its_job_s_rows_before_its_run_s(
     operations = [] if ending == "nothing changed" else [{"op": "fold", "block_ids": ["b_2"]}]
     fake.reply_for("structure", answer(*operations, version=rules))
     with saver.db.admin() as holder, holder.transaction():
-        holder.execute("SELECT 1 FROM ingestions WHERE id = %s FOR UPDATE", (ingestion,))
+        if held == "its save's row":
+            holder.execute("SELECT 1 FROM ingestions WHERE id = %s FOR UPDATE", (ingestion,))
+        else:
+            real_noted = structuring._noted
+
+            def noted(*args: Any, **kwargs: Any) -> None:  # the write-back begun, the job's row held first
+                holder.execute("SELECT 1 FROM jobs WHERE id = %s FOR SHARE", (job,))
+                real_noted(*args, **kwargs)
+
+            monkeypatch.setattr(structuring, "_noted", noted)
         structuring_run = behind(saver, holder, run)
         ((made,),) = saver.rows("SELECT id FROM ai_runs WHERE workspace_id = %s AND job_id = %s", ws, job)
         with saver.db.admin() as probe, probe.transaction():
@@ -1359,15 +1377,18 @@ def done_or_behind(saver: Saver, holder: Any, call: Callable[[], Any]) -> Backgr
     return asked
 
 
+@pytest.mark.parametrize("cancel", ["its jobs held", "its jobs set cancelled"])
 def test_an_extraction_waits_on_no_structure_job_another_save_has_for_its_version(
-    saver: Saver, site: Site, run: Callable[..., None]
+    saver: Saver, site: Site, run: Callable[..., None], cancel: str
 ) -> None:
-    """R6-F03, ADR-040: the extraction's write-back holds the resource (extracting._kept) when it queues the version's
-    structure job. That job another save's (made so as in R4-F01's test), whose cancel holds its jobs (LOCK_JOBS, FOR
-    UPDATE) and then takes the resources the save made (MADE): queuing reads and locks nothing of the job there
-    (jobs.enqueue_unless_taken), so the extraction does not wait on the cancel, which then takes the resource without
-    waiting, and the job stays as it is. Looking the job up (jobs.enqueue: FOR KEY SHARE), the extraction would wait
-    for the cancel, holding the resource the cancel takes next: each would wait for the other."""
+    """R6-F03, R7-F01, ADR-040: the extraction's write-back holds the resource (extracting._kept) when it queues the
+    version's structure job. That job another save's (made so as in R4-F01's test), whose cancel holds its jobs
+    (LOCK_JOBS, FOR UPDATE), sets them cancelled (CANCEL_JOBS) and then takes the resources the save made (MADE):
+    queuing locks nothing of the job there and waits for no change to it (its key read first, with no lock:
+    jobs.enqueue_unless_taken), so the extraction does not wait on the cancel, which then takes the resource without
+    waiting, and the job is as the cancel left it. Looking the job up (jobs.enqueue: FOR KEY SHARE), or inserting it
+    with its key taken (an insert that meets a key waits for the transaction that changed the row there), the
+    extraction would wait for the cancel, holding the resource the cancel takes next: each would wait for the other."""
     url = saved(saver, site, run)
     made, *_ = resource(saver, url)
     ws = saver.account.workspace_id
@@ -1382,11 +1403,17 @@ def test_an_extraction_waits_on_no_structure_job_another_save_has_for_its_versio
     )
     with saver.db.admin() as cancelling, cancelling.transaction():
         cancelling.execute("SELECT 1 FROM jobs WHERE id = %s FOR UPDATE", (job,))
+        if cancel == "its jobs set cancelled":
+            cancelling.execute(
+                "UPDATE jobs SET state = 'cancelled', lease_token = NULL, lease_expires_at = NULL WHERE id = %s",
+                (job,),
+            )
         extraction = done_or_behind(saver, cancelling, lambda: run(structured=False))
         cancelling.execute("SELECT 1 FROM resources WHERE id = %s FOR UPDATE NOWAIT", (made,))
     extraction.finish()
     assert saver.rows("SELECT state, error_code FROM jobs WHERE workspace_id = %s AND type = 'extract'", ws) == [
         ("succeeded", None)
     ]
-    assert [(row[0], row[1], row[3], str(row[5])) for row in structure_jobs(saver)] == [(job, "queued", payload, other)]
+    left = "queued" if cancel == "its jobs held" else "cancelled"
+    assert [(row[0], row[1], row[3], str(row[5])) for row in structure_jobs(saver)] == [(job, left, payload, other)]
     assert str(current_of(saver, url)[0]) == payload["version_id"]
