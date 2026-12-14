@@ -440,11 +440,16 @@ TRASH = text(
                          AND NOT l.source_resource_id = ANY(:made))
          AND NOT EXISTS (SELECT 1 FROM ingestions g WHERE g.workspace_id = r.workspace_id AND g.id <> :id
                          AND g.state <> 'cancelled'
+                         AND NOT (g.state IN ('accepted', 'processing', 'failed')
+                                  AND EXISTS (SELECT 1 FROM jobs j WHERE j.workspace_id = g.workspace_id
+                                              AND j.dedupe_key = CAST(:ingest AS text) || ':' || g.id::text
+                                              AND j.state = 'cancelled'))
                          AND g.raw_payload -> 'generated_content' -> 'source_resource_ids'
                              @> jsonb_build_array(r.id::text))"""
 )  # another resource points at it (a generated article citing it, ADR-039), or another save not cancelled cites it
 # for the article its worker is still to make (the relation comes only then, pipeline._article; JC-1): another save's
-# hand in it (ADR-040), whichever runs first
+# hand in it (ADR-040), whichever runs first. A save counts as cancelled as getIngestion shows it: its own row, or its
+# first job (first_job_key) an administrator cancelled while the save had not caught up (accepted, processing, failed).
 
 
 @router.post("/api/v1/ingestions/{id}/cancel", operation_id="cancelIngestion")
@@ -496,5 +501,5 @@ def cancel_ingestion(
         made = list(conn.execute(MADE, params).scalars())
         still_signed_in(conn, p)  # again: the rows of what it made may have been waited for too
         if made:
-            conn.execute(TRASH, params | {"made": made})
+            conn.execute(TRASH, params | {"made": made, "ingest": INGEST})
     return schemas.OK(ok=True)
