@@ -41,6 +41,7 @@ from test_ingestions_api import Saver
 
 from app import extracting
 from app.api.jobs import ATTEMPTS_MAX
+from app.content import sandbox
 
 __all__ = ["alone", "config", "dns", "engine", "run", "saver", "site", "sites"]  # fixtures
 PATH = "/api/v1/resources/{id}/refresh"
@@ -782,6 +783,72 @@ def test_an_article_of_a_save_cancelled_by_a_caller_that_may_only_save_is_read_a
     assert extract_job_of(saver, resource)[1:3] == ("succeeded", 4)
     assert (resource_of(saver, link(site, "/a"))[1], current_version(saver, resource) is not None) == ("ready", True)
     assert structure_jobs_of(saver, resource) == []
+
+
+def test_an_article_read_again_stays_failed_while_its_job_runs_and_waits_to_be_tried_again(
+    saver: Saver, site: Site, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R4-F01: until the job read again ends, the resource stays failed and the receipt as it was (ADR-063 point 3):
+    while the job runs (read from another connection as the parsing child is started, each try) and while it waits
+    to be tried again after a fourth try out of time; the fifth reads it, and the resource is ready."""
+    receipt, url, resource = unread(saver, site, run, monkeypatch)
+    unread_receipt = saver.status(receipt["ingestion_id"])
+    assert code(refresh(saver, resource)) == (202, "")
+    seen: list[tuple[Any, ...]] = []
+    child = sandbox.run
+
+    def watched(*arguments: Any, **named: Any) -> Any:
+        seen.append((extract_job(saver)[1], resource_of(saver, url)[1]))  # the job running, its child not started
+        return child(*arguments, **named)
+
+    monkeypatch.setattr(sandbox, "run", watched)
+    with monkeypatch.context() as patched:
+        patched.setattr(extracting, "WALL_S", 0.001)
+        run()
+    assert extract_job(saver)[1:5] == ("retry_wait", 4, 6, "PARSER_TIMEOUT")
+    assert resource_of(saver, url)[1] == "failed"
+    assert saver.status(receipt["ingestion_id"]) == unread_receipt
+    due_now(saver)
+    run()
+    assert extract_job(saver)[1:3] == ("succeeded", 5)
+    assert resource_of(saver, url)[1] == "ready"
+    assert seen == [("running", "failed"), ("running", "failed")]
+
+
+def test_the_input_as_written_is_kept_when_its_page_is_not_read_and_when_it_is_read_again(
+    saver: Saver, site: Site, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R4-F02: T007's acceptance (when parsing fails the user's input is still there, and can be tried again): a link
+    in text over lines with spaces around it, a note over two lines and a tag in the hints. The request as stored
+    (ingestions.raw_payload) is as it was before any job ran, and the resource's source keeps the text as written
+    (resource_sources.raw_input): after the extraction failed for good, while it is queued again, and once it is read;
+    the resource's original is the same one throughout."""
+    site.routes["/a"] = reply(200, PAGE, HTML)
+    url = link(site, "/a")
+    written = f"  先存着：\n{url}\n\n  回头再看  \n"
+    hints = {"note": "两行的\n备注", "tags": ["稍后读"]}
+    receipt = saver.save(written, hints=hints)
+    ingestion = receipt["ingestion_id"]
+    ((asked,),) = saver.rows("SELECT raw_payload FROM ingestions WHERE id = %s", ingestion)
+    assert (asked["input_text"], asked["hints"]) == (written, hints)
+
+    def kept() -> tuple[Any, ...]:
+        ((stored,),) = saver.rows("SELECT raw_payload FROM ingestions WHERE id = %s", ingestion)
+        sources = saver.rows("SELECT * FROM resource_sources WHERE ingestion_id = %s ORDER BY id", ingestion)
+        return stored, sources, resource_of(saver, url)[2]
+
+    out_of_time(saver, run, monkeypatch)
+    assert extract_job(saver)[1:5] == ("failed", 3, 3, "PARSER_TIMEOUT")
+    resource, state, original, *_ = resource_of(saver, url)
+    assert (state, original is not None) == ("failed", True)
+    failed = kept()
+    sources = saver.rows("SELECT resource_id, raw_input FROM resource_sources WHERE ingestion_id = %s", ingestion)
+    assert (failed[0], sources) == (asked, [(resource, written)])
+    assert code(refresh(saver, resource)) == (202, "")
+    assert kept() == failed
+    run()
+    assert resource_of(saver, url)[1] == "ready" and current_version(saver, resource) is not None
+    assert kept() == failed
 
 
 def test_a_short_page_read_again_after_its_item_ended_is_kept_as_an_article(
