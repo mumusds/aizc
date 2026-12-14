@@ -508,6 +508,20 @@ def unread(
     return receipt, url, resource
 
 
+@pytest.mark.parametrize("target", ["metadata", "ai", "index"])
+def test_another_target_is_invalid_state_for_an_article_to_read_again(
+    saver: Saver, site: Site, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch, target: str
+) -> None:
+    """R3-F02: an article the content target reads again (its extraction failed for good) is 409 for another target,
+    as one to fetch again is: its jobs and the resource as they were (the target is checked before either branch)."""
+    _, _, resource = unread(saver, site, run, monkeypatch)
+    jobs = "SELECT * FROM jobs WHERE workspace_id = %s ORDER BY id"
+    row = "SELECT * FROM resources WHERE id = %s"
+    before = (saver.rows(jobs, saver.account.workspace_id), saver.rows(row, resource))
+    assert code(refresh(saver, resource, {"target": target})) == (409, "invalid_state")
+    assert (saver.rows(jobs, saver.account.workspace_id), saver.rows(row, resource)) == before
+
+
 def current_version(saver: Saver, resource: Any) -> Any:
     ((version,),) = saver.rows("SELECT current_version_id FROM resources WHERE id = %s", resource)
     return version
@@ -648,8 +662,7 @@ def test_a_failed_fetch_of_an_article_with_its_page_kept_is_not_fetched_again(
                WHERE workspace_id = %s AND type = 'fetch'""",
             (extract, saver.account.workspace_id),
         )
-    fetches = """SELECT id, state, attempt, max_attempts, error_code, lease_token, next_run_at, created_at, updated_at
-                 FROM jobs WHERE workspace_id = %s AND type = 'fetch'"""
+    fetches = "SELECT * FROM jobs WHERE workspace_id = %s AND type = 'fetch' ORDER BY id"  # every column (R3-F03)
     before = saver.rows(fetches, saver.account.workspace_id)
     ((later,),) = saver.rows(
         "SELECT f.created_at > e.created_at FROM jobs f, jobs e WHERE f.workspace_id = %s AND f.type = 'fetch'"
@@ -777,22 +790,19 @@ def test_a_short_page_read_again_after_its_item_ended_is_kept_as_an_article(
     """R1-F02: a page with too little body is kept as a link only while its item is still processing (ADR-060 point
     2, extracting.LINKABLE). Read again after its extraction failed for good, its item ended (succeeded), it is given
     its version as an article is: still an article, ready, its version current, its structure job queued (its save not
-    cancelled, ADR-062). The receipt keeps its states and warnings while the job is queued and after (R2-F03); its
-    item's title is the link until the page is read, then the page's (ADR-059)."""
+    cancelled, ADR-062). The receipt, read whole (R2-F03, R3-F01): its item titled by the link before; while the job is
+    queued, as it was; after, as it was but for the item's title, the page's (ADR-059)."""
     receipt, url, resource = unread(saver, site, run, monkeypatch, SHORT)
-
-    def shown() -> tuple[Any, ...]:
-        status = saver.status(receipt["ingestion_id"])
-        (item,) = status["items"]
-        return status["status"], item["status"], item["warnings"], item["title"]
-
-    unread_receipt = shown()
-    assert unread_receipt[:3] == ("completed", "succeeded", []) and unread_receipt[3] != "短页"
+    unread_receipt = saver.status(receipt["ingestion_id"])
+    (item,) = unread_receipt["items"]
+    assert (unread_receipt["status"], item["status"], item["warnings"]) == ("completed", "succeeded", [])
+    assert (item["resource_id"], item["resource_type"], item["title"]) == (str(resource), "article", url)
     assert code(refresh(saver, resource)) == (202, "")
     assert extract_job(saver)[1] == "queued"
-    assert shown() == unread_receipt  # queued: the receipt as it was
+    assert saver.status(receipt["ingestion_id"]) == unread_receipt  # queued: the receipt as it was, all of it
     run()
-    assert shown() == (*unread_receipt[:3], "短页")
+    read_receipt = {**unread_receipt, "items": [{**item, "title": "短页"}]}
+    assert saver.status(receipt["ingestion_id"]) == read_receipt
     ((kind,),) = saver.rows("SELECT type FROM resources WHERE id = %s", resource)
     made = current_version(saver, resource) is not None
     assert (kind, resource_of(saver, url)[1], made) == ("article", "ready", True)
