@@ -80,9 +80,10 @@ RESOURCE = """SELECT type, source_artifact_id, current_version_id, source_kind F
 READ = text(RESOURCE)
 LOCK_RESOURCE = text(RESOURCE + " FOR UPDATE")
 LINK = text("SELECT input_url FROM ingestion_items WHERE workspace_id = :ws AND id = :id")  # as written
-# Who saved the item's page (its save's creator): the structure job's calls are theirs (ADR-062).
+# Who saved the item's page (its save's creator: the structure job's calls are theirs), and that save (the structure
+# job is one of its jobs, cancelled with it: ADR-062).
 SAVER = text(
-    """SELECT g.created_by FROM ingestion_items i
+    """SELECT g.created_by, g.id FROM ingestion_items i
        JOIN ingestions g ON g.workspace_id = i.workspace_id AND g.id = i.ingestion_id
        WHERE i.workspace_id = :ws AND i.id = :id"""
 )
@@ -344,15 +345,16 @@ def _current(
     ws: UUID, item: UUID, resource: UUID, artifact: UUID, version: Callable[[jobs.Writes], UUID]
 ) -> Callable[[jobs.Writes], None]:
     """The version (`version` writes or finds it) made the resource's current one, the original its source, and its
-    structure job queued by who saved the page (the next stage, ADR-062; none when the save is gone)."""
+    structure job queued by who saved the page, a job of that save (the next stage, ADR-062; none when the save is
+    gone)."""
 
     def keep(w: jobs.Writes) -> None:
         current = version(w)
         w.execute(ADD_SOURCE, {"ws": ws, "version": current, "artifact": artifact})
         w.execute(MAKE_CURRENT, {"ws": ws, "id": resource, "version": current, **_titles(w, ws, item, current)})
-        saver = w.execute(SAVER, {"ws": ws, "id": item}).scalar_one_or_none()
+        saver = w.execute(SAVER, {"ws": ws, "id": item}).one_or_none()
         if saver is not None:
-            structuring.queue(w, ws, resource, current, saver)
+            structuring.queue(w, ws, resource, current, saver.created_by, saver.id)
 
     return keep
 
