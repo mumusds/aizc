@@ -896,14 +896,16 @@ def test_a_page_that_is_not_html_is_not_parsed() -> None:
 
 
 def test_markdown_is_made_blocks_in_the_child() -> None:
-    """The parser is imported under the child's bounds (its audit hook refuses no file it reads)."""
-    data = json.dumps({"title": " 标题 ", "markdown": "# 一\n\n<b>正文</b>\n\n```sh\nls -l\n```"}).encode()
+    """The parser is imported under the child's bounds (its audit hook refuses no file it reads). The input as UTF-8,
+    not escaped to ASCII, with text outside the BMP: the title, the text and a mark's offsets after it (R1-F04)."""
+    written = "# 一\n\n<b>正文</b> 😀 `代码`\n\n```sh\nls -l\n```"
+    data = json.dumps({"title": " 𝄞 标题 ", "markdown": written}, ensure_ascii=False).encode()
     found = sandbox.run("markdown", data)
-    assert found["title"] == "标题"
-    assert [(block["type"], block["text"]) for block in found["blocks"]] == [
-        ("heading", "一"),
-        ("paragraph", "<b>正文</b>"),
-        ("code", "ls -l\n"),
+    assert found["title"] == "𝄞 标题"
+    assert [(block["type"], block["text"], block["attrs"]) for block in found["blocks"]] == [
+        ("heading", "一", {"level": 1}),
+        ("paragraph", "<b>正文</b> 😀 代码", {"marks": [{"type": "code", "start": 12, "end": 14}]}),
+        ("code", "ls -l\n", {"raw_code": "ls -l\n", "language": "sh"}),
     ]
 
 
