@@ -29,10 +29,10 @@ from test_ingestions_api import Saver
 from test_intent_job import RECORD, Recording
 
 from app import extracting, fetching, jobs, pipeline, structuring, worker
-from app.ai import generate, outbound
+from app.ai import egress, generate, outbound
 from app.ai.fake import Request
 from app.config import AppConfig
-from app.content import canonical, structure
+from app.content import canonical, sandbox, structure
 
 __all__ = ["alone", "config", "dns", "engine", "remote_allowed", "saver", "site", "sites"]  # fixtures
 SHOWN = [  # ARTICLE's blocks as the model is shown them
@@ -284,6 +284,13 @@ def test_a_reply_that_is_the_contract_s_is_applied_and_kept_as_the_current_versi
     assert runs(saver) == [("structure", "structure-v2", "succeeded", True)]
 
 
+def admin_retry(saver: Saver, job: Any) -> None:
+    """An administrator's retry of a job that failed for good (adminRetryJob: admin_job_action, docs/16)."""
+    with saver.db.admin() as su:
+        su.execute("SELECT set_config('app.instance_admin', 'on', false)")
+        su.execute("SELECT * FROM admin_job_action(%s, 'retry')", (job,))
+
+
 def current_of(saver: Saver, url: str) -> tuple[Any, int]:
     _, _, current, revision, *_ = resource(saver, url)
     return current, revision
@@ -411,9 +418,10 @@ def test_a_result_not_faithful_whose_mark_is_refused_twice_still_fails_the_job(
     """R3-F03: the mark of a result not faithful refused twice (the database unreachable for a moment): the result is
     still not faithful, so the attempt still fails the job CONTENT_REVIEW_REQUIRED, its failure written back under its
     lease (jobs.fail), not as a handler's error to be retried: the model not asked again, and, after a dropped reply,
-    not invalid_output either. The run is left never checked. R4-F03, the bound ADR-062 names: with no record of it,
-    the failure's write-back decides as the reaper would, so another version made current while the model answered
-    ends the job succeeded (nothing to do), nothing written."""
+    not invalid_output either. R5-F02: the failure carries the mark (worker.Fail's write, in the transaction that
+    records it, before the job's records are read): the run says its result was not faithful, so the job fails so
+    though another version was made current while the model answered (R4-F03), and an administrator's retry ends it
+    so again, the model not asked."""
     url = saved(saver, site, run)
     before = current_of(saver, url)
     made: list[Any] = []
@@ -444,13 +452,18 @@ def test_a_result_not_faithful_whose_mark_is_refused_twice_still_fails_the_job(
     )
     run()
     assert len(refused) == 2
-    end = ("succeeded", None) if switched else ("failed", structure.REVIEW)
-    assert [row[1:3] for row in structure_jobs(saver)] == [end]
     now = (made[0], before[1] + 1) if switched else before
     assert (current_of(saver, url), len(fake.calls)) == (now, 1 + dropped)
-    assert runs(saver) == [("structure", "structure-v2", "succeeded", False)] * dropped + [
-        ("structure", "structure-v2", "succeeded", None)
+    assert [row[1:3] for row in structure_jobs(saver)] == [("failed", structure.REVIEW)]
+    marked = [("structure", "structure-v2", "succeeded", False)] * dropped + [
+        ("structure", "structure-v2", "succeeded", True)
     ]
+    assert runs(saver) == marked
+    ((job, *_),) = structure_jobs(saver)
+    admin_retry(saver, job)
+    run()
+    assert (current_of(saver, url), len(fake.calls), runs(saver)) == (now, 1 + dropped, marked)
+    assert [row[1:3] for row in structure_jobs(saver)] == [("failed", structure.REVIEW)]
 
 
 def test_a_reply_read_by_an_attempt_that_lost_its_lease_is_not_marked(
@@ -943,6 +956,7 @@ def test_after_a_dropped_reply_the_version_is_read_again_before_the_model_is_ask
         ("another version current", ("succeeded", None)),
         ("the key's version a candidate", ("failed", "version_not_validated")),
         ("the key's version validated", ("failed", "lease_expired")),
+        ("its save cancelled", ("succeeded", None)),
     ],
 )
 def test_a_job_whose_last_lease_ran_out_ends_as_its_version_says(
@@ -951,7 +965,8 @@ def test_a_job_whose_last_lease_ran_out_ends_as_its_version_says(
     """R2: the reaper decides as the next attempt would, in the same order: after a result not faithful, the version
     no longer current (nothing to do: succeeded), then the result's key (a version not validated: failed so; a
     validated one, which the next attempt would make current, none left: lease_expired), and only then the replies'
-    count (two dropped here)."""
+    count (two dropped here). R5-F01: a job whose save was cancelled (an administrator's retry after it) has nothing
+    to do, as one whose version is no longer current."""
     url = saved(saver, site, run)
     rules, _ = current_of(saver, url)
     ((job, *_),) = structure_jobs(saver)
@@ -960,6 +975,8 @@ def test_a_job_whose_last_lease_ran_out_ends_as_its_version_says(
         saver.rows(RECORD, ws, job, "structure", *DROPPED)
     if meanwhile == "another version current":
         another_version(saver, url, rules)
+    elif meanwhile == "its save cancelled":
+        admin(saver, "UPDATE ingestions SET state = 'cancelled' WHERE workspace_id = %s", ws)
     else:
         key_version(saver, rules, "candidate" if meanwhile == "the key's version a candidate" else "validated")
     admin(saver, """UPDATE jobs SET state = 'running', attempt = max_attempts, lease_token = gen_random_uuid(),
@@ -1210,3 +1227,74 @@ def test_a_save_merged_and_cancelled_while_the_write_back_waits_leaves_its_job_s
     assert saver.rows(states, ws) == [("cancelled",), ("cancelled",)]
     assert ((current_of(saver, url)[0], len(fake.calls)), [row[0] for row in versions(saver)]) == ((rules, 1), [rules])
     assert [row[1:3] for row in structure_jobs(saver)] == [("cancelled", None)]
+
+
+@pytest.mark.parametrize("failed", ["the structure job", "the extract job"])
+def test_a_job_of_a_cancelled_save_an_administrator_retries_structures_nothing(
+    saver: Saver, site: Site, run: Callable[..., None], fake: Model, monkeypatch: pytest.MonkeyPatch, failed: str
+) -> None:
+    """R5-F01, ADR-040: a cancel leaves a job that failed for good as it was, and an administrator may retry it after.
+    A save of two pages, one read into its version, the other waiting for another attempt, whose structure job (no
+    budget left) or the extract job of its page (the parser crashed) failed, is cancelled by a token that may only
+    save (what it made stays), and that job retried by an administrator: a structure job of the cancelled save does
+    nothing (as one whose version is no longer current: it succeeds), and the extraction queues none for it. The model
+    is not asked, no version written by it."""
+    site.routes["/a"] = reply(200, ARTICLE, HTML)
+    site.routes["/b"] = reply(503, b"", HTML)
+    url = link(site, "/a")
+    receipt = saver.save(f"{url} {link(site, '/b')}")
+    ws, kind = saver.account.workspace_id, "structure" if failed == "the structure job" else "extract"
+
+    def crashed(*_: Any) -> Any:
+        raise sandbox.Failed("PARSER_CRASHED")
+
+    def exhausted(*_: Any, **__: Any) -> Any:
+        raise egress.Blocked("budget_exhausted")
+
+    with monkeypatch.context() as patched:
+        if kind == "extract":
+            patched.setattr(sandbox, "run", crashed)
+        else:
+            patched.setattr(generate, "step", exhausted)
+        run()
+    ((job, state),) = saver.rows("SELECT id, state FROM jobs WHERE workspace_id = %s AND type = %s", ws, kind)
+    assert state == "failed"
+    assert cancel(saver, receipt["ingestion_id"], issue(saver, ["ingest:write"])[1]).status_code == 200
+    assert saver.rows("SELECT state FROM jobs WHERE id = %s", job) == [("failed",)]  # a cancel leaves it as it was
+    admin_retry(saver, job)
+    run(structured=False)
+    rules, _ = current_of(saver, url)  # the extraction's, retried: made current, its save cancelled or not
+    fake.reply_for("structure", answer({"op": "fold", "block_ids": ["b_2"]}, version=rules))
+    run()
+    assert (len(fake.calls), [row[0] for row in versions(saver)]) == (0, [rules])
+    ended = [("succeeded", None)] if kind == "structure" else []
+    assert [row[1:3] for row in structure_jobs(saver)] == ended
+
+
+def test_the_write_back_takes_its_job_s_row_before_the_resource_s_as_an_egress_does(
+    saver: Saver, site: Site, run: Callable[..., None], fake: Model, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R5-F03: an egress's last check holds the job's row (FOR SHARE: the lease checked) while it locks the resources
+    the request is about. The write-back takes its job's row after its save's and before the resource's: a transaction
+    that holds the job's row as an egress does (the next attempt's, the lease taken over) is waited for with nothing
+    of the resource held, so it takes the resource's row; once it let go, the write-back goes on and the result is
+    made current. Taking the job's row last, it would hold the resource while it waits: each would wait for the
+    other."""
+    url = saved(saver, site, run)
+    rules, _ = current_of(saver, url)
+    made, *_ = resource(saver, url)
+    ((job, *_),) = structure_jobs(saver)
+    fake.reply_for("structure", answer({"op": "fold", "block_ids": ["b_2"]}, version=rules))
+    real_applied = structure.applied
+    with saver.db.admin() as egressing, egressing.transaction():
+
+        def applied(*args: Any, **kwargs: Any) -> Any:  # the reply read and settled, the egress's locks let go
+            egressing.execute("SELECT 1 FROM jobs WHERE id = %s FOR SHARE", (job,))
+            return real_applied(*args, **kwargs)
+
+        monkeypatch.setattr(structure, "applied", applied)
+        structuring_run = behind(saver, egressing, run)
+        egressing.execute("SELECT 1 FROM resources WHERE id = %s FOR SHARE NOWAIT", (made,))
+    structuring_run.finish()
+    assert [row[1:3] for row in structure_jobs(saver)] == [("succeeded", None)]
+    assert (current_of(saver, url)[0] != rules, len(fake.calls)) == (True, 1)

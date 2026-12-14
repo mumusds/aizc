@@ -81,11 +81,12 @@ READ = text(RESOURCE)
 LOCK_RESOURCE = text(RESOURCE + " FOR UPDATE")
 LINK = text("SELECT input_url FROM ingestion_items WHERE workspace_id = :ws AND id = :id")  # as written
 # Who saved the item's page (its save's creator: the structure job's calls are theirs), and that save (the structure
-# job is one of its jobs, cancelled with it: ADR-062).
+# job is one of its jobs, cancelled with it: ADR-062); none for a cancelled save (its extraction an administrator
+# retried after the cancel: R5-F01).
 SAVER = text(
     """SELECT g.created_by, g.id FROM ingestion_items i
        JOIN ingestions g ON g.workspace_id = i.workspace_id AND g.id = i.ingestion_id
-       WHERE i.workspace_id = :ws AND i.id = :id"""
+       WHERE i.workspace_id = :ws AND i.id = :id AND g.state <> 'cancelled'"""
 )
 # Whether the page may still be kept as a link (ADR-060 points 2 and 3), read under the save's and the resource's locks:
 # its item still processing (its save not ended: an administrator's retry after that reads it as an article, ADR-058
@@ -346,7 +347,7 @@ def _current(
 ) -> Callable[[jobs.Writes], None]:
     """The version (`version` writes or finds it) made the resource's current one, the original its source, and its
     structure job queued by who saved the page, a job of that save (the next stage, ADR-062; none when the save is
-    gone)."""
+    gone or cancelled)."""
 
     def keep(w: jobs.Writes) -> None:
         current = version(w)

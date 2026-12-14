@@ -1305,3 +1305,54 @@ def test_only_a_job_type_that_ends_by_its_records_records_how_its_jobs_ended() -
         jobs.register(jobs.JobType("test_ended_alone", {}, ended=ended))
     with pytest.raises(jobs.BadJob):
         jobs.check_payload("test_ended_alone", {})
+
+
+# T007 slice 9, R5-F02: a failure for good that carries a write (worker.Fail's), written in the transaction that
+# records the failure: before the job's row is taken, as complete's write-back, and before the type's records are read.
+def _written_or_not(w: jobs.Writes, ws: uuid.UUID, job_id: uuid.UUID, payload: Any) -> jobs.Verdict | None:
+    """test_ends_written: as the failure says when its write is there (read in its transaction), else succeeded."""
+    key = {"key": f"written-{job_id}"}
+    there = w.execute(text("SELECT count(*) FROM jobs WHERE dedupe_key = :key"), key).scalar_one()
+    return None if there else jobs.Verdict("succeeded")
+
+
+def _failure_recorded(w: jobs.Writes, ws: uuid.UUID, payload: Any, code: str) -> None:
+    jobs.enqueue(w, ws, "test_other", {}, dedupe_key=f"recorded-{uuid.uuid4().hex}")
+
+
+jobs.register(jobs.JobType("test_ends_written", {}, ends=_written_or_not))
+jobs.register(jobs.JobType("test_failed_written", {}, when_failed=_failure_recorded))
+
+
+@pytest.mark.parametrize("kind", ["test_other", "test_ends_written", "test_failed_written"])
+@pytest.mark.parametrize("held", [True, False], ids=["lease held", "lease lost"])
+def test_a_failure_s_write_is_recorded_with_it_before_the_job_s_row_and_records_are_read(
+    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID, kind: str, held: bool
+) -> None:
+    """A failure for good with a write (what the failure decided): the write runs before the job's row is taken, its
+    lease checked first, in the transaction that records the failure, before a type's records are read (`ends` reads
+    it) and with its record of the failure (`when_failed`); a lease lost writes neither."""
+    with engine.begin() as conn:
+        conn.execute(text("SELECT set_config('app.workspace_id', :ws, true)"), {"ws": str(workspace)})
+        jobs.enqueue(conn, workspace, kind, {}, dedupe_key=uuid.uuid4().hex)
+    job = taken_as(engine, workspace, [kind])
+    seen: list[bool] = []
+
+    def write(w: jobs.Writes) -> None:
+        seen.append(_held_elsewhere(live_db, job.id))
+        jobs.enqueue(w, workspace, "test_other", {}, dedupe_key=f"written-{job.id}")
+
+    if held:
+        assert jobs.fail(engine, job, "boom", retryable=False, write=write) == "failed"
+    else:
+        expire(live_db, job.id)
+        with pytest.raises(jobs.LeaseLost):
+            jobs.fail(engine, job, "boom", retryable=False, write=write)
+    found = row(live_db, job.id)
+    assert (found["state"], found["error_code"]) == (("failed", "boom") if held else ("running", None))
+    assert (count_key(live_db, f"written-{job.id}"), seen) == ((1, [False]) if held else (0, []))
+    with live_db.admin() as su:
+        recorded = su.execute(
+            "SELECT count(*) FROM jobs WHERE workspace_id = %s AND dedupe_key LIKE 'recorded-%%'", (workspace,)
+        ).fetchone()
+    assert recorded == ((1 if held and kind == "test_failed_written" else 0),)

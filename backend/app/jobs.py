@@ -566,10 +566,14 @@ def _scoped(engine: Engine, job: Claimed) -> Iterator[Connection]:
 
 
 @contextmanager
-def _holding(engine: Engine, job: Claimed) -> Iterator[Connection]:
-    """A transaction scoped to the job's workspace that holds the job's row lock."""
+def _holding(engine: Engine, job: Claimed, write: WriteBack | None = None) -> Iterator[Connection]:
+    """A transaction scoped to the job's workspace that holds the job's row lock; `write`, when given, run first, the
+    lease checked before it and the row taken after it (_write_then)."""
     with _scoped(engine, job) as conn:
-        conn.execute(LOCK, _held(job))
+        if write is None:
+            conn.execute(LOCK, _held(job))
+        else:
+            _write_then(conn, job, write)
         yield conn
 
 
@@ -634,13 +638,16 @@ def fail(
     retryable: bool,
     before_commit: BeforeCommit | None = None,
     not_before: timedelta | None = None,
+    write: WriteBack | None = None,
 ) -> str:
     """Record a failed attempt; returns the new state: retry_wait or failed, or, as a type's `ends` says, succeeded.
     Raises LeaseLost.
 
     The backoff counts from the database's current time when the failure is recorded; `not_before`, a wait the
     failure itself asks for (a server's Retry-After), makes it at least that long, at most BACKOFF_CAP.
-    `before_commit` as in complete.
+    `write`, what the failure decided (worker.Fail's), is written in the transaction that records it, as complete's
+    write-back: the lease checked before it, the job's row taken after it; so a type's `ends` reads it, and its
+    `when_failed` record comes after it. `before_commit` as in complete.
     """
     again = retryable and job.attempt < job.max_attempts
     params = {
@@ -654,7 +661,7 @@ def fail(
     if declared is not None and declared.ends is not None:
         ends = declared.ends
         after = None
-        with _holding(engine, job) as conn:
+        with _holding(engine, job, write) as conn:
             verdict = ends(Writes(conn), job.workspace_id, job.id, job.payload)
             ended = "succeeded"
             if verdict is not None and verdict.state == "succeeded":
@@ -675,13 +682,19 @@ def fail(
         # The type's record of the end first, then the job row's lock and the lease checked on the database's time,
         # as complete and block write back: a lease lost while the record waited rolls it all back (R3-03).
         when_failed = declared.when_failed
+
+        def recorded(w: Writes) -> Any:  # the failure's write, then the type's record of it
+            written = None if write is None else write(w)
+            when_failed(w, job.workspace_id, job.payload, params["code"])
+            return written  # anything but None: _write_then refuses it
+
         with _scoped(engine, job) as conn:
-            _write_then(conn, job, lambda w: when_failed(w, job.workspace_id, job.payload, params["code"]))
+            _write_then(conn, job, recorded)
             state: str = _transition(conn, FAIL, params)
             if before_commit is not None:
                 before_commit()
         return state
-    with _holding(engine, job) as conn:
+    with _holding(engine, job, write) as conn:
         state = _transition(conn, FAIL, params)
         if before_commit is not None:
             before_commit()
