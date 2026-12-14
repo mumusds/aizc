@@ -242,8 +242,10 @@ for (const [locale, name] of [
       await field.fill(word); // short text: searched, as the account's preferences have it
       await expect(page.locator('.mode-label')).toHaveText(text('command.mode.search'));
       await field.press('Enter');
-      // found by what was typed, alone; titled by its page, read before the save ended (ADR-059)
+      // found by what was typed, alone; titled by its page, read before the save ended (ADR-059); this save's, as its
+      // snippet (the words it was saved from) says: every stand-in page has the one title
       await expect(page.locator('[role="listbox"] .row__title')).toHaveText([PAGE_TITLE]);
+      await expect(page.locator('[role="listbox"] .row__sub')).toContainText([`${word} ${link}`]);
     });
 
     test(`已存入 only after the server answered, and offline nothing is sent and the input stays (${locale})`, async ({

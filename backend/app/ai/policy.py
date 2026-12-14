@@ -4,6 +4,12 @@ The effective policy of a resource, strongest first: a secret is always disabled
 for `inherit`, the strictest per-type preference among all members of the workspace, where a member without a
 preference for the type counts with the factory default (contracts/enums.json default_ai_policy_by_type).
 
+An article that may still be kept as a link (SETTLING; ADR-060 point 7) inherits the strictest of an article's and a
+website's: its type is settled only when its page is read, and a policy holds before any model first reads the content
+(docs/12 section 3). Its items are not locked with it: what ends that (its item ending, a save naming it an article)
+only leaves it as strict as its type alone, and keeping it as a link, which may make it a website, takes the resource's
+row FOR UPDATE and writes the stricter policy on it (app.extracting).
+
 Whether content may go to a target is decided by `refusal`, which the egress asks before every send (ADR-028
 point 6, first item), in the order of docs/12 section 3:
 
@@ -30,14 +36,37 @@ from uuid import UUID
 
 from sqlalchemy import Connection, text
 
+# The members' preferences held as read until the transaction ends. Their writer (setPreferences) takes the workspace
+# row FOR NO KEY UPDATE first, and the egress's last decision takes it FOR SHARE (ADR-031 point 2). A writer that fixes
+# a resource's ai_policy from what it inherits now (pipeline._merge, app.extracting's _pinned) takes it FOR SHARE too,
+# before the resource's row as the egress does, and reads the preferences after it: none changes them before it
+# commits, and one that changed them before is read as committed.
+HOLD_PREFERENCES = text("SELECT 1 FROM workspaces WHERE id = :ws FOR SHARE")
+# A save of the resource `r` named it an article (/网页, hints.type_hint), one merged later too (ADR-060 point 3).
+NAMED_ARTICLE = """EXISTS (SELECT 1 FROM ingestion_items n
+                           JOIN ingestions g ON g.workspace_id = n.workspace_id AND g.id = n.ingestion_id
+                           WHERE n.workspace_id = r.workspace_id AND n.resource_id = r.id
+                             AND g.raw_payload #>> '{hints,type_hint}' = 'article')"""
+# Whether the page of the resource `r` is still read: an item of it still processing, or one whose fetch was blocked
+# (an administrator's retry takes it back: pipeline.REOPEN_ITEM).
+BEING_READ = """EXISTS (SELECT 1 FROM ingestion_items i
+                        WHERE i.workspace_id = r.workspace_id AND i.resource_id = r.id
+                          AND i.state IN ('processing', 'needs_action'))"""
+# Whether the resource `r` is an article that may still be kept as a link (ADR-060 points 2, 3 and 7): its page still
+# read, and no save naming it an article.
+SETTLING = f"""CASE WHEN r.type = 'article'
+                    THEN {BEING_READ}
+                         AND NOT {NAMED_ARTICLE}
+                    ELSE false END"""
 # One statement, so the resources and the members' preferences come from one snapshot: two statements could pair a
 # resource still on inherit with a preference loosened after the resource itself was tightened.
-READ_POLICIES = """
+READ_POLICIES = f"""
     SELECT r.id, r.type, r.ai_policy,
            (SELECT json_agg(s.default_ai_policy) FROM memberships m
             LEFT JOIN user_settings s ON s.workspace_id = m.workspace_id AND s.user_id = m.user_id
-            WHERE m.workspace_id = :ws) AS preferences
-    FROM resources r WHERE r.workspace_id = :ws AND r.id = ANY(:ids)"""
+            WHERE m.workspace_id = :ws) AS preferences,
+           {SETTLING} AS settling
+    FROM resources r WHERE r.workspace_id = :ws AND r.id = ANY(:ids)"""  # noqa: S608
 
 # A model call carries no content of a resource in the trash: docs/03 J11,
 # "移至回收站后搜索、相关推荐和问答均不可返回资源"; docs/06 section 7, "删除立即从检索/推荐排除". Routing and the
@@ -91,24 +120,26 @@ def effective_policies(conn: Connection, ws: UUID, resource_ids: Sequence[UUID])
     whether it exists elsewhere. No ids means no resource content (a synthetic probe, say)."""
     wanted = set(resource_ids)
     rows = conn.execute(text(READ_POLICIES), {"ws": ws, "ids": list(wanted)}).all()
-    return effective_from_rows([(r.id, r.type, r.ai_policy, r.preferences) for r in rows], wanted)
+    return effective_from_rows([(r.id, r.type, r.ai_policy, r.preferences, r.settling) for r in rows], wanted)
 
 
-def effective_from_rows(rows: Iterable[tuple[UUID, str, str, Any]], wanted: set[UUID]) -> dict[UUID, Effective]:
-    """The effective policies from READ_POLICIES rows (id, type, ai_policy, preferences), for a caller that reads them
-    as part of a larger statement. Raises ResourceNotFound unless the rows are exactly the wanted resources."""
+def effective_from_rows(rows: Iterable[tuple[UUID, str, str, Any, bool]], wanted: set[UUID]) -> dict[UUID, Effective]:
+    """The effective policies from READ_POLICIES rows (id, type, ai_policy, preferences, settling), for a caller that
+    reads them as part of a larger statement. Raises ResourceNotFound unless the rows are exactly the wanted
+    resources."""
     rows = list(rows)
     if {resource_id for resource_id, *_ in rows} != wanted:
         raise ResourceNotFound
     out = {}
-    for resource_id, resource_type, ai_policy, preferences in rows:
+    for resource_id, resource_type, ai_policy, preferences, settling in rows:
         if resource_type == "secret":
             out[resource_id] = Effective("disabled", explicit=True, secret=True)
         elif ai_policy != "inherit":
             out[resource_id] = Effective(cast(Policy, ai_policy), explicit=True, secret=False)
         else:
             members = preferences or [None]  # json_agg gives one null per member without a preference row
-            inherited = _strictest([_preference(prefs, resource_type) for prefs in members])
+            types = (resource_type, "website") if settling else (resource_type,)  # SETTLING
+            inherited = _strictest([_preference(prefs, kind) for prefs in members for kind in types])
             out[resource_id] = Effective(inherited, explicit=False, secret=False)
     return out
 

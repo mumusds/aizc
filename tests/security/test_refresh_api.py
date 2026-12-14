@@ -17,10 +17,10 @@ from fastapi import FastAPI
 from jsonschema import Draft202012Validator, FormatChecker
 from sqlalchemy import Engine
 from test_cancel_retry_api import Background, blockers, cancel, end, issue, waiting
-from test_extract_job import due_now
 from test_fetch import Site, reply
 from test_fetch_job import (
     HTML,
+    ITEM_FREE,
     PAGE,
     alone,
     config,
@@ -437,7 +437,41 @@ def test_a_credential_ended_while_its_request_waited_for_the_job_s_row_changes_n
     assert job_row(saver)[:4] == ("blocked", 1, 3, "http_404")
 
 
+def test_a_cancel_of_an_item_fetched_again_waits_for_a_request_carrying_its_resource(
+    saver: Saver, site: Site, run: Callable[..., None]
+) -> None:
+    """R7-F02, ADR-060 point 7: a page not found (its item needing action) is fetched again (refreshResource): until
+    the worker takes its job the item is shown processing (fetching_now), the article's policy still the stricter of
+    an article's and a website's, and a cancel ends the item. A request carrying the resource is written meanwhile (its
+    row held FOR SHARE, egress.RESOURCES_FOR_SHARE): a cancel by a caller that may only save takes the resource's row
+    first (api.ingestions.ENDING: an item needing action is among those it ends), so it waits, the item's row not yet
+    taken; once the request is written, the item is cancelled and the resource left as it is."""
+    receipt, url, resource = blocked(saver, site, run)
+    assert code(refresh(saver, resource)) == (202, "")
+    headers = issue(saver, ["ingest:write"])[1]
+    ingestion = str(receipt["ingestion_id"])
+    items = "SELECT state FROM ingestion_items WHERE ingestion_id = %s"
+    with saver.db.admin() as holder, holder.transaction():
+        holder.execute("SELECT id FROM resources WHERE id = %s FOR SHARE", (resource,))
+        (asked,) = held(saver, holder, [lambda: cancel(saver, ingestion, headers)])
+        assert len(holder.execute(ITEM_FREE, (ingestion,)).fetchall()) == 1, "the item was taken before its resource"
+        assert saver.rows(items, ingestion) == [("needs_action",)]
+    assert code(asked.finish()) == (200, "")
+    assert saver.rows(items, ingestion) == [("cancelled",)]
+    assert resource_of(saver, url)[3:] == ("saved", None)
+
+
 # ---------------------------------------------------------------- read again (ADR-063)
+
+
+def due_now(saver: Saver) -> None:
+    """The workspace's extract jobs waiting to be tried again made due (as test_extract_job.due_now: that module imports
+    this one, so this one does not import it)."""
+    with saver.db.admin() as su:
+        su.execute(
+            "UPDATE jobs SET next_run_at = now() WHERE workspace_id = %s AND type = 'extract' AND state = 'retry_wait'",
+            (saver.account.workspace_id,),
+        )
 
 
 def extract_job(saver: Saver) -> tuple[Any, ...]:

@@ -397,11 +397,20 @@ def fetching_now(state: str, error_code: str | None, fetch_job: str | None, job_
 AGAIN = ("queued", "retry_wait", "running")  # the first job queued again after a failure, as getIngestion shows it
 LOCK_SAVE = text("SELECT state FROM ingestions WHERE workspace_id = :ws AND id = :id FOR UPDATE")
 LOCK_JOBS = text(
-    """SELECT id, state, type, item_id, error_code FROM jobs WHERE workspace_id = :ws AND ingestion_id = :id
+    """SELECT id, state, type, item_id, error_code, dedupe_key FROM jobs WHERE workspace_id = :ws AND ingestion_id = :id
        ORDER BY id FOR UPDATE"""
 )  # every job of the save, whatever its state: one a retry is queuing is waited for, then seen queued
 # Its items as they stand, read under the save's row, which every writer of them takes first.
 ITEMS = text("SELECT id, state, error_code FROM ingestion_items WHERE workspace_id = :ws AND ingestion_id = :id")
+# The key of each item's extract job, as READ_STATUS works it out: the hash in it is the original's its resource points
+# at now (ADR-058 point 3); an item whose resource is gone or points at none has no extract job shown, or found here.
+EXTRACT_KEYS = text(
+    """SELECT :extract_head || i.id::text || ':' || a.sha256 || :extract_tail
+       FROM ingestion_items i
+       JOIN resources r ON r.workspace_id = i.workspace_id AND r.id = i.resource_id
+       JOIN artifacts a ON a.workspace_id = r.workspace_id AND a.id = r.source_artifact_id
+       WHERE i.workspace_id = :ws AND i.ingestion_id = :id"""
+)
 # Their times on the clock, after the locks: a worker that changed a job while this waited wrote its own time then,
 # after this transaction's start (now()), and a job's time does not go back.
 CANCEL_SAVE = text(
@@ -419,6 +428,17 @@ CANCEL_ITEMS = text(
        WHERE workspace_id = :ws AND ingestion_id = :id
          AND (state IN ('queued', 'processing') OR id = ANY(:again)
               OR (resource_id IS NULL AND state = 'failed' AND error_code IS DISTINCT FROM :own))"""
+)
+# The resources of the items a cancel by a caller that may only save ends, their rows locked first, in id order, as
+# an item's fetch takes its resource's (pipeline.HOLD_RESOURCE): a request carrying one is written before its item
+# ends (ADR-060 point 7). A caller that may delete locks them with the rest of what the save made (MADE), before its
+# end commits.
+ENDING = text(
+    """SELECT r.id FROM resources r
+       WHERE r.workspace_id = :ws
+         AND r.id IN (SELECT i.resource_id FROM ingestion_items i WHERE i.workspace_id = :ws AND i.ingestion_id = :id
+                      AND i.resource_id IS NOT NULL AND i.state IN ('processing', 'needs_action'))
+       ORDER BY r.id FOR NO KEY UPDATE"""
 )
 # What the save made goes to the trash, as a user's delete puts it there (ADR-040 point 1, ADR-050 point 5): each
 # resource one of its items made (not one it was merged into), whatever that item's state, only when this save is its
@@ -459,7 +479,8 @@ def cancel_ingestion(
     and what it made goes to the trash when the caller may delete and no one else has a hand in it (TRASH); a caller
     that may only save leaves it. A save done is 409. One already shown cancelled is answered 200 (a repeat whose
     answer was lost; or its first job was cancelled by an administrator, and the rest of it is cancelled now); another
-    workspace's, or none, 404.
+    workspace's, or none, 404. After each lock it may wait for (the save's and its jobs', the resources' rows: ENDING,
+    MADE) the caller is checked again (still_signed_in) before it writes, or commits, anything more.
     """
     conn, p = ctx.conn, ctx.principal
     params = {"ws": p.workspace_id, "id": ingestion_id}
@@ -472,7 +493,11 @@ def cancel_ingestion(
         return schemas.OK(ok=True)  # cancelled already (a repeat whose answer was lost)
     states = {row.id: row.state for row in held}
     fetches = {row.item_id: (row.state, row.error_code) for row in held if row.type == FETCH}
-    fetches |= {row.item_id: (row.state, row.error_code) for row in held if row.type == EXTRACT}  # the latest stage's
+    ends = {"extract_head": EXTRACT_KEY_HEAD, "extract_tail": EXTRACT_KEY_TAIL}
+    shown_keys = set(conn.execute(EXTRACT_KEYS, params | ends).scalars())  # the receipt's (READ_STATUS)
+    fetches |= {
+        row.item_id: (row.state, row.error_code) for row in held if row.type == EXTRACT and row.dedupe_key in shown_keys
+    }  # the latest stage's
     items = conn.execute(ITEMS, params).all()
     now = [fetching_now(item.state, item.error_code, *fetches.get(item.id, (None, None))) for item in items]
     shown = save.state
@@ -486,11 +511,15 @@ def cancel_ingestion(
     shown_cancelled = first == "cancelled" and save.state in ("accepted", "processing", "failed")
     if not (in_progress or shown_cancelled):
         raise ApiError("invalid_state")  # ended, as getIngestion shows it, whatever another job of it does
+    if DELETE_SCOPE not in p.scopes:
+        conn.execute(ENDING, params)  # the resources of the items it ends, before them
+        still_signed_in(conn, p)  # after the rows it may have waited for, before its first write
     conn.execute(CANCEL_SAVE, params)
     conn.execute(CANCEL_JOBS, params)
     conn.execute(CANCEL_ITEMS, params | {"own": ITEM_FAILED, "again": again})
     if DELETE_SCOPE in p.scopes:  # a caller that may only save leaves what was made (ADR-040)
         made = list(conn.execute(MADE, params).scalars())
+        still_signed_in(conn, p)  # after the rows it may have waited for, before the trash and the commit
         if made:
             conn.execute(TRASH, params | {"made": made})
     return schemas.OK(ok=True)
