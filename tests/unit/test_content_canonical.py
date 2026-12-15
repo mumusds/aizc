@@ -496,7 +496,7 @@ def test_the_walk_reads_no_block_past_the_limit() -> None:
 
 def _lines_walked(doc: dict[str, Any]) -> int:
     """How many lines of canonical.walk ran while `checked` refused the document (sys.settrace: a count, not a time)."""
-    walk_code, count = canonical.walk.__code__, 0
+    walk_code, count, found = canonical.walk.__code__, 0, sys.gettrace()
 
     def tracer(frame: FrameType, event: str, arg: Any) -> Any:
         nonlocal count
@@ -510,9 +510,34 @@ def _lines_walked(doc: dict[str, Any]) -> int:
         with pytest.raises(Invalid) as caught:
             canonical.checked(doc)
     finally:
-        sys.settrace(None)
+        sys.settrace(found)  # the tracer the thread had (a debugger, coverage) back, not none (CLOSE-02)
     assert caught.value.code == "AST_LIMIT_EXCEEDED"
     return count
+
+
+def test_the_line_count_puts_back_the_tracer_it_found() -> None:
+    # closing check CLOSE-02: a tracer installed before the probe still gets the events after it
+    seen: list[str] = []
+
+    def outer(frame: FrameType, event: str, arg: Any) -> Any:
+        seen.append(frame.f_code.co_name)
+        return None
+
+    def after_the_probe() -> None:
+        pass
+
+    doc = copy.deepcopy(FIXTURE)
+    doc["blocks"] = [block("paragraph", "叶")] * 20_001
+    previous = sys.gettrace()
+    sys.settrace(outer)
+    try:
+        _lines_walked(doc)
+        left = sys.gettrace()
+        after_the_probe()
+    finally:
+        sys.settrace(previous)
+    assert left is outer
+    assert "after_the_probe" in seen
 
 
 @pytest.mark.parametrize("where", ["top", "nested"])
@@ -528,6 +553,16 @@ def test_the_walk_stops_at_the_same_place_whatever_lies_past_the_limit(where: st
         return doc
 
     assert _lines_walked(wide(30_000)) == _lines_walked(wide(60_000))
+
+
+@pytest.mark.parametrize("where", ["top", "nested"])
+def test_a_bad_block_past_the_limit_is_never_looked_at(where: str) -> None:
+    # closing check CLOSE-01: past the limit nothing is read, not by a scan of a whole level either (`None in
+    # children` runs in C: a line count does not see it); the refusal is the limit's, not the bad block's
+    siblings: list[Any] = [block("paragraph", "叶")] * 30_000 + [None]
+    doc = copy.deepcopy(FIXTURE)
+    doc["blocks"] = siblings if where == "top" else [block("list", "", id="b_wide", children=siblings)]
+    assert code(lambda: canonical.checked(doc)) == canonical.LIMIT
 
 
 class Unreadable(list[Any]):
