@@ -129,3 +129,16 @@ ADR-058 第 2、3、4、6 条与验收随之修改。
 2. C-F02：持锁的事务提交以前取一个严格更晚的数据库时刻（例如 `clock_timestamp()` 再取一次），断言写回以后的 `updated_at` 不早于它；建版本与失败到底两种写回都这样断言。
 
 本片的结论：BLOCKED（第 1–3 轮的 24 条高、中级意见都成立、都已修复，没有误报；收口复核的 2 条都是用例缺口，产品代码没有新的意见）。
+
+## 修复分支 `agent/T007-extract-job-fix`（C-F01、C-F02，2026-12-14）
+
+按 BLOCKED 的标准处理办法（向人提议的 D4，还在等人回复）：修复分支从 `2aeaa25a` 开出，单独审核修复的差异，轮数上限照旧。收口复核的两条都只涉及用例，产品代码不改。
+
+**修复 `34ea4e27`**（只改 `tests/security/test_extract_job.py` 与 ADR-058 的验收）：
+- C-F01：`attrs.folded` 是 1、字符串、`false` 的三个反例照收口复核的建议，同时把那一段记进清洗记录的 `folded`，只剩值不对；新加对照用例：同一段以 `true` 折叠、记进 `folded` 的回答照样收下，版本里这一段是折叠的段落、记在 `folded` 里。关注推广折叠的正例另断言存下的 `attrs.folded` 是 `true`（布尔值，不是 1）。
+- C-F02：持锁的事务给资源写下时刻以后，在放开资源以前再取一个严格更晚的数据库时刻（`clock_timestamp()`），断言建版本与失败到底两种写回以后，资源的 `updated_at` 不早于它。写回不写时刻时，留下的是持锁事务写的更早的时刻，断言不通过。
+
+证明（`reports/runtime/t007s5-fix/`；`tests.patch` SHA-256 `a2df7b66c9c8f94fa0c732ea0a6a5f82326f3f54dc693af37c7c097443f1396b`，`code.patch`（ADR）SHA-256 `7c9e7263e1835915929a4398a7cb43abf26cccbd9c4a7dc6bf1b988dee2592b8`，`mutants.py` SHA-256 `b634024114b2b7ee8c81a1a499e51c8373dd9af2c0c442e4ff82bec546d0fcf3`，`run.sh` SHA-256 `cfcba6c3ffaab64aede472b595497d901ef51bf339c85112efa7ad102e453436`；输出 `run.out` SHA-256 `ec62890c3ae5ffb5b252a87657f1f55921248cc6f41ecb2f363f198df9103ac7`；提交的改动与两个补丁逐字节相同）：
+1. 修复以前的缺口不重跑：`2aeaa25a` 的代码与用例同 `01b0d7bf`（`run.sh` 核对两者在 `backend`、`tests` 下没有差异），那里“折叠可以是任何值”与两个“不写时刻”的变异体存活，日志见上面“收口复核”一节。
+2. 加上新用例，6 个变异体都被 `tests/security/test_extract_job.py` 一个文件杀掉（`mutants.log`，SHA-256 `7b919ff764c940f5ecffe1c43e51931d4227b0e6b7d20db30c8990532a9bdd53`）：收口复核的 3 个（折叠可以是任何值；建版本、失败到底不写时刻），第 3 轮同一规则的 3 个（任何块都能折叠；建版本、失败到底用事务开始的时刻）。
+3. `tests/security/test_extract_job.py` 111 个通过（多了对照用例）；ruff、格式、mypy 通过；manifest、`gen_docs.py --check` 通过。只改了一个用例文件与 ADR，没有跑别的测试集。
