@@ -1867,6 +1867,8 @@ async function twiceBack(
   t: TestContext,
   statuses: (IngestionStatus | 'fail' | 'gone')[],
   held: (n: number) => Promise<void> | undefined = () => undefined,
+  jobs: (Job | 'fail' | 'gone' | 'hang')[] = [job(), 'gone', 'gone'],
+  jobHeld: (n: number) => Promise<void> | undefined = () => undefined,
 ) {
   let answerJob = () => {};
   const jobOut = new Promise<void>((resolve) => (answerJob = resolve));
@@ -1875,8 +1877,8 @@ async function twiceBack(
   const page = await home(t, {
     statuses,
     held,
-    jobs: [job(), 'gone', 'gone'],
-    jobHeld: (n) => (n === 2 ? jobOut : undefined),
+    jobs,
+    jobHeld: (n) => (n === 2 ? jobOut : jobHeld(n)),
     meWait: () => (hold ? new Promise<void>((resolve) => checks.push(resolve)) : Promise.resolve()),
   });
   const answer = async () => {
@@ -1946,6 +1948,158 @@ test('a retried save read 404 off the home page, its job read twice: once its sa
   }
 });
 
+test('a retried save whose job’s check is given up while its next read is due: back home, its job read afresh and asked again is made, not dropped', async (t) => {
+  // fix round 3 R3-F01: one timer and one read for a receipt at a time. Its save read after the first job's fails, and
+  // fails again; the second job's check is given up while the next read is due, its job asked again in three seconds.
+  // Back home: its job read afresh (503), asked again. The save read due before is not made beside it (the timer that
+  // replaced its own did not leave it set), and the job read asked again is made, not dropped for a read under way;
+  // the save read after it ends the recheck, and its remedy is there
+  let land4 = () => {};
+  const out4 = new Promise<void>((resolve) => (land4 = resolve));
+  let land5 = () => {};
+  const out5 = new Promise<void>((resolve) => (land5 = resolve));
+  const { page, answer } = await twiceBack(
+    t,
+    [status('failed', failed()), 'gone', 'fail', 'fail', status('failed', failed())],
+    (n) => (n === 4 ? out4 : n === 5 ? out5 : undefined),
+    [job(), 'gone', 'gone', 'fail', job()],
+  );
+  await page.wait(0); // its save read after the first job's: 503, read again in a second
+  assert.equal(page.gets.length, 3);
+  await page.wait(POLL_FIRST_MS); // read again, its answer held
+  assert.equal(page.gets.length, 4);
+  await page.wait(3_500);
+  await act(async () => land4()); // 503: read again in a second
+  await settle();
+  await page.wait(500); // the second job's check given up (five seconds on): its job asked again in three seconds
+  await act(async () => navigate('/settings'));
+  await settle();
+  await act(async () => navigate('/')); // the home page's check, held
+  await settle();
+  await answer(); // the second job's check's answer, too late for it
+  await answer(); // the home page's: the session the same; its job read afresh: 503, asked again in three seconds
+  assert.deepEqual([page.gets.length, page.jobGets.length], [4, 4]);
+  await page.wait(500);
+  assert.equal(page.gets.length, 4, 'no save read left from before back home');
+  await page.wait(POLL_LATER_MS - 500);
+  assert.equal(page.jobGets.length, 5, 'its job asked again: read (failed for good)');
+  await page.wait(0); // its save read after it, its answer held
+  assert.equal(page.gets.length, 5);
+  await act(async () => land5()); // failed
+  await settle();
+  assert.equal(keptReceipts()[0]?.recheck, null, 'its save read after its job’s: the recheck ended');
+  assert.deepEqual(metas(page), [FAILED + zh['error.retry'], FAILED]);
+  for (const step of [0, POLL_FIRST_MS, POLL_LATER_MS]) {
+    await page.wait(step);
+    assert.deepEqual([page.gets.length, page.jobGets.length], [5, 5], `read no more (${step} ms on)`);
+  }
+});
+
+test('a retried save read 404 off the home page again, its job’s check given up meanwhile: no job read till back home, then its job and its save afresh', async (t) => {
+  // fix round 3 R3-F02: the save read after the first job's meets a 404 off the home page; the second job's check is
+  // given up and its job asked again in three seconds: not read while the 404 waits for the home page. Back home, the
+  // session checked: its job, then its save, read afresh, and followed to its end
+  const { page, answer } = await twiceBack(
+    t,
+    [status('failed', failed()), 'gone', 'gone', status('completed', made())],
+    undefined,
+    [job(), 'gone', 'gone', job({ state: 'running' })],
+  );
+  await act(async () => navigate('/settings'));
+  await settle();
+  await page.wait(0); // its save read after the first job's: 404, off the home page
+  assert.equal(page.gets.length, 3);
+  await page.wait(CHECK_AGAIN_MS); // the second job's check given up: its job asked again in three seconds
+  await page.wait(POLL_LATER_MS);
+  assert.equal(page.jobGets.length, 3, 'no job read while the save’s 404 waits for the home page');
+  await act(async () => navigate('/')); // the home page's check, held
+  await settle();
+  await answer(); // the second job's check's answer, too late for it
+  await answer(); // the home page's: the session the same; its job read afresh (running), then its save
+  assert.equal(page.jobGets.length, 4);
+  await page.wait(0);
+  assert.equal(page.gets.length, 4, 'its save read afresh');
+  assert.equal(keptReceipts()[0]?.recheck, null);
+  assert.deepEqual(metas(page), [zh['receipt.done'], zh['receipt.done']]);
+});
+
+test('a retried save read 404 off the home page, the session ended while its job is read afresh: back as the same user, its save’s read after its job’s is still the one made again', async (t) => {
+  // owner decision B: the home page replaces a follower of an earlier session; what it keeps is its 404 not checked and
+  // its read made again after a retry (followed an hour from when it is made)
+  const me = lin();
+  let answerJob = () => {};
+  const jobOut = new Promise<void>((resolve) => (answerJob = resolve));
+  const page = await home(t, {
+    users: [me, me],
+    post: (sent) =>
+      sent.body.input_text === 'https://e.org/ends'
+        ? json(401, { error: { code: 'not_authenticated' } })
+        : json(202, RECEIPT),
+    statuses: [
+      status('failed', failed()),
+      'gone',
+      status(
+        'processing',
+        made().map((x) => ({ ...x, status: 'processing' as const })),
+      ),
+    ],
+    jobs: [job(), 'hang', job({ state: 'running' })],
+    jobHeld: (n) => (n === 3 ? jobOut : undefined),
+  });
+  await page.type(LINKS);
+  await page.enter();
+  await page.wait(0); // the save (failed), then its job
+  await act(async () => page.button(zh['error.retry'])?.click()); // queued (202): the save read at once
+  await settle();
+  await act(async () => navigate('/settings'));
+  await settle();
+  await page.wait(0); // its read: 404, off the home page
+  await act(async () => navigate('/')); // checked: its job read afresh, no answer
+  await settle();
+  assert.deepEqual([page.gets.length, page.jobGets.length], [2, 2]);
+  await page.type('https://e.org/ends');
+  await page.enter(); // the session ends meanwhile
+  await page.signIn(); // the same user again: its job read afresh again, its answer held
+  assert.equal(page.jobGets.length, 3);
+  await page.later(POLL_FOR_MS - 1_000); // the computer sleeps while its job is read
+  await act(async () => answerJob()); // running: its save read after it
+  await settle();
+  await page.wait(0);
+  assert.equal(page.gets.length, 3, 'the read made again');
+  await page.wait(POLL_FIRST_MS);
+  await page.wait(POLL_FIRST_MS);
+  assert.equal(page.gets.length, 5, 'followed an hour from that read, each second');
+});
+
+test('a failed save’s job asked again while its save read 404 off the home page: not read till back home, the read made again first, then its job', async (t) => {
+  // owner decision B: a 404 not checked holds every read of its receipt, its job's asked for before it included; back
+  // home the read that met it is made again first (not checked till then), its job's after it
+  const x = item({ id: 'x', status: 'failed', warnings: ['handler_error'], title: 'https://e.org/x' });
+  const page = await home(t, {
+    statuses: [status('failed', [x, stuck('b')]), 'gone', status('failed', [x, stuck('b')])],
+    jobs: ['fail', job()],
+  });
+  await page.type('https://e.org/x https://e.org/b 两篇');
+  await page.enter();
+  await page.wait(0); // the save (failed), then its job: no answer, asked again in three seconds
+  assert.equal(page.jobGets.length, 1);
+  await act(async () => page.button(AGAIN)?.click()); // its page fetched again: the save read at once
+  await settle();
+  assert.equal(page.refreshes.length, 1);
+  await act(async () => navigate('/settings'));
+  await settle();
+  await page.wait(0); // its read: 404, off the home page
+  assert.equal(page.gets.length, 2);
+  await page.wait(POLL_LATER_MS);
+  assert.equal(page.jobGets.length, 1, 'its job not read while the 404 waits for the home page');
+  await act(async () => navigate('/')); // checked: the read that met the 404 made again
+  await settle();
+  assert.equal(page.jobGets.length, 1, 'nor before the read made again');
+  await page.wait(0);
+  assert.deepEqual([page.gets.length, page.jobGets.length], [3, 2], 'the read made again, then its job');
+  assert.deepEqual(metas(page), [FAILED + zh['error.retry'], NEEDS + KEEP + AGAIN]);
+});
+
 test('a retried save read 404 off the home page: the read made again, not answered, is followed an hour from then and no longer', async (t) => {
   // fix round 2 R2-F04: only the read made again is made past the hour and begins an hour; the reads after it, while
   // the save is not answered, keep that hour
@@ -1967,9 +2121,13 @@ test('a retried save read 404 off the home page: the read made again, not answer
   await page.later(POLL_FOR_MS); // the computer sleeps before the save's turn comes
   await page.wait(0);
   assert.equal(page.gets.length, 3, 'the read made again: no answer');
+  // fix round 3 R3-F03: its hour begins once, with the read made again; the reads that fail after it renew nothing
+  const redone = Date.now();
+  assert.equal(keptReceipts()[0]?.deadline, redone + POLL_FOR_MS, 'followed an hour from the read made again');
   await page.wait(POLL_FIRST_MS);
   assert.equal(page.gets.length, 4, 'read again, a second on');
-  await page.later(POLL_FOR_MS); // the computer sleeps past the hour from the read made again
+  assert.equal(keptReceipts()[0]?.deadline, redone + POLL_FOR_MS, 'a read that failed renews nothing');
+  await page.later(POLL_FOR_MS - POLL_FIRST_MS); // the computer sleeps to the end of that hour, not a moment past
   for (const step of [0, POLL_FIRST_MS, POLL_SLOW_MS]) {
     await page.wait(step);
     assert.equal(page.gets.length, 4, `not past that hour (${step} ms on)`);
@@ -2146,6 +2304,40 @@ test('a save read 404 in a session that ended, answered while the home page chec
   await page.wait(POLL_FIRST_MS);
   assert.equal(page.gets.length, 3, 'ended: read no more');
   assert.deepEqual(metas(page).slice(-2), [zh['receipt.done'], zh['receipt.done']]);
+});
+
+test('a save read 404 whose session check finds the same user in another session, the page not caught up: back home, read again', async (t) => {
+  // owner decision B: a check that ends without saying the session is this one leaves the 404 for the home page, which
+  // checks the session and has the read that met it made again (here the page cannot take the other session yet)
+  const me = lin();
+  let asked = 0;
+  const page = await home(t, {
+    users: [me],
+    statuses: [
+      status('processing', [item({ status: 'processing' })]),
+      'gone',
+      status('completed', [item({ status: 'succeeded' })]),
+    ],
+    // the 404's check: another session's token; the page's own catching up: no answer; then the page's session again
+    me: () => (asked === 1 ? { ...me, csrf_token: 'another' } : me),
+    meWait: () => ((asked += 1) === 2 ? Promise.reject(new Error('no answer')) : Promise.resolve()),
+  });
+  await page.type('https://github.com/xxx/xxx');
+  await page.enter();
+  await page.wait(0);
+  await page.wait(POLL_FIRST_MS); // its read: 404, the session checked
+  assert.deepEqual([page.gets.length, asked], [2, 2]);
+  for (const step of [0, POLL_FIRST_MS, POLL_LATER_MS]) {
+    await page.wait(step);
+    assert.equal(page.gets.length, 2, `not read till the home page checks (${step} ms on)`);
+  }
+  await act(async () => navigate('/settings'));
+  await settle();
+  await act(async () => navigate('/')); // the session checked: this page's
+  await settle();
+  await page.wait(0);
+  assert.equal(page.gets.length, 3, 'the read that met the 404 made again');
+  assert.deepEqual(metas(page), [zh['receipt.done']]);
 });
 
 test("a save read 404 off the home page for a refresh's read, back home: the session ends before the read is made again, made once the same user is back", async (t) => {
@@ -3123,6 +3315,43 @@ test('a status read of an earlier session that answers late does not stop the fo
   assert.equal(page.rows().find((r) => r.title === 'https://github.com/xxx/xxx')?.meta, zh['receipt.done']);
 });
 
+test('a status read of an earlier session answered after the next session’s read: what it read is not shown', async (t) => {
+  // owner decision B: a read's answer acts only while its receipt's follower is the one that made it; the home page
+  // replaced it in the next session
+  const me = lin();
+  const held: ((response: Response) => void)[] = [];
+  const page = await home(t, {
+    users: [me, me],
+    post: (sent) =>
+      sent.body.input_text === 'https://e.org/ends'
+        ? json(401, { error: { code: 'not_authenticated' } })
+        : json(202, RECEIPT),
+    statuses: [status('processing', [item({ status: 'processing' })])],
+  });
+  await page.type('https://github.com/xxx/xxx');
+  await page.enter();
+  await page.wait(0);
+  const original = globalThis.fetch;
+  globalThis.fetch = (async (url: string, init?: RequestInit) =>
+    url.includes(`/ingestions/${ID}`)
+      ? new Promise<Response>((resolve) => held.push(resolve))
+      : original(url, init)) as typeof fetch;
+  await page.wait(1000); // a read on its way, held
+  await page.type('https://e.org/ends');
+  await page.enter(); // the session ends meanwhile
+  await page.signIn(); // the same user again: following starts again, its read held too
+  await page.wait(0);
+  assert.equal(held.length, 2);
+  await act(async () => held[1]?.(json(200, status('completed', [item({ status: 'succeeded' })]))));
+  await settle();
+  await act(async () => held[0]?.(json(200, status('processing', [item({ status: 'processing' })])))); // late
+  await settle();
+  globalThis.fetch = original;
+  assert.equal(page.rows().find((r) => r.title === 'https://github.com/xxx/xxx')?.meta, zh['receipt.done']);
+  await page.wait(POLL_FIRST_MS);
+  assert.equal(held.length, 2, 'read no more');
+});
+
 test('the same user in a new session: the draft can come back at once, even if the page cannot catch up yet', async (t) => {
   let asked = 0;
   const me = lin();
@@ -3874,6 +4103,24 @@ test('a job not read (no answer) is asked again while the save is followed', asy
   assert.deepEqual(metas(page), [FAILED, FAILED], 'no remedy before the job is known');
   await page.wait(3000);
   assert.equal(page.jobGets.length, 2);
+  assert.deepEqual(metas(page), [FAILED + zh['error.retry'], FAILED]);
+});
+
+test('a failed save whose job read fails as its hour ends is not asked again past it: back home, its job read at once', async (t) => {
+  // owner decision B: a job is asked again only while the read can be made in its hour; one that cannot waits for the
+  // home page, which reads it at once (nothing left asked past its hour holds that read back)
+  const page = await home(t, { statuses: [status('failed', failed())], jobs: ['fail', 'fail', job()] });
+  await page.type(LINKS);
+  await page.enter();
+  await page.wait(0); // the save (failed), then its job: no answer, asked again in three seconds
+  await page.later(POLL_FOR_MS - 2_000); // the computer sleeps: two seconds of its hour left
+  await page.wait(0); // asked again: no answer, and three seconds on is past its hour
+  assert.equal(page.jobGets.length, 2);
+  await act(async () => navigate('/settings'));
+  await settle();
+  await act(async () => navigate('/')); // its hour not over yet: its job read at once
+  await settle();
+  assert.equal(page.jobGets.length, 3);
   assert.deepEqual(metas(page), [FAILED + zh['error.retry'], FAILED]);
 });
 
@@ -5080,6 +5327,46 @@ test('a read begun before the answer, landing after it, does not give the retry 
   assert.equal(page.gets.length, 3);
   assert.deepEqual(metas(page), [zh['state.processing.processing'], zh['state.processing.processing']]);
 });
+
+for (const ends of ['answered', 'failed', 'given up'] as const) {
+  test(`fetched again while a read of the save is out (${ends}): no read beside it; the one asked made once it ends`, async (t) => {
+    // owner decision B (one read under way for a receipt at a time): the read the answer asks for waits for the read
+    // under way, however that one ends, and is made at once then
+    let land = () => {};
+    const going = [article('a', { status: 'processing' }), stuck('b')];
+    const page = await home(t, {
+      statuses: [
+        status('processing', going),
+        ends === 'failed' ? 'fail' : status('processing', going),
+        status('processing', [article('a', { status: 'processing' }), article('b', { status: 'processing' })]),
+      ],
+      held: (n) => (n === 2 && ends !== 'given up' ? new Promise<void>((resolve) => (land = resolve)) : undefined),
+    });
+    await page.type('https://e.org/a https://e.org/b 两篇');
+    await page.enter();
+    await page.wait(0);
+    page.hang(ends === 'given up');
+    await page.wait(POLL_FIRST_MS); // the next read begins, its answer held
+    assert.equal(page.gets.length, 2);
+    await act(async () => page.button(AGAIN)?.click());
+    await settle();
+    assert.equal(page.refreshes.length, 1);
+    await page.wait(0);
+    assert.equal(page.gets.length, 2, 'no read beside the one under way');
+    page.hang(false);
+    if (ends === 'given up') await page.wait(READ_WAIT_MS - 1);
+    assert.equal(page.gets.length, 2, 'nor while it is out');
+    if (ends === 'given up') await page.wait(1);
+    else {
+      await act(async () => land());
+      await settle();
+    }
+    assert.equal(page.gets.length, 2);
+    await page.wait(0);
+    assert.equal(page.gets.length, 3, 'the read asked made at once, that one ended');
+    assert.deepEqual(metas(page), [zh['state.processing.processing'], zh['state.processing.processing']]);
+  });
+}
 
 test('fetched again late in its hour: the save is followed an hour from the answer, each second at first', async (t) => {
   const page = await home(t, {
