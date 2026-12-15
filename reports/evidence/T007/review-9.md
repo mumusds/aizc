@@ -418,3 +418,14 @@
 2. 加上新用例，两个都被 R8-F01 的用例杀死（`mutants.log`，SHA-256 `b97590ad60f6cded4ee682a7299137078f4a9fec5c44d0d70e6b18b1d5e1efa5`）。产品代码没改，以前各轮的变异体不重跑（用例只增不减）。
 3. `tests/integration/test_jobs.py` 159 个、`tests/security/test_structure_job.py` 90 个通过（两个进程）；ruff、格式、mypy、manifest 通过。整批 265 秒。
 
+### 修复单元第 1 轮：1 中，已修复
+
+审核 `57bbf9e1..f5eccb51`（xhigh，gpt-6.3-astra：审核目录 `codex-review-20261215T044516Z-r1.s9P92E` 里 `codex.log` 的 `model:` 行；启动脚本 `reports/runtime/t007s9-fix/review-r1.sh`，SHA-256 `87118ba8a9d09387d3b989cf0bac070105420fa08916e0b8d8243d8513b1fbbd`）。`reports/runtime/t007-review/t007s9fix-r1.json`（`review.json` 的副本，SHA-256 `c2cdfa91c9bc93c2d74748d09105486e38866eac53f06d096cda9f82966784c1`）：要修改，0 高 1 中 0 低，没有跟进。结论里核对了原有断言都保留，159 与 90 的用例数、提交范围与 `MANIFEST.json` 都与记录一致。核实成立：
+
+- **R1-F01（中，只涉及用例）同键竞争用例看不出调用提前提交了调用方的事务，也没有保存点的情形。** 新加的断言都在 `engine.begin()` 退出以后：`enqueue_unless_taken` 什么也没插入时执行 `COMMIT`（或 `Connection.commit()`）再返回，调用方先排的任务提前落库，竞争方的任务不变，断言照样通过。核实（`reports/runtime/t007s9-fix/r1/gap-before.log`，SHA-256 `aaa9a8a92c5e80c029fc9982a3d90709b607b53c68db5cfa1d6538757c511a09`）：这两个变异体在 `f5eccb51` 的 `tests/integration/test_jobs.py` 上都存活，159 个通过。修复：用例分两组参数，在事务里调用、在事务的一个保存点里调用；调用方在调用以前排一个自己的键的任务，保存点的那一组在保存点里再排一个；调用返回以后、事务提交以前，经另一个连接断言这两个都看不见；提交以后，事务里的那个在，保存点的那组两个都在，载荷不变。ADR-062 验收改为“调用方的事务既不被提交也不被回滚，照常由调用方提交（它在调用以前、在调用所在的保存点里排的任务，调用返回时还没提交，提交以后都在）”。
+
+**修复 `bf03b328`**（只改用例、ADR-062 验收一句与重新生成的 `MANIFEST.json`）。证明（`reports/runtime/t007s9-fix/r1/`；`run.sh` SHA-256 `6385693d9864c1cde4bfc7d2275d2c2ff6987dbdfcedf85f62375365e7c7e9ed`，`mutants.py` SHA-256 `e0506a14867d0f1dd1d2d6e837db23ed2c919c22629e3c106d61f249b80ce2a2`，`tests.patch` SHA-256 `a60d4b0bf46f857932baba7520406904e67929253141463a414d0f3cd4b1210f`，`code.patch` SHA-256 `ddf68e00d87b4c9f011c3a05180c9f53102b6452eb4f5168179892e5fcb10c24`，`manifest.patch` SHA-256 `dff3543e330adc7a2c7f3f6d5e8087c93d4e5da570fe873aaee91688fae654e5`；输出 `run.out` SHA-256 `a754875c6cd1bd7dcb07f09deff9f93fe50f7cce82becd09993dc967ab85f88b`；提交里的改动与三个补丁逐字节相同）：
+1. 缺口：见上。
+2. 加上新用例，5 个变异体都被杀（`mutants.log`，SHA-256 `c7955064ef03dad9be7f00ee1f285ae6303ae1377808849fc41f3ee5a60e1764`）：提前提交两个（`COMMIT`、`Connection.commit()`），回滚到调用方的保存点（`ROLLBACK TO SAVEPOINT sa_savepoint_1`），上一次的两个回滚（`Connection.rollback()`、`ROLLBACK`）。批次带 `-x`，保存点的变异体停在第一组（那里没有这个保存点，执行出错）；另用 `nested.sh`（SHA-256 `ee4b47de230300b90743f3c8cead0cd1f6e609a377d5c32d87a9354cc85470dd`）只跑这条用例，保存点的那一组照样失败（“the caller's own jobs are gone: rolled back”）（`nested.out`，SHA-256 `50b26a2e6147a452ed804f3571d120214e1eff7b1a7b6ac9e82b0c2c676ea0f2`；跑完还原 `jobs.py`）。
+3. `tests/integration/test_jobs.py` 160 个通过；ruff、格式、mypy、manifest 通过。产品代码没改，`tests/security/test_structure_job.py` 不重跑。整批 286 秒。
+
