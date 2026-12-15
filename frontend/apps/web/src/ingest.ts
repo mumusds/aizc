@@ -208,15 +208,20 @@ function resume() {
     if (held) {
       // a 404 whose session was not checked (off the home page, or the session ended meanwhile): checked now (the home
       // page's own check), the read that met it is made again, held till it is (follow: an hour more from then for one
-      // past its hour)
+      // past its hour, not from now); after a retry, that read comes after its job's (below)
       store.checking.set(receipt.id, held);
-      if (receipt.phase === 'saved' && ingestion) follow(receipt.id, ingestion, 0, session, true);
-      else store.checking.delete(receipt.id);
+      if (receipt.phase !== 'saved' || !ingestion) store.checking.delete(receipt.id);
+      else if (!receipt.recheck) {
+        follow(receipt.id, ingestion, 0, session, true);
+        continue;
+      }
     }
     if (receipt.phase !== 'saved' || !ingestion) continue;
     if (receipt.recheck) {
-      // after a retry, what was read of it before may be old by now: its job, then its save, read afresh first
+      // after a retry, what was read of it before may be old by now: its job, then its save, read afresh first; one
+      // whose 404 was not checked stays held, its save's read after the job's the one made again (readJob)
       stop(receipt.id);
+      if (held) store.checking.set(receipt.id, held);
       update(receipt.id, () => ({ recheck: 'job', deadline: Math.max(receipt.deadline, Date.now() + POLL_FOR_MS) }));
       readJob(receipt.id, session);
       continue;
@@ -503,9 +508,10 @@ function readJob(id: number, session: number) {
         const jobState = { state: answer.state, attempt: answer.attempt };
         update(id, (r) => ({ jobState, recheck: r.recheck ? 'save' : null }));
         const now = find(id);
-        // queued again elsewhere, or done since the save was read: the save is read again
+        // queued again elsewhere, or done since the save was read: the save is read again (the read that met a 404,
+        // made again, for one held since: resume)
         if (now?.ingestion && (now.recheck || AGAIN.has(jobState.state) || stale(now)))
-          follow(id, now.ingestion, now.recheck ? 0 : POLL_LATER_MS, session);
+          follow(id, now.ingestion, now.recheck ? 0 : POLL_LATER_MS, session, store.checking.has(id));
         settleTitles(session);
       },
       (failure: unknown) => {
@@ -535,7 +541,8 @@ function readJob(id: number, session: number) {
               const kept = find(id);
               if (!kept) return;
               update(id, (r) => ({ jobState: { state: GONE, attempt: 0 }, recheck: r.recheck ? 'save' : null }));
-              if (kept.recheck && kept.ingestion) follow(id, kept.ingestion, 0);
+              if (kept.recheck && kept.ingestion)
+                follow(id, kept.ingestion, 0, store.current?.() ?? -1, store.checking.has(id));
             },
             (unanswered) => {
               if (unanswered) askAgain();
