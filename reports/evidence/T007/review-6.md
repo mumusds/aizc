@@ -420,3 +420,33 @@ ADR-059 第 1 条与验收随之修改；新用例：重定向到有孤立 `%`�
 - 丙：本片维持 BLOCKED，先处理第 1–5 片（它们也在等所有者），以后再定。
 
 我的建议是甲：剩下的缺陷集中在 B 没有收进来的两块，修法明确，且收口复核只审修复差异；收口复核仍不过就停下，转乙。
+
+### 所有者选甲：把任务 404 的核对与重查的读收进跟随者（2026-12-15）
+
+所有者审阅第 5 轮的剩余设计问题以后选了甲：在方案 B 的范围里把任务 404 的会话核对纳入跟随者；确认任务不存在以后取消并阻止之后无效的任务读；写明读的原因与重查阶段的归属，标题补读不提前消费 `fresh`、`redo`；每张回执至多一个定时器、一个进行中的状态读；测试替身要能观察请求取消、会话核对次数与交错顺序；先写 R5-F01 至 R5-F04 的复现与回归，并核实 R5-F02 在真实后端能否发生；全部用例照旧验收，不删断言；不加状态机框架、不做无关重构、不扩大范围。之后只做一次独立收口复核，不重置轮数；收口复核仍有高、中级问题就维持 BLOCKED，报告剩余问题与乙的具体产品影响，不改 ADR-059、ADR-040 的语义。
+
+**修复 `b570096c`**（`ingest.ts`、`receipts.test.tsx`）：
+
+- R5-F01：任务读 404 的核对归跟随者（`jobChecks`，每次核对一项）。核对没有答复时，只有跟随者仍是发出那次读的那个、且这项核对还在，才再问任务；跟随者被停掉或换掉、或核对已被“任务不存在”结束，都不再问。查过仍是这个会话，就是任务不存在（`jobGone`，不论是哪个跟随者的核对查到的，任务 404 说的是任务本身）：当前跟随者中止进行中的任务读（答复不再采用）、丢掉排着的任务读（包括退避）、结束它别的任务核对；重查转到读存入，否则照常 `pump`。首页外的任务 404 不核对、不再问（`store.confirm` 不在），回首页时由恢复重新读任务。
+- R5-F02：一次存入读的作用由它开始时的原因决定（`readSave` 的说明）：重做 404 的那次读（`redo`）；重查到了存入阶段的那次读（`ends`：只有它结束重查，`fresh` 时它是重试回执重做的读，越过一小时也做、从那时起跟一小时）；其余的读（自己的定时、标题补读、重新抓取的答复）只按一小时跟随，不消费这些标记。原来按读开始时的阶段 `stage` 决定是否结束重查，现在与 `fresh` 共用同一个 `ends`。标题补读不选正在重查的回执（它先读任务，任务读完以后它自己的存入读再定标题）。
+- R5-F03：旧会话任务 404 的用例断言全程不多发会话核对（`page.checks()` 与发出前相同）。
+- R5-F04：测试替身记录每个状态读与会话核对的开始、答复、放弃（`events`），以及同时在外的状态读的最大个数（`mostOut()`）；会话切换的用例断言旧会话的读在新会话的读开始以前已放弃（`['job 1', 'job 1 given up', 'job 2']`），同时在外至多一个；存入读迟到的两个用例断言两个旧读的 `signal` 都已中止。
+
+**没有采用的写法。** 在 `want`、`askAgain` 或 `resume` 里一律拒绝任务已不存在的回执的任务读，会让现有用例“a retried save whose job’s check is given up while its next read is due: back home, its job read afresh and asked again is made, not dropped”（R3-F01）失败：回首页重查时重新读任务是 ADR-059 第 2 条要的（别的标签页可能已重试过），不是无效的读。所以“阻止之后无效的任务读”落在 GONE 以前就有的那些读上（进行中、排着、别的核对没有答复时会补的），首页恢复开始的新一轮重查照旧先读任务。另外试过把 `retryJob` 的 404 也改走 `jobGone`：它在变异测试里存活，按代码也与原写法等价（重试只在任务已读到失败、回执不在重查时提供，那时这张回执没有进行中、排着或在核对的任务读，`jobGone` 多做的几件事都落空），按“不做无关重构”撤回。
+
+**R5-F02 在真实后端能否发生。** 审核注明该组合用了带 `resource_id` 的失败项。用后端探针核实（`reports/runtime/t007s6-fix3/`：`probe_r5f02_a.py` SHA-256 `58652149987fdfd3b5b2208480ad40175293f9a212ac9b4d06d621c0759380c6`、`probe_r5f02_b.py` `1a5f354cd5de2c7a519cb0f1fa2a284c6fb498e750bb0780032603236049fdd7`、`probe.sh` `2857f436d792f54b1f46953ee184334346fd1754918edd65e8b8e86713ce7c4f`，输出 `probe.out` `40429f3fab3c206b4f88f1e13ebd5bab1a7ce68ffbff23be7b5437210f07f60f`；2 passed，退出码 0；探针临时复制进 `tests/security` 跑一次后删去，不入库）：任务的条目只在 `worker.Done` 的写回里做成，写回与任务成功一起提交、要么都不提交，一次做成两个条目以后失败的尝试留下的两个条目都没有 `resource_id`，最终失败以后仍然没有，状态 `failed`，重试 202；有网页取不到（FETCH_BLOCKED）的存入是 `partial`、条目带资源、首个任务成功，重试 409 `invalid_state`。`retryJob` 只接受失败的 INGEST 任务，所以被重查的回执没有带资源的条目，标题与重新抓取都选不到它：R5-F02 在真实后端到达不了。修复照旧保留，作为前端自身的不变量（读的原因决定作用），不依赖后端的这一性质。
+
+**用例。** 先在 `79790e7a` 的代码上写复现，逐个单独跑，全部失败在要护的断言上（`reports/runtime/t007s6-fix3/run.out`）：
+
+- R5-F01：“a retried save’s job read afresh fails and is asked again, then the earlier job read’s check finds the job gone: no job read after”（“read no more (3000 ms on)” 任务读 `[3, 4]` 对 `[3, 3]`）；“a save’s job read 404 twice, …: its job not asked again”两种先后（“its job not read again (3000 ms on)” 3 对 2，各一）；“a retried save’s job read afresh still out when the earlier job read’s check finds the job gone: that read is given up, its answer not taken”（2 对 3）。
+- R5-F02：“a retried save rechecked while two titles differ: the title is read through another save, and its own read after its job’s is made past its hour”（读的是重查中的回执，不是另一张）；“a retried save fetched again while its job is read afresh: that read takes nothing of the recheck, whose own read is made past its hour”（“the read made again, past its hour” 3 对 4）。
+- R5-F03、R5-F04 改的是现有用例的断言（旧代码在这两处本来就对，它们护住下面的变异体）。
+
+另为第一批存活的两个变异体补了用例（它们护的规则旧代码已有，是原来的覆盖缺口）：“a failed save’s job read 404 off the home page: not asked again there; back home its job is read afresh”；“a retry queued while a read of the save asked for its page’s fetch is out: that read, begun before, does not end the recheck”。`twiceBack` 系列（R2-F01、R3-F01、R3-F02）里第二次核对现在被第一次的 GONE 结束、不再问，只改了说明，断言不变。回执用例 206 个全部保留，没有删、没有放宽断言，共 214 个。
+
+**证明**（`reports/runtime/t007s6-fix3/` 与 `r2/`；提交 `b570096c` 相对 `79790e7a` 的改动与 `r2/code.patch` SHA-256 `7547956cf611f0771a0aeb3d32fb4e241902231e73eb19c1fc4248cd17e3d0ee`、`r2/tests.patch` `76307096ee707edd60bb722dedc650dec3ec34b689f2865bb5599dff36d96725` 逐字节相同）：
+
+- 第一批（`run.sh` `29395e03e907f23b7a67ae28c02e1a8b899ceb7b50e97b3522b4c943076a23a1`，输出 `run.out` `5b7046a0a189fec01222f2a0237c212d1d92d4ba581884a9fff7ab3e1d104d40`，`code.patch` `aa2177e8dc89d1896bb367fbf8494354a09fb38bfd5a41b3664a1419f0668773`，`tests.patch` `839be6c0ce4df265f0f712e8ef68a8216fd3e008c8cbf1202304f9edf18ea7c1`，`mutants.py` `965489ed561f507d317cb7d6889fc2bb11ee0ffbb23d0665d0694c79ade60ecf`，日志 `mutants.log` `9ae3deb78eea12b52e9ef57640fa92034085a46a7e18a3916f28d8c54db72d48`）：上面六个新用例在旧代码上逐个失败；变异体 18 个（R5-F01 的五种去法与“只认自己跟随者的核对才能定 GONE”、首页外任务 404 再问、`retryJob` 的 404 不经 `jobGone`、R5-F02 的两种去法与“读开始以前的阶段结束重查”、R5-F03、R5-F04，以及第 5 轮以前五条规则在这次写法上的对应），15 个被抓到，3 个存活；B 类 web 单元测试 848 个全部通过（回执 212 个），`tsc --noEmit`、prettier、eslint 退出码 0，`verify.py --profile manifest` PASS（288 个文件）。
+- 第二批（`r2/run.sh` `09b8d48e9484e943e4c665ef7b39301d9c835884038804ba70888bc95b6b1a08`，输出 `r2/run.out` `3d7a3e0845ba643c8d7ceeeae84622a0152db2df4be1004f5a4ff539e237d67f`，`r2/mutants.py` `01daa32d6104ff9928723a33ae6dcee973caefda0b0ffcd8f907683cab959b0e`，日志 `r2/mutants.log` `2864e8de062eaa571d5af60684d2516495ba677159cc1327f877a1e19c124fac`）：`retryJob` 那一个是等价改动，撤回改动、去掉它；另两个由补的两个用例抓到（2/2），其余 15 个代码没动、用例只增不减，不重跑。B 类 web 单元测试 850 个全部通过（回执 214 个），`tsc --noEmit`、prettier、eslint 退出码 0，manifest PASS。整批 50 秒。
+
+**审核轮数。** 不重置：本次修复五轮依次 3、4、3、4、4 中，停审以后只做一次收口复核，只审第 5 轮以后的修复差异（`79790e7a..` 本记录）；有任何高、中级问题即维持 BLOCKED，不再修补。
