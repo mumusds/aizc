@@ -158,13 +158,11 @@ def texts(seen: list[tuple[str, str]]) -> list[str]:
 
 
 @pytest.mark.parametrize(
-    ("html", "expected", "noise"),
-    [(BLOG, BLOG_BLOCKS, BLOG_NOISE), (WECHAT, WECHAT_BLOCKS, WECHAT_NOISE)],
+    ("html", "expected"),
+    [(BLOG, BLOG_BLOCKS), (WECHAT, WECHAT_BLOCKS)],
     ids=["a blog", "a WeChat article, its body hidden by a style"],
 )  # fmt: skip
-def test_body_retention_is_whole_and_no_noise_is_shown(
-    html: str, expected: list[tuple[str, str]], noise: list[str]
-) -> None:
+def test_body_retention_is_whole_and_no_noise_is_shown(html: str, expected: list[tuple[str, str]]) -> None:
     """docs/10 section 5: retention = golden characters kept / golden characters; residue = noise characters shown /
     characters shown (docs/19: retention at least 99 %, residue at most 1 %; on these samples, all and none). Block by
     block in document order, what is shown is the golden blocks and nothing else: each one's type and text, each image
@@ -172,7 +170,7 @@ def test_body_retention_is_whole_and_no_noise_is_shown(
     seen = visible(cleaned(html))
     golden, shown_texts = texts(expected), texts(seen)
     assert sum(len(g) for g in golden if g in shown_texts) / sum(len(g) for g in golden) == 1.0
-    assert residue(noise, golden, shown_texts) == 0.0
+    assert residue(golden, shown_texts) == 0.0
     assert seen == expected
 
 
@@ -180,48 +178,53 @@ def _squeezed(text: str) -> str:
     return "".join(text.split())  # whitespace of any kind (U+00A0, U+3000 too) left out
 
 
-def residue(noise: list[str], golden: list[str], seen: list[str]) -> float:
+def residue(golden: list[str], seen: list[str]) -> float:
     """Noise characters shown / characters shown (docs/10 section 5), whitespace not counted: the blocks `seen` read
-    on one after another, the characters the golden text accounts for, in order, taken out (split over blocks, or
-    with something shown between its parts, review R1 F04, R2 F03), a character shown is noise when it is in a run of
-    4 of a noise's characters (all of a shorter noise) shown there, each time it is (a noise split over blocks or
-    lines, shown in part, or shown twice is found; a run the golden text holds is not noise) (R8-F03, closing check
-    C-F05)."""
+    on one after another, a character shown is noise when the golden text, matched to them in order (difflib), does
+    not account for it, whatever noise it is. Golden text split over blocks, or with something shown between its
+    parts, is the golden text's; a noise split, shown in part or twice counts each character shown; with all the
+    golden text shown (retention, checked with it) the count is never less than what is shown besides it (R8-F03,
+    closing check C-F05; review R1 F04, R2 F03, R3 F02: a noise looked for by its own runs once the golden text was
+    matched could be missed, a character of it matched to the golden text)."""
     joined = "".join(map(_squeezed, seen))
-    kept = list(joined)
     matcher = difflib.SequenceMatcher(None, "".join(map(_squeezed, golden)), joined, autojunk=False)
-    for match in matcher.get_matching_blocks():
-        kept[match.b : match.b + match.size] = "\0" * match.size
-    rest = "".join(kept)
-    covered: set[int] = set()
-    for each in map(_squeezed, noise):
-        for run in {each[i : i + 4] for i in range(len(each) - 3)} if len(each) >= 4 else {each}:
-            at = rest.find(run)
-            while at != -1:
-                covered.update(range(at, at + len(run)))
-                at = rest.find(run, at + 1)
-    return len(covered) / sum(len(_squeezed(text)) for text in seen)
+    return (len(joined) - sum(match.size for match in matcher.get_matching_blocks())) / len(joined)
 
 
 @pytest.mark.parametrize(
-    ("html", "golden", "noise", "added", "count"),
-    [(BLOG, BLOG_GOLDEN, BLOG_NOISE, ["Buy our\ncourse"], 12), (BLOG, BLOG_GOLDEN, BLOG_NOISE, ["Buy our"], 6),
-     (BLOG, BLOG_GOLDEN, BLOG_NOISE, ["Buy", "our course"], 12), (BLOG, BLOG_GOLDEN, BLOG_NOISE, ["Ho\nme"], 4),
-     (WECHAT, WECHAT_GOLDEN, WECHAT_NOISE, ["长按识别二维码\n关注我们"], 11),
-     (WECHAT, WECHAT_GOLDEN, WECHAT_NOISE, ["长按识别"], 4), (WECHAT, WECHAT_GOLDEN, WECHAT_NOISE, ["长按\n识别"], 4),
-     (WECHAT, WECHAT_GOLDEN, WECHAT_NOISE, ["长按", "识别"], 4), (BLOG, BLOG_GOLDEN, BLOG_NOISE, ["Home", "Home"], 8)],
+    ("html", "golden", "added", "count"),
+    [(BLOG, BLOG_GOLDEN, ["Buy our\ncourse"], 12), (BLOG, BLOG_GOLDEN, ["Buy our"], 6),
+     (BLOG, BLOG_GOLDEN, ["Buy", "our course"], 12), (BLOG, BLOG_GOLDEN, ["Ho\nme"], 4),
+     (WECHAT, WECHAT_GOLDEN, ["长按识别二维码\n关注我们"], 11),
+     (WECHAT, WECHAT_GOLDEN, ["长按识别"], 4), (WECHAT, WECHAT_GOLDEN, ["长按\n识别"], 4),
+     (WECHAT, WECHAT_GOLDEN, ["长按", "识别"], 4), (BLOG, BLOG_GOLDEN, ["Home", "Home"], 8)],
     ids=["a blog's, split", "a blog's, in part", "a blog's, over two blocks", "a blog's, 4 split in a block",
          "a WeChat article's, split", "a WeChat article's, in part", "a WeChat article's, 4 split in a block",
          "a WeChat article's, 4 over two blocks", "a blog's, shown twice"],
 )  # fmt: skip
 def test_the_residue_counts_noise_split_over_lines_or_blocks_or_cut_short(
-    html: str, golden: list[str], noise: list[str], added: list[str], count: int
+    html: str, golden: list[str], added: list[str], count: int
 ) -> None:
     """The residue the test above checks finds noise shown split over lines or blocks, or only in part (R8-F03,
     closing check C-F05): with none shown on the page, what is added is all of it."""
     seen = texts(visible(cleaned(html)))
-    assert residue(noise, golden, seen) == 0.0
-    assert residue(noise, golden, [*seen, *added]) == count / sum(len(_squeezed(text)) for text in [*seen, *added])
+    assert residue(golden, seen) == 0.0
+    assert residue(golden, [*seen, *added]) == count / sum(len(_squeezed(text)) for text in [*seen, *added])
+
+
+@pytest.mark.parametrize(
+    ("html", "golden", "noise"),
+    [(BLOG, BLOG_GOLDEN, BLOG_NOISE), (WECHAT, WECHAT_GOLDEN, WECHAT_NOISE)],
+    ids=["a blog", "a WeChat article"],
+)  # fmt: skip
+def test_the_residue_counts_each_noise_wherever_it_is_shown(html: str, golden: list[str], noise: list[str]) -> None:
+    """Review R3 F02: each of the sample's noises shown as a block of its own at each place among the blocks (before
+    the first and after the last too) counts all its characters, none of them taken for the golden text's."""
+    seen = texts(visible(cleaned(html)))
+    for each in noise:
+        for at in range(len(seen) + 1):
+            shown = [*seen[:at], each, *seen[at:]]
+            assert residue(golden, shown) == len(_squeezed(each)) / sum(map(len, map(_squeezed, shown))), (each, at)
 
 
 def test_the_check_by_blocks_sees_blocks_made_wrong() -> None:
@@ -246,7 +249,7 @@ def test_the_check_by_blocks_sees_blocks_made_wrong() -> None:
         lines = [line for b in walked if b["type"] != "image" for line in b["text"].split("\n") if line]
         images = [b["attrs"]["src"] for b in walked if b["type"] == "image"]
         assert (lines, images) == (WECHAT_GOLDEN, [image["attrs"]["src"]])
-    assert residue(WECHAT_NOISE, WECHAT_GOLDEN, texts(visible([first, noisy, second, promotion]))) > 0
+    assert residue(WECHAT_GOLDEN, texts(visible([first, noisy, second, promotion]))) > 0
 
 
 def test_the_residue_does_not_count_the_golden_text_split_over_blocks() -> None:
@@ -256,9 +259,9 @@ def test_the_residue_does_not_count_the_golden_text_split_over_blocks() -> None:
     seen = texts(visible(cleaned(BLOG)))
     at = seen.index("It is not a separate database; queries stay in SQL.")
     split = [*seen[:at], "It is not a separate", "database; queries stay in SQL.", *seen[at + 1 :]]
-    assert residue(BLOG_NOISE, BLOG_GOLDEN, split) == 0.0
+    assert residue(BLOG_GOLDEN, split) == 0.0
     noisy = [*seen[:at], "It is", "Home", "not a separate database; queries stay in SQL.", *seen[at + 1 :]]
-    assert residue(BLOG_NOISE, BLOG_GOLDEN, noisy) == 4 / sum(len(_squeezed(text)) for text in noisy)
+    assert residue(BLOG_GOLDEN, noisy) == 4 / sum(len(_squeezed(text)) for text in noisy)
 
 
 def test_the_blog_s_marks_code_and_metadata() -> None:
@@ -456,11 +459,10 @@ def test_a_main_the_page_names_around_a_list_s_items_is_read_as_the_list_s_own()
     loose = cleaned("<ol start=7><li>前</li><del role=main>独立正文</del><li>后</li></ol>")["blocks"]
     assert shape(loose) == [("list", "", [("list_item", "", [("paragraph", "独立正文")])])]
     assert loose[0]["attrs"] == {"ordered": True, "start": 7}
-    assert [b["attrs"].get("marks") for b in canonical.walk(loose)] == [
-        None,
-        None,
-        [{"type": "del", "start": 0, "end": 4}],
-    ]
+    whole = [{"type": "del", "start": 0, "end": 4}]
+    assert [b["attrs"].get("marks") for b in canonical.walk(loose)] == [None, None, whole]
+    # review R3 F01: located at the main, the marked element it is in, as what is loose among items in it is
+    assert [b["origin"]["locator"] for b in canonical.walk(loose)][2] == "ol > del"
 
 
 def test_a_main_the_page_names_in_a_container_in_a_list_is_read_alone() -> None:

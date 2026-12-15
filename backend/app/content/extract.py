@@ -606,9 +606,10 @@ class _Cleaner:
         or a link around items) is one of the list's own: the element's mark, if it has one, is on each item, and on
         what is in it but not in an item, read as a container's (step 4), where the page has it (closing check
         C-F04). What is loose is read here, not in a function of its own: a list straight in a list costs the call
-        stack what an element does (closing check C-F03). `within`: only these of what is in it (the body the page
-        names its main, an inline element in the list: _root), read as the list's own; `outer`: the marked elements
-        between the list and them, outermost first, whose marks are already on (review R2 F02)."""
+        stack what an element does (closing check C-F03). `within`: only these of what is in it (what the body the
+        page names its main holds, an inline element in the list: _root), read as the list's own; `outer`: the marked
+        elements between the list and them, the body itself too, outermost first, whose marks are already on (review
+        R2 F02, R3 F01)."""
         items: list[dict[str, Any]] = []
         loose: list[PageElement] = []
         sources = [tag, *outer]  # where what is loose is: the list, or the marked elements it is in, innermost last
@@ -785,7 +786,8 @@ def extract(html: str, url: str, xhtml: bool = False) -> dict[str, Any]:
     root = _root(soup)
     # the body the page names its main, an inline element in a list (around its items, or loose in it) with nothing
     # but inline elements between: read as the list's own, its items and what is not in one as the list reads them,
-    # its mark on each, what is loose located at the marked element it is in (review R1 F02, R2 F01, R2 F02)
+    # its mark on each, what is loose located at the marked element it is in, the body too (review R1 F02, R2 F01,
+    # R2 F02, R3 F01)
     holder = next((node for node in root.parents if not _flows(node)), None) if _flows(root) else None
     listed = holder if holder is not None and holder.name in ("ul", "ol") else None
     between: list[Tag] = []  # the inline elements between the list and the body, innermost first
@@ -794,15 +796,15 @@ def extract(html: str, url: str, xhtml: bool = False) -> dict[str, Any]:
             break
         between.append(node)
     for node in reversed([root, *root.parents]):  # the body in a link, or a link itself: its mark is on its blocks
-        kind = _written_mark(node) if node.name not in BLOCKS and not (listed is not None and node is root) else None
+        kind = _written_mark(node) if node.name not in BLOCKS else None
         if kind is not None:
             cleaner.around.append(kind)
         # the body the page names its main in a heading (_root): its text is the heading's, but in a block that is no
         # container in it (a quote, a list, a figure), as _Cleaner.of reads it (review R1 F01)
         cleaner.level = HEADINGS.get(node.name, None if node.name in OWN_BLOCKS else cleaner.level)
     if listed is not None:
-        marked = [node for node in reversed(between) if _written_mark(node) is not None]
-        blocks = cleaner.list_of(listed, [root], marked)
+        marked = [node for node in reversed([root, *between]) if _written_mark(node) is not None]
+        blocks = cleaner.list_of(listed, list(root.children), marked)
     else:
         blocks = cleaner.blocks_of(root.children, root)
     _number(blocks)
