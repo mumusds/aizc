@@ -564,16 +564,42 @@ class Uncomparable:
     __ne__ = __eq__
 
 
-@pytest.mark.parametrize("bad", ["None", "a block that fails a comparison"])
+BAD = ["None", "a block that fails a comparison", "a block with no list of children"]
+
+
+def bad_block(bad: str, parent: Any = None) -> Any:
+    """What lies past a limit: no block at all, a block that fails any comparison, a block whose children are no list
+    (review R3-01), or its own parent."""
+    if bad == "None":
+        return None
+    if bad == "a block that fails a comparison":
+        return Uncomparable()
+    if bad == "a block with no list of children":
+        return block("paragraph", "坏", children=None)
+    return parent
+
+
+@pytest.mark.parametrize("bad", BAD)
 @pytest.mark.parametrize("where", ["top", "nested"])
 def test_a_bad_block_past_the_limit_is_never_looked_at(where: str, bad: str) -> None:
     # closing check CLOSE-01: past the limit nothing is read, not by a scan of a whole level either (`None in
     # children`, `{} in children` run in C: a line count does not see them, and a None no scan for something else,
     # review R1-01); the refusal is the limit's, not the bad block's
-    siblings: list[Any] = [block("paragraph", "叶")] * 30_000 + [None if bad == "None" else Uncomparable()]
+    siblings: list[Any] = [block("paragraph", "叶")] * 30_000 + [bad_block(bad)]
     doc = copy.deepcopy(FIXTURE)
     doc["blocks"] = siblings if where == "top" else [block("list", "", id="b_wide", children=siblings)]
     assert code(lambda: canonical.checked(doc)) == canonical.LIMIT
+
+
+@pytest.mark.parametrize("bad", ["None", "a block with no list of children"])
+@pytest.mark.parametrize("where", ["top", "nested"])
+def test_a_bad_first_block_of_a_level_past_the_limit_is_refused_for_what_it_is(where: str, bad: str) -> None:
+    # the walk reads block by block (ADR-054 point 3): a bad block before the limit is refused for what it is, though
+    # its level holds more blocks than the limit; no count of a whole level comes first (review R3, a follow-up)
+    siblings: list[Any] = [bad_block(bad)] + [block("paragraph", "叶")] * 30_000
+    doc = copy.deepcopy(FIXTURE)
+    doc["blocks"] = siblings if where == "top" else [block("list", "", id="b_wide", children=siblings)]
+    assert code(lambda: canonical.checked(doc)) == canonical.INVALID
 
 
 PAST = ["a block past the 20,000th", "a child past the 20,000th", "a block 33 levels down"]
@@ -581,12 +607,12 @@ PAST = ["a block past the 20,000th", "a child past the 20,000th", "a block 33 le
 
 @pytest.mark.parametrize(
     ("where", "bad"),
-    [(where, bad) for where in PAST for bad in ("None", "a block that fails a comparison")]
-    + [(where, "its own parent") for where in PAST[1:]],
+    [(where, bad) for where in PAST for bad in BAD] + [(where, "its own parent") for where in PAST[1:]],
 )
 def test_the_first_block_past_a_limit_is_refused_by_it_whatever_it_is(where: str, bad: str) -> None:
-    # review R1-02, R2-01: the block that first goes past a limit is past it, so nothing is done with it, not even a
-    # comparison or a look among its ancestors: the limit refuses it even when it is no block at all, or its own parent
+    # review R1-02, R2-01, R3-01: the block that first goes past a limit is past it, so nothing is done with it, not
+    # even a comparison, a look at its children or among its ancestors: the limit refuses it even when it is no block
+    # at all, has no list of children, or is its own parent
     leaf = block("paragraph", "叶")
     doc = copy.deepcopy(FIXTURE)
     parent: Any = None
@@ -600,7 +626,7 @@ def test_the_first_block_past_a_limit_is_refused_by_it_whatever_it_is(where: str
         while parent["children"]:
             parent = parent["children"][0]
         level, doc["blocks"] = parent["children"], [top]
-    level.append(None if bad == "None" else Uncomparable() if bad == "a block that fails a comparison" else parent)
+    level.append(bad_block(bad, parent))
     assert code(lambda: canonical.checked(doc)) == canonical.LIMIT
 
 
