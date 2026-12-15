@@ -779,9 +779,10 @@ def test_a_bounded_child_reads_a_page_in_every_encoding() -> None:
 
 @pytest.mark.parametrize(
     ("data", "code"),
-    [(b"junk", "WARC_INVALID"), (stored(b"<div>" * 1100), "AST_LIMIT_EXCEEDED")],
-    ids=["no record", "a page past its bounds"],
-)
+    [(b"junk", "WARC_INVALID"), (stored(b"<div>" * 1100), "AST_LIMIT_EXCEEDED"),
+     (stored(b"<ul>" * 1024 + b"x"), "AST_LIMIT_EXCEEDED")],
+    ids=["no record", "a page past its bounds", "lists straight in lists to the page's bound (closing check C-F03)"],
+)  # fmt: skip
 def test_an_original_the_child_cannot_take_is_its_own_code(data: bytes, code: str) -> None:
     with pytest.raises(Failed) as caught:
         sandbox.run("extract", data)

@@ -73,10 +73,8 @@ CONTAINERS = frozenset({"html", "head", "body", "article", "main", "section", "d
                         "picture", "p", "figcaption",
                         "table", "caption", "thead", "tbody", "tfoot", "tr", "td", "th"})  # fmt: skip
 BLOCKS = CONTAINERS | HEADINGS.keys() | {"ul", "ol", "li", "pre", "blockquote", "hr", "figure", "img"}
-BLOCK_NAMES = sorted(BLOCKS)
 # Blocks that are no container: one in a heading or a figure's caption is a block of its own, not their text.
 OWN_BLOCKS = frozenset({"ul", "ol", "li", "pre", "blockquote", "hr", "figure", "img"})
-OWN_BLOCK_NAMES = sorted(OWN_BLOCKS)
 PARTS = frozenset({"p", "ul", "ol", "li", "dl", "dt", "dd", "table", "caption", "thead", "tbody", "tfoot", "tr", "td",
                    "th", "blockquote", "pre", "figure", "figcaption"})  # fmt: skip
 CLOSED_BY = {"p": {"p"}, "li": {"li"}, "dt": {"dt", "dd"}, "dd": {"dt", "dd"}}  # parent kinds the element closes
@@ -265,6 +263,16 @@ def _flows(tag: Tag) -> bool:
     return tag.name not in BLOCKS and "-" not in tag.name
 
 
+def _parts(tag: Tag) -> bool:
+    """Whether `tag` parts the text around it outside a heading: a block, a container, a custom element (_flows)."""
+    return not _flows(tag)
+
+
+def _own(tag: Tag) -> bool:
+    """Whether `tag` is a block of its own in a heading (or the heading's text): a block that is no container."""
+    return tag.name in OWN_BLOCKS
+
+
 def _score(tag: Tag) -> int:
     """Characters of text outside links (an <a> with an href; an anchor with none is no link), whitespace of any kind
     not counted (U+00A0, U+3000 too: how much of it shows is the page's style, and whitespace alone makes no
@@ -287,10 +295,13 @@ def _root(soup: BeautifulSoup) -> Tag:
     """Step 3 (see the module's docstring): the part found, read whole from outside the outermost list, table,
     paragraph, quote, code or heading it is in, through any wrapper (an article in a quote, a main that is a <pre>, a
     quote in a <div> in a heading); an inline element (a span around paragraphs) read whole from the block or container
-    around it, as its text runs on with the text around it (step 4), unless the page names it its main."""
+    around it, as its text runs on with the text around it (step 4), unless the page names it its main: then it is
+    the body, in a paragraph or a heading too (closing check C-F02), not in code, read whole as written (D11)."""
     whole = soup  # the whole page, outside its <body> too, as its candidates are found in it (a browser moves what
     # follows </body> into the body)
     found = _found(soup, whole)
+    if _flows(found) and found.get("role") == "main" and found.find_parent("pre") is None:
+        return found
     outer: Tag | None = None
     node: PageElement | None = found
     while isinstance(node, Tag) and not isinstance(node, BeautifulSoup):
@@ -517,16 +528,17 @@ class _Cleaner:
         custom element in a heading: its text)."""
         out: list[dict[str, Any]] = []
         run = own if own is not None else self.inline()
-        # in a heading, only a block that is no container is one of its own: the rest is the heading's text
-        kinds, names = (OWN_BLOCKS, OWN_BLOCK_NAMES) if self.level is not None else (BLOCKS, BLOCK_NAMES)
+        # a block: outside a heading, an element that parts the text (a block, a container, a custom element, with
+        # text alone too: closing check C-F01), or one that holds one; in a heading, only a block that is no
+        # container is one of its own: the rest is the heading's text
+        part = _own if self.level is not None else _parts
         stack = list(reversed(list(nodes)))
         while stack:
             node = stack.pop()
             if isinstance(node, Tag) and id(node) in self.skip:
                 continue
-            if isinstance(node, Tag) and (node.name in kinds or node.find(names) is not None):
-                flows = _flows(node) if self.level is None else node.name not in kinds
-                if flows and _written_mark(node) is None:
+            if isinstance(node, Tag) and (part(node) or node.find(part) is not None):
+                if not part(node) and _written_mark(node) is None:
                     # an inline element with no mark (a container, in a heading): the text before and after the
                     # block in it runs on with the text around it
                     stack.extend(reversed(list(node.children)))
@@ -590,12 +602,27 @@ class _Cleaner:
         """A list; what is in it but not in an item belongs to the item before it (a list nested straight in a list,
         as pages write it), or to an item of its own when it comes first. An item in an inline element in it (a span
         or a link around items) is one of the list's own: the element's mark, if it has one, is on each item, and on
-        what is in it but not in an item, read as a container's (step 4)."""
+        what is in it but not in an item, read as a container's (step 4), where the page has it (closing check
+        C-F04). What is loose is read here, not in a function of its own: a list straight in a list costs the call
+        stack what an element does (closing check C-F03)."""
         items: list[dict[str, Any]] = []
         loose: list[PageElement] = []
-
-        def settle() -> None:
-            found = self.blocks_of(loose, tag)
+        sources = [tag]  # where what is loose is: the list, or the marked elements it is in, the innermost last
+        # None: the end of a marked element, or of the list (the one at the bottom)
+        stack: list[PageElement | None] = [None, *reversed(list(tag.children))]
+        while stack:
+            child = stack.pop()
+            item = isinstance(child, Tag) and child.name == "li"
+            wrapper = isinstance(child, Tag) and _flows(child) and child.find("li") is not None
+            kind = _written_mark(cast(Tag, child)) if wrapper else None
+            if wrapper and kind is None:  # an element with no mark around items: as if it were not there
+                stack.extend(reversed(list(cast(Tag, child).children)))
+                continue
+            if child is not None and not item and not wrapper:
+                loose.append(child)
+                continue
+            # an item, a marked element's start or end, the list's end: what is loose so far is settled
+            found = self.blocks_of(loose, sources[-1])
             loose.clear()
             if found and items:
                 items[-1]["children"].extend(found)
@@ -603,26 +630,15 @@ class _Cleaner:
                     raise Invalid(LIMIT)
             elif found:
                 items.append(self.block("list_item", tag, "", {}, found))
-
-        stack: list[PageElement | None] = list(reversed(list(tag.children)))  # None: the end of a marked element
-        while stack:
-            child = stack.pop()
-            if child is None:
-                settle()
+            if item:
+                items.append(self.item(cast(Tag, child)))
+            elif kind is not None:
+                self.around.append(kind)
+                sources.append(cast(Tag, child))
+                stack.extend([None, *reversed(list(cast(Tag, child).children))])
+            elif len(sources) > 1:
+                sources.pop()
                 self.around.pop()
-            elif isinstance(child, Tag) and child.name == "li":
-                settle()
-                items.append(self.item(child))
-            elif isinstance(child, Tag) and _flows(child) and child.find("li") is not None:
-                kind = _written_mark(child)
-                if kind is not None:
-                    settle()
-                    self.around.append(kind)
-                    stack.append(None)
-                stack.extend(reversed(list(child.children)))
-            else:
-                loose.append(child)
-        settle()
         if not items:
             return []
         attrs: dict[str, Any] = {"ordered": tag.name == "ol"}
@@ -663,7 +679,7 @@ class _Cleaner:
         captions = [
             tag for tag in own
             if tag.name == "figcaption" and tag.find_parent(["figure", "figcaption", "pre", *HEADINGS]) is figure
-            and tag.find(BLOCK_NAMES) is None and not self.marked(tag, figure)
+            and tag.find(_parts) is None and not self.marked(tag, figure)
         ]  # fmt: skip
         if not images:
             return self.blocks_of(figure.children, figure)
@@ -766,6 +782,8 @@ def extract(html: str, url: str, xhtml: bool = False) -> dict[str, Any]:
         kind = _written_mark(node) if node.name not in BLOCKS else None
         if kind is not None:
             cleaner.around.append(kind)
+        if node.name in HEADINGS:  # the body the page names its main in a heading (_root): its text is the heading's
+            cleaner.level = HEADINGS[node.name]
     blocks = cleaner.blocks_of(root.children, root)
     _number(blocks)
     if not title:
