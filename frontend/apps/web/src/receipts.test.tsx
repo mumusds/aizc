@@ -1363,10 +1363,11 @@ for (const answered of [true, false]) {
   });
 }
 
-test('a title pending, its save read once more answered 404 off the home page: the other save is read; it is not read again, there or back', async (t) => {
+test('a title pending, its save read once more answered 404 off the home page: the other save is read; it is read again only back home', async (t) => {
   // fix unit R1-F03: off the home page there is no session to check; the save is not read till the home page shows
   // and has checked it, other saves' failed reads meanwhile do not have it read again, and the title is read through
-  // the other save
+  // the other save. Back home (R2-F04's follow-up): the read that met the 404 is made again, 404 again, the session
+  // checked the same: read no more
   let releaseFirst = () => {};
   const first = new Promise<void>((resolve) => (releaseFirst = resolve));
   const link = 'https://e.org/a';
@@ -1398,6 +1399,7 @@ test('a title pending, its save read once more answered 404 off the home page: t
       'fail',
       'fail',
       'fail', // the third save, under way, read each second: 503
+      'gone', // back home: the second save read again, 404 again
       third(true),
     ],
   });
@@ -1423,9 +1425,13 @@ test('a title pending, its save read once more answered 404 off the home page: t
   await act(async () => navigate('/'));
   await settle();
   await page.wait(0);
-  assert.equal(page.gets.length, 8, 'back home, checked: the second save not read again');
+  assert.deepEqual(page.gets.slice(8), [read(OTHER)], 'back home, checked: the second save read again, 404');
   await page.wait(POLL_FIRST_MS);
-  assert.deepEqual(page.gets.slice(8), [read(save(3))]);
+  assert.deepEqual(page.gets.slice(8), [read(OTHER), read(save(3))]);
+  for (const step of [POLL_LATER_MS, POLL_FOR_MS]) {
+    await page.wait(step);
+    assert.equal(page.gets.length, 10, `the same session: read no more (${step} ms on)`);
+  }
   assert.deepEqual(
     page.rows().map((row) => row.title),
     ['https://e.org/c', '页的标题', '页的标题'],
@@ -1458,12 +1464,127 @@ test('a save under way read 404 off the home page: not read there; back home, th
   assert.equal(page.rows()[0]?.meta, zh['receipt.done']);
 });
 
-test('a save read 404 off the home page, a refresh answered meanwhile: back home, the session checked, read at once', async (t) => {
-  // fix unit R1-F02, R1-F03: a read asked while a 404 waits for the home page is made once it has checked the session
-  // (the save ended: nothing else would read it)
+for (const asked of [1, 2]) {
+  test(`a save read 404 off the home page for a refresh's read${asked === 2 ? ', another answered meanwhile' : ''}: back home over an hour on, read at once and followed`, async (t) => {
+    // fix unit R1-F02, R1-F03, R2-F03 and its follow-up: the read that met the 404 (and one asked meanwhile) is made
+    // once the home page has checked the session, an hour on too (followed an hour from then); the save ended, so
+    // nothing else would read it
+    const answers: ((response: Response) => void)[] = [];
+    const queued = () => json(202, { job_id: FETCH_JOB, status_url: `/api/v1/jobs/${FETCH_JOB}` });
+    const page = await home(t, {
+      statuses: [
+        status('partial', [stuck('a'), stuck('b')]),
+        'gone',
+        status('processing', [article('a', { status: 'processing' }), article('b', { status: 'processing' })]),
+        status('completed', [article('a'), article('b')]),
+      ],
+      refreshed: () => new Promise<Response>((resolve) => answers.push(resolve)),
+    });
+    await page.type('https://e.org/a https://e.org/b 两篇');
+    await page.enter();
+    await page.wait(0); // read: ended, both articles stuck
+    for (let i = 0; i < asked; i += 1) {
+      await act(async () => page.button(AGAIN)?.click()); // fetched again: asked, no answer yet
+      await settle();
+    }
+    assert.equal(page.refreshes.length, asked);
+    await act(async () => navigate('/settings'));
+    await settle();
+    await act(async () => answers[0]?.(queued())); // answered: read at once, 404 off the home page
+    await settle();
+    await page.wait(0);
+    assert.equal(page.gets.length, 2);
+    if (asked === 2) {
+      await act(async () => answers[1]?.(queued())); // the second answered: a read asked, not made off the home page
+      await settle();
+    }
+    for (const step of [0, POLL_FIRST_MS, POLL_FOR_MS]) {
+      await page.wait(step);
+      assert.equal(page.gets.length, 2, `not read off the home page (${step} ms on)`);
+    }
+    await act(async () => navigate('/'));
+    await settle();
+    await page.wait(0);
+    assert.equal(page.gets.length, 3, 'read once checked, though its hour was over');
+    await page.wait(POLL_FIRST_MS); // under way: followed
+    assert.equal(page.gets.length, 4);
+    assert.deepEqual(metas(page), [zh['receipt.done'], zh['receipt.done']]);
+  });
+}
+
+test('a save read 404, the session the same: not read again, back home or for a refresh answered after', async (t) => {
+  // fix unit R2-F04: a save gone for the session is read no more: not for a refresh's answer that comes after the
+  // check, nor when the home page shows again and resumes the saves under way
+  let answer: (response: Response) => void = () => {};
+  const page = await home(t, {
+    statuses: [underWay(), 'gone'],
+    refreshed: () => new Promise<Response>((resolve) => (answer = resolve)),
+  });
+  await page.type(`${ARTICLE} https://e.org/c`);
+  await page.enter();
+  await page.wait(0); // read: under way
+  await act(async () => page.button(AGAIN)?.click()); // fetched again: asked, no answer yet
+  await settle();
+  await page.wait(POLL_FIRST_MS); // read again: 404; the session checked, the same
+  await page.wait(0);
+  assert.equal(page.gets.length, 2);
+  await act(async () => answer(json(202, { job_id: FETCH_JOB, status_url: `/api/v1/jobs/${FETCH_JOB}` })));
+  await settle();
+  await page.wait(0);
+  assert.equal(page.gets.length, 2, 'not for the refresh answered after');
+  await act(async () => navigate('/settings'));
+  await settle();
+  await act(async () => navigate('/'));
+  await settle();
+  for (const step of [0, POLL_FIRST_MS, POLL_LATER_MS]) {
+    await page.wait(step);
+    assert.equal(page.gets.length, 2, `nor back home (${step} ms on)`);
+  }
+});
+
+test('a retried save read 404 as the home page shows again, its own check first: what comes next is the 404 check’s', async (t) => {
+  // fix unit R2-F01: back on the home page, its own check answers after the save's 404 came; the home page does not
+  // read the retried save's job and save afresh meanwhile, and the 404's check (the same session) has neither read
+  let release = () => {};
+  const out = new Promise<void>((resolve) => (release = resolve));
+  let homeChecked = () => {};
+  let checks = 0;
+  const page = await home(t, {
+    statuses: [status('failed', failed()), 'gone'],
+    jobs: [job()],
+    held: (n) => (n === 2 ? out : undefined),
+    // the retry's own check first; then the home page's, once back, held
+    meWait: () => ((checks += 1) === 2 ? new Promise<void>((resolve) => (homeChecked = resolve)) : Promise.resolve()),
+  });
+  await page.type(LINKS);
+  await page.enter();
+  await page.wait(0); // the save (failed), then its job
+  await act(async () => page.button(zh['error.retry'])?.click()); // queued (202): the save read at once
+  await settle();
+  await page.wait(0); // its read, held
+  assert.deepEqual([page.gets.length, page.jobGets.length], [2, 1]);
+  await act(async () => navigate('/settings'));
+  await settle();
+  await act(async () => navigate('/')); // the home page's own check, held
+  await settle();
+  await act(async () => release()); // the read: 404; its check waits its turn
+  await settle();
+  await act(async () => homeChecked()); // the home page's check answered: then the 404's, the same session
+  await settle();
+  for (const step of [0, POLL_FIRST_MS, POLL_LATER_MS, POLL_FOR_MS]) {
+    await page.wait(step);
+    assert.deepEqual([page.gets.length, page.jobGets.length], [2, 1], `nothing read again (${step} ms on)`);
+  }
+});
+
+test('a save read 404 whose session check meets a 401, a refresh answered meanwhile: read once the same user is back', async (t) => {
+  // fix unit R2-F02: the session ends while the 404 is checked; the read that met it (a read asked meanwhile too) is
+  // made once the same user is back and the home page has checked the session
+  const me = lin();
   const answers: ((response: Response) => void)[] = [];
   const queued = () => json(202, { job_id: FETCH_JOB, status_url: `/api/v1/jobs/${FETCH_JOB}` });
   const page = await home(t, {
+    users: [me, me],
     statuses: [status('partial', [stuck('a'), stuck('b')]), 'gone', status('completed', [article('a'), article('b')])],
     refreshed: () => new Promise<Response>((resolve) => answers.push(resolve)),
   });
@@ -1474,23 +1595,33 @@ test('a save read 404 off the home page, a refresh answered meanwhile: back home
     await act(async () => page.button(AGAIN)?.click()); // each fetched again: asked, no answer yet
     await settle();
   }
-  assert.equal(page.refreshes.length, 2);
-  await act(async () => navigate('/settings'));
-  await settle();
-  await act(async () => answers[0]?.(queued())); // the first answered: read at once, 404 off the home page
+  const original = globalThis.fetch;
+  let end = () => {};
+  const ends = new Promise<void>((resolve) => (end = resolve));
+  let ending = true;
+  globalThis.fetch = (async (url: string, init?: RequestInit) => {
+    if (ending && url.endsWith('/auth/me')) {
+      ending = false;
+      await ends;
+      return json(401, { error: { code: 'not_authenticated' } });
+    }
+    return original(url, init);
+  }) as typeof fetch;
+  await act(async () => answers[0]?.(queued())); // the first answered: read at once, 404; its check held
   await settle();
   await page.wait(0);
   assert.equal(page.gets.length, 2);
-  await act(async () => answers[1]?.(queued())); // the second answered: a read asked, not made off the home page
+  await act(async () => answers[1]?.(queued())); // the second answered meanwhile: a read asked
   await settle();
-  for (const step of [0, POLL_FIRST_MS, POLL_SLOW_MS]) {
-    await page.wait(step);
-    assert.equal(page.gets.length, 2, `not read off the home page (${step} ms on)`);
-  }
-  await act(async () => navigate('/'));
+  await act(async () => end()); // the check meets a 401: the session ends
   await settle();
   await page.wait(0);
-  assert.equal(page.gets.length, 3, 'the read asked, made once checked');
+  assert.equal(page.bar(), null, 'signed out');
+  assert.equal(page.gets.length, 2);
+  await page.signIn();
+  await page.wait(0);
+  assert.equal(page.gets.length, 3, 'read once the same user is back');
+  assert.deepEqual(metas(page), [zh['receipt.done'], zh['receipt.done']]);
 });
 
 test('a title pending, both saves that show it read once more failed, each next due past its hour: read when the same user is back in it', async (t) => {

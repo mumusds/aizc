@@ -159,8 +159,8 @@ const store = {
   // receipts whose save the server no longer has for this session (404, the session checked): not read for a title
   unreadable: new Set<number>(),
   // receipts whose status read answered 404, the browser's session not checked yet (store.confirm; with the home page
-  // not showing, once it shows: resume): not read till then; `asked` once a read was asked for one meanwhile (follow),
-  // made if the check says it is read on
+  // not showing, or the session ended while it was checked, once the home page shows: resume): not read till then;
+  // `asked` once a read was asked for one meanwhile (follow), made if the check says it is read on
   checking: new Map<number, { asked: boolean }>(),
 };
 
@@ -199,12 +199,16 @@ function resume() {
     // a read or a timer of an earlier session: its answer, or its turn, is not this one's
     const reading = store.reads.get(receipt.id) ?? store.timers.get(receipt.id);
     if (reading && reading.session !== session) stop(receipt.id);
-    const held = store.checking.get(receipt.id);
-    if (held && !store.reads.has(receipt.id)) {
-      // a 404 while the home page did not show: the session checked now (the home page's own check), it is read on,
-      // a read asked meanwhile at once
+    // its 404's session check still out: what comes next is the check's to say (a retry's read of its job included)
+    if (store.checking.has(receipt.id) && store.reads.has(receipt.id)) continue;
+    if (store.checking.has(receipt.id)) {
+      // a 404 whose session was not checked (off the home page, or the session ended meanwhile): checked now (the home
+      // page's own check), the read that met it is made again, an hour more from now for one past it
       store.checking.delete(receipt.id);
-      if (held.asked && receipt.phase === 'saved' && ingestion) follow(receipt.id, ingestion, 0, session);
+      if (receipt.phase === 'saved' && ingestion) {
+        if (Date.now() >= receipt.deadline) update(receipt.id, () => ({ deadline: Date.now() + POLL_FOR_MS }));
+        follow(receipt.id, ingestion, 0, session);
+      }
     }
     if (receipt.phase !== 'saved' || !ingestion) continue;
     if (receipt.recheck) {
@@ -259,6 +263,7 @@ const stale = (r: Receipt) =>
  * minutes, then every thirty, the times counted from when its hour began.
  */
 function follow(id: number, ingestion: string, wait: number, session = store.current?.() ?? -1) {
+  if (store.unreadable.has(id)) return; // its save gone for the session (404, the session checked): read no more
   const checked = store.checking.get(id);
   if (checked) {
     checked.asked = true; // its 404 being checked: read once the check says it is read on
@@ -327,8 +332,8 @@ function follow(id: number, ingestion: string, wait: number, session = store.cur
             store.timers.delete(id);
             store.checking.set(id, checked);
             if (!store.confirm) {
-              // the home page does not show: checked once it shows (resume); meanwhile a title it was to settle is read
-              // through another save
+              // the home page does not show: checked once it shows (resume), the read that met the 404 made again then;
+              // meanwhile a title it was to settle is read through another save
               store.reads.delete(id);
               settleTitles(session);
               return;
@@ -347,9 +352,11 @@ function follow(id: number, ingestion: string, wait: number, session = store.cur
               },
               (unanswered) => {
                 if (!mine()) return;
-                store.checking.delete(id);
                 store.reads.delete(id);
+                // the session ended (401), or the page moved on: as off the home page, checked once it shows again
+                // (resume), the read that met the 404 made again then
                 if (!unanswered) return;
+                store.checking.delete(id);
                 // the read asked meanwhile, at once; else read again in its hour
                 if (checked.asked) follow(id, ingestion, 0, session);
                 else again();
