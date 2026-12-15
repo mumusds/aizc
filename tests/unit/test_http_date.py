@@ -46,6 +46,12 @@ def test_a_leap_second_is_the_next_day_s_first() -> None:
     assert http_date("Wed, 31 Dec 2025 23:59:60 GMT", NOW) == datetime(2026, 1, 1, tzinfo=UTC)
 
 
+@pytest.mark.parametrize("value", ["Fri, 31 Dec 9999 23:59:60 GMT", "Fri Dec 31 23:59:60 9999"])
+def test_a_leap_second_after_the_last_minute_a_datetime_holds_is_the_latest_instant_it_does(value: str) -> None:
+    assert http_date(value, NOW) == datetime.max.replace(tzinfo=UTC)
+    assert http_date(value.replace("60", "59"), NOW) == datetime(9999, 12, 31, 23, 59, 59, tzinfo=UTC)
+
+
 @pytest.mark.parametrize(
     "value",
     [

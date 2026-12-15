@@ -4,6 +4,7 @@ within three attempts, a 429 or 503's Retry-After honoured; other failures, and 
 and leave the item and the resource needing action (FETCH_BLOCKED); a cancel while the page is fetched stops the job,
 rolls back its late write, and takes back what only this save made when the caller may delete."""
 
+import dataclasses
 import hashlib
 import http.client
 import ipaddress
@@ -12,7 +13,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from email.utils import format_datetime
 from pathlib import Path
@@ -22,17 +23,29 @@ import pytest
 import test_fetch
 from conftest import Account, Contract, LiveDatabase, browser, sign_in
 from fastapi import FastAPI
-from sqlalchemy import Engine
-from test_cancel_retry_api import PID, Background, blockers, cancel, issue, waiting
+from sqlalchemy import Engine, event
+from test_cancel_retry_api import (
+    PID,
+    Background,
+    behind,
+    blockers,
+    cancel,
+    code,
+    fail_for_good,
+    issue,
+    retry,
+    waiting,
+)
 from test_fetch import Site, reply
 from test_ingestions_api import Saver
 
 from app import fetch, fetching, jobs, pipeline, storage, worker
-from app.ai import suggest
+from app.ai import egress, outbound, suggest
 from app.config import AppConfig, RecordingEndpoint
 from app.db import create_db_engine
 
 sites = test_fetch.sites  # fixture
+certificate = test_fetch.certificate  # fixture
 PAGE = "<html><head><title>页</title></head><body><p>正文</p></body></html>".encode()
 HTML = ("Content-Type", "text/html; charset=utf-8")
 ACCEPT = "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8"  # ADR-050 point 2, as written there
@@ -243,6 +256,36 @@ def test_an_article_s_page_is_kept_as_a_warc_record_its_resource_points_at(
     assert fetch_count(saver) == 1
 
 
+def test_a_charset_named_by_a_quoted_string_is_kept_quoted(
+    saver: Saver, site: Site, run: Callable[..., None], config: AppConfig
+) -> None:
+    """A charset whose name is no token (a colon in it) is written as a quoted string, as the reply had it: the reader
+    still has the encoding the body was sent in."""
+    site.routes["/a"] = reply(200, PAGE, ("Content-Type", 'text/html; charset="ISO_8859-2:1987"'))
+    saver.save(link(site, "/a"))
+    run()
+    ((artifact,),) = saver.rows(
+        "SELECT source_artifact_id FROM resources WHERE workspace_id = %s", saver.account.workspace_id
+    )
+    assert record_of(saver, config, artifact)[1]["Content-Type"] == 'text/html; charset="iso_8859-2:1987"'
+
+
+@pytest.mark.parametrize(
+    ("charset", "written"),
+    [
+        ("utf-8", "text/html; charset=utf-8"),
+        ("iso_8859-2:1987", 'text/html; charset="iso_8859-2:1987"'),
+        ('a"b\\c d', 'text/html; charset="a\\"b\\\\c d"'),  # a quote and a backslash escaped, a space kept
+        ("\u00fctf-8", "text/html"),  # not ASCII: left out (a record's fields are)
+        ("utf\t8", "text/html"),  # a control character: left out
+    ],
+)
+def test_the_record_s_charset_is_a_token_or_a_quoted_string(charset: str, written: str) -> None:
+    page = fetch.Page("http://pages.test/a", 200, "text/html", charset, PAGE)
+    head = fetching.warc_record(page, "http://pages.test/a", datetime.now(UTC)).partition(b"\r\n\r\n")[0]
+    assert f"Content-Type: {written}".encode() in head.split(b"\r\n")
+
+
 def test_the_record_names_the_uri_the_final_request_was_for(
     saver: Saver, site: Site, run: Callable[..., None], config: AppConfig
 ) -> None:
@@ -359,6 +402,26 @@ def test_a_save_that_keeps_the_link_only_fetches_nothing(
     assert resource_of(saver, url)[2] is None
 
 
+@pytest.mark.parametrize(
+    "url",
+    ["https://www.youtube.com/watch?v=abc", "https://www.youtube.com/watch?v=abc#git@example.org:notes/tutorial"],
+    ids=["as it is", "a git@ address in its fragment"],
+)
+def test_a_video_site_s_link_named_a_web_page_is_not_fetched(saver: Saver, run: Callable[..., None], url: str) -> None:
+    """D09: a link url_kind.json reads as a video's page keeps its link only, though the request names it an article
+    (the command bar's /网页 does), and whatever its fragment holds: no fetch job, nothing kept, the item done."""
+    receipt = saver.save(url, hints={"type_hint": "article"})
+    run()
+    assert fetch_jobs(saver) == []
+    status = saver.status(receipt["ingestion_id"])
+    assert (status["status"], status["items"][0]["status"], status["items"][0]["resource_type"]) == (
+        "completed",
+        "succeeded",
+        "article",
+    )
+    assert resource_of(saver, url)[2] is None
+
+
 @pytest.mark.parametrize("path", ["/clip", "/to-clip", "/short"])
 def test_a_link_whose_reply_is_a_video_keeps_its_link_only(
     saver: Saver, site: Site, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch, path: str
@@ -406,6 +469,8 @@ def test_a_link_whose_reply_is_a_video_keeps_its_link_only(
         (reply(503, b"", ("Retry-After", "1"), ("Retry-After", "600")), "http_503", 30),  # two: neither is taken
         (reply(503, b"", ("Retry-After", "soon")), "http_503", 30),
         (reply(503, b"", ("Retry-After", RFC850_FAR)), "http_503", 3600),  # at most 50 years ahead: not past
+        (reply(503, b"", ("Retry-After", "Fri, 31 Dec 9999 23:59:60 GMT")), "http_503", 3600),  # as far as can be
+        (reply(503, b"", ("Retry-After", "Fri Dec 31 23:59:60 9999")), "http_503", 3600),
         (reply(503, b"", ("Retry-After", "01 Jan 2040 00:00:00 +0530")), "http_503", 30),  # a mail date: none
         (reply(500, b"", ("Retry-After", "600")), "http_500", 30),  # 429 and 503 only
         (b"HTTP/1.1 200 X\r\nContent-Length: 9\r\nConnection: close\r\n\r\ncut", "incomplete_reply", 30),
@@ -518,6 +583,10 @@ def test_the_third_transient_failure_blocks_the_job(
         ("/a", reply(200, b"ok", ("Content-Length", "2"), ("Transfer-Encoding", "chunked")), "bad_framing"),
         ("/a", reply(200, b"x", ("Content-Encoding", "br")), "unsupported_encoding"),
         ("/a", reply(302, b"", ("Location", "http://127.0.0.2/elsewhere")), "address_not_allowed"),
+        ("/a", reply(200, b"", ("Content-Length", str(fetch.MAX_BODY + 1)), length=False), "too_large"),
+        ("/a", reply(200, b"not gzip", ("Content-Encoding", "gzip")), "bad_encoding"),
+        ("/a", reply(302, b""), "bad_redirect"),  # no Location
+        ("/a", reply(302, b"", ("Location", "/a")), "too_many_redirects"),
     ],
 )
 def test_any_other_failure_blocks_the_job_at_once_and_the_link_stays(
@@ -563,6 +632,35 @@ def reached(other: Site) -> bool:
     finally:
         connection.close()
     return [path for _, path, _ in other.requests] == ["/probe"]
+
+
+def test_a_certificate_the_system_does_not_trust_blocks_the_job_at_once(
+    saver: Saver,
+    sites: Callable[..., Site],
+    dns: dict[str, list[list[str]]],
+    engine: Engine,
+    config: AppConfig,
+    run: Callable[..., None],
+    certificate: tuple[Path, Path],
+) -> None:
+    """A site whose certificate no root the system trusts signed (the test's own, self-signed) is no transient
+    failure: the job is blocked at its first attempt, certificate_invalid, nothing asked of the site."""
+    secure = sites(tls=certificate)
+    dns["pages.test"] = [["127.0.0.1"]]
+    listed = (*config.fetch_test_allow, RecordingEndpoint(ip="127.0.0.1", port=secure.port))  # type: ignore[arg-type]
+    both = config.model_copy(update={"fetch_test_allow": listed})
+    secure.routes["/a"] = reply(200, PAGE, HTML)
+    receipt = saver.save(f"https://pages.test:{secure.port}/a")
+    run(fetches=0)
+    claimed = jobs.claim(engine, saver.account.workspace_id, [pipeline.FETCH])
+    assert claimed is not None
+    outcome = fetching.run(engine, both, claimed, threading.Event())  # trust: the system's roots
+    assert isinstance(outcome, worker.Block)
+    jobs.block(engine, claimed, outcome.code, outcome.write)
+    assert fetch_jobs(saver)[0][:3] == ("blocked", 1, "certificate_invalid")
+    item = saver.status(receipt["ingestion_id"])["items"][0]
+    assert (item["status"], item["warnings"]) == ("needs_action", ["FETCH_BLOCKED"])
+    assert secure.requests == []
 
 
 def test_an_address_the_fetcher_refuses_is_blocked_without_a_request(
@@ -767,6 +865,106 @@ def test_an_administrator_s_cancel_of_a_fetch_queued_again_before_it_ran_shows_i
     assert cancel(saver, receipt["ingestion_id"]).status_code == 409  # ended, as shown
 
 
+@pytest.mark.parametrize("ended", ["its worker gone", "its handler failed"])
+def test_a_fetch_queued_again_that_failed_before_it_took_its_item_back_shows_cancelled_once_cancelled(
+    saver: Saver,
+    site: Site,
+    engine: Engine,
+    config: AppConfig,
+    run: Callable[..., None],
+    monkeypatch: pytest.MonkeyPatch,
+    ended: str,
+) -> None:
+    """A failed fetch queued again by an administrator, taken by a worker that went away, or whose handler failed (a
+    database error, say), before it took the item back (the item still needs action as stored; the job waits again,
+    lease_expired or handler_error), then cancelled by an administrator: the item shows cancelled, not needing action
+    again, and nothing more is sent."""
+    site.routes["/a"] = reply(200, PAGE, HTML)
+    receipt = saver.save(link(site, "/a"))
+    run(fetches=0)
+    fail_three_times(saver, engine, config)
+    job = fetch_job_id(saver)
+    admin_job(saver, job, "retry")
+    if ended == "its worker gone":
+        claimed = jobs.claim(engine, saver.account.workspace_id, [pipeline.FETCH])
+        assert claimed is not None and claimed.id == job
+        with saver.db.admin() as su:  # the lease ran out before anything was counted
+            su.execute(
+                "UPDATE jobs SET lease_expires_at = clock_timestamp() - interval '1 second' WHERE id = %s", (job,)
+            )
+        assert jobs.reap(engine, saver.account.workspace_id) == [job]
+    else:
+
+        def unreachable(*_: Any) -> bool:
+            raise RuntimeError("the database went away")  # before the count's transaction commits
+
+        with monkeypatch.context() as patch:  # this one patch only: the test's own (its workspace, its names) stay
+            patch.setattr(fetching, "_counted", unreachable)
+            assert worker.cycle(engine, {pipeline.FETCH: fetching.handler(config, engine)}, timedelta(seconds=30))
+    assert worker._workspaces(engine) == [uuid.UUID(str(saver.account.workspace_id))]  # its cycles take its jobs only
+    code = "lease_expired" if ended == "its worker gone" else "handler_error"
+    assert fetch_jobs(saver)[0][0:3:2] == ("retry_wait", code)
+    assert saver.status(receipt["ingestion_id"])["items"][0]["status"] == "processing"
+    admin_job(saver, job, "cancel")
+    sent = len(site.requests)
+    for _ in range(2):  # before a worker cycle and after it
+        assert receipt_of(saver, receipt["ingestion_id"]) == ("partial", [("cancelled", [])])
+        run()
+    assert len(site.requests) == sent
+
+
+def receipt_of(saver: Saver, ingestion: str) -> tuple[str, list[tuple[str, list[str]]]]:
+    """The save's state and each item's, with its warnings, as getIngestion shows them."""
+    status = saver.status(ingestion)
+    return status["status"], [(item["status"], item["warnings"]) for item in status["items"]]
+
+
+@pytest.mark.parametrize(
+    "admin", ["retried, then cancelled, after", "retried, then run, after", "retried and cancelled"]
+)
+def test_a_cancelled_receipt_shows_its_items_as_the_cancel_ended_them_whatever_an_administrator_does(
+    saver: Saver, site: Site, engine: Engine, run: Callable[..., None], admin: str
+) -> None:
+    """Of two articles, the first's fetch failed for good (FETCH_BLOCKED), the second's page still to come, and the
+    save is cancelled: each item ends as the receipt showed it then, the first's job failed, or queued again and
+    cancelled by an administrator before the cancel. What an administrator does to that job after the cancel (queues
+    it again, then cancels it before a worker takes it, or a worker takes it) leaves the receipt as it was."""
+    site.routes["/a"] = reply(200, PAGE, HTML)
+    site.routes["/b"] = reply(200, PAGE, HTML)
+    ingestion = str(saver.save(f"{link(site, '/a')} {link(site, '/b')}")["ingestion_id"])
+    run(fetches=0)
+    first, second = (
+        row[0]
+        for row in saver.rows(
+            """SELECT j.id FROM jobs j JOIN ingestion_items i ON i.id = j.item_id
+               WHERE j.ingestion_id = %s AND j.type = 'fetch' ORDER BY i.ordinal""",
+            ingestion,
+        )
+    )
+    saver.rows("UPDATE jobs SET next_run_at = now() + interval '1 hour' WHERE id = %s RETURNING id", second)
+    claimed = jobs.claim(engine, saver.account.workspace_id, [pipeline.FETCH])
+    assert claimed is not None and claimed.id == first
+    jobs.fail(engine, claimed, worker.HANDLER_ERROR, retryable=False)
+    first_shown = ("needs_action", ["FETCH_BLOCKED"])
+    if admin == "retried and cancelled":
+        admin_job(saver, first, "retry")
+        admin_job(saver, first, "cancel")
+        first_shown = ("cancelled", [])
+    assert receipt_of(saver, ingestion) == ("processing", [first_shown, ("processing", [])])
+    assert cancel(saver, ingestion).status_code == 200
+    ended = ("cancelled", [first_shown, ("cancelled", [])])
+    assert receipt_of(saver, ingestion) == ended
+    if admin != "retried and cancelled":
+        admin_job(saver, first, "retry")
+        assert receipt_of(saver, ingestion) == ended
+    if admin == "retried, then cancelled, after":
+        admin_job(saver, first, "cancel")
+        assert receipt_of(saver, ingestion) == ended
+    run()
+    assert receipt_of(saver, ingestion) == ended
+    assert len(site.requests) == 0  # the first's job failed before it sent anything, and sent nothing after
+
+
 def test_an_administrator_s_cancel_of_a_blocked_fetch_leaves_its_item_needing_action(
     saver: Saver, site: Site, run: Callable[..., None]
 ) -> None:
@@ -880,6 +1078,31 @@ def test_a_cancel_takes_back_everything_only_this_save_made_its_ended_items_kept
     assert made == [("project", "deleted"), ("article", "deleted")]
 
 
+@pytest.mark.parametrize("changed", [False, True])
+def test_a_cancel_takes_back_a_resource_whose_link_the_save_has_twice_unless_a_user_changed_it(
+    saver: Saver, site: Site, run: Callable[..., None], changed: bool
+) -> None:
+    """A link written twice in one save: the second item is merged into the first's resource (its user_revision up by
+    one, pipeline._merge), a merge of this save's own, so the cancel trashes the resource; unless a user changed it as
+    well."""
+    url = link(site, "/a")
+    site.routes["/a"] = reply(200, PAGE, HTML)
+    receipt = saver.save(f"{url} {url}")
+    run(fetches=0)
+    resource, *_ = resource_of(saver, url)
+    status = saver.status(receipt["ingestion_id"])
+    assert [(item["status"], item["resource_id"]) for item in status["items"]] == [
+        ("processing", str(resource)),
+        ("duplicate", str(resource)),
+    ]
+    assert saver.rows("SELECT user_revision FROM resources WHERE id = %s", resource) == [(2,)]
+    if changed:
+        with saver.db.admin() as su:
+            su.execute("UPDATE resources SET user_revision = user_revision + 1 WHERE id = %s", (resource,))
+    assert cancel(saver, receipt["ingestion_id"]).status_code == 200
+    assert resource_of(saver, url)[3] == ("saved" if changed else "deleted")
+
+
 def test_a_cancel_leaves_a_resource_another_source_points_at_though_no_user_changed_it(
     saver: Saver, site: Site, run: Callable[..., None]
 ) -> None:
@@ -899,7 +1122,9 @@ def test_a_cancel_leaves_a_resource_another_source_points_at_though_no_user_chan
     assert resource_of(saver, url)[3:] == ("saved", None)
 
 
-@pytest.mark.parametrize("other_hand", ["another save", "a user's change", "an annotation"])
+@pytest.mark.parametrize(
+    "other_hand", ["another save", "a user's change", "an annotation", "an article citing it", "a relation to it"]
+)
 def test_a_cancel_leaves_a_resource_someone_else_has_a_hand_in(
     saver: Saver, site: Site, run: Callable[..., None], other_hand: str
 ) -> None:
@@ -913,6 +1138,26 @@ def test_a_cancel_leaves_a_resource_someone_else_has_a_hand_in(
     elif other_hand == "a user's change":
         with saver.db.admin() as su:
             su.execute("UPDATE resources SET user_revision = user_revision + 1 WHERE id = %s", (resource,))
+    elif other_hand == "an article citing it":  # another save's generated article: its derived_from (ADR-039)
+        cited = {"title": "引用", "markdown": "正文", "producer": "model", "source_resource_ids": [str(resource)]}
+        body = {"source_kind": "ai_generated", "client": "mcp", "generated_content": cited}
+        assert saver.post(body).status_code == 202
+        run(fetches=0)
+        assert saver.rows("SELECT count(*) FROM relations WHERE target_resource_id = %s", resource) == [(1,)]
+        assert saver.rows("SELECT user_revision FROM resources WHERE id = %s", resource) == [(1,)]
+    elif other_hand == "a relation to it":  # from another resource, and no save cites it: the relation alone keeps it
+        note = saver.save("只是一段文字，没有链接")
+        run(fetches=0)
+        ((other,),) = saver.rows(
+            "SELECT resource_id FROM ingestion_items WHERE ingestion_id = %s", note["ingestion_id"]
+        )
+        assert other is not None
+        with saver.db.admin() as su:
+            su.execute(
+                """INSERT INTO relations(workspace_id, source_resource_id, target_resource_id, relation_type)
+                   VALUES (%s, %s, %s, 'references')""",
+                (saver.account.workspace_id, other, resource),
+            )
     else:
         with saver.db.admin() as su:
             made = su.execute(
@@ -931,6 +1176,106 @@ def test_a_cancel_leaves_a_resource_someone_else_has_a_hand_in(
             )
     assert cancel(saver, ingestion).status_code == 200
     assert resource_of(saver, url)[3:] == ("saved", None)
+
+
+def citing(saver: Saver, *resources: Any) -> dict[str, Any]:
+    """A generated article's save citing `resources` (ADR-039), accepted: its article not made yet. Gives its
+    receipt."""
+    ids = [str(resource) for resource in resources]
+    cited = {"title": "引用", "markdown": "正文", "producer": "model", "source_resource_ids": ids}
+    answer = saver.post({"source_kind": "ai_generated", "client": "mcp", "generated_content": cited})
+    assert answer.status_code == 202
+    receipt: dict[str, Any] = answer.json()
+    return receipt
+
+
+@pytest.mark.parametrize(
+    "its_job", ["queued", "retried after it failed for good", "failed for good, retried after the cancel"]
+)
+def test_a_cancel_leaves_a_resource_a_save_cites_for_an_article_not_made_yet(
+    saver: Saver, site: Site, run: Callable[..., None], engine: Engine, its_job: str
+) -> None:
+    """JC-1: a generated article's save accepted, its article not made (the derived_from relation comes only then):
+    a cancel of the save that made the resource it cites leaves the resource, as it does once the article is made; the
+    article made after cites it, out of the trash. One outcome whichever runs first (ADR-040 point 1). So too when the
+    citing save's job failed for good and was retried (its own row says failed, getIngestion shows it processing), or
+    is retried only after the cancel (its job failed then, and a retry may still make the article)."""
+    url = link(site, "/a")
+    ingestion = cancel_while_fetching(saver, site, url)
+    run(fetches=0)
+    resource, *_ = resource_of(saver, url)
+    receipt = citing(saver, resource)
+    later = receipt["ingestion_id"]
+    if its_job != "queued":
+        fail_for_good(engine, saver, receipt["job_id"])
+        assert saver.rows("SELECT state FROM ingestions WHERE id = %s", later) == [("failed",)]
+    if its_job == "retried after it failed for good":
+        assert retry(saver, receipt["job_id"]).status_code == 202
+        assert saver.status(later)["status"] == "processing"
+    assert saver.rows("SELECT count(*) FROM relations WHERE target_resource_id = %s", resource) == [(0,)]
+    assert cancel(saver, ingestion).status_code == 200
+    assert resource_of(saver, url)[3:] == ("saved", None)
+    if its_job == "failed for good, retried after the cancel":
+        assert saver.status(later)["status"] == "failed"
+        assert retry(saver, receipt["job_id"]).status_code == 202
+    run(fetches=0)
+    assert saver.status(later)["status"] == "completed"
+    assert saver.rows("SELECT count(*) FROM relations WHERE target_resource_id = %s", resource) == [(1,)]
+    assert resource_of(saver, url)[3:] == ("saved", None)
+
+
+@pytest.mark.parametrize(
+    "ended",
+    [
+        "by its user",
+        "by its user, its job cleaned away since",
+        "its job by an administrator",
+        "its job, retried, by an administrator",
+    ],
+)
+def test_a_cancelled_save_citing_a_resource_does_not_keep_it_from_the_trash(
+    saver: Saver, site: Site, run: Callable[..., None], engine: Engine, ended: str
+) -> None:
+    """JC-1's control: the citing save cancelled before it made its article cites nothing any more, so the cancel of
+    the save that made the resource puts it in the trash, as with no citing save. Cancelled as getIngestion shows it:
+    by its user, or an administrator cancelled its first job (before it ran, or after a retry of it) and the save's own
+    row still says accepted or failed. Its own row alone says so once its jobs are cleaned away (docs/07 keeps them 7
+    days; the cleanup writes a cancelled job's end onto the save first)."""
+    url = link(site, "/a")
+    ingestion = cancel_while_fetching(saver, site, url)
+    run(fetches=0)
+    resource, *_ = resource_of(saver, url)
+    later = citing(saver, resource)
+    if ended.startswith("by its user"):
+        assert cancel(saver, later["ingestion_id"]).status_code == 200
+        if ended.endswith("cleaned away since"):
+            with saver.db.admin() as su:
+                assert su.execute("DELETE FROM jobs WHERE id = %s", (later["job_id"],)).rowcount == 1
+    else:
+        if ended == "its job, retried, by an administrator":
+            fail_for_good(engine, saver, later["job_id"])
+            assert retry(saver, later["job_id"]).status_code == 202
+        admin_job(saver, later["job_id"], "cancel")
+        assert saver.status(later["ingestion_id"])["status"] == "cancelled"
+        assert saver.rows("SELECT state FROM ingestions WHERE id = %s", later["ingestion_id"]) == [
+            ("failed" if "retried" in ended else "accepted",)
+        ]
+    assert cancel(saver, ingestion).status_code == 200
+    assert resource_of(saver, url)[3] == "deleted"
+
+
+def test_a_cancel_keeps_only_the_resources_a_save_cites(saver: Saver, site: Site, run: Callable[..., None]) -> None:
+    """JC-1: a citation keeps the resources it names, each of them, and only those. Of the three pages one save made,
+    the two another save cites (one article citing both, not made yet) stay; the third goes to the trash."""
+    urls = [link(site, path) for path in ("/a", "/b", "/c")]
+    site.routes["/a"] = site.routes["/b"] = site.routes["/c"] = reply(200, PAGE, HTML)
+    ingestion = str(saver.save(" ".join(urls))["ingestion_id"])
+    run(fetches=0)
+    made = [resource_of(saver, url) for url in urls]
+    assert [row[3] for row in made] == ["saved", "saved", "saved"]
+    citing(saver, made[0][0], made[1][0])
+    assert cancel(saver, ingestion).status_code == 200
+    assert [resource_of(saver, url)[3] for url in urls] == ["saved", "saved", "deleted"]
 
 
 def test_a_cancel_leaves_a_resource_whose_new_source_commits_while_it_waits(
@@ -959,6 +1304,59 @@ def test_a_cancel_leaves_a_resource_whose_new_source_commits_while_it_waits(
     assert resource_of(saver, url)[3:] == ("saved", None)
 
 
+# A credential's ends while its request waits holding its row (auth.still_signed_in): its user or workspace disabled
+# (their rows are not taken), or its access token running out on the clock (its row taken, so no one writes it).
+DISABLED = {
+    "user": ("UPDATE users SET disabled_at = now() WHERE id = %s", "user_id"),
+    "workspace": ("UPDATE workspaces SET disabled_at = now() WHERE id = %s", "workspace_id"),
+}
+RUNS_OUT = timedelta(seconds=5)  # long enough for the cancel to pass its first check and wait
+
+
+@pytest.mark.parametrize("ended", ["expired", "user", "workspace"])
+def test_a_cancel_whose_credential_ends_while_it_waits_for_what_it_made_writes_nothing(
+    saver: Saver, site: Site, run: Callable[..., None], ended: str
+) -> None:
+    """The cancel takes the rows of what the save made last (MADE), after the save's and its jobs' and its credential
+    checked: a cancel whose access token runs out, or whose user or workspace is disabled, while it waits for one of
+    them is refused 401 once the row is let go, as a new request would be, and nothing is changed: the save, its jobs,
+    its items, the resource."""
+    url = link(site, "/a")
+    ingestion = cancel_while_fetching(saver, site, url)
+    run(fetches=0)
+    token, headers = issue(saver, ["ingest:write", "resource:delete"])
+    if ended == "expired":
+        saver.rows(
+            "UPDATE api_tokens SET expires_at = clock_timestamp() + %s WHERE id = %s RETURNING id", RUNS_OUT, token
+        )
+    resource = resource_of(saver, url)
+
+    def state() -> list[Any]:
+        return [
+            saver.rows("SELECT state FROM ingestions WHERE id = %s", ingestion),
+            saver.rows("SELECT type, state FROM jobs WHERE ingestion_id = %s ORDER BY type", ingestion),
+            saver.rows("SELECT state, error_code FROM ingestion_items WHERE ingestion_id = %s", ingestion),
+            resource_of(saver, url),
+        ]
+
+    before = state()
+    with saver.db.admin() as holder:
+        holder.autocommit = False
+        holder.execute("SELECT id FROM resources WHERE id = %s FOR UPDATE", (resource[0],))
+        asked = behind(saver, holder, lambda: cancel(saver, ingestion, headers))
+        if ended == "expired":
+            ran_out = "SELECT clock_timestamp() > expires_at FROM api_tokens WHERE id = %s"
+            wait_until(lambda: saver.rows(ran_out, token) == [(True,)], "the token never ran out")
+        else:
+            statement, whose = DISABLED[ended]
+            with saver.db.admin() as su:
+                su.execute(statement, (getattr(saver.account, whose),))
+        holder.commit()
+    assert code(asked.finish()) == (401, "unauthenticated")
+    assert state() == before
+    assert resource[3:] == ("saved", None)
+
+
 def test_a_fetch_that_ends_after_a_cancel_writes_nothing(
     saver: Saver, site: Site, engine: Engine, config: AppConfig
 ) -> None:
@@ -978,6 +1376,294 @@ def test_a_fetch_that_ends_after_a_cancel_writes_nothing(
     assert (processing, artifact, library) == ("partial", None, "deleted")
     assert saver.rows("SELECT count(*) FROM artifacts WHERE workspace_id = %s", saver.account.workspace_id) == [(0,)]
     assert saver.status(ingestion)["items"][0]["status"] == "cancelled"
+
+
+def test_a_cancel_committed_after_the_attempt_is_counted_sends_nothing(
+    saver: Saver,
+    site: Site,
+    engine: Engine,
+    config: AppConfig,
+    run: Callable[..., None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The lease is checked again as the request is about to be written (fetching._leased): a cancel committed once the
+    attempt is counted, before the worker's heartbeat could notice, sends nothing; the attempt stays counted."""
+    url = link(site, "/a")
+    ingestion = cancel_while_fetching(saver, site, url)
+    run(fetches=0)
+    counted = fetching._counted
+
+    def then_cancelled(*args: Any) -> bool:
+        held = counted(*args)
+        assert cancel(saver, ingestion).status_code == 200
+        return held
+
+    monkeypatch.setattr(fetching, "_counted", then_cancelled)
+    claimed = jobs.claim(engine, saver.account.workspace_id, [pipeline.FETCH])
+    assert claimed is not None
+    assert isinstance(fetching.run(engine, config, claimed, threading.Event()), worker.Drop)
+    assert site.requests == []
+    assert fetch_count(saver) == 1
+    assert saver.status(ingestion)["items"][0]["status"] == "cancelled"
+
+
+def test_a_cancel_answered_while_a_redirect_is_held_back_sends_nothing_to_where_it_points(
+    saver: Saver,
+    site: Site,
+    sites: Callable[..., Site],
+    dns: dict[str, list[list[str]]],
+    engine: Engine,
+    config: AppConfig,
+    run: Callable[..., None],
+) -> None:
+    """A redirect's request is written only while the job still holds its lease, as the first one is: a cancel
+    answered while the first site holds back its redirect leaves the address the redirect points at unasked."""
+    other = sites()
+    dns["other.test"] = [["127.0.0.1"]]
+    listed = (*config.fetch_test_allow, RecordingEndpoint(ip="127.0.0.1", port=other.port))  # type: ignore[arg-type]
+    both = config.model_copy(update={"fetch_test_allow": listed})
+    answered = threading.Event()
+
+    def redirect_once_answered(out: Any) -> None:
+        assert answered.wait(30)
+        out.write(reply(302, b"", ("Location", f"http://other.test:{other.port}/b")))
+
+    url = link(site, "/a")
+    site.routes["/a"] = redirect_once_answered
+    other.routes["/b"] = reply(200, PAGE, HTML)
+    ingestion = str(saver.save(url)["ingestion_id"])
+    run(fetches=0)
+    claimed = jobs.claim(engine, saver.account.workspace_id, [pipeline.FETCH])
+    assert claimed is not None
+    fetching_now = Background(lambda: fetching.run(engine, both, claimed, threading.Event()))
+    wait_until(lambda: len(site.requests) == 1, "the first site was never asked")
+    assert cancel(saver, ingestion).status_code == 200
+    answered.set()
+    assert isinstance(fetching_now.finish(), worker.Drop)
+    assert other.requests == []
+    assert saver.status(ingestion)["items"][0]["status"] == "cancelled"
+
+
+def test_a_request_waits_for_its_job_s_row_no_longer_than_the_fetch_has_left(
+    saver: Saver,
+    site: Site,
+    engine: Engine,
+    config: AppConfig,
+    run: Callable[..., None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cancel holds the job's row while it waits for the save's resources; a redirect's request, waiting for that
+    row, waits no longer than the fetch's time has left (TIMEOUT), then the fetch times out as a slow site does,
+    while the row is still held: the worker is not kept past it, and nothing is sent where the redirect points."""
+    monkeypatch.setattr(fetching, "TIMEOUT", 5.0)
+    held = threading.Event()
+
+    def redirect_once_held(out: Any) -> None:
+        assert held.wait(30)
+        time.sleep(1.0)  # a second of the fetch's time spent on the first hop
+        out.write(reply(302, b"", ("Location", "/b")))
+
+    ends: list[float] = []  # each request's deadline, as the fetcher gives it
+    waits: list[tuple[float, int]] = []  # each wait for the job's row: when it was set, and its milliseconds
+    leased = fetching._leased
+
+    def spied(engine: Engine, job: jobs.Claimed, lost: threading.Event, url: str, end: float) -> Any:
+        ends.append(end)
+        return leased(engine, job, lost, url, end)
+
+    def watched(conn: Any, cursor: Any, statement: str, parameters: Any, *_: Any) -> None:
+        if "lock_timeout" in statement:
+            waits.append((time.monotonic(), int(str(parameters["left"]).removesuffix("ms"))))
+
+    monkeypatch.setattr(fetching, "_leased", spied)
+    event.listen(engine, "before_cursor_execute", watched)
+
+    site.routes["/a"] = redirect_once_held
+    site.routes["/b"] = reply(200, PAGE, HTML)
+    saver.save(link(site, "/a"))
+    run(fetches=0)
+    claimed = jobs.claim(engine, saver.account.workspace_id, [pipeline.FETCH])
+    assert claimed is not None
+    attempt = Background(lambda: fetching.run(engine, config, claimed, threading.Event()))
+    wait_until(lambda: len(site.requests) == 1, "the site was never asked")
+    with saver.db.admin() as holder, holder.transaction():
+        holder.execute("SELECT 1 FROM jobs WHERE id = %s FOR UPDATE", (claimed.id,))
+        row = holder.execute("SELECT pg_backend_pid()").fetchone()
+        assert row is not None
+        held.set()
+        wait_until(lambda: any(row[0] in blockers(saver, pid) for pid in waiting(saver)), "the request never waited")
+        outcome = attempt.finish()  # the row still held
+    event.remove(engine, "before_cursor_execute", watched)
+    assert outcome == worker.Retry("timed_out", outcome.after)
+    assert [path for _, path, _ in site.requests] == ["/a"]
+    # one deadline for the whole fetch; each wait at most what was left of it, the second's less than the second
+    # spent on the first hop takes from the fetch's five
+    assert len(ends) == 2 and ends[0] == ends[1]
+    assert len(waits) == 2
+    assert all(left <= (ends[0] - at) * 1000 + 1 for at, left in waits)
+    assert waits[1][1] < 4000
+
+
+def test_a_request_with_no_time_left_times_out_before_it_would_connect(
+    saver: Saver, site: Site, engine: Engine, run: Callable[..., None]
+) -> None:
+    """ADR-050 point 2: the wait for the job's row counts against the fetch's deadline, and so does reaching the
+    database for it: a request with none of the deadline left times out without taking a connection (one that had to
+    be made again could otherwise wait past the deadline)."""
+    site.routes["/a"] = reply(200, PAGE, HTML)
+    saver.save(link(site, "/a"))
+    run(fetches=0)
+    claimed = jobs.claim(engine, saver.account.workspace_id, [pipeline.FETCH])
+    assert claimed is not None
+    taken: list[object] = []
+
+    def checked_out(*args: object) -> None:
+        taken.append(args[0])
+
+    event.listen(engine, "checkout", checked_out)
+    try:
+        with pytest.raises(fetch.Failed) as failed, fetching._leased(engine, claimed, threading.Event(), "/a", 0.0):
+            pass
+    finally:
+        event.remove(engine, "checkout", checked_out)
+    assert (failed.value.reason, taken) == ("timed_out", [])
+    assert site.requests == []
+
+
+def test_a_lease_the_worker_finds_lost_while_a_redirect_is_held_back_sends_nothing_to_where_it_points(
+    saver: Saver, site: Site, engine: Engine, config: AppConfig, run: Callable[..., None]
+) -> None:
+    """The worker's heartbeat finds the lease lost (`lost`, on its own clock) while the first site holds back its
+    redirect, though the database still has the lease: the redirect's request is not written."""
+    lost = threading.Event()
+
+    def redirect_once_lost(out: Any) -> None:
+        assert lost.wait(30)
+        out.write(reply(302, b"", ("Location", "/b")))
+
+    site.routes["/a"] = redirect_once_lost
+    site.routes["/b"] = reply(200, PAGE, HTML)
+    saver.save(link(site, "/a"))
+    run(fetches=0)
+    claimed = jobs.claim(engine, saver.account.workspace_id, [pipeline.FETCH])
+    assert claimed is not None
+    attempt = Background(lambda: fetching.run(engine, config, claimed, lost))
+    wait_until(lambda: len(site.requests) == 1, "the site was never asked")
+    lost.set()
+    assert isinstance(attempt.finish(), worker.Drop)
+    assert [path for _, path, _ in site.requests] == ["/a"]
+
+
+@pytest.mark.parametrize(
+    "fragment", ["", "#git@example.org:notes/tutorial"], ids=["as it is", "a git@ address in its fragment"]
+)
+@pytest.mark.parametrize("answered", [True, False], ids=["its name answered", "its name not found"])
+def test_a_redirect_to_a_video_site_s_page_is_not_followed(
+    saver: Saver,
+    site: Site,
+    sites: Callable[..., Site],
+    dns: dict[str, list[list[str]]],
+    engine: Engine,
+    config: AppConfig,
+    run: Callable[..., None],
+    monkeypatch: pytest.MonkeyPatch,
+    answered: bool,
+    fragment: str,
+) -> None:
+    """D09: a link that redirects to a video site's page (url_kind.json; a short link, say) keeps its link only, as a
+    video's own link does, whatever the redirect's fragment holds: the page it points at is not asked for, nor its
+    name looked up (a name not found would otherwise be a retry, then a blocked fetch), nothing is kept, the item is
+    done at the first attempt."""
+    other = sites()
+    if answered:
+        dns["www.youtube.com"] = [["127.0.0.1"]]
+    looked_up: list[str] = []
+    resolve = outbound.resolve
+
+    def recorded(host: str, *args: Any, **kwargs: Any) -> Any:
+        looked_up.append(host)
+        return resolve(host, *args, **kwargs)
+
+    monkeypatch.setattr(outbound, "resolve", recorded)
+    listed = (*config.fetch_test_allow, RecordingEndpoint(ip="127.0.0.1", port=other.port))  # type: ignore[arg-type]
+    both = config.model_copy(update={"fetch_test_allow": listed})
+    site.routes["/s"] = reply(302, b"", ("Location", f"http://www.youtube.com:{other.port}/watch?v=abc{fragment}"))
+    other.routes["/watch?v=abc"] = reply(200, PAGE, HTML)
+    url = link(site, "/s")
+    receipt = saver.save(url)
+    run(fetches=0)
+    claimed = jobs.claim(engine, saver.account.workspace_id, [pipeline.FETCH])
+    assert claimed is not None
+    outcome = fetching.run(engine, both, claimed, threading.Event())
+    assert isinstance(outcome, worker.Done)
+    jobs.complete(engine, claimed, outcome.write)
+    assert looked_up == ["pages.test"]
+    assert other.requests == []
+    assert fetch_jobs(saver)[0][0:2] == ("succeeded", 1)
+    assert receipt_of(saver, receipt["ingestion_id"]) == ("completed", [("succeeded", [])])
+    assert resource_of(saver, url)[2] is None
+
+
+@pytest.mark.parametrize("when", ["before its write-back", "while it is written back"])
+def test_a_result_whose_lease_the_worker_gives_up_before_it_commits_writes_nothing(
+    saver: Saver, site: Site, engine: Engine, config: AppConfig, run: Callable[..., None], when: str
+) -> None:
+    """The page fetched, the heartbeat gives the lease up (on the worker's own clock: the database still has it)
+    before the write-back begins, or while it runs (waiting for a row lock, say): nothing is committed. The job is
+    still running under its lease, the item processing, the resource without an original; a write-back not yet begun
+    is not begun."""
+    site.routes["/a"] = reply(200, PAGE, HTML)
+    url = link(site, "/a")
+    receipt = saver.save(url)
+    run(fetches=0)
+    fetching_ = fetching.handler(config, engine)
+    began: list[bool] = []
+
+    def giving_up(job: jobs.Claimed, lost: threading.Event) -> worker.Outcome:
+        outcome = fetching_.run(job, lost)
+        assert isinstance(outcome, worker.Done) and outcome.write is not None
+        write = outcome.write
+
+        def written(conn: jobs.Writes) -> None:
+            began.append(True)
+            write(conn)
+            lost.set()  # the lease given up while the write-back ran
+
+        if when == "before its write-back":
+            lost.set()
+        return worker.Done(write=written)
+
+    assert worker.cycle(engine, {pipeline.FETCH: dataclasses.replace(fetching_, run=giving_up)}, timedelta(seconds=30))
+    assert began == ([] if when == "before its write-back" else [True])
+    assert fetch_jobs(saver)[0][0] == "running"
+    assert receipt_of(saver, receipt["ingestion_id"]) == ("processing", [("processing", [])])
+    assert resource_of(saver, url)[2] is None
+
+
+@pytest.mark.parametrize("answer", [(403, HTML), (503, HTML), (200, ("Content-Type", "video/mp4"))])
+def test_a_lease_the_worker_finds_lost_while_the_reply_comes_writes_nothing_whatever_it_is(
+    saver: Saver, site: Site, engine: Engine, config: AppConfig, run: Callable[..., None], answer: tuple[int, Any]
+) -> None:
+    """The request written, the worker finds the lease lost (its own clock) before the reply comes: a refusal that
+    would block the job, a failure that would wait for another attempt, a video that would end the item: nothing of
+    it is written (Drop), the job and the item left to whoever holds the lease, or to reaping."""
+    lost, answered = threading.Event(), threading.Event()
+    status, header = answer
+
+    def held_back(out: Any) -> None:
+        assert answered.wait(30)
+        out.write(reply(status, PAGE, header))
+
+    site.routes["/a"] = held_back
+    saver.save(link(site, "/a"))
+    run(fetches=0)
+    claimed = jobs.claim(engine, saver.account.workspace_id, [pipeline.FETCH])
+    assert claimed is not None
+    attempt = Background(lambda: fetching.run(engine, config, claimed, lost))
+    wait_until(lambda: len(site.requests) == 1, "the site was never asked")
+    lost.set()
+    answered.set()
+    assert isinstance(attempt.finish(), worker.Drop)
 
 
 def wait_until(condition: Callable[[], bool], what: str) -> None:
@@ -1058,6 +1744,27 @@ def test_suggested_tags_written_after_a_cancel_are_rolled_back(
     assert resource_of(saver, url)[3] == "deleted"
 
 
+@pytest.mark.parametrize(
+    ("zone", "at", "month"),
+    [
+        ("Pacific/Kiritimati", "2026-11-30 23:30:00+00", date(2026, 11, 1)),  # December there already
+        ("America/Los_Angeles", "2026-12-01 00:30:00+00", date(2026, 12, 1)),  # November there still
+    ],
+)
+def test_a_fetch_is_counted_in_its_utc_month_as_a_model_call_s_tokens_are(
+    saver: Saver, zone: str, at: str, month: date
+) -> None:
+    """The month a fetch is counted in (fetching.MONTH, in COUNT) is UTC's, whatever the session's time zone, as the
+    month a model call's tokens are counted in (egress.COUNT_TOKENS): an instant on either side of a month's end in
+    UTC is counted in its own UTC month where the local date is the next month's, or the last."""
+    assert fetching.MONTH.format("now()") in fetching.COUNT.text
+    assert fetching.MONTH.format("created_at") in egress.COUNT_TOKENS
+    with saver.db.admin() as su:
+        su.execute("SELECT set_config('TimeZone', %s, false)", (zone,))
+        ((period,),) = su.execute(f"SELECT {fetching.MONTH.format('%s::timestamptz')}", (at,)).fetchall()
+    assert period == month
+
+
 def test_a_cancel_while_the_attempt_waits_to_be_counted_sends_nothing(
     saver: Saver, site: Site, engine: Engine, config: AppConfig, run: Callable[..., None]
 ) -> None:
@@ -1070,7 +1777,7 @@ def test_a_cancel_while_the_attempt_waits_to_be_counted_sends_nothing(
     with saver.db.admin() as su:
         su.execute(
             """INSERT INTO usage_counters(workspace_id, period, metric, value)
-               VALUES (%s, date_trunc('month', now())::date, 'fetch_requests', 0)""",
+               VALUES (%s, date_trunc('month', now() AT TIME ZONE 'UTC')::date, 'fetch_requests', 0)""",
             (ws,),
         )
     claimed = jobs.claim(engine, ws, [pipeline.FETCH])
