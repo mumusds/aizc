@@ -169,3 +169,15 @@
 3. 新的 R1-F01 用例单独就能杀掉“放行在清理范围以外”的变异体（`spot.py` SHA-256 `cafc47245a1d152f6a6c74ab905e6eb80ad62e3590d786989b229b5a9b912aba`，输出 `spot.out` SHA-256 `7eb0b387e11c3f5d998ac20baf82a925ad4dc47fda0e99a03d1d75635cd70e45`：不变异 1 个通过，变异 1 个失败）。这个用例在 `d8ff3f0e` 上跑不了（那时还没有 `_go`），所以修复前的证明就是这个变异体。
 4. `tests/unit tests/contract` 1219 个通过，`tests/security/test_content_sandbox.py` 155 个通过；ruff、格式、mypy 通过（`run-r1.out`，SHA-256 `30834b975925200fc9aabea8e457994914a94417996f8113a06cab7e0ff44824`）。
 
+**第 2 轮**（`59561fa0..6946447e`，xhigh，gpt-6.3-astra）：要修改，0 高 4 中 0 低（上一轮 3 条，增加）。`reports/runtime/t007-review/t007s2fix-r2.json` 是审核目录 `codex-review-20261215T030053Z-r2.rXfhPq` 里 `review.json` 的副本，SHA-256 `6cdab7cbbdd28c4298301673e5b0ac65da821f53fbb0928abbe0da4535a5b113`。C-F02 的修复、用例数与两个补丁的哈希核对无误。逐条核实：
+- **R2-F01（中）清理被打断时仍可能留下在跑或没回收的子进程；同一用户也不足以证明环境允许经 pidfd 发信号。** 审核在超时返回以后、发 `SIGKILL` 以前，以及回收的 `waitid` 前后注入中断，都能留下子进程。核实：这些注入的都是异步的异常（信号处理函数抛出的）。`spawn` 只在 worker 的任务线程里跑：任务在 `threading.Thread` 里执行（`worker.py` 第 446 行），Python 只在主线程运行信号处理函数，worker 还在启动任何线程以前就屏蔽了它的停止信号（第 496 行），停止信号由主线程的 `sigtimedwait` 收（第 529 行）。所以 worker 里没有异步的异常落到 `spawn` 的两步之间。处理：照“写明边界”收窄，不再追逐每个窗口。模块说明与 ADR-055 第 4 条写明：保证针对 `spawn` 调用的函数抛出的异常；异步的异常在 worker 里到不了；在信号处理函数会抛出的主线程里（交互运行、测试）可能留下一个没读输入的子进程（随父进程结束）、一个被杀了还没回收的子进程（`Popen` 在下一次启动子进程时回收）或没关的描述符。部署环境必须允许进程经 pidfd 向自己的子进程发信号、等它（没有禁止它的 seccomp、LSM 策略），否则不受支持。代码不改。
+- **R2-F02（中）取到 pidfd 以后、`_go` 接管写端以前仍有泄漏窗口。** 核实：这两处之间没有会抛出的调用，能落进去的只有异步的异常，同上处理，写进同一段边界。
+- **R2-F03（中）成立：首读探针会把先读一部分、再设限、再经包装读剩下的当成首次读。** 修改：包装第一次被读时，再记下原来的输入已经读到哪里（`tell()`），应是 0。
+- **R2-F04（中）成立：放行异常的用例没有核对发的是 `SIGKILL`。** 修改：用例记录信号的夹具只把 `SIGKILL` 记成 `pidfd`，别的信号写出名字；所有期望 `pidfd` 的用例因此都要求是 `SIGKILL`（worker 屏蔽了 `SIGTERM`，子进程会继承，换成它就杀不掉）。
+- 后续待办（不计入本轮）：显式的默认端口；收口复核列的其余既有测试缺口；分支与 main 的 `.ai/checkpoints.json`、`.ai/approvers` 差异，同步以后再核对 docs 档。
+
+**第 2 轮的修复 `5c725cda`**，证明见 `reports/runtime/t007s2-fix/r2/`（`tests.patch` SHA-256 `5dbf079cc3f2f3d658147d0eab0483a369efcf9ad30a4c638810537e4ffc0d74`，`code.patch` SHA-256 `b4a3ea0e00b4c734ee29a23457fcf8a2c019ec3dd0b540084ff78474fc915828`，`mutants.py` SHA-256 `d8430bdd9f24700ec5dcb5e1ec5a14a3b261ff34b2845041b133c44d5b9aa98d`，`run-r2.sh` SHA-256 `36ca2956d451f4eabec879adb9d924eb734fad3d63cc0056383ec21133cdaa69`；提交的差异与两个补丁逐字节一致）：
+1. 在 `6946447e` 上，2 个缺口变异体都存活（`gap-before.log`，SHA-256 `b97ef869335cd960370c66331ae5fcd25b4c87806b6ab242525ef169d4a4b58d`）：用 `SIGTERM` 结束子进程；被叫继续以后先绕过探针读 3 个字节、再设限、再读剩下的。
+2. 加上本轮的用例以后，这 2 个与第 1 轮的 8 个共 10 个都被杀（`mutants-r2.log`，SHA-256 `daac0f89980a84d6d5dcc5bb2dd45e8a2c002b498779a347f4b88937ff921da3`）。
+3. `tests/unit tests/contract` 1219 个通过，`tests/security/test_content_sandbox.py` 155 个通过；ruff、格式、mypy 通过（`run-r2.out`，SHA-256 `17a31e049d2b3f90b8bcf755db90e7fc980db0e284996157a1d44d17bd56fa13`）。
+4. 收敛：第 1、2 轮依次 3、4 条中级。第 3 轮还有不少于 4 条时，按“连续两轮不减少”停审，做收口复核。
