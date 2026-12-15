@@ -25,8 +25,8 @@ run in threads of their own, and the worker blocks its stop signals in all of th
 signal handler raises (an interactive run, a test), one can fall between two steps, and leave a child that has read
 nothing, waiting to be told (it ends with this process: its death signal), a child told to go on and still running
 past its wall time (bounded by its CPU time and memory still, it ends with this process), a child killed but not yet
-reaped (Popen reaps one that has ended when this process next starts one), or a descriptor open (R2-F01, R2-F02, R3-F02:
-a limit stated, ADR-055).
+reaped (Popen reaps one that has ended when this process next starts one, once nothing holds its Popen object any more:
+the interrupt's traceback may), or a descriptor open (R2-F01, R2-F02, R3-F02: a limit stated, ADR-055).
 """
 
 import contextlib

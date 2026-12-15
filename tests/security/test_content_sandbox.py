@@ -124,18 +124,22 @@ def sent(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 @pytest.fixture
 def reaped(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     """How a child is reaped: through a pidfd ("pidfd": waitid on one, not WNOWAIT), or by its id ("waitpid",
-    "waitid by id"), which spawn must not do once it holds a pidfd (ADR-055, R3-F04)."""
+    "waitid by id"), which spawn must not do once it holds a pidfd (ADR-055, R3-F04). Only a wait that took a child's
+    status counts: one that found none (WNOHANG) reaped nothing (closing check C-F01)."""
     reaps: list[str] = []
     waitid, waitpid = os.waitid, os.waitpid
 
     def by_waitid(kind: int, ident: int, options: int) -> os.waitid_result | None:
-        if not options & os.WNOWAIT:
+        result = waitid(kind, ident, options)
+        if result is not None and not options & os.WNOWAIT:
             reaps.append("pidfd" if kind == os.P_PIDFD else "waitid by id")
-        return waitid(kind, ident, options)
+        return result
 
     def by_waitpid(pid: int, options: int) -> tuple[int, int]:
-        reaps.append("waitpid")
-        return waitpid(pid, options)
+        result = waitpid(pid, options)
+        if result[0] != 0:  # 0: none ended yet (WNOHANG)
+            reaps.append("waitpid")
+        return result
 
     monkeypatch.setattr(os, "waitid", by_waitid)
     monkeypatch.setattr(os, "waitpid", by_waitpid)
@@ -143,8 +147,12 @@ def reaped(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 
 
 def test_a_child_given_up_on_is_killed(left: Path, sent: list[str], reaped: list[str]) -> None:
+    """Its time over, the child is killed and reaped through its pidfd before spawn returns: no zombie is left (a
+    process with its number that started at another time is another one) (closing check C-F01)."""
     assert failure(recording(left, "time.sleep(60)"), wall_s=2.0) == "PARSER_TIMEOUT"
-    assert wait_gone(*map(int, left.read_text().split())), "the child is killed once its time is over"
+    pid, started = map(int, left.read_text().split())
+    found = stat(pid)
+    assert found is None or found[1] != started, "the child is killed and reaped once its time is over"
     assert sent == ["pidfd"]
     assert reaped == ["pidfd"]
 
