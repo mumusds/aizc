@@ -505,6 +505,7 @@ def test_a_paragraph_folded_as_extract_folds_one_is_trusted(
     ((made_id, _, _, ast, *_, report, _, _),) = versions(saver)
     paragraph = ast["blocks"][1]
     assert (paragraph["type"], paragraph["attrs"]) == ("paragraph", {"folded": True})
+    assert type(paragraph["attrs"]["folded"]) is bool  # stored true, not 1 (review R2 F01)
     assert report["folded"] == [paragraph["id"]]
     assert resource(saver, url)[1:3] == ("ready", made_id)
 
