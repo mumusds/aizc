@@ -185,6 +185,8 @@ def residue(golden: list[str], seen: list[str]) -> float:
     part or twice counts each character shown; with all the golden text shown (retention, checked with it) the count
     is what is shown besides it (R8-F03, closing check C-F05; review R1 F04, R2 F03, R3 F02, R4 F01)."""
     joined = "".join(map(_squeezed, seen))
+    if not joined:  # nothing shown but whitespace (a code block of spaces, an image with no text): no noise (R5 F01)
+        return 0.0
     return (len(joined) - _accounted("".join(map(_squeezed, golden)), joined)) / len(joined)
 
 
@@ -279,17 +281,21 @@ def test_the_residue_does_not_count_the_golden_text_split_over_blocks() -> None:
     assert residue(["10000"], ["10", "Home", "000"]) == 4 / 9
     # the golden text shown only in part: a character shown accounts for one of the golden text, once, 4 of 6
     assert residue(["10000"], ["10", "Home"]) == 4 / 6
+    # review R5 F02: in order: "a" shown after "bc" is not the golden text's (it comes before them there), 1 of 3; and
+    # nothing shown but whitespace is no noise (R5 F01)
+    assert residue(["abcde"], ["bc", "a"]) == 1 / 3
+    assert residue(["正文"], ["\u3000", " \n"]) == residue(["正文"], []) == 0.0
 
 
 @pytest.mark.parametrize("gap", [1, 2], ids=["each character after the next", "every other"])
 def test_the_residue_counts_a_noise_spread_inside_the_golden_text(gap: int) -> None:
     # review R4 F01: each of the blog's noises shown a character at a time inside its golden text (shown as one
-    # block), a character after every `gap` of it, from every 11th place: only the noise is, though its letters are
-    # the golden text's too
+    # block), a character after every `gap` of it, from every 11th place where it fits: only the noise is, though its
+    # letters are the golden text's too
     whole = "".join(map(_squeezed, BLOG_GOLDEN))
     for each in map(_squeezed, BLOG_NOISE):
-        for start in range(0, len(whole) + 1, 11):
-            at = [min(start + gap * k, len(whole)) for k in range(len(each))]
+        for start in range(0, len(whole) - gap * (len(each) - 1) + 1, 11):  # the last character still in it (R5 F04)
+            at = [start + gap * k for k in range(len(each))]
             parts = [whole[i:j] + char for i, j, char in zip([0, *at[:-1]], at, each, strict=True)]
             shown = ["".join(parts) + whole[at[-1] :]]
             assert residue(BLOG_GOLDEN, shown) == len(each) / (len(whole) + len(each)), (each, start)
@@ -520,6 +526,10 @@ def test_a_main_in_a_marked_element_in_a_list_keeps_where_what_is_loose_is() -> 
         ("注", "ol > del > sub", ["del", "sub"])
     ]
     assert where("<ol start=7><li>前</li><del><sub role=main>独立正文</sub></del><li>后</li></ol>") == [
+        ("独立正文", "ol > del > sub", ["del", "sub"])
+    ]
+    # review R5 F03: the main unmarked, two marked elements outside it: located at the nearest, both marks on it
+    assert where("<ol start=7><li>前</li><del><sub><span role=main>独立正文</span></sub></del><li>后</li></ol>") == [
         ("独立正文", "ol > del > sub", ["del", "sub"])
     ]
 
