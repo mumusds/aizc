@@ -154,3 +154,15 @@ ADR-058 第 2、3、4、6 条与验收随之修改。
 1. 在 `b9b0aaa0` 的用例上，“只看值是 `true` 的块”的变异体存活（`gap-before.log`，SHA-256 `d152332422ba004499fb29a95a886077131c3237d646797277827034eeed956a`）。
 2. 加上本轮的用例，它与修复时的 6 个共 7 个都被 `tests/security/test_extract_job.py` 杀掉（`mutants.log`，SHA-256 `be7b4e1d3397d46d92ac4c737d7dd9b02d80ac371f94f6dec72fea96428edc07`）。
 3. `tests/security/test_extract_job.py` 114 个通过；ruff、格式、mypy 通过；manifest 通过。
+
+### 修复分支第 2 轮：通过（0 高 0 中 1 低）
+
+审核 `2aeaa25a..9af7dae1`（xhigh，gpt-6.3-astra：审核目录 `codex-review-20261215T041522Z-r2.PzqLum` 里 `codex.log` 的 `model:` 行）。`reports/runtime/t007-review/t007s5fix-r2.json`（`review.json` 的副本，SHA-256 `9984f51d0a369e42cce127d728316146826451951fb118611e7c4149c331fbd9`）：可以合并，0 高 0 中 1 低。结论里写明两组折叠反例拦得住互补的校验错误，两条写回路径都识别得出漏写时刻与用事务开始的时刻；111、114 个用例数、四份补丁的 SHA-256 与 `MANIFEST.json` 都与提交相符。
+
+- **F01（低）成立：对照用例用字典相等核对折叠标记，`{"folded": 1} == {"folded": True}` 也成立。** 修复 `142ebe43`：另断言存下的值是布尔值（关注推广的正例已有同样的断言）。`tests/security/test_extract_job.py` 114 个通过，mypy 通过（`reports/runtime/t007s5-fix/r2-low.out`，SHA-256 `a7c5e87cbe51485bda30322788e9681d571e103cd73c478a389f6826c5011eaa`；改动 `r2-low.patch`，SHA-256 `354c7040208e44b6d87e96212a476bd3b9dea90dd3db3945cc0f6e963de1f6f2`，与提交逐字节相同）。
+
+按 codex-review：这一轮没有高、中级问题，修复分支通过。两条跟进（不在本分支改，交给人）：
+1. 清单一致性在 `2aeaa25a` 以前就有的覆盖缺口：把 `_reported` 里清单的比较改成只比长度、忽略空清单或只比集合，现有的折叠用例都看不出。建议补：合法的 `true` 折叠却漏记、等长但 ID 不对、ID 重复、多段逆序的反例。
+2. 时刻用例只证明写回在锁住以后取时刻，分不出锁住以后调用的是 `clock_timestamp()` 还是 `statement_timestamp()`；两条写回的 SQL 都明写着 ADR-058 指定的 `statement_timestamp()`。
+
+修复分支两轮依次 1、0 条中级。第 5 片连同本分支，按向人提议的 D4，等第 1 至 4 片落地以后一起开 PR。
