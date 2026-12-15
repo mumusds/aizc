@@ -42,7 +42,7 @@ import json
 import re
 import sys
 from collections import Counter
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from typing import Any, cast
 from urllib.parse import urlsplit
 
@@ -598,18 +598,19 @@ class _Cleaner:
         text, marks = own.done()
         return self.block("list_item", li, text, {"marks": marks} if marks else {}, children)
 
-    def list_of(self, tag: Tag) -> list[dict[str, Any]]:
+    def list_of(self, tag: Tag, within: Sequence[PageElement] | None = None) -> list[dict[str, Any]]:
         """A list; what is in it but not in an item belongs to the item before it (a list nested straight in a list,
         as pages write it), or to an item of its own when it comes first. An item in an inline element in it (a span
         or a link around items) is one of the list's own: the element's mark, if it has one, is on each item, and on
         what is in it but not in an item, read as a container's (step 4), where the page has it (closing check
         C-F04). What is loose is read here, not in a function of its own: a list straight in a list costs the call
-        stack what an element does (closing check C-F03)."""
+        stack what an element does (closing check C-F03). `within`: only these of what is in it (the body the page
+        names its main, an inline element in the list: _root), read as the list's own."""
         items: list[dict[str, Any]] = []
         loose: list[PageElement] = []
         sources = [tag]  # where what is loose is: the list, or the marked elements it is in, the innermost last
         # None: the end of a marked element, or of the list (the one at the bottom)
-        stack: list[PageElement | None] = [None, *reversed(list(tag.children))]
+        stack: list[PageElement | None] = [None, *reversed(list(tag.children if within is None else within))]
         while stack:
             child = stack.pop()
             item = isinstance(child, Tag) and child.name == "li"
@@ -778,13 +779,18 @@ def extract(html: str, url: str, xhtml: bool = False) -> dict[str, Any]:
     cleaner = _Cleaner(soup, base)
     cleaner.drop()
     root = _root(soup)
+    # the body the page names its main, an inline element in a list (around its items, or loose in it): read as the
+    # list's own, its items and what is not in one as the list reads them, its mark on each (review R1 F02)
+    holder = root.find_parent(["ul", "ol", "li"]) if _flows(root) else None
+    listed = holder if holder is not None and holder.name in ("ul", "ol") else None
     for node in reversed([root, *root.parents]):  # the body in a link, or a link itself: its mark is on its blocks
-        kind = _written_mark(node) if node.name not in BLOCKS else None
+        kind = _written_mark(node) if node.name not in BLOCKS and not (listed is not None and node is root) else None
         if kind is not None:
             cleaner.around.append(kind)
-        if node.name in HEADINGS:  # the body the page names its main in a heading (_root): its text is the heading's
-            cleaner.level = HEADINGS[node.name]
-    blocks = cleaner.blocks_of(root.children, root)
+        # the body the page names its main in a heading (_root): its text is the heading's, but in a block that is no
+        # container in it (a quote, a list, a figure), as _Cleaner.of reads it (review R1 F01)
+        cleaner.level = HEADINGS.get(node.name, None if node.name in OWN_BLOCKS else cleaner.level)
+    blocks = cleaner.list_of(listed, [root]) if listed is not None else cleaner.blocks_of(root.children, root)
     _number(blocks)
     if not title:
         title = next((b["text"] for b in _preorder(blocks) if b["type"] == "heading"), "") or url
