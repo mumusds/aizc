@@ -235,3 +235,16 @@
 2. 加上新用例，它们与以前的 16 个共 18 个都被杀（`mutants.log`，SHA-256 `2fad5b78e29cde567d73d83df7497c408fd7455e542d12307c6623228f50167d`）。几个用例共用的夹具改了，所以以前的变异体重跑。
 3. `tests/security/test_content_sandbox.py` 157 个通过；ruff、格式、mypy、manifest 通过。产品代码没改，没跑 `tests/unit tests/contract`。整批 113 秒。
 
+### 第二个修复单元第 2 轮：1 中 1 低，已修复
+
+审核 `140b58ee..47d80b7d`（xhigh，gpt-6.3-astra：审核目录 `codex-review-20261215T044024Z-r2.tOyl8A` 里 `codex.log` 的 `model:` 行）。`reports/runtime/t007-review/t007s2fix2-r2.json`（`review.json` 的副本，SHA-256 `fc017030a030931aceca543bfeec028a60b23c16b86b7b3931202d6cd1c9e272`）：要修改，0 高 1 中 1 低，2 条跟进。第 1、2 轮都是 1 条中级（没有减少；第 3 轮不少于 1 条就停审）。都核实成立：
+
+- **R2-F01（中，只涉及用例）`Popen.poll()`、`os.wait4` 按进程号试等，夹具不记。** 夹具只换了 `os.waitpid` 与 `os.waitid`；`Popen` 的 `poll` 用的是 `subprocess` 加载时绑定的 `os.waitpid`，换不到。核实：超时这条路上加 `child.poll()`、`os.wait4(child.pid, os.WNOHANG)` 或 `os.wait3(os.WNOHANG)`（等任何子进程），`47d80b7d` 的用例全部通过。修复：`os.waitpid`、`os.wait`、`os.wait3`、`os.wait4` 一调用就记；测试期间启动的 `Popen` 换成一个子类，它的 `_internal_poll` 在还不知道子进程怎么结束时（那时才按进程号问系统）记一次 `Popen.poll`；用这个夹具的用例不等别的子进程。ADR-055 验收把这几种等待写明。
+- **R2-F02（低，只涉及用例）经 pidfd 取到停止状态也记成回收。** 修复：经 pidfd 的等待只在取到结束状态（`CLD_EXITED`、`CLD_KILLED`、`CLD_DUMPED`）时记；产品代码只等 `WEXITED`，影响只在夹具的判定上，没有写变异体。
+- 跟进（不是本轮引入的）：夹具换的是全局函数，分不出等的是哪个子进程；用它的三个用例没有别的等待，取 pidfd 失败、允许按进程号等的用例不用它。超时用例 2 秒的窗口见上一轮。都记在这里，没有改。
+
+**修复 `0bb8d3d4`**。证明（`reports/runtime/t007s2-fix/fix2/r2/`；各文件的 SHA-256 在 `run.out` 开头；`run.out` SHA-256 `93da28fda9e2fd7a1603046e3d61f9a9113a68a0e560d928427c26d9e57d3c1e`；提交里 ADR 与用例的改动与两个补丁逐字节相同，`MANIFEST.json` 是重新生成的）：
+1. 缺口：上面三个变异体在 `47d80b7d` 的代码与用例上都存活（`gap-before.log`，SHA-256 `4eed7ebb37ff6927d74d30dc5077467b7990c388171387bd211448347e459778`）。
+2. 加上新用例，它们与以前的 18 个共 21 个都被杀（`mutants.log`，SHA-256 `a5a6ade4e3ca8925cbf6f9c2d607b5cee1ba090663bb6865e1c3f33ca039e5fa`）；夹具改了，以前的都重跑。
+3. `tests/security/test_content_sandbox.py` 157 个通过；ruff、格式、mypy、manifest 通过。产品代码没改。整批 126 秒。
+
