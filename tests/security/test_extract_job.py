@@ -403,8 +403,12 @@ def _fold(found: dict[str, Any], index: int, value: object = True) -> None:
         (lambda found: found.update(title="页\ud800"), "PARSER_OUTPUT"),
         (lambda found: found.update(author="\udfff"), "PARSER_OUTPUT"),
         (lambda found: found["blocks"][1]["attrs"].update(x=["\ud800"]), "PARSER_OUTPUT"),  # no hash takes it
-        # R3-F05: only a paragraph folds, attrs.folded true, and it is in the report's list; the paragraph listed, only
-        # its value wrong (closing check C-F01; listed with true, it is trusted: the test after this one)
+        # R3-F05: only a paragraph folds, attrs.folded true, and it is in the report's list: a value not true, the
+        # paragraph not listed; then listed, only its value wrong (closing check C-F01; listed with true, it is
+        # trusted: the test after this one)
+        (lambda found: _attrs(found["blocks"][1], {"folded": 1}), "PARSER_OUTPUT"),
+        (lambda found: _attrs(found["blocks"][1], {"folded": "yes"}), "PARSER_OUTPUT"),
+        (lambda found: _attrs(found["blocks"][1], {"folded": False}), "PARSER_OUTPUT"),
         (lambda found: _fold(found, 1, 1), "PARSER_OUTPUT"),
         (lambda found: _fold(found, 1, "yes"), "PARSER_OUTPUT"),
         (lambda found: _fold(found, 1, False), "PARSER_OUTPUT"),
@@ -456,6 +460,9 @@ def _fold(found: dict[str, Any], index: int, value: object = True) -> None:
         "folded 1",
         "folded a string",
         "folded false",
+        "folded 1, listed",
+        "folded a string, listed",
+        "folded false, listed",
         "a code block folded",
     ],
 )
