@@ -564,18 +564,20 @@ class Uncomparable:
     __ne__ = __eq__
 
 
-BAD = ["None", "a block that fails a comparison", "a block with no list of children"]
+BAD = ["None", "a block that fails a comparison", "a block with no list of children", "a block with no children"]
 
 
 def bad_block(bad: str, parent: Any = None) -> Any:
     """What lies past a limit: no block at all, a block that fails any comparison, a block whose children are no list
-    (review R3-01), or its own parent."""
+    (review R3-01), a block with no children at all (review R4-02), or its own parent."""
     if bad == "None":
         return None
     if bad == "a block that fails a comparison":
         return Uncomparable()
     if bad == "a block with no list of children":
         return block("paragraph", "坏", children=None)
+    if bad == "a block with no children":
+        return {key: value for key, value in block("paragraph", "坏").items() if key != "children"}
     return parent
 
 
@@ -591,7 +593,7 @@ def test_a_bad_block_past_the_limit_is_never_looked_at(where: str, bad: str) -> 
     assert code(lambda: canonical.checked(doc)) == canonical.LIMIT
 
 
-@pytest.mark.parametrize("bad", ["None", "a block with no list of children"])
+@pytest.mark.parametrize("bad", ["None", "a block with no list of children", "a block with no children"])
 @pytest.mark.parametrize("where", ["top", "nested"])
 def test_a_bad_first_block_of_a_level_past_the_limit_is_refused_for_what_it_is(where: str, bad: str) -> None:
     # the walk reads block by block (ADR-054 point 3): a bad block before the limit is refused for what it is, though
@@ -627,6 +629,35 @@ def test_the_first_block_past_a_limit_is_refused_by_it_whatever_it_is(where: str
             parent = parent["children"][0]
         level, doc["blocks"] = parent["children"], [top]
     level.append(bad_block(bad, parent))
+    assert code(lambda: canonical.checked(doc)) == canonical.LIMIT
+
+
+AFTER = ["subtrees that fill the count, at the top", "subtrees that fill the count, in a block",
+         "a subtree past the depth, at the top", "a subtree past the depth, in a block"]  # fmt: skip
+
+
+@pytest.mark.parametrize("bad", BAD)
+@pytest.mark.parametrize("where", AFTER)
+def test_a_bad_block_after_a_subtree_that_goes_past_a_limit_is_never_looked_at(where: str, bad: str) -> None:
+    # review R4-01: the bounds are on the walk in document order, across subtrees: once the blocks before it fill the
+    # count, or one of them is past the depth, a sibling after them is past the limit too, though its own level holds
+    # few blocks; nothing reads it first (no scan of a level up to the count, or up to what is left of it)
+    leaf = block("paragraph", "叶")
+
+    def wide(name: str, count: int) -> dict[str, Any]:
+        return block("list", "", id=name, children=[leaf] * count)
+
+    if where == "subtrees that fill the count, at the top":  # two lists of 1 + 9,999: 20,000 blocks before it
+        level: list[Any] = [wide("b_a", 9_999), wide("b_b", 9_999)]
+    elif where == "subtrees that fill the count, in a block":  # 1 + 10,000 + 9,999 = 20,000 blocks before it
+        level = [wide("b_a", 9_999), wide("b_b", 9_998)]
+    elif where == "a subtree past the depth, at the top":
+        level = [nested(canonical.MAX_DEPTH + 1)]
+    else:  # under the block at the top, its deepest block is 33 levels down
+        level = [nested(canonical.MAX_DEPTH)]
+    level.append(bad_block(bad))
+    doc = copy.deepcopy(FIXTURE)
+    doc["blocks"] = level if where.endswith("at the top") else [block("list", "", id="b_wide", children=level)]
     assert code(lambda: canonical.checked(doc)) == canonical.LIMIT
 
 
