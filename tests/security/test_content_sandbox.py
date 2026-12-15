@@ -250,6 +250,30 @@ def test_a_go_ahead_cut_short_kills_and_reaps_the_child(
     assert sorted(os.listdir("/proc/self/fd")) == opened
 
 
+def test_an_interrupt_once_the_child_is_told_to_go_on_kills_and_reaps_it(
+    left: Path, monkeypatch: pytest.MonkeyPatch, sent: list[str]
+) -> None:
+    """Told to go on, the child is spawn's to kill and reap: an interrupt then, before the wait for it begins, kills and
+    reaps it through its pidfd, and no descriptor is left open; the interrupt is raised (R1-F01)."""
+    opened = sorted(os.listdir("/proc/self/fd"))
+    go = sandbox._go
+
+    def then_interrupted(going: int) -> None:
+        go(going)
+        deadline = time.monotonic() + 30
+        while not (left.exists() and left.read_text().count(" ") == 1):  # it runs: it wrote where it is
+            assert time.monotonic() < deadline, "the child never wrote where it is"
+            time.sleep(0.02)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(sandbox, "_go", then_interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        sandbox.spawn(recording(left, "import sys\nos.read(int(sys.argv[-1]), 1)\ntime.sleep(60)"), b"")
+    assert stat(int(left.read_text().split()[0])) is None, "killed and reaped"
+    assert sent == ["pidfd"]
+    assert sorted(os.listdir("/proc/self/fd")) == opened
+
+
 def test_a_child_reaped_by_another_wait_before_it_is_held_is_sent_nothing(
     monkeypatch: pytest.MonkeyPatch, sent: list[str]
 ) -> None:
@@ -618,7 +642,9 @@ def test_the_entry_is_loaded_bound_and_parses_sealed() -> None:
     """child.main as the worker runs it, with an entry of this test's: when it first reads its input and when the entry
     loads, the child is bound (its resources, no core file, the death signal, not dumpable), but is not sealed; by the
     load it has read its input; when it parses, it is sealed (a call the filter refuses fails) (R3-F04, R3-F05, R3-F08;
-    the first read, closing check C-F03)."""
+    the first read, closing check C-F03). Each bound on its resources, soft and hard, is looked at; whether the input
+    was first read through what child.main reads is noted before the load looks at what is left, read from the input
+    itself (R1-F03)."""
     probe = LOADED + textwrap.dedent(f"""
         import types
         from app.content import child
@@ -634,8 +660,9 @@ def test_the_entry_is_loaded_bound_and_parses_sealed() -> None:
         def bounds():
             death = ctypes.c_int()
             libc.prctl(2, ctypes.byref(death), 0, 0, 0)  # PR_GET_PDEATHSIG
+            kinds = (resource.RLIMIT_AS, resource.RLIMIT_CPU, resource.RLIMIT_FSIZE, resource.RLIMIT_CORE)
             return {{
-                "memory": resource.getrlimit(resource.RLIMIT_AS)[0], "core": resource.getrlimit(resource.RLIMIT_CORE),
+                "limits": [resource.getrlimit(kind) for kind in kinds],
                 "death": death.value, "dumpable": libc.prctl(3, 0, 0, 0, 0), "sealed": sealed(),
             }}
 
@@ -650,7 +677,8 @@ def test_the_entry_is_loaded_bound_and_parses_sealed() -> None:
         sys.stdin = types.SimpleNamespace(buffer=Watched())
 
         def load():
-            loading = bounds() | {{"left": sys.stdin.buffer.read().decode()}}
+            read = bool(reading)  # before anything here reads
+            loading = bounds() | {{"read": read, "left": given.read().decode()}}
             parsing = lambda data: {{"sealed": sealed(), "input": data.decode()}}
             return lambda data: {{"ok": {{"reading": reading[0], "loading": loading, "parsing": parsing(data)}}}}
 
@@ -658,10 +686,10 @@ def test_the_entry_is_loaded_bound_and_parses_sealed() -> None:
         sys.exit(child.main(["child", "probe", "{os.getpid()}", sys.argv[-1]]))
     """)
     shown = json.loads(sandbox.spawn([*PYTHON, probe], "原件".encode()))
-    bound = {"memory": child.MEMORY, "core": [0, 0], "death": signal.SIGKILL, "dumpable": 0, "sealed": False}
-    assert shown == {
-        "ok": {"reading": bound, "loading": bound | {"left": ""}, "parsing": {"sealed": True, "input": "原件"}}
-    }
+    limits = [[child.MEMORY] * 2, [child.CPU_S] * 2, [child.OUTPUT_MAX] * 2, [0, 0]]
+    bound = {"limits": limits, "death": signal.SIGKILL, "dumpable": 0, "sealed": False}
+    loading = bound | {"read": True, "left": ""}
+    assert shown == {"ok": {"reading": bound, "loading": loading, "parsing": {"sealed": True, "input": "原件"}}}
 
 
 def test_a_child_reads_its_input_then_bounded_answers() -> None:

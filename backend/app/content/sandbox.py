@@ -77,8 +77,9 @@ def spawn(command: Sequence[str], data: bytes, wall_s: float = WALL_S) -> bytes:
         handle = _held(child, going)
         try:
             try:
+                _go(going)  # once its end is spawn's to see to (R1-F01)
                 ended = _ended(handle, wall_s)
-            finally:  # the wait cut short too (an interrupt, the job lost): the child does not outlive it
+            finally:  # told or not, the wait cut short too (an interrupt, the job lost): the child does not outlive it
                 _end(child, handle)
         finally:
             os.close(handle)
@@ -93,13 +94,11 @@ def spawn(command: Sequence[str], data: bytes, wall_s: float = WALL_S) -> bytes:
 
 
 def _held(child: subprocess.Popen[bytes], going: int) -> int:
-    """A pidfd on the child, taken while it is still this process's child (alive or not yet reaped), and the child told
-    to go on (GO on `going`, which is closed either way). One that another wait reaped first gets none (a pidfd opened
-    on its id could be another process's) and is sent nothing: PARSER_CRASHED. No pidfd to be had for another reason
-    (no kernel support, no descriptor left, an interrupt): the child, told nothing, ends by itself having read nothing,
-    and is waited for; PARSER_CRASHED, or the interrupt. Telling it to go on fails (but for its having ended) or is
-    interrupted, before the byte is written or after: it is killed and reaped through the pidfd, which is closed;
-    PARSER_CRASHED, or the interrupt (C-F01)."""
+    """A pidfd on the child, taken while it is still this process's child (alive or not yet reaped); without one,
+    `going` is closed: the child, told nothing, ends by itself having read nothing. One that another wait reaped first
+    gets none (a pidfd opened on its id could be another process's) and is sent nothing: PARSER_CRASHED. No pidfd to be
+    had for another reason (no kernel support, no descriptor left, an interrupt): the child is waited for;
+    PARSER_CRASHED, or the interrupt."""
     handle = -1
     try:
         handle = os.pidfd_open(child.pid)
@@ -115,21 +114,22 @@ def _held(child: subprocess.Popen[bytes], going: int) -> int:
         if isinstance(error, OSError):
             raise Failed("PARSER_CRASHED") from None
         raise
-    try:
-        try:
-            with contextlib.suppress(BrokenPipeError):  # it ended already: its end says how
-                os.write(going, parser.GO)
-        finally:
-            os.close(going)
-    except BaseException as error:  # told or not, the child does not outlive it
-        try:
-            _end(child, handle)
-        finally:
-            os.close(handle)
-        if isinstance(error, OSError):
-            raise Failed("PARSER_CRASHED") from None
-        raise
     return handle
+
+
+def _go(going: int) -> None:
+    """The child told to go on (GO on `going`, which is closed either way), only once it is held and spawn is set to
+    kill and reap it whatever comes next: telling it fails (but for its having ended: its end says how), PARSER_CRASHED,
+    or is interrupted, before the byte is written or after (closing check C-F01, R1-F01). Before that, an interrupt
+    between the steps that start the child and hold it can leave one that has read nothing, waiting to be told, with
+    its descriptors: it ends with this process (its death signal), having parsed nothing."""
+    try:
+        with contextlib.suppress(BrokenPipeError):  # it ended already: its end says how
+            os.write(going, parser.GO)
+    except OSError:
+        raise Failed("PARSER_CRASHED") from None
+    finally:
+        os.close(going)
 
 
 def _ended(handle: int, wall_s: float) -> bool:
@@ -140,7 +140,12 @@ def _ended(handle: int, wall_s: float) -> bool:
 
 
 def _end(child: subprocess.Popen[bytes], handle: int) -> None:
-    """The child killed if it still runs, then reaped, both through its pidfd; its end noted for Popen."""
+    """The child killed if it still runs, then reaped, both through its pidfd; its end noted for Popen. Neither fails
+    but for the child's having been reaped by another wait (handled) or an interrupt: the pidfd is the child's, a
+    process of this one's user that changes no credentials (pidfd_send_signal(2): EPERM, EINVAL, EBADF do not arise;
+    waitid(2): ECHILD, EINTR). An interrupt while it is reaped is raised (with what was being raised as its context, as
+    Python chains it); the child, killed, is then reaped by Popen by its id, which no other process takes until then
+    (R1-F02: a limit stated, ADR-055)."""
     with contextlib.suppress(ProcessLookupError):  # it was reaped by another wait: the pidfd reaches no other
         signal.pidfd_send_signal(handle, signal.SIGKILL)
     try:
