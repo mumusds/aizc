@@ -1,7 +1,9 @@
 """The real API for the end-to-end tests (G4): a new database built the way the live tests build one
 (tests/conftest.py, docs/21: roles, migrations, grants), the accounts the tests sign in with, the API on 127.0.0.1
 behind the web app's preview server, and the worker running the pipeline's jobs beside it (T001: the saves' first
-jobs). The database is dropped when the process is stopped.
+jobs; T006: their articles' fetches, each page the tests' stand-in for the web, conftest.page_double, so no request
+leaves for it, and each original kept in a directory of this process's own). The database is dropped, and that
+directory removed, when the process is stopped.
 
 usage: TV_E2E_ACCOUNTS=<accounts file> uv run --frozen python tests/e2e/backend.py <port> <public origin>
 Needs TECHVAULT_TEST_DATABASE_URL, as the live tests do. A test can hold the worker back to see a save's job queued
@@ -29,8 +31,10 @@ says what it left, and the exit is not 0.
 import json
 import os
 import secrets
+import shutil
 import signal
 import sys
+import tempfile
 import threading
 import traceback
 import uuid
@@ -41,10 +45,10 @@ from uuid import UUID
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # tests/, for conftest
 
 import uvicorn
-from conftest import LiveDatabase, build_database
+from conftest import LiveDatabase, build_database, page_double
 from sqlalchemy import Engine
 
-from app import jobs, pipeline, worker
+from app import fetching, jobs, pipeline, worker
 from app.ai import probe, suggest
 from app.ai.fake import Fake
 from app.config import AppConfig, HostModel
@@ -210,9 +214,9 @@ def with_models(db: LiveDatabase, workspaces: list[UUID], unsaved: list[UUID], s
 def handlers(
     failing: Mapping[UUID, str], holds: Path | None, config: AppConfig, engine: Engine, fake: Fake
 ) -> Mapping[str, worker.Handler]:
-    """The pipeline's handlers, the probes' and the intent job's (with the fake), as the worker process has them, but a
-    save's job (ingest) in a failing account's workspace fails for good until its test lets it go (released); then it
-    runs as the pipeline's own does."""
+    """The pipeline's handlers, the fetch job's (with the page stand-in), the probes' and the intent job's (with the
+    fake), as the worker process has them, but a save's job (ingest) in a failing account's workspace fails for good
+    until its test lets it go (released); then it runs as the pipeline's own does."""
     ingest = pipeline.HANDLERS[pipeline.INGEST]
 
     def run(job: jobs.Claimed, lost: threading.Event) -> worker.Outcome:
@@ -224,6 +228,7 @@ def handlers(
     return {
         **pipeline.HANDLERS,
         pipeline.INGEST: worker.Handler(run, ingest.step),
+        pipeline.FETCH: fetching.handler(config, engine, fake=page_double),
         probe.AI_PROBE: probe.handler(config, engine, fake=fake),
         pipeline.INTENT: suggest.handler(config, engine, fake=fake),
     }
@@ -288,10 +293,13 @@ def serve(db: LiveDatabase, port: int, origin: str, accounts_file: Path, failed:
     with_models(db, workspaces(MODELED), workspaces(UNSAVED_OWN), workspaces(SECOND))
     # Readable by this user only, and never over another file: the passwords stay in the run's private directory.
     handle = os.open(accounts_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    objects = Path(tempfile.mkdtemp(prefix="tv-e2e-objects-"))  # 0700, this process's own: the fetched originals
     try:
         with os.fdopen(handle, "w", encoding="utf-8") as out:
             json.dump(accounts, out)
-        config = AppConfig(database_url=db.app_url, public_origin=origin, host_models=(FAKE_HOST,))
+        config = AppConfig(
+            database_url=db.app_url, public_origin=origin, host_models=(FAKE_HOST,), object_store_path=objects
+        )
         fake = Fake()  # one, for the API (it takes fake entries) and the worker (it answers their probes)
         app = create_app(config, fake=fake)
         stop, ready = threading.Event(), threading.Event()
@@ -318,6 +326,8 @@ def serve(db: LiveDatabase, port: int, origin: str, accounts_file: Path, failed:
                 print(f"the worker did not stop in {WORKER_STOP_S} s", file=sys.stderr)
     finally:
         accounts_file.unlink(missing_ok=True)
+        # a directory this process made; what cannot be removed is said, as the database's drop says what it left
+        shutil.rmtree(objects, onexc=lambda _f, path, error: print(f"left {path}: {error}", file=sys.stderr))
 
 
 if __name__ == "__main__":

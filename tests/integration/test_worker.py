@@ -818,6 +818,22 @@ def test_a_role_found_unsafe_by_a_worker_thread_stops_the_loop(
     assert ran == []  # not even run on a connection whose role is known to be unsafe
 
 
+def test_a_role_found_unsafe_by_the_handler_stops_the_loop_though_its_lease_was_given_up(
+    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID
+) -> None:
+    """The handler's own new connection finds the role unsafe once the heartbeat has given its lease up: its result is
+    dropped, as any result of a lost lease, but the worker stops all the same."""
+    job_id = put(engine, workspace, "finish")
+
+    def unsafe(job: jobs.Claimed, lost: threading.Event) -> worker.Outcome:
+        lost.set()  # as the heartbeat does when it gives the lease up
+        raise RuntimeRoleError("a new connection found a role that bypasses row-level security")
+
+    with pytest.raises(RuntimeRoleError):
+        worker.cycle(engine, {"test_step": worker.Handler(unsafe)}, timedelta(seconds=1))
+    assert state_of(live_db, job_id) == ("running", 1)
+
+
 def blocked_behind(live_db: LiveDatabase, holder_pid: int) -> None:
     """Returns once some session waits for a lock the holder has; fails after 10 s."""
     deadline = time.monotonic() + 10

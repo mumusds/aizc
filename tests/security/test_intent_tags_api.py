@@ -7,14 +7,14 @@ from datetime import timedelta
 from typing import Any
 
 import pytest
-from conftest import Account, Contract, LiveDatabase, bearer, browser, sign_in, writes
+from conftest import Account, Contract, LiveDatabase, Stages, bearer, browser, sign_in, writes
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import text as sql
 from test_ingestions_api import PATH, Saver
 
-from app import pipeline, worker
-from app.api.ingestions import READ_STATUS
+from app import worker
+from app.api.ingestions import FETCH_KEY_ENDS, READ_STATUS
 from app.db import create_db_engine, set_context
 
 ACCEPTANCE = "#ai 编程笔记 https://github.com/xxx/xxx"  # T002's acceptance input
@@ -28,11 +28,13 @@ def saver(live_app: FastAPI, live_db: LiveDatabase, make_account: Callable[..., 
 
 
 @pytest.fixture
-def run_jobs(live_db: LiveDatabase) -> Iterator[Callable[[], None]]:
+def run_jobs(live_db: LiveDatabase, stages: Stages) -> Iterator[Callable[[], None]]:
+    """Runs the save's stages (conftest.stages: the fetch stage too) until no job is left to take."""
     engine = create_db_engine(live_db.app_url, pool_size=2)
+    handlers = stages(engine)
 
     def run() -> None:
-        while worker.cycle(engine, pipeline.HANDLERS, timedelta(seconds=30)):
+        while worker.cycle(engine, handlers, timedelta(seconds=30)):
             pass
 
     yield run
@@ -148,7 +150,13 @@ def test_the_receipt_reads_no_input_text_for_tags(saver: Saver, live_db: LiveDat
             read: dict[str, Any] = {
                 receipt["ingestion_id"]: conn.execute(
                     sql(READ_STATUS),
-                    {"ws": saver.account.workspace_id, "id": receipt["ingestion_id"], "job_key": "", "titles": True},
+                    {
+                        "ws": saver.account.workspace_id,
+                        "id": receipt["ingestion_id"],
+                        "job_key": "",
+                        **FETCH_KEY_ENDS,
+                        "titles": True,
+                    },
                 ).one()
                 for receipt in (plain, tagged)
             }

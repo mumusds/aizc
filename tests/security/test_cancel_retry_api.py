@@ -11,7 +11,7 @@ from typing import Any
 
 import httpx2 as httpx
 import pytest
-from conftest import Account, Contract, LiveDatabase, bearer, browser, sign_in, writes
+from conftest import Account, Contract, LiveDatabase, Stages, bearer, browser, sign_in, writes
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from jsonschema import Draft202012Validator, FormatChecker
@@ -42,11 +42,12 @@ def engine(live_db: LiveDatabase) -> Iterator[Any]:
 
 
 @pytest.fixture
-def run_jobs(engine: Any) -> Callable[[], None]:
-    """Runs the worker's pipeline handlers until no job is left to take."""
+def run_jobs(engine: Any, stages: Stages) -> Callable[[], None]:
+    """Runs the save's stages (conftest.stages) until no job is left to take."""
+    handlers = stages(engine)
 
     def run() -> None:
-        while worker.cycle(engine, pipeline.HANDLERS, timedelta(seconds=30)):
+        while worker.cycle(engine, handlers, timedelta(seconds=30)):
             pass
 
     return run
@@ -275,8 +276,9 @@ def test_a_cancel_that_comes_while_the_worker_writes_waits_for_it_and_finds_the_
     saver: Saver, engine: Any
 ) -> None:
     """The worker's write-back holds the save's row: the cancel waits for it, then finds the save completed (409),
-    and everything the worker made stays."""
-    receipt = saver.save(f"{REPO} https://e.org/a")
+    and everything the worker made stays. Two repositories: no page to fetch, so the save ends with its first job (an
+    article's waits for its fetch, ADR-050; test_fetch_job has those)."""
+    receipt = saver.save(f"{REPO} https://github.com/acme/other")
     claimed = jobs.claim(engine, saver.account.workspace_id, [pipeline.INGEST])
     assert claimed is not None
     written, go_on = threading.Event(), threading.Event()
