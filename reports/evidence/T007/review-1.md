@@ -191,3 +191,16 @@
 - 加上用例以后，这 3 个与前几次的 9 个共 12 个都被杀（`mutants-r3.log`，SHA-256 `9fca64be37a6887f8977abb4de0cd83d904d3c9003e4f51091fee39577b4317f`）；`test_content_canonical.py` 由 196 个用例变成 205 个。
 - `tests/unit tests/contract` 1040 个通过；ruff、格式、mypy 通过（`run-r3.out`，SHA-256 `564193def47f09d61fd4c975ee263f1aec894757933f35e61716fa43e61be262`）。
 - 停审的判断：第 1 至 3 轮依次 2、1、1，第 4 轮还有高、中级问题时，按“连续两轮不减少”停审，做收口复核。
+
+**第 4 轮**（`abc4a9cd..59a45422`，xhigh，gpt-6.3-astra）：要修改，0 高 2 中 0 低。`reports/runtime/t007-review/t007s1fix-r4.json` 是审核目录 `codex-review-20261215T025946Z-r4.KTzzfA` 里 `review.json` 的副本，SHA-256 `0b402e5c34346e6f3a181106d1faf4cbe0ff8509bbbff7f2dbc3ef6fe994cca0`。审核重建的 12 类变异都被拦住，各阶段的用例数（1018、1021、1026、1031、1040）与提交一致。2 条都核实成立：
+- **R4-01（中）超限的用例都由同一层的叶块触发，漏了按文档顺序跨子树用完限额的情形。** 在整层里只扫到上限（`None in blocks[:MAX_BLOCKS]`）的变异能通过：两棵子树各 1 + 9,999 个块正好用完 20,000 个，第三个顶层元素是 `None` 时被提前判成 `AST_INVALID`；`[nested(33), None]` 同样。修改：新用例 `test_a_bad_block_after_a_subtree_that_goes_past_a_limit_is_never_looked_at`，顶层与一个块下，前面的子树用完块数或超过深度，后面的兄弟位置放各种坏块，都应是 `AST_LIMIT_EXCEEDED`。
+- **R4-02（中）`children=None` 的哨兵看不出提前读取缺失的字段。** 所有坏的字典都有 `children` 键；把读 `block["children"]` 提前到上限之前、`KeyError` 时报 `AST_INVALID` 的变异能通过。修改：坏块里加一个根本没有 `children` 键的块，超限位置、超限以后的兄弟位置都用它，也加进“第一块就坏”的对照组（应是 `AST_INVALID`）。
+- 后续待办与前几轮相同（既有的内存用例与 tracemalloc），本轮不改。
+
+**第 4 轮的修复 `2eec8d84`**（只改用例），证明见 `reports/runtime/t007s1-fix/r4/`：
+- 脚本：`tests_r4.py`（SHA-256 `0306ffb4df4827129ee037fcc3711d57989f643fd623c35c417e153bbb4703bd`）、`mutants-r4.py`（SHA-256 `2916543497414f673ecced4afc1cf5f6ee72ee8bea8cd55b3e87b9ac35497f50`）、`run-r4.sh`（SHA-256 `3f61004d757830136fa5ca110ea4269ad2b7cf09b5195d68197743c109020b9f`）。
+- 在 `59a45422` 上，3 个缺口变异体都存活（`gap-before.log`，SHA-256 `53e21fd2ae7f7bbcb8fd619e1238a263cf2402ffb4bd9efcaa403f25df1f1005`）：顶层扫到上限；子块扫到剩下的限额（只在子块不超深度时）；在上限之前读块的 `children`。
+- 加上用例以后，这 3 个与前几次的 12 个共 15 个都被杀（`mutants-r4.log`，SHA-256 `4dfd96e006ace6270bc2ea4e749de5d5911870947a7e5e25e148e38a7c55e205`）；`test_content_canonical.py` 由 205 个用例变成 228 个。
+- `tests/unit tests/contract` 1063 个通过；格式、mypy 通过；ruff 在批次里报了 1 处（新用例注释里的乘号 `×`，RUF003），改成文字以后 ruff 通过、本文件 228 个通过；改动只在注释里，变异的结果不受影响，`tests_r4.py` 也同样改了，按它重做的文件与提交一致（`run-r4.out`，SHA-256 `1870a06c322da0ac460d4a7b216313fb35ee0a763021f727049966115289c1be`）。
+
+**停审。** 第 2 至 4 轮依次 1、1、2，第 4 轮不少于第 3 轮、第 3 轮不少于第 2 轮，按收敛规则停审，对第 4 轮的修复差异（`59a45422..` 本节的提交）做收口复核，不算一轮。
