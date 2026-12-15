@@ -576,22 +576,31 @@ def test_a_bad_block_past_the_limit_is_never_looked_at(where: str, bad: str) -> 
     assert code(lambda: canonical.checked(doc)) == canonical.LIMIT
 
 
-@pytest.mark.parametrize("where", ["a block past the 20,000th", "a child past the 20,000th", "a block 33 levels down"])
-def test_the_first_block_past_a_limit_is_refused_by_it_whatever_it_is(where: str) -> None:
-    # review R1-02: the block that first goes past a limit is past it, so it is not read either: the limit refuses it
-    # even when it is no block at all
+PAST = ["a block past the 20,000th", "a child past the 20,000th", "a block 33 levels down"]
+
+
+@pytest.mark.parametrize(
+    ("where", "bad"),
+    [(where, bad) for where in PAST for bad in ("None", "a block that fails a comparison")]
+    + [(where, "its own parent") for where in PAST[1:]],
+)
+def test_the_first_block_past_a_limit_is_refused_by_it_whatever_it_is(where: str, bad: str) -> None:
+    # review R1-02, R2-01: the block that first goes past a limit is past it, so nothing is done with it, not even a
+    # comparison or a look among its ancestors: the limit refuses it even when it is no block at all, or its own parent
     leaf = block("paragraph", "叶")
     doc = copy.deepcopy(FIXTURE)
+    parent: Any = None
     if where == "a block past the 20,000th":
-        doc["blocks"] = [leaf] * canonical.MAX_BLOCKS + [None]
+        level = doc["blocks"] = [leaf] * canonical.MAX_BLOCKS
     elif where == "a child past the 20,000th":
-        doc["blocks"] = [block("list", "", id="b_wide", children=[leaf] * (canonical.MAX_BLOCKS - 1) + [None])]
+        parent = block("list", "", id="b_wide", children=[leaf] * (canonical.MAX_BLOCKS - 1))
+        level, doc["blocks"] = parent["children"], [parent]
     else:
-        top = deepest = nested(canonical.MAX_DEPTH)
-        while deepest["children"]:
-            deepest = deepest["children"][0]
-        deepest["children"].append(None)
-        doc["blocks"] = [top]
+        top = parent = nested(canonical.MAX_DEPTH)
+        while parent["children"]:
+            parent = parent["children"][0]
+        level, doc["blocks"] = parent["children"], [top]
+    level.append(None if bad == "None" else Uncomparable() if bad == "a block that fails a comparison" else parent)
     assert code(lambda: canonical.checked(doc)) == canonical.LIMIT
 
 
