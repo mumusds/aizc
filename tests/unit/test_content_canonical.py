@@ -555,13 +555,43 @@ def test_the_walk_stops_at_the_same_place_whatever_lies_past_the_limit(where: st
     assert _lines_walked(wide(30_000)) == _lines_walked(wide(60_000))
 
 
+class Uncomparable:
+    """Past the limit, where nothing is read: compared with anything (`{} in children`), it fails the test."""
+
+    def __eq__(self, other: object) -> bool:
+        raise AssertionError("compared past the limit")
+
+    __ne__ = __eq__
+
+
+@pytest.mark.parametrize("bad", ["None", "a block that fails a comparison"])
 @pytest.mark.parametrize("where", ["top", "nested"])
-def test_a_bad_block_past_the_limit_is_never_looked_at(where: str) -> None:
+def test_a_bad_block_past_the_limit_is_never_looked_at(where: str, bad: str) -> None:
     # closing check CLOSE-01: past the limit nothing is read, not by a scan of a whole level either (`None in
-    # children` runs in C: a line count does not see it); the refusal is the limit's, not the bad block's
-    siblings: list[Any] = [block("paragraph", "叶")] * 30_000 + [None]
+    # children`, `{} in children` run in C: a line count does not see them, and a None no scan for something else,
+    # review R1-01); the refusal is the limit's, not the bad block's
+    siblings: list[Any] = [block("paragraph", "叶")] * 30_000 + [None if bad == "None" else Uncomparable()]
     doc = copy.deepcopy(FIXTURE)
     doc["blocks"] = siblings if where == "top" else [block("list", "", id="b_wide", children=siblings)]
+    assert code(lambda: canonical.checked(doc)) == canonical.LIMIT
+
+
+@pytest.mark.parametrize("where", ["a block past the 20,000th", "a child past the 20,000th", "a block 33 levels down"])
+def test_the_first_block_past_a_limit_is_refused_by_it_whatever_it_is(where: str) -> None:
+    # review R1-02: the block that first goes past a limit is past it, so it is not read either: the limit refuses it
+    # even when it is no block at all
+    leaf = block("paragraph", "叶")
+    doc = copy.deepcopy(FIXTURE)
+    if where == "a block past the 20,000th":
+        doc["blocks"] = [leaf] * canonical.MAX_BLOCKS + [None]
+    elif where == "a child past the 20,000th":
+        doc["blocks"] = [block("list", "", id="b_wide", children=[leaf] * (canonical.MAX_BLOCKS - 1) + [None])]
+    else:
+        top = deepest = nested(canonical.MAX_DEPTH)
+        while deepest["children"]:
+            deepest = deepest["children"][0]
+        deepest["children"].append(None)
+        doc["blocks"] = [top]
     assert code(lambda: canonical.checked(doc)) == canonical.LIMIT
 
 
