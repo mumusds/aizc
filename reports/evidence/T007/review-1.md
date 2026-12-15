@@ -138,3 +138,31 @@
 2. CLOSE-02：`_lines_walked` 进入时保存 `sys.gettrace()`，`finally` 里恢复它；或者在第 1 条的用例加上以后去掉行数探针（行数探针能发现的 Python 层扫描，第 1 条的用例在扫描看内容时也能发现）。
 
 本片的结论：BLOCKED（第 1–6 轮的 23 条高、中级意见里 22 条成立、都已修复，1 条误报，收口复核的 2 条只涉及用例，产品代码 `canonical.py`、`fidelity.py` 在收口复核里没有新的意见）。
+
+## 修复分支 `agent/T007-ast-fix`（CLOSE-01、CLOSE-02，2026-12-14）
+
+按 BLOCKED 的标准处理办法（向人提议的 D4，还在等人回复）：修复分支从 `abc4a9cd` 开出，单独审核修复的差异，轮数上限照旧。只改了用例，`canonical.py` 没动。
+
+**修复 `d8ce76e2`**：
+- CLOSE-01：在顶层与一个块下，第 30,001 个兄弟位置放一个 `None`，`checked` 仍是 `AST_LIMIT_EXCEEDED`。
+- CLOSE-02：`_lines_walked` 进入时保存线程已有的跟踪器，退出时放回去；另加一个用例，核对预先装好的跟踪器在探针退出以后仍收到事件。
+
+证明（`reports/runtime/t007s1-fix/`，脚本 `mutants-t007s1-fix.py`，SHA-256 `5fcd38dd3cfa4d423fb38924b45dbbe4b20be461d4d313614a0bc5e3c844c476`）：
+- 在 `abc4a9cd` 上，“先把整层扫一遍”（`None in blocks`、`None in children`）的 2 个变异体都存活（`gap-before.log`，SHA-256 `c321c20ed6d432cf7d8c1edc9e6f635b454bf6388edc11f9d8bd4037a685a1d9`）。
+- 加上用例以后，这 2 个和“探针不放回跟踪器”共 3 个变异体都被杀（`mutants-fix.log`，SHA-256 `ce9b0bba7c80ff12c4e5a75596112ef665762d2aa30f2ca98405aaa9c3894726`）。
+- `tests/unit tests/contract` 1021 个通过；ruff、格式、mypy 通过（`run-fix.out`，SHA-256 `ccc1e55b189ab59ccd150a51885c2d5105c9a7764a35925338a699f76e126fd9`）。
+
+**第 1 轮**（`abc4a9cd..d8ce76e2`，xhigh，gpt-6.3-astra）：要修改，0 高 2 中 0 低。`reports/runtime/t007-review/t007s1fix-r1.json` 是审核目录 `codex-review-20261215T010436Z-r1.roNJHu` 里 `review.json` 的副本，SHA-256 `f6df09bd45424c8427a0c8d2763da39e517bc8abdf9870c2a6298bf5e01c4c39`。审核确认探针的恢复是对的，没有发现新的高级问题。2 条都核实成立：
+- **R1-01（中）按比较扫描整层仍能通过。** `{} in children` 把整层读完，但末尾的 `None` 与空字典不相等，用例看不出来。修改：超限以后的位置另放一个“一比较就让用例失败”的块，与 `None` 一起作为参数。
+- **R1-02（中）第一个超限的块本身非法时，用例分不出错误码的先后。** 修改：第 20,001 个块、第 20,000 个以后的子块、第 33 层的块各放一个 `None`，都应是 `AST_LIMIT_EXCEEDED`。
+- 后续待办（不计入本轮）：既有的内存用例会关掉调用方已经开着的 tracemalloc，峰值也会把已有分配算进去。这是本片原来的用例，修复分支没有改它。
+
+**第 1 轮的修复 `ae3817e4`**（只改用例），证明见 `reports/runtime/t007s1-fix/r1/`：
+- 脚本：`tests_r1.py`（SHA-256 `e27b20d8529c70cfe723336d59be068ed18691cedf7f1d75bad5ef606fe43c78`）、`mutants-r1.py`（SHA-256 `e392cfca116e60e803cb60412d61f95049add253197bf1781bc39ad004c71146`）。
+- 在 `d8ce76e2` 上，4 个缺口变异体都存活（`gap-before.log`，SHA-256 `3cbcd26e565a27955bc033e2a688acb971ef3193b17afddb88c63df10c56647d`）：
+  - 顶层先 `{} in blocks`；
+  - 进子块前 `{} in children`；
+  - 超过块数以后先看块的类型；
+  - 超过深度以后先看块的类型。
+- 加上用例以后，这 4 个和修复前的 3 个共 7 个都被杀（`mutants-r1.log`，SHA-256 `dd46cc76cea76b9bc7154726f2ebe986aafea7ef51da10863080a85ef369567b`）。
+- `tests/unit tests/contract` 1026 个通过；ruff、格式、mypy 通过（`run-r1.out`，SHA-256 `470c3a413bcf48e96abaf499245d5fa7ea24bad76fa0d785f56fd84457b1c38f`）。
