@@ -3,7 +3,6 @@ recorded, which part is the body, the blocks its content becomes, their marks, i
 is checked as a Canonical AST (canonical.checked)."""
 
 import copy
-import difflib
 import json
 from pathlib import Path
 from typing import Any
@@ -180,15 +179,26 @@ def _squeezed(text: str) -> str:
 
 def residue(golden: list[str], seen: list[str]) -> float:
     """Noise characters shown / characters shown (docs/10 section 5), whitespace not counted: the blocks `seen` read
-    on one after another, a character shown is noise when the golden text, matched to them in order (difflib), does
-    not account for it, whatever noise it is. Golden text split over blocks, or with something shown between its
-    parts, is the golden text's; a noise split, shown in part or twice counts each character shown; with all the
-    golden text shown (retention, checked with it) the count is never less than what is shown besides it (R8-F03,
-    closing check C-F05; review R1 F04, R2 F03, R3 F02: a noise looked for by its own runs once the golden text was
-    matched could be missed, a character of it matched to the golden text)."""
+    on one after another, a character shown is noise when the golden text, matched to them in order, does not account
+    for it, whatever noise it is: the characters shown less the most the golden text accounts for (_accounted). Golden
+    text split over blocks, or with something shown between its parts, is the golden text's; a noise split, shown in
+    part or twice counts each character shown; with all the golden text shown (retention, checked with it) the count
+    is what is shown besides it (R8-F03, closing check C-F05; review R1 F04, R2 F03, R3 F02, R4 F01)."""
     joined = "".join(map(_squeezed, seen))
-    matcher = difflib.SequenceMatcher(None, "".join(map(_squeezed, golden)), joined, autojunk=False)
-    return (len(joined) - sum(match.size for match in matcher.get_matching_blocks())) / len(joined)
+    return (len(joined) - _accounted("".join(map(_squeezed, golden)), joined)) / len(joined)
+
+
+def _accounted(golden: str, shown: str) -> int:
+    """The most characters of `shown` the golden text accounts for, matched in order: the length of their longest
+    common subsequence (review R4 F01: difflib matches greedily, not the most, and took golden text for noise)."""
+    best = [0] * (len(shown) + 1)  # best[j]: for the golden text read so far and shown[:j]
+    for char in golden:
+        diagonal = 0  # best[j - 1] before this character of the golden text
+        for j, seen in enumerate(shown, 1):
+            above = best[j]
+            best[j] = diagonal + 1 if char == seen else max(above, best[j - 1])
+            diagonal = above
+    return best[-1]
 
 
 @pytest.mark.parametrize(
@@ -262,6 +272,27 @@ def test_the_residue_does_not_count_the_golden_text_split_over_blocks() -> None:
     assert residue(BLOG_GOLDEN, split) == 0.0
     noisy = [*seen[:at], "It is", "Home", "not a separate database; queries stay in SQL.", *seen[at + 1 :]]
     assert residue(BLOG_GOLDEN, noisy) == 4 / sum(len(_squeezed(text)) for text in noisy)
+    # review R4 F01: noise shown at three places in a paragraph, parts of it the paragraph's letters ("Rela", "t",
+    # "ed" in "querie[Rela]s [t]st[ed]ay"): only the noise is, 7 of 225; and as small, 4 of 9
+    parted = ["It is not a separate database; querie", "Rela", "s ", "t", "st", "ed", "ay in SQL."]
+    assert residue(BLOG_GOLDEN, [*seen[:at], *parted, *seen[at + 1 :]]) == 7 / 225
+    assert residue(["10000"], ["10", "Home", "000"]) == 4 / 9
+    # the golden text shown only in part: a character shown accounts for one of the golden text, once, 4 of 6
+    assert residue(["10000"], ["10", "Home"]) == 4 / 6
+
+
+@pytest.mark.parametrize("gap", [1, 2], ids=["each character after the next", "every other"])
+def test_the_residue_counts_a_noise_spread_inside_the_golden_text(gap: int) -> None:
+    # review R4 F01: each of the blog's noises shown a character at a time inside its golden text (shown as one
+    # block), a character after every `gap` of it, from every 11th place: only the noise is, though its letters are
+    # the golden text's too
+    whole = "".join(map(_squeezed, BLOG_GOLDEN))
+    for each in map(_squeezed, BLOG_NOISE):
+        for start in range(0, len(whole) + 1, 11):
+            at = [min(start + gap * k, len(whole)) for k in range(len(each))]
+            parts = [whole[i:j] + char for i, j, char in zip([0, *at[:-1]], at, each, strict=True)]
+            shown = ["".join(parts) + whole[at[-1] :]]
+            assert residue(BLOG_GOLDEN, shown) == len(each) / (len(whole) + len(each)), (each, start)
 
 
 def test_the_blog_s_marks_code_and_metadata() -> None:
@@ -484,6 +515,13 @@ def test_a_main_in_a_marked_element_in_a_list_keeps_where_what_is_loose_is() -> 
     inner = where("<ol start=7><del><span role=main><li>甲</li>注<li>乙</li></span></del></ol>")
     assert inner == [("注", "ol > del", ["del"])]
     assert inner == where("<ol start=7><del role=main><span><li>甲</li>注<li>乙</li></span></del></ol>")
+    # review R4 F02: two marked elements, the outer first: located at both, in the page's order, both marks on it
+    assert where("<ol start=7><del><sub role=main><li>甲</li>注<li>乙</li></sub></del></ol>") == [
+        ("注", "ol > del > sub", ["del", "sub"])
+    ]
+    assert where("<ol start=7><li>前</li><del><sub role=main>独立正文</sub></del><li>后</li></ol>") == [
+        ("独立正文", "ol > del > sub", ["del", "sub"])
+    ]
 
 
 @pytest.mark.parametrize(
