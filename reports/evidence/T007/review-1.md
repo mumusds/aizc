@@ -166,3 +166,13 @@
   - 超过深度以后先看块的类型。
 - 加上用例以后，这 4 个和修复前的 3 个共 7 个都被杀（`mutants-r1.log`，SHA-256 `dd46cc76cea76b9bc7154726f2ebe986aafea7ef51da10863080a85ef369567b`）。
 - `tests/unit tests/contract` 1026 个通过；ruff、格式、mypy 通过（`run-r1.out`，SHA-256 `470c3a413bcf48e96abaf499245d5fa7ea24bad76fa0d785f56fd84457b1c38f`）。
+
+**第 2 轮**（`abc4a9cd..1aa74f93`，xhigh，gpt-6.3-astra）：要修改，0 高 1 中 0 低（上一轮 2 条，减少）。`reports/runtime/t007-review/t007s1fix-r2.json` 是审核目录 `codex-review-20261215T014803Z-r2.XW1Pd5` 里 `review.json` 的副本，SHA-256 `dd87e0847c2c5fce23562e2154b1735b8019195b80987d91b0da3d932b83d1d3`。审核复现了 7 个变异体，核对了跟踪器的恢复，以及 1021、1026 两个用例数与提交一致。
+- **R2-01（中）核实成立：第一个超限的位置只放了 `None`。** 把找环的检查挪到上限检查之前，或把“这一层读完了”的判断从 `is` 改成 `==`，用例都看不出来。修改：三个位置依次放 `None`、一比较就失败的块，有父块的两个位置再放父块自己；每种都应是 `AST_LIMIT_EXCEEDED`。
+- 后续待办与上一轮相同（既有的内存用例与 tracemalloc），本轮不改。
+
+**第 2 轮的修复 `5f69b946`**（只改用例），证明见 `reports/runtime/t007s1-fix/r2/`：
+- 脚本：`tests_r2.py`（SHA-256 `0db5f303612092b503fd4beed7e569f728e0676c6895047006dac15b3c5770c6`）、`mutants-r2.py`（SHA-256 `d507267efad7d73b8e5c1bec33faf0177030a72134da54e236b7ec60aebf95f4`）。
+- 在 `1aa74f93` 上，2 个缺口变异体都存活（`gap-before.log`，SHA-256 `1a73a59d221148ac8c725de46e9960c307f6342676797e4e08acd75c98a80efc`）。
+- 加上用例以后，这 2 个与前两次的 7 个共 9 个都被杀（`mutants-r2.log`，SHA-256 `40f279d108b9b8bd450867f40767878774727352bc3d44bea37af74999357d6f`）。
+- `tests/unit tests/contract` 1031 个通过；ruff、格式、mypy 通过（`run-r2.out`，SHA-256 `a598887683b75b14b64babde6f7aa956b8a93290cddfc6ff97015b63511c0d35`）。
