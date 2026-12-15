@@ -257,7 +257,15 @@
 
 **修复 `963dee5c`**。证明（`reports/runtime/t007s2-fix/fix2/r3/`；各文件的 SHA-256 在 `run.out` 开头；`run.out` SHA-256 `e5b178fa9b95be9a0cb2abd2d06b4c7f97800bb6889fc3f4ebe470a0e2842ed6`；提交里 ADR 与用例的改动与两个补丁逐字节相同，`MANIFEST.json` 是重新生成的）：
 1. 缺口：见上（按用例）。整个文件的变异批次里，本轮的变异体在 `c4a0aa64` 上也被杀（`gap-before.log`，SHA-256 `24a30e5441775ec3b27659d811091ccbbd321cc9a9e638f67876653179a3827a`；第一次跑的在 `first/`，`run.out` SHA-256 `07e92bd2374a5036d928ac8795bd8255384b92a4b80eabc60d4f29b7629073df`），原因同上。
-2. 加上新用例，本轮的 2 个与以前的 21 个共 23 个都被杀（`mutants.log`，SHA-256 `f1165a38003bc59d9f17bc42c6795b41f5a2a3da31936105410e9680f23b1e68`）；夹具改了，以前的都重跑。
+2. 换上本轮的夹具（用例没有增加，仍是 157 个），本轮的 2 个与以前的 21 个共 23 个都被杀（`mutants.log`，SHA-256 `f1165a38003bc59d9f17bc42c6795b41f5a2a3da31936105410e9680f23b1e68`）；夹具改了，以前的都重跑。
 3. `tests/security/test_content_sandbox.py` 157 个通过；ruff、格式、mypy、manifest 通过。产品代码没改。整批 116 秒。
 4. 收敛：第 1 到 3 轮都是 1 条中级，停审；下一步对 `c4a0aa64..` 本轮修复的差异做收口复核（不算一轮）。
 
+### 第二个修复单元的收口复核（不算一轮）：通过
+
+审核 `c4a0aa64..7abe6733`，只审第 3 轮的修复差异（xhigh，gpt-6.3-astra：审核目录 `codex-review-20261215T050757Z-rclosing.S7qc2j` 里 `codex.log` 的 `model:` 行；启动脚本 `reports/runtime/t007s2-fix/fix2/review-closing.sh`，SHA-256 `8242c0cfd369a23e9d9260e304c05b2a7abaac220959079351a0a23bd99d9c08`）。`reports/runtime/t007-review/t007s2fix2-closing.json`（`review.json` 的副本，SHA-256 `16e2a0af0ca1eaec65130224bd7bf3f528a759755ce17f76adc8537f1d4e74a9`）：通过，0 高 0 中 0 低，1 条跟进。结论：R3-F01 的修复符合 ADR-055 第 4 条及验收，能在断言以前识别没回填的 `returncode`，受影响的六个用例没有误报或相互干扰；没有新的高、中级问题。
+
+- 结论里指出第 3 轮记录把增强的夹具说成“新用例”（用例数仍是 157）：已在上面第 3 轮那一条更正（只改记录）。
+- 跟进：同第 3 轮的跟进（正常结束、等待期间被打断的用例没核对回收方式），已记，没有改。
+
+**结论：第二个修复单元通过。** 修复了第一个修复单元收口复核留下的问题与本单元 3 轮的 3 条中级、1 条低级，都只改用例与 ADR-055 验收（产品代码在第一个修复单元以后没改）。按 D4，合并顺序照旧：T006 的堆栈与下面各片合入以后，这一片连同修复单元开 PR。
