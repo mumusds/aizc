@@ -23,7 +23,18 @@ import test_fetch
 from conftest import Account, Contract, LiveDatabase, browser, sign_in
 from fastapi import FastAPI
 from sqlalchemy import Engine, event
-from test_cancel_retry_api import PID, Background, behind, blockers, cancel, code, issue, waiting
+from test_cancel_retry_api import (
+    PID,
+    Background,
+    behind,
+    blockers,
+    cancel,
+    code,
+    fail_for_good,
+    issue,
+    retry,
+    waiting,
+)
 from test_fetch import Site, reply
 from test_ingestions_api import Saver
 
@@ -1089,7 +1100,9 @@ def test_a_cancel_leaves_a_resource_another_source_points_at_though_no_user_chan
     assert resource_of(saver, url)[3:] == ("saved", None)
 
 
-@pytest.mark.parametrize("other_hand", ["another save", "a user's change", "an annotation", "an article citing it"])
+@pytest.mark.parametrize(
+    "other_hand", ["another save", "a user's change", "an annotation", "an article citing it", "a relation to it"]
+)
 def test_a_cancel_leaves_a_resource_someone_else_has_a_hand_in(
     saver: Saver, site: Site, run: Callable[..., None], other_hand: str
 ) -> None:
@@ -1110,6 +1123,19 @@ def test_a_cancel_leaves_a_resource_someone_else_has_a_hand_in(
         run(fetches=0)
         assert saver.rows("SELECT count(*) FROM relations WHERE target_resource_id = %s", resource) == [(1,)]
         assert saver.rows("SELECT user_revision FROM resources WHERE id = %s", resource) == [(1,)]
+    elif other_hand == "a relation to it":  # from another resource, and no save cites it: the relation alone keeps it
+        note = saver.save("只是一段文字，没有链接")
+        run(fetches=0)
+        ((other,),) = saver.rows(
+            "SELECT resource_id FROM ingestion_items WHERE ingestion_id = %s", note["ingestion_id"]
+        )
+        assert other is not None
+        with saver.db.admin() as su:
+            su.execute(
+                """INSERT INTO relations(workspace_id, source_resource_id, target_resource_id, relation_type)
+                   VALUES (%s, %s, %s, 'references')""",
+                (saver.account.workspace_id, other, resource),
+            )
     else:
         with saver.db.admin() as su:
             made = su.execute(
@@ -1128,6 +1154,106 @@ def test_a_cancel_leaves_a_resource_someone_else_has_a_hand_in(
             )
     assert cancel(saver, ingestion).status_code == 200
     assert resource_of(saver, url)[3:] == ("saved", None)
+
+
+def citing(saver: Saver, *resources: Any) -> dict[str, Any]:
+    """A generated article's save citing `resources` (ADR-039), accepted: its article not made yet. Gives its
+    receipt."""
+    ids = [str(resource) for resource in resources]
+    cited = {"title": "引用", "markdown": "正文", "producer": "model", "source_resource_ids": ids}
+    answer = saver.post({"source_kind": "ai_generated", "client": "mcp", "generated_content": cited})
+    assert answer.status_code == 202
+    receipt: dict[str, Any] = answer.json()
+    return receipt
+
+
+@pytest.mark.parametrize(
+    "its_job", ["queued", "retried after it failed for good", "failed for good, retried after the cancel"]
+)
+def test_a_cancel_leaves_a_resource_a_save_cites_for_an_article_not_made_yet(
+    saver: Saver, site: Site, run: Callable[..., None], engine: Engine, its_job: str
+) -> None:
+    """JC-1: a generated article's save accepted, its article not made (the derived_from relation comes only then):
+    a cancel of the save that made the resource it cites leaves the resource, as it does once the article is made; the
+    article made after cites it, out of the trash. One outcome whichever runs first (ADR-040 point 1). So too when the
+    citing save's job failed for good and was retried (its own row says failed, getIngestion shows it processing), or
+    is retried only after the cancel (its job failed then, and a retry may still make the article)."""
+    url = link(site, "/a")
+    ingestion = cancel_while_fetching(saver, site, url)
+    run(fetches=0)
+    resource, *_ = resource_of(saver, url)
+    receipt = citing(saver, resource)
+    later = receipt["ingestion_id"]
+    if its_job != "queued":
+        fail_for_good(engine, saver, receipt["job_id"])
+        assert saver.rows("SELECT state FROM ingestions WHERE id = %s", later) == [("failed",)]
+    if its_job == "retried after it failed for good":
+        assert retry(saver, receipt["job_id"]).status_code == 202
+        assert saver.status(later)["status"] == "processing"
+    assert saver.rows("SELECT count(*) FROM relations WHERE target_resource_id = %s", resource) == [(0,)]
+    assert cancel(saver, ingestion).status_code == 200
+    assert resource_of(saver, url)[3:] == ("saved", None)
+    if its_job == "failed for good, retried after the cancel":
+        assert saver.status(later)["status"] == "failed"
+        assert retry(saver, receipt["job_id"]).status_code == 202
+    run(fetches=0)
+    assert saver.status(later)["status"] == "completed"
+    assert saver.rows("SELECT count(*) FROM relations WHERE target_resource_id = %s", resource) == [(1,)]
+    assert resource_of(saver, url)[3:] == ("saved", None)
+
+
+@pytest.mark.parametrize(
+    "ended",
+    [
+        "by its user",
+        "by its user, its job cleaned away since",
+        "its job by an administrator",
+        "its job, retried, by an administrator",
+    ],
+)
+def test_a_cancelled_save_citing_a_resource_does_not_keep_it_from_the_trash(
+    saver: Saver, site: Site, run: Callable[..., None], engine: Engine, ended: str
+) -> None:
+    """JC-1's control: the citing save cancelled before it made its article cites nothing any more, so the cancel of
+    the save that made the resource puts it in the trash, as with no citing save. Cancelled as getIngestion shows it:
+    by its user, or an administrator cancelled its first job (before it ran, or after a retry of it) and the save's own
+    row still says accepted or failed. Its own row alone says so once its jobs are cleaned away (docs/07 keeps them 7
+    days; the cleanup writes a cancelled job's end onto the save first)."""
+    url = link(site, "/a")
+    ingestion = cancel_while_fetching(saver, site, url)
+    run(fetches=0)
+    resource, *_ = resource_of(saver, url)
+    later = citing(saver, resource)
+    if ended.startswith("by its user"):
+        assert cancel(saver, later["ingestion_id"]).status_code == 200
+        if ended.endswith("cleaned away since"):
+            with saver.db.admin() as su:
+                assert su.execute("DELETE FROM jobs WHERE id = %s", (later["job_id"],)).rowcount == 1
+    else:
+        if ended == "its job, retried, by an administrator":
+            fail_for_good(engine, saver, later["job_id"])
+            assert retry(saver, later["job_id"]).status_code == 202
+        admin_job(saver, later["job_id"], "cancel")
+        assert saver.status(later["ingestion_id"])["status"] == "cancelled"
+        assert saver.rows("SELECT state FROM ingestions WHERE id = %s", later["ingestion_id"]) == [
+            ("failed" if "retried" in ended else "accepted",)
+        ]
+    assert cancel(saver, ingestion).status_code == 200
+    assert resource_of(saver, url)[3] == "deleted"
+
+
+def test_a_cancel_keeps_only_the_resources_a_save_cites(saver: Saver, site: Site, run: Callable[..., None]) -> None:
+    """JC-1: a citation keeps the resources it names, each of them, and only those. Of the three pages one save made,
+    the two another save cites (one article citing both, not made yet) stay; the third goes to the trash."""
+    urls = [link(site, path) for path in ("/a", "/b", "/c")]
+    site.routes["/a"] = site.routes["/b"] = site.routes["/c"] = reply(200, PAGE, HTML)
+    ingestion = str(saver.save(" ".join(urls))["ingestion_id"])
+    run(fetches=0)
+    made = [resource_of(saver, url) for url in urls]
+    assert [row[3] for row in made] == ["saved", "saved", "saved"]
+    citing(saver, made[0][0], made[1][0])
+    assert cancel(saver, ingestion).status_code == 200
+    assert [resource_of(saver, url)[3] for url in urls] == ["saved", "saved", "deleted"]
 
 
 def test_a_cancel_leaves_a_resource_whose_new_source_commits_while_it_waits(
