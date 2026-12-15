@@ -1483,9 +1483,10 @@ def test_a_job_queued_by_another_transaction_between_the_read_and_the_insert_is_
 ) -> None:
     """T007 slice 9, R8-F01: enqueue_unless_taken reads the key and finds no job; before its insert, another
     transaction queues one with that key (another payload) and commits. The insert inserts nothing (ON CONFLICT DO
-    NOTHING): the call returns None, raises nothing, and its transaction commits; the job there is the other's, its
-    payload as that one queued it."""
-    key, theirs = "raced", uuid.uuid4()
+    NOTHING): the call returns None, raises nothing, and its transaction commits: a job the caller queued in it before
+    the call is there, as it queued it (closing check R8-C01); the job of the key is the other's, its payload as that
+    one queued it."""
+    key, mark, theirs = "raced", "raced, the caller's own", uuid.uuid4()
     raced: list[uuid.UUID] = []
 
     def scoped(conn: Any) -> Any:
@@ -1499,14 +1500,17 @@ def test_a_job_queued_by_another_transaction_between_the_read_and_the_insert_is_
                 payload = {"resource_id": theirs}
                 raced.append(jobs.enqueue(scoped(other), workspace, "test_fetch", payload, dedupe_key=key))
 
-    event.listen(engine, "before_cursor_execute", meanwhile)
-    try:
-        with engine.begin() as conn:
-            payload = {"resource_id": RESOURCE}
-            mine = jobs.enqueue_unless_taken(scoped(conn), workspace, "test_fetch", payload, dedupe_key=key)
-    finally:
-        event.remove(engine, "before_cursor_execute", meanwhile)
+    with engine.begin() as conn:
+        payload = {"resource_id": RESOURCE}
+        own = jobs.enqueue(scoped(conn), workspace, "test_fetch", payload, dedupe_key=mark)
+        event.listen(engine, "before_cursor_execute", meanwhile)  # once the caller's own job is queued
+        try:
+            mine = jobs.enqueue_unless_taken(conn, workspace, "test_fetch", payload, dedupe_key=key)
+        finally:
+            event.remove(engine, "before_cursor_execute", meanwhile)
     assert mine is None
     assert len(raced) == 2
     assert count_key(live_db, key) == 1
     assert row(live_db, raced[1])["payload"] == {"resource_id": str(theirs)}
+    assert count_key(live_db, mark) == 1, "the caller's own job is gone: its transaction did not commit"
+    assert row(live_db, own)["payload"] == {"resource_id": str(RESOURCE)}
