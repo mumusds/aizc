@@ -406,3 +406,15 @@
 按停审规则（`.claude/skills/codex-review/SKILL.md` 第 6 条；所有者 2026-12-11 的要求：收口复核不通过不追加复核）记 BLOCKED，`.ai/state.json` 的 `blockers` 记上本片。建议的修改（没有做，要人决定是否连同复核一起做；或者本片合并以后由代理开一个从第 1 轮审起的小修补 PR）：R8-F01 的用例照核实的检查改：装上事件以前，调用方在同一事务里先排一个自己的键的任务，事务结束以后断言它还在（载荷不变），原有的断言保留；两个回滚的变异体都要失败。只改用例，不改产品代码。
 
 本片的结论：BLOCKED。第 1–8 轮的 32 条高、中级意见都成立，没有误报，都已修复（R4-F03 当轮写进 ADR-062 的代价，第 5 轮 R5-F02 修复以后去掉）；收口复核的 1 条是用例缺口，产品代码没有新的意见。
+
+## 修复单元 `agent/T007-structure-job-fix`（收口复核的 R8-C01，2026-12-15）
+
+按向人提议的 D4（还在等人回复）：收口复核的这一条只涉及用例，于是从 `57bbf9e1` 开一个修复单元，单独审核，轮数上限照旧；合并的顺序照旧在下面各片之后。
+
+**修复 `bbe34216`**（只改用例与 ADR-062 验收的一句话）：R8-F01 的用例照收口复核核实的检查改：装上事件以前，调用方在同一事务里先排一个自己的键的任务；事务结束以后断言它还在、载荷不变，原有的断言都保留。ADR-062 验收的“调用方的事务照常提交”后补“（它在调用以前排的任务还在）”。
+
+证明（`reports/runtime/t007s9-fix/`；各文件的 SHA-256 在 `run.out` 开头；`run.out` SHA-256 `ac6f5a2f5645a582a5c789f4a3ca8e64c2c4068599bd2e217fe3e943947e77ee`；提交里 ADR 与用例的改动与 `code.patch`、`tests.patch` 逐字节相同，`MANIFEST.json` 是重新生成的，与 `manifest.patch` 相同）：
+1. 缺口：`enqueue_unless_taken` 插入什么也没插入时回滚调用方的事务（`Connection.rollback()`，或直接执行 `ROLLBACK`），两个变异体在 `57bbf9e1` 的 `tests/integration/test_jobs.py` 上都存活，159 个通过（`gap-before.log`，SHA-256 `db7f78193b6592f6f035d720287382ac5c622c2937e13fcfc0e6536826f15cc9`）。
+2. 加上新用例，两个都被 R8-F01 的用例杀死（`mutants.log`，SHA-256 `b97590ad60f6cded4ee682a7299137078f4a9fec5c44d0d70e6b18b1d5e1efa5`）。产品代码没改，以前各轮的变异体不重跑（用例只增不减）。
+3. `tests/integration/test_jobs.py` 159 个、`tests/security/test_structure_job.py` 90 个通过（两个进程）；ruff、格式、mypy、manifest 通过。整批 265 秒。
+
