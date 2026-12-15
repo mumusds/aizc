@@ -261,3 +261,10 @@ ADR-050 第 1 条（播放页只看主机与路径）、第 2 条（取连接以
 - ruff、`ruff format --check`、mypy 通过；`verify.py` manifest 与 docs（551 个）通过；`gen_docs.py --check` 与 `check_contract_adr.py` 通过。
 - 原始输出 `r3/run-r3.out`，SHA-256 `8bfb278c54d52240228d91ba6c6ee2aee0179d1eba310244f2f8f627df2e8a98`；前两轮的同样检查见 `r2/run-r2.out`（SHA-256 `f809693684e8e0e2eccc25b414d92a0cc38ca24a95509642a64e2ee865900072`）与 `r2/rerun-r2.out`（SHA-256 `8eb40f1f6f7c36f1c478b3e453d59492178aeda8c849caecf70324029e01e157`）。
 - 完整门禁等本片连同修复合入 main 以后，在最终候选提交上跑。
+
+**门禁（本片连同修复，合入 #116 的 `823a9794` 以后）**（`e1ac8d0f`，工作树干净，包含 main 与第 1 至 3 片；开发虚拟机，PostgreSQL 17 容器 `tv-pg17`；脚本 `reports/runtime/t006s4-landing/final-gates.sh`，SHA-256 `1918180a2d2aae3e1a922c819c78a11e7c6a2af2ecc21d29b36af17d3c4c5b59`，输出 `final-gates.out`，SHA-256 `09ae19ffa2442f00ccf2b1e75c94e836760fb1ac975249cd5a96e9caf55bc688`）：
+- `verify.py` 六档：manifest、docs（551 通过）、reference（413）、design（50）、db（31）、prototype（56）都通过；`check_contract_adr.py --base origin/main` 通过。
+- `run_gates.py --established`：退出码 0，G0、G1、G2、G3、G4、G6 PASS（G1 761 + 3，G2 844，G3 386，G4 187，G6 1968；final-gates.sh 全程 2030 秒）；`gates.json` 的副本 `reports/runtime/t006s4-landing/gates-e1ac8d0f.json`，SHA-256 `10424ba7fa1715912832e8ce780e967da58ec41b0f807927f3eb886e8d1649a9`。
+- `approvals.py` 退出码 0（没有违规）；`checkpoint.py` 退出码 0（continue）。
+
+`.ai/state.json` 去掉本片的 BLOCKED（已由修复解决），下一步改写为当前的收敛顺序。第 1 至 3 片合并以后本分支再合并 main；最终候选提交上的 G0、规格校验与 GitHub CI 的结果写在 PR 的说明里。
