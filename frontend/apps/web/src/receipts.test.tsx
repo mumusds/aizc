@@ -11,10 +11,12 @@ import { catalogs } from './i18n.ts';
 import { Providers } from './Providers.tsx';
 import { Root } from './Root.tsx';
 import {
+  CHECK_AGAIN_MS,
   firstLine,
   forgetReceipts,
   type IngestionItem,
   type IngestionStatus,
+  keptReceipts,
   POLL_FAST_FOR_MS,
   POLL_FIRST_MS,
   POLL_FOR_MS,
@@ -805,8 +807,9 @@ test('two titles left to settle when the receipt read once more is pushed out: o
   const ingestion = (n: number) => (n === 1 ? ID : n === 2 ? OTHER : save(n));
   const others = Array.from({ length: RECEIPTS_KEPT }, (_, i) => i + 3); // enough to push the second save out
   const link = 'https://e.org/a';
+  // each save's page has a title of its own, not its link: a row shows it only once its own read answered
   const saved = (n: number) => ({
-    ...status('completed', [item({ status: 'succeeded', resource_id: resource(n), title: `https://e.org/${n}` })]),
+    ...status('completed', [item({ status: 'succeeded', resource_id: resource(n), title: `页 ${n}` })]),
     id: save(n),
   });
   const failed = item({
@@ -873,7 +876,11 @@ test('two titles left to settle when the receipt read once more is pushed out: o
   assert.deepEqual(titles().slice(-1), ['https://e.org/x'], 'its failed item still waits');
   // closing check C03: each read was given the answer lined up for it: the last save shows its own page, not the
   // first save's answer (were the first save's read once more answered last, the last save's read would get it)
-  assert.equal(titles()[0], `https://e.org/${others.at(-1)}`);
+  assert.equal(titles()[0], `页 ${others.at(-1)}`);
+  // fix unit R1-F04: the read once more gave the first save's row of the resource the page's title (that row not shown)
+  const kept = keptReceipts().at(-1);
+  assert.equal(kept?.status?.items[0]?.resource_id, resource(1), 'the first save, kept');
+  assert.equal(kept?.status?.items[0]?.title, '页的标题');
   // R4-F02: the read once more was answered and settled the title: nothing is read again, each step of the hour on
   const asked = page.gets.length;
   for (const step of [POLL_FIRST_MS, POLL_LATER_MS, POLL_SLOW_MS, POLL_FOR_MS]) {
@@ -1271,6 +1278,285 @@ test('a save read 404 whose session check gets no answer is read again in its ho
   assert.equal(page.gets.length, 2);
   await page.wait(POLL_FOR_MS);
   assert.equal(page.gets.length, 2, 'ended: read no more');
+});
+
+/** A save under way: an article whose page was not to be had (it can be fetched again), another item still going. */
+const underWay = () =>
+  status('processing', [stuck('b'), item({ id: 'c', status: 'processing', title: 'https://e.org/c' })]);
+
+test('a save read 404, a refresh asked before answering while the session is checked: not read then, nor once it is the same', async (t) => {
+  // fix unit R1-F02: the refresh's answer asks for a read at once; the save is not read till the check says it is
+  // read on, and the session being the same (its record gone), not at all
+  let answer: (response: Response) => void = () => {};
+  let checked = () => {};
+  let checks = 0;
+  const page = await home(t, {
+    statuses: [underWay(), 'gone'],
+    refreshed: () => new Promise<Response>((resolve) => (answer = resolve)),
+    // the first check is the refresh's own; the second, the 404's, is held
+    meWait: () => ((checks += 1) === 2 ? new Promise<void>((resolve) => (checked = resolve)) : Promise.resolve()),
+  });
+  await page.type(`${ARTICLE} https://e.org/c`);
+  await page.enter();
+  await page.wait(0); // read: under way
+  await act(async () => page.button(AGAIN)?.click()); // fetched again: its session checked, asked; no answer yet
+  await settle();
+  assert.equal(page.refreshes.length, 1);
+  await page.wait(POLL_FIRST_MS); // read again: 404, the session checked (held)
+  assert.equal(page.gets.length, 2);
+  await act(async () => answer(json(202, { job_id: FETCH_JOB, status_url: `/api/v1/jobs/${FETCH_JOB}` })));
+  await settle();
+  for (const step of [0, POLL_FIRST_MS]) {
+    await page.wait(step);
+    assert.equal(page.gets.length, 2, `not read while the session is checked (${step} ms on)`);
+  }
+  await act(async () => checked()); // the same session: its record is gone
+  for (const step of [0, POLL_FIRST_MS, POLL_LATER_MS, POLL_FOR_MS]) {
+    await page.wait(step);
+    assert.equal(page.gets.length, 2, `read no more (${step} ms on)`);
+  }
+});
+
+for (const answered of [true, false]) {
+  test(`a save read 404 with a read due (a refresh answered while it was read), the session check ${answered ? 'the same' : 'not answered'}: ${answered ? 'not read' : 'read at once once given up'}`, async (t) => {
+    // fix unit R1-F02: the read due waits with the check; the session the same, it is dropped; no answer, it is made at
+    // once (not a read failed's later one)
+    let release = () => {};
+    const out = new Promise<void>((resolve) => (release = resolve));
+    let checked = () => {};
+    let checks = 0;
+    const page = await home(t, {
+      statuses: [underWay(), 'gone', status('completed', [article('b'), item({ id: 'c', status: 'succeeded' })])],
+      held: (n) => (n === 2 ? out : undefined),
+      meWait: () =>
+        (checks += 1) === 2
+          ? new Promise<void>((resolve) => (checked = answered ? resolve : () => {}))
+          : Promise.resolve(),
+    });
+    await page.type(`${ARTICLE} https://e.org/c`);
+    await page.enter();
+    await page.wait(0);
+    await page.wait(POLL_FIRST_MS); // read again, its answer held
+    assert.equal(page.gets.length, 2);
+    await act(async () => page.button(AGAIN)?.click()); // fetched again: 202, a read due at once
+    await settle();
+    assert.equal(page.refreshes.length, 1);
+    await act(async () => release()); // the read out answers 404 before the read due is made: the session checked
+    await settle();
+    for (const step of [0, POLL_FIRST_MS]) {
+      await page.wait(step);
+      assert.equal(page.gets.length, 2, `not read while the session is checked (${step} ms on)`);
+    }
+    if (answered) {
+      await act(async () => checked()); // the same session
+      for (const step of [0, POLL_FIRST_MS, POLL_LATER_MS, POLL_FOR_MS]) {
+        await page.wait(step);
+        assert.equal(page.gets.length, 2, `read no more (${step} ms on)`);
+      }
+      return;
+    }
+    await page.wait(CHECK_AGAIN_MS - POLL_FIRST_MS); // the check given up
+    await page.wait(0);
+    assert.equal(page.gets.length, 3, 'the read due, at once');
+    await page.wait(POLL_FOR_MS);
+    assert.equal(page.gets.length, 3, 'ended: read no more');
+  });
+}
+
+test('a title pending, its save read once more answered 404 off the home page: the other save is read; it is not read again, there or back', async (t) => {
+  // fix unit R1-F03: off the home page there is no session to check; the save is not read till the home page shows
+  // and has checked it, other saves' failed reads meanwhile do not have it read again, and the title is read through
+  // the other save
+  let releaseFirst = () => {};
+  const first = new Promise<void>((resolve) => (releaseFirst = resolve));
+  const link = 'https://e.org/a';
+  const ingestion = (n: number) => (n === 1 ? ID : n === 2 ? OTHER : save(n));
+  const titled = status('completed', [
+    item({ status: 'succeeded', resource_id: resource(1), resource_type: 'article', title: '页的标题' }),
+  ]);
+  const third = (done: boolean) => ({
+    ...status(done ? 'completed' : 'processing', [
+      item({ id: 'c', status: done ? 'succeeded' : 'processing', title: 'https://e.org/c' }),
+    ]),
+    id: save(3),
+  });
+  const page = await home(t, {
+    post: (_, n) =>
+      json(202, { ...RECEIPT, ingestion_id: ingestion(n), status_url: `/api/v1/ingestions/${ingestion(n)}` }),
+    held: (n) => (n === 1 ? first : undefined),
+    statuses: [
+      titled,
+      {
+        ...status('completed', [
+          item({ id: 'b', status: 'duplicate', resource_id: resource(1), resource_type: 'article', title: link }),
+        ]),
+        id: OTHER,
+      },
+      third(false),
+      'gone', // the second save read once more, off the home page
+      titled, // the first, read once more instead
+      'fail',
+      'fail',
+      'fail', // the third save, under way, read each second: 503
+      third(true),
+    ],
+  });
+  await page.type(link);
+  await page.enter();
+  await page.wait(0); // the first save's read, held
+  await page.type(link);
+  await page.enter();
+  await page.wait(0);
+  await page.type('https://e.org/c');
+  await page.enter();
+  await page.wait(0); // the third save: under way, read again in a second
+  await act(async () => navigate('/settings'));
+  await settle();
+  releaseFirst(); // overlapped, two titles: pending; the second save read once more
+  await settle();
+  await page.wait(0); // 404, off the home page
+  await page.wait(0);
+  const read = (x: string) => `/ingestions/${x}`;
+  assert.deepEqual(page.gets, [read(ID), read(OTHER), read(save(3)), read(OTHER), read(ID)]);
+  for (let i = 0; i < 3; i += 1) await page.wait(POLL_FIRST_MS);
+  assert.deepEqual(page.gets.slice(5), [read(save(3)), read(save(3)), read(save(3))], 'the third save alone');
+  await act(async () => navigate('/'));
+  await settle();
+  await page.wait(0);
+  assert.equal(page.gets.length, 8, 'back home, checked: the second save not read again');
+  await page.wait(POLL_FIRST_MS);
+  assert.deepEqual(page.gets.slice(8), [read(save(3))]);
+  assert.deepEqual(
+    page.rows().map((row) => row.title),
+    ['https://e.org/c', '页的标题', '页的标题'],
+  );
+});
+
+test('a save under way read 404 off the home page: not read there; back home, the session checked, read again', async (t) => {
+  // fix unit R1-F03: off the home page there is no session to check; the home page's own check has it read on
+  const page = await home(t, {
+    statuses: [
+      status('processing', [item({ status: 'processing' })]),
+      'gone',
+      status('completed', [item({ status: 'succeeded' })]),
+    ],
+  });
+  await page.type('https://github.com/xxx/xxx');
+  await page.enter();
+  await page.wait(0); // read: under way
+  await act(async () => navigate('/settings'));
+  await settle();
+  await page.wait(POLL_FIRST_MS); // read again: 404, off the home page
+  for (const step of [POLL_FIRST_MS, POLL_LATER_MS, POLL_SLOW_MS]) {
+    await page.wait(step);
+    assert.equal(page.gets.length, 2, `not read off the home page (${step} ms on)`);
+  }
+  await act(async () => navigate('/'));
+  await settle();
+  await page.wait(0);
+  assert.equal(page.gets.length, 3, 'read again once checked');
+  assert.equal(page.rows()[0]?.meta, zh['receipt.done']);
+});
+
+test('a save read 404 off the home page, a refresh answered meanwhile: back home, the session checked, read at once', async (t) => {
+  // fix unit R1-F02, R1-F03: a read asked while a 404 waits for the home page is made once it has checked the session
+  // (the save ended: nothing else would read it)
+  const answers: ((response: Response) => void)[] = [];
+  const queued = () => json(202, { job_id: FETCH_JOB, status_url: `/api/v1/jobs/${FETCH_JOB}` });
+  const page = await home(t, {
+    statuses: [status('partial', [stuck('a'), stuck('b')]), 'gone', status('completed', [article('a'), article('b')])],
+    refreshed: () => new Promise<Response>((resolve) => answers.push(resolve)),
+  });
+  await page.type('https://e.org/a https://e.org/b 两篇');
+  await page.enter();
+  await page.wait(0); // read: ended, both articles stuck
+  for (let i = 0; i < 2; i += 1) {
+    await act(async () => page.button(AGAIN)?.click()); // each fetched again: asked, no answer yet
+    await settle();
+  }
+  assert.equal(page.refreshes.length, 2);
+  await act(async () => navigate('/settings'));
+  await settle();
+  await act(async () => answers[0]?.(queued())); // the first answered: read at once, 404 off the home page
+  await settle();
+  await page.wait(0);
+  assert.equal(page.gets.length, 2);
+  await act(async () => answers[1]?.(queued())); // the second answered: a read asked, not made off the home page
+  await settle();
+  for (const step of [0, POLL_FIRST_MS, POLL_SLOW_MS]) {
+    await page.wait(step);
+    assert.equal(page.gets.length, 2, `not read off the home page (${step} ms on)`);
+  }
+  await act(async () => navigate('/'));
+  await settle();
+  await page.wait(0);
+  assert.equal(page.gets.length, 3, 'the read asked, made once checked');
+});
+
+test('a title pending, both saves that show it read once more failed, each next due past its hour: read when the same user is back in it', async (t) => {
+  // fix unit R1-F01: with none to read now but some in their hour, the title is not given up; the same user signing
+  // in again within the hour has one read once more (the earlier session's timers dropped)
+  const me = lin();
+  let releaseFirst = () => {};
+  const first = new Promise<void>((resolve) => (releaseFirst = resolve));
+  const link = 'https://e.org/a';
+  const duplicate = (title: string) => ({
+    ...status('completed', [
+      item({ id: 'b', status: 'duplicate', resource_id: resource(1), resource_type: 'article', title }),
+    ]),
+    id: OTHER,
+  });
+  const page = await home(t, {
+    users: [me, me],
+    post: (_, n) =>
+      n === 3
+        ? json(401, { error: { code: 'not_authenticated' } }) // a third save meets a 401: the session ends
+        : json(202, {
+            ...RECEIPT,
+            ingestion_id: n === 1 ? ID : OTHER,
+            status_url: `/api/v1/ingestions/${n === 1 ? ID : OTHER}`,
+          }),
+    held: (n) => (n === 1 ? first : undefined),
+    statuses: [
+      status('completed', [
+        item({ status: 'succeeded', resource_id: resource(1), resource_type: 'article', title: '页的标题' }),
+      ]),
+      duplicate(link),
+      'fail', // the second save read once more, 25 s before its hour ends: 503, its next in 30 s (past it)
+      'fail', // then the first: the same
+      duplicate('页的标题'),
+    ],
+  });
+  await page.type(link);
+  await page.enter();
+  await page.wait(0); // the first save's read, held
+  await page.type(link);
+  await page.enter();
+  await page.wait(0);
+  await page.later(POLL_FOR_MS - 25_000);
+  releaseFirst(); // overlapped, two titles: pending
+  await settle();
+  await page.wait(0);
+  await page.wait(0);
+  const read = (x: string) => `/ingestions/${x}`;
+  assert.deepEqual(page.gets, [read(ID), read(OTHER), read(OTHER), read(ID)]);
+  await page.wait(10_000); // 15 s left: nothing due in the hours
+  assert.equal(page.gets.length, 4);
+  await page.type('https://e.org/c');
+  await page.enter();
+  await page.wait(0);
+  assert.equal(page.bar(), null, 'signed out');
+  await page.signIn();
+  await page.wait(0);
+  await page.wait(0);
+  assert.deepEqual(page.gets, [read(ID), read(OTHER), read(OTHER), read(ID), read(OTHER)]);
+  assert.deepEqual(
+    page
+      .rows()
+      .map((row) => row.title)
+      .slice(-2),
+    ['页的标题', '页的标题'],
+  );
 });
 
 test('a title pending: a newer save whose row of the resource has no title is not read for it', async (t) => {

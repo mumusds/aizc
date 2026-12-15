@@ -158,6 +158,10 @@ const store = {
   titles: new Map<string, { begun: number; ended: number; title: string; pending: number | null }>(),
   // receipts whose save the server no longer has for this session (404, the session checked): not read for a title
   unreadable: new Set<number>(),
+  // receipts whose status read answered 404, the browser's session not checked yet (store.confirm; with the home page
+  // not showing, once it shows: resume): not read till then; `asked` once a read was asked for one meanwhile (follow),
+  // made if the check says it is read on
+  checking: new Map<number, { asked: boolean }>(),
 };
 
 function change(next: Receipt[]) {
@@ -173,12 +177,14 @@ function stop(id: number) {
   store.timers.delete(id);
   store.reads.get(id)?.read.abort();
   store.reads.delete(id);
+  store.checking.delete(id);
 }
 function forget() {
   for (const id of [...store.timers.keys(), ...store.reads.keys()]) stop(id);
   store.tags.clear();
   store.titles.clear();
   store.unreadable.clear();
+  store.checking.clear();
   change([]);
 }
 /**
@@ -193,6 +199,13 @@ function resume() {
     // a read or a timer of an earlier session: its answer, or its turn, is not this one's
     const reading = store.reads.get(receipt.id) ?? store.timers.get(receipt.id);
     if (reading && reading.session !== session) stop(receipt.id);
+    const held = store.checking.get(receipt.id);
+    if (held && !store.reads.has(receipt.id)) {
+      // a 404 while the home page did not show: the session checked now (the home page's own check), it is read on,
+      // a read asked meanwhile at once
+      store.checking.delete(receipt.id);
+      if (held.asked && receipt.phase === 'saved' && ingestion) follow(receipt.id, ingestion, 0, session);
+    }
     if (receipt.phase !== 'saved' || !ingestion) continue;
     if (receipt.recheck) {
       // after a retry, what was read of it before may be old by now: its job, then its save, read afresh first
@@ -246,6 +259,11 @@ const stale = (r: Receipt) =>
  * minutes, then every thirty, the times counted from when its hour began.
  */
 function follow(id: number, ingestion: string, wait: number, session = store.current?.() ?? -1) {
+  const checked = store.checking.get(id);
+  if (checked) {
+    checked.asked = true; // its 404 being checked: read once the check says it is read on
+    return;
+  }
   clearTimeout(store.timers.get(id)?.timer); // one timer for a receipt at a time
   const timer = setTimeout(() => {
     store.timers.delete(id);
@@ -300,15 +318,28 @@ function follow(id: number, ingestion: string, wait: number, session = store.cur
         },
         (failure: unknown) => {
           if (!mine()) return;
-          if (failure instanceof ApiFailure && failure.status === 404 && store.confirm) {
+          if (failure instanceof ApiFailure && failure.status === 404) {
             // No such save for the browser's session: the browser is another account's now (signed in in another
-            // tab), or its record is gone. The session is checked: another account's, this account's receipts go;
-            // this one's, following stops; no answer, it is read again in its hour. Till the answer the read counts
-            // as under way (its entry kept): a title it was to settle waits for it, and it is not read meanwhile.
+            // tab), or its record is gone. Till the session is checked it is not read, a read due (a refresh answered
+            // while it was read) or asked meanwhile made only if the check says it is read on (store.checking).
+            const checked = { asked: store.timers.has(id) };
+            clearTimeout(store.timers.get(id)?.timer);
+            store.timers.delete(id);
+            store.checking.set(id, checked);
+            if (!store.confirm) {
+              // the home page does not show: checked once it shows (resume); meanwhile a title it was to settle is read
+              // through another save
+              store.reads.delete(id);
+              settleTitles(session);
+              return;
+            }
+            // Another account's, this account's receipts go; this one's, following stops; no answer, it is read again
+            // in its hour. Till the answer the read counts as under way (its entry kept): a title it was to settle waits
+            // for it.
             store.confirm(
               () => {
                 if (!mine()) return; // stopped meanwhile: cleared, pushed out, or of an earlier session
-                // its record is gone: read no more (anything due dropped); a title it was to settle is read through
+                // its record is gone: read no more (anything asked dropped); a title it was to settle is read through
                 // another save
                 stop(id);
                 store.unreadable.add(id);
@@ -316,16 +347,19 @@ function follow(id: number, ingestion: string, wait: number, session = store.cur
               },
               (unanswered) => {
                 if (!mine()) return;
+                store.checking.delete(id);
                 store.reads.delete(id);
-                if (unanswered) again(); // read again in its hour
+                if (!unanswered) return;
+                // the read asked meanwhile, at once; else read again in its hour
+                if (checked.asked) follow(id, ingestion, 0, session);
+                else again();
               },
             );
             return;
           }
           store.reads.delete(id);
-          // the session ended (401): following stops until the same user signs in again (resume); a 404 while the
-          // home page does not show (no session to check there): read again once it shows (resume)
-          if (failure instanceof ApiFailure && (failure.status === 401 || failure.status === 404)) return;
+          // the session ended (401): following stops until the same user signs in again (resume)
+          if (failure instanceof ApiFailure && failure.status === 401) return;
           again();
         },
       )
@@ -393,8 +427,9 @@ function share(status: IngestionStatus, number: number) {
  * one that shows it is read now or due to be in its hour (that read settles it, or ends and comes back here): after a
  * read (answered or not), when the following resumes (a 401 stopped it), once a receipt is pushed out (its read
  * stopped with it), past a receipt's hour, and once a receipt's save is gone for the session (404; read no more; while
- * the session is checked it counts as read now). One whose own next read is due past its hour is not read sooner. With
- * none left in its hour, it is given up.
+ * the session is checked it counts as read now, or, the home page not showing, is not read till it shows). One whose own
+ * next read is due past its hour is not read sooner. It is given up only with none left in its hour; till then, with
+ * none to read now, it waits (looked at again when one's hour ends, or the following resumes).
  */
 function settleTitles(session = store.current?.() ?? -1) {
   for (const [resource, titled] of store.titles) {
@@ -406,10 +441,12 @@ function settleTitles(session = store.current?.() ?? -1) {
     );
     const due = (r: Receipt) => store.reads.has(r.id) || (store.timers.get(r.id)?.due ?? Infinity) < r.deadline;
     if (showing.some(due)) continue;
-    // one waiting for its own next read, due past its hour (after one that failed, a backoff), is not read sooner
-    const next = showing.find((r) => r.ingestion !== null && Date.now() < r.deadline && !store.timers.has(r.id));
+    const inHour = showing.filter((r) => r.ingestion !== null && Date.now() < r.deadline);
+    // one waiting for its own next read, due past its hour (after one that failed, a backoff), is not read sooner; nor
+    // one whose 404 waits for the session to be checked
+    const next = inHour.find((r) => !store.timers.has(r.id) && !store.checking.has(r.id));
     if (next?.ingestion) follow(next.id, next.ingestion, 0, session);
-    else store.titles.set(resource, { ...titled, pending: null });
+    else if (inHour.length === 0) store.titles.set(resource, { ...titled, pending: null });
   }
 }
 
@@ -489,6 +526,9 @@ function readJob(id: number, session: number) {
     )
     .finally(() => clearTimeout(limit));
 }
+
+/** The receipts the page keeps, the rows not shown included (the list shows twelve rows): what the tests read. */
+export const keptReceipts = (): readonly Receipt[] => store.receipts;
 
 /** Drops this page's receipts and stops following them (a page's memory between tests, which share the module). */
 export function forgetReceipts() {
