@@ -84,7 +84,8 @@
       "properties": {
         "id": {
           "type": "string",
-          "pattern": "^b_[A-Za-z0-9_-]{1,80}$"
+          "pattern": "^b_[A-Za-z0-9_-]{1,80}$",
+          "maxLength": 82
         },
         "type": {
           "type": "string",
@@ -138,7 +139,8 @@
         },
         "content_hash": {
           "type": "string",
-          "pattern": "^[0-9a-f]{64}$"
+          "pattern": "^[0-9a-f]{64}$",
+          "maxLength": 64
         }
       },
       "required": [

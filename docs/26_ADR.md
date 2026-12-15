@@ -1616,3 +1616,152 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
 **测试。** `validation/test_reference.py`：`parse_intent` 逐条通过 `intent_split.json`，输出通过 `intent.schema.json`；后端的单元测试逐条通过同一份向量；`getIngestion` 的 `tags` 用 OpenAPI 校验回应（浏览器会话有、令牌为 null）。存入任务按规则存标签与备注、回执显示标签、`intent` 任务的路由与丢弃，由 T002 的实现分片验收。
 
 **影响的文件。** `contracts/openapi.yaml`、`contracts/openapi.json`、`contracts/examples.json`（`IngestionItem` 的正例与反例）、`contracts/requirements.json`（R002 加上 `getIngestion` 与向量）、`contracts/vectors/intent_split.json`（新，含 `resource_urls`）、`validation/test_drift.py`（向量文件数 9 → 10）、`README.md`、`contracts/i18n/zh-CN.json`、`contracts/i18n/en.json`、`validation/reference.py`、`validation/requirements.txt`（参考实现直接用 `idna`，按已装的版本固定）、`validation/test_reference.py`、`prompts/intent.md`、`docs/11_ALGORITHMS.md`、`docs/16_BACKEND_JOBS.md`、`docs/31_COMMAND_BAR.md`、`docs/07_API.md`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`；最小实现（第 1、2 条）：`backend/app/intent.py`（新）、`backend/app/links.py`、`backend/app/pipeline.py`、`backend/app/api/ingestions.py`、`backend/app/api/schemas.py` 与它们的测试。回执的界面与第 3 条的 `intent` 任务由 T002 的实现分片做。新增一个接口字段（`IngestionItem.tags`）、一个文案键、一个任务类型（`intent`，`jobs.type` 是文本，不改库）；不新增表、列、命令、枚举值。
+
+## ADR-045｜M1 出关时留给人定的事：十二处矛盾、首页外壳与令牌、公开仓库的 trace｜接受
+
+**背景。** M1 的里程碑报告（`reports/evidence/milestone-M1.md`）“待人决定”一节列了十二处矛盾。ADR-034 与 ADR-038 还留下两问：首页外壳由哪个任务实现，以及原型里几个不在令牌表里的数值怎么办。另外，仓库 2026-12-08 改为公开，CI 构件里 G4 的 trace 带着测试账号的密码。2026-12-08 人授权代理按自己的建议决定并执行，本条记下每一项的决定与理由。不改 `contracts/decisions.json`。
+
+**决定。**
+
+1. **撤下的旧条目带密钥、地址是 `http://` 时（ADR-036 第 1 条对 ADR-030 第 2 条）。**
+   - 原样带上的撤下条目，如果地址已经不被设置接口接受（例如带查询串），保存时不按“http 带密钥返回 422”拒绝。
+   - 地址接口收得下的 `http://` 条目照旧返回 422；传 `""` 删除密钥即可保存。
+   - 理由：
+     - 这类条目的密钥从不发出：最后一跳在解密之前就按 `bad_url` 拒绝（ADR-036 第 1 条）。
+     - 不豁免的话，这份设置怎么写都存不了，连关掉外发也不行（`reports/evidence/T029/review-3b.md` R2-02）。
+   - 现有实现就是这样，不改代码。
+2. **`Idempotency-Key` 的长度。** `createVaultItem`、`createReminder`、`createImport` 的 `Idempotency-Key` 从 8–200 个字符改为 8–128 个字符。
+   - 理由：三张表的 `idempotency_key` 列都是 `varchar(128)`，`createIngestion` 与 `testAIProvider` 的上限也是 128。收紧接口不用改表；常见的键（UUID 是 36 个字符）远在上限之内。
+   - 三个接口都在 M4，还没有调用方。
+3. **搜索游标不签名。** docs/07 第 7 节“分页游标需签名并绑定查询/权限快照”，对搜索游标改为以下做法：
+   - 游标带着这次查询（查询词、过滤、范围、排序）与调用者（工作区、用户）的摘要，以及过期时间；
+   - 摘要对不上返回 422（`invalid_request`），过期返回 422（`cursor_expired`）；
+   - 每一页都按当时的权限重新过滤，比绑定一份权限快照更严。
+   - 理由：
+     - 游标里只有上一页最后一行的排序键与过期时间。伪造的游标只能让调用者在自己看得到的结果里换个位置，或者延长自己游标的有效期，读不到别人的内容。
+     - 签名需要一把必有的服务端密钥，而 `app_config.json` 的 `secret_key` 是可选的（ADR-036 第 1 条），多进程部署还要共享这把密钥。
+   - 这一条只管搜索游标。别的列表游标（`listResources`、保险箱与管理列表等）照旧按 docs/07 第 7 节签名；要照这个例外办，在实现它的任务里另写 ADR，写明不签名的理由与代价（调用者能改写自己游标的有效期）。
+4. **首页外壳与原型里令牌表外的数值（ADR-034、ADR-038 留下的两问）。**
+   - **令牌表不加这些数值，原型改用界面已经取的令牌。**
+     - hero 命令栏：外框内边距 `--s-3`，圆角 `--r-bar`，输入字号 `--fs-xl`，模式标签上下内边距 `--s-2`。
+     - 回执行：标题 `--fs-lg`，说明行上方 `--s-1`，状态胶囊内边距 `--s-2`，圆角 `--r-panel`。
+     - 理由：令牌表是设计系统的刻度（D24），7、9、11、14、15、18px 这些一处一用的数值会把刻度打散；界面已经按令牌实现；差别是 1 到 4px（最大的是 hero 命令栏的圆角，原型 18px，`--r-bar` 14px）。
+     - 手机宽度（760px 以下）：原型的 hero 命令栏内边距是 10px、输入字号 16px（`design/app.css` 第 441–442 行），界面用 `--s-2`（8px）与 `--fs-lg`（16px，`frontend/apps/web/src/ui/ui.css`）。原型改用这两个令牌，差别只有内边距的 2px。
+     - 回执行的数值只改回执的行（网页首页的回执，扩展原型 `e03-capture` 的回执也是同一套），资料库等别的列表不变。
+     - `design/app.css` 怎么改、基线怎么重新生成，在 T099 做整页比对时一起做（基线是合同，ADR-034、ADR-038 已把比对放在那里）。用到 hero 命令栏或回执行的页面都要重新生成：首页、命令菜单、存入回执，首页与命令菜单的英文界面，手机页 `w20-mobile`，以及扩展原型的 `e02-overlay`（hero 命令栏）与 `e03-capture`（回执行）（`design/pages.json`；扩展原型也加载 `design/app.css`）。
+   - **外壳归新任务 T063（应用外壳与首页，M2）。** docs/14 第 1 节的外壳（左侧导轨、顶栏、状态栏）、首页的五个示例与“最近存入”都由它实现，同一浏览器的跨标签页退出与换账号也归它。
+     - 原来没有任务负责跨标签页：在一个标签页退出以后，别的标签页还显示着私人内容，直到它的下一次请求得到 401（M1 报告“已知问题”，`tasks/IDEAS.md`）。
+     - T061 登录页那一片停审以后的修复，2026-12-08 补做的收口复核又报了一条高级、两条中级（`reports/evidence/ADR-045/review.md`；其中一条中级在受审的 `93b78b9` 里成立，后来由 `048c741` 修好）。这块原先审了 9 次都没有收敛（各轮 8、8、8，收口复核 4，再复核 4、3、2、2、2，`reports/evidence/T061/review-signin.md`），补做的是第 10 次。按审核规则第 5 条换一种写法：T063 用跨标签页的通知重做，不在原写法上再补。
+     - 放在 M2，让这个隐私问题早些修掉。T063 依赖 T039（`listResources`）、T008（“最近存入”的行点开进阅读页）、T061、T037。
+     - 保险箱条目（类型 `secret`）没有正文，阅读器不处理它（docs/10）。“最近存入”里这种行只显示标签（资源的标题）与保险箱的类型标记，不能点开。docs/14 说密文显示“标签与种类”，检测到的种类在保险箱接口的 `detected_kinds` 里，`listResources` 的 `Resource` 没有它；种类与点开进保险箱页都由 T044 接上。
+     - “最近存入”的星标数由 T004 接上：没有真实采样时不显示数字，不编造。
+     - 导轨只列已经实现的视图。T063 之后新增视图的任务，把自己的入口加进导轨。
+     - 以下各项由各自的任务接进外壳，在它们的步骤里写明：
+       - “最近存入”的星标数：T004；
+       - 待看与提醒的数字：T040、T041；
+       - 通知入口：T042；
+       - 状态栏的保险箱状态，“最近存入”里保险箱条目的种类与入口：T044；
+       - 状态栏的内网模型（`listConnectors`）：T052。
+     - 状态栏的其余几项（同步状态、整理中的数量、本机嵌入、云端模型）归 T063，docs/39 第 5 条要状态栏说真话：
+       - 本机嵌入与云端模型：读 `getAISettings`。浏览器会话本来就有 `settings:admin`（`backend/app/auth.py` 的 `session_scopes`，只有 `instance:admin` 归实例管理员），设置页的 `Models.tsx` 就这样读；回答里有外发策略、嵌入的路由与各条目的 `healthy`、`last_checked_at`。
+       - 同步状态与整理中的数量：现在没有使用者能读的来源（作业列表只有实例管理员的 `adminListJobs`）。T063 开工前按改合同流程定下来源；定下之前这两项不显示，不编造。
+5. **`live_search_guard` 设为关闭的含义：边输边搜的防护不能关。**
+   - docs/31 第 4 节的三条总是生效：命中敏感规则的不发，看起来正要输入凭据的不发，用了 `/加密` 的不发。
+   - `live_search_guard` 保留在接口里（已经存下的偏好照旧读写），设为 false 不改变行为；OpenAPI 的说明照此改，设置页不提供这个开关。
+   - 理由：
+     - docs/32 的验收要求“输入敏感内容的过程中，网络面板没有搜索请求”。第二条预判拦的正是还没输完、检测器还认不出的口令：`secret_detect.json` 的 `live_search` 部分要求 `password: x` 不发。关掉它，使用者在这里停顿 250 毫秒，口令的片段就会发出去。
+     - 预判的代价是普通查询偶尔被误拦（`postgres vs mysql`，`reports/evidence/T037/review.md`），这时回车照常搜索。用这个代价换口令不外发，是值得的。
+   - 不删这个字段：删字段要改表与接口，而它不再有作用，留着不影响任何行为。
+6. **`receipt.exists` 的文案**改为“已存在，已合并备注与标签”（英文 “Already saved; note and tags merged”）。
+   - 理由：ADR-044 第 1 条以后，重复存入时标签照旧合并进已有资源；原型的文案与这个行为一致。
+7. **ADR-042 第 3 条删除撤下条目时的提示，按原型改。**
+   - 删除其中一条时，同一次保存仍停用其余启用着的撤下条目。确实停用了别的条目才提示 `settings.models.retired_off`，否则只提示“已删除”（原型 `prov.del`）。
+   - 点“停用全部撤下的模型”与停用其中一条，照旧提示 `settings.models.retired_off`。
+   - 理由：design/ 排在 docs/ 之前；只删了一条却说“已停用全部撤下的模型”与实际不符。
+   - 界面已经按原型实现。
+8. **阅读偏好。** docs/07 第 8 节“用户阅读偏好 V1 保存在当前浏览器/设备”改为：外观与阅读偏好（`appearance`）随账号保存，经 `getPreferences`、`setPreferences` 读写。以 OpenAPI 为准，T054 已经这样实现。
+9. **ADR-031 第 4 条旧的验收文字。** “完整的 `Content-Length: 0` 的 200 与完整的 204（即使它声明了分块）记 `succeeded`”，自 ADR-036 第 9 条起不再适用：适配器拿不到各角色必须有的输出，这两种回复记 `failed`（`bad_reply`）。ADR 只追加，旧文字不改，以本条为准。
+10. **G5 中途撤权的记法（ADR-036 第 12 条）。**
+    - 执行器启动 G5 之前判定没有有效的计费授权，记 NOT_RUN（现状）。
+    - 启动以后才在 pytest 收集阶段发现撤权（退出码 4），记 FAIL。门禁结果的原因只有“退出码 4”；撤权的说明在那次命令的日志里（`tests/conftest.py` 以 `pytest.UsageError` 写出拒绝的理由），看门禁结果时要连日志一起看。
+    - 理由：
+      - 两种记法都不算通过，都挡住发布，对出关判断没有区别。
+      - 收集阶段的退出码 4 也用于别的用法错误；要分开，就得在护栏里另外约定一种撤权结果。为一个几秒钟的竞态窗口不值得，FAIL 也比 NOT_RUN 保守。
+11. **只写了 `pattern ^…$` 的字符串加上 `maxLength`。**
+    - 涉及五个字段：
+      - `TestProviderRequest.provider_version`、`AIProvider.version`、`ContentBlock.content_hash`：64；
+      - `ContentBlock.id`：82；
+      - 同样的两处也加进 `contracts/content.schema.json` 的 `Block`（`id` 82、`content_hash` 64），两份合同对同一个块的结论一致；
+      - `AISettings.revision`：19。
+    - 理由：有的 Draft 2020-12 校验器用 Python 的 `re`，`$` 会放过末尾的换行；有了长度上限，定长字段带换行的值就过不去了。
+    - 变长字段（`id`、`revision`）的短值带上换行，仍可能被这类校验器放过。
+      - `AISettings.revision`：接口的 Pydantic 模型在运行时拒绝（pydantic-core 的正则里 `$` 只认文本末尾）。接口模型同时加上与合同相同的长度上限（`backend/app/api/schemas.py` 的三个字段），`tests/contract/test_auth_contract.py` 逐项比对。
+      - `ContentBlock.id`：现在还没有运行时模型。T007 校验块时除了按 `content.schema.json` 校验，还要整串匹配（Python 用 `re.fullmatch`），写进 T007 的步骤。
+12. **敏感检测的七处有意差异收为合同。**
+    - 两份实现与 `validation/reference_v2.py` 有七处有意的差异（`reports/evidence/T037/review.md` 的“与参考实现的有意差异”）：
+      - ASCII 词边界；
+      - 只按 ASCII 忽略大小写；
+      - IP 的数字只认 ASCII；
+      - 空白取 Python 与 JavaScript 两种空白字符的并集（与 T038 相同）；
+      - 长文里的私钥仍是强信号；
+      - 标签按敏感值全文清除；
+      - 更保守的预触发。
+    - 做法：T045 的第一步按改合同流程，把这七条写进参考实现与 `secret_detect.json`，每条至少一个正例、一个反例；四份实现（参考实现、后端、网页，以及原型 `design/command-core.js`：G0 的 `validation/test_design.py` 用同一份向量核对它）逐条通过以后，再做 T045 的其余步骤。原型现在会丢掉长文里的私钥（`detectSecret` 认出私钥以后，余下的文字超过短输入上限就直接返回“没有”），要一并改。
+    - 方向：写进向量的结果取“两边都不放松”，做法交给 T045，由向量与差分测试保证。
+      - 原则：T045 以后的四份实现，对任何输入都不比两个对照窄。一个对照是 main 上 `68d4c89` 的参考实现（`validation/reference_v2.py`），一个是那时的产品检测（`backend/app/detect.py`；网页的 command-core 与它过同一份向量）。对照之一判为强或弱信号的，四份实现至少判到同样的强弱；同样的设置下，对照之一拦下边输边搜、或回车走加密、或提示加密的，四份实现也这样（命令栏可以粘贴，键盘打不出的字符也会进来）。参考实现改成合并以后的规则；两个对照原样留在测试里，只用于比较。
+      - 标签：不含任何一个对照认出的敏感片段与值。先合并两边认出的片段，再从原文里清除（认出的值在别处出现也清除）；实现确定不了时（例如两边把同一段文字切得不一样），标签为空，保险箱条目由 `fallback_kind` 命名。
+      - 两个对照都没有的收严只有一处：IP。地址段的每一位认任何文字的十进制数字，按数值判断（Python 的 `\d`、JavaScript 带 `u` 标志的 `\p{Nd}`），段值 0–255 与 ASCII 相同；点另外认全角的 `．`（中文输入法全角状态下打出的就是它）。参考实现的地址段里，字面的 `1`、`2`、`25` 与范围 `[0-5]`、`[0-4]` 只认 ASCII，只有写成 `\d` 的位置认别的文字：`１０.０.０.１` 认出，`１９２.１６８.０.１`、`２５５.２５５.２５５.０` 认不出；产品只认 ASCII。
+      - 做法建议（不约束）：按两个对照各读一遍再合并，强弱取较强的，种类按先后合并，片段合并以后再清除。只改写原文、或只扩大字符类，都会丢掉对照之一已经拦下的输入（见下面的分歧）。
+      - 已经查出来的分歧（本 ADR 第 6–8 轮审核；在 Python 3.14 与 Node 26 上用两个对照逐条跑过），每条写进 `secret_detect.json` 或 `mode_detect.json`，非 ASCII 的字符一律用转义写：
+        - 大小写：参考实现用 `re.I`，对 ASCII 写成的模式多认四个码位：U+0130、U+0131 当 i，U+017F 当 s，U+212A 当 k（在 Python 3.14 上逐个码位穷举过）；JavaScript 的 `iu` 只认后两个。`adm`、U+0131、`n: x` 连写，参考实现拦、产品不拦；U+212A 写的 `token`、U+017F 写的 `password`，参考实现认出强信号、产品不认。
+        - 词边界：参考实现在 `re.I` 下把这四个码位算词内字符。U+0131 紧接 `password: x`，产品拦、参考实现不拦。
+        - 值里的字符：`root Abc123` 后面紧接 U+017F，产品认出强信号、回车走加密，参考实现把 U+017F 读进值里、不认，回车的模式是搜索（网页在搜索模式按回车就发出查询）。`token=Example12`、U+017F、`password: Demo1234` 连写，产品认出两项、标签只剩 U+017F；参考实现的密钥值一直读到 `password:`，标签留下 `Demo1234`。
+        - 空白：只有一种运行时当作空白的码位是 U+001C–U+001F、U+0085（只有 Python）与 U+FEFF（只有 JavaScript），产品的 `app.commands.SPACE` 取两者的并集（在 Python 3.14 与 Node 26 上逐个码位比过）。连接串的密码里有 U+FEFF，参考实现认出、产品不认；连接串与 `password: hunter22` 之间隔着 U+FEFF，产品标签为空，参考实现标签留下 `hunter22`。
+        - 区分大小写的规则（`sk-`、`gh*_`、`github_pat_`、`AKIA`、`xox*`、连接串、邮箱）两边一致，现有的 `AKIA` 向量保留。
+        - IP：全角的 `１９２.１６８.０.１`、`２５５.２５５.２５５.０` 是 IP，全角的 `２５６.０.０.１` 不是；阿拉伯-印度数字同样。
+      - 差分测试：除了向量，T045 把向量里的每个输入，在每个位置各插入一次上面那些码位（四个大小写码位、六个空白码位、全角数字与全角点），断言新实现不比两个对照窄（强弱、边输边搜、回车的模式），标签不含两个对照认出的任何敏感片段与值。输入与对照的结果由 Python 生成一份，网页与原型读同一份核对。
+      - 代价与已知边界：两个对照要留在测试里；IP 的数字用运行时的 Unicode 数据，Python 与 JavaScript 自带的 Unicode 版本不同时，新加进 Unicode 的数字两边可能判得不一样；切分有歧义的敏感文本，标签只剩种类名。
+    - 理由：其余几处（ASCII 词边界、长文里的私钥、标签清除、预触发）的用意也是拦得多，由上面的逐条正例核对。参考实现与原型在这些输入上本来就不一致（同一份记录）。不写进向量，几份实现可以在这些输入上各判各的，以后改任何一份都没有合同兜底。
+    - 2026-12-08 补做了 T037 第 1 片停审以后那处修复的收口复核（`reports/evidence/ADR-045/review.md`），又报出三点，都要写进向量的正例：
+      - 截断用的标点表漏了全角右方括号 `］`、中文右引号 `”` 与省略号 `……`，重复出现的密钥会留在标签里；
+      - 只登记第一个截点的实现也能通过现有用例（应当在每个截点都登记）；
+      - Markdown 强调符包住的短值（`__abc__`）留在标签里。
+    - 产品里现在标签只在内存里算出，不存也不发：后端与网页只用检测结果的 `strength` 与 `short`（`backend/app/api/ingestions.py` 第 65–67 行等）。所以产品眼下没有泄露；标签要等 T045 接上保险箱、写进 `VaultItemWrite.label` 才落库，在那之前先由向量把住。
+    - 原型不同：`design/web/app2.js`（`vaultSave`）与 `design/extension/app.js`（`saveSecret`）把检测出的标签放在密文之外，存进这台浏览器的 localStorage（`design/core.js`）。原型没有后端，数据不出这台浏览器，但漏清的值会以明文留在本机。T045 改原型时一并修正，这三点的正例同样核对原型。
+13. **CI 的 trace 照旧上传，保留 30 天。**
+    - 理由：
+      - trace 里的账号是 `tests/e2e/backend.py` 每次运行新建的：用户名带随机后缀，密码是 `secrets.token_urlsafe(18)`。账号只存在于那次运行的临时数据库里，运行结束连库一起删掉，拿到也用不了。
+      - docs/18 第 6 节要求界面测试附 trace。
+      - trace 里没有 API Key 与私人正文，替身模型的密钥是测试值。
+    - 2026-12-08 还查过：全部历史里没有会话用的令牌；匹配常见密钥格式的字符串都是测试向量里的假值；提交邮箱都是 noreply 地址。
+    - 以后有用例要用真实凭据时，那个用例不开 trace，也不上传它的构件，由审核把住。
+
+**代价。**
+- 保险箱、提醒、导入的幂等键比原来短 72 个字符。
+- 搜索游标可以被调用者自己改写，延长有效期。
+- 原型的 hero 命令栏与回执行数值要在 T099 改，首页、命令菜单、存入回执、两页英文界面、手机页与扩展原型两页的基线要重新生成。
+- 敏感检测的 IP 数字改用运行时的 Unicode 数据，两种运行时的 Unicode 版本不同时，新加进的数字两边可能判得不一样。
+- 多一个任务（T063），M2 的工作随之变多。
+- `live_search_guard` 成了不起作用的字段；普通查询偶尔被预判误拦，要按回车才搜。
+- G5 中途撤权记成 FAIL 而不是 NOT_RUN。
+- 变长字段的末尾换行，仍要靠运行时拦。
+
+**迁移方式。** 不涉及数据。三个 M4 接口还没有实现，`Idempotency-Key` 收紧不影响已有调用方。
+
+**测试。**
+- `validation/test_contracts.py`：需求号连续到 R063；任务图的任务数 64 → 65；T063 的验收与 R063 逐字相同；T099 依赖除 T000 以外的全部任务、覆盖全部需求（依赖这一项是新加的断言）；每条需求引用的界面，在 `design/pages.json` 里也列着这条需求（新加的断言）。
+- 接口模型：`tests/contract/test_auth_contract.py` 比对三个字段的长度上限。
+- 边输边搜的防护：`frontend/apps/web/src/home.test.tsx` 的“what live search may not send is never sent”对已存的 `live_search_guard` 为 true 与 false 各跑一遍。
+- OpenAPI 的改动：生成的 `contracts/openapi.json` 与 docs 档的合同校验。
+- 两份文案目录的键一致：现有的目录测试。
+- 四档验证与生成文档的一致性检查（`scripts/gen_docs.py`）。
+- 第 12 条的向量与实现由 T045 验收；第 5 条不改行为，OpenAPI 的说明随本条改。
+- 第 4 条的外壳与跨标签页由 T063 验收。
+- 第 4 条的原型数值与基线由 T099 验收（首页、命令菜单、存入回执、两页英文界面、手机页与扩展原型的两页）。
+
+**影响的文件。**
+- 合同：`contracts/openapi.yaml`、`contracts/openapi.json`（生成）、`contracts/content.schema.json`、`contracts/i18n/zh-CN.json`、`contracts/i18n/en.json`、`contracts/requirements.json`（R063）。
+- 任务：`tasks/BACKLOG.json`（新增 T063；T099 的依赖与需求；T004、T040、T041、T042、T044、T045 的步骤）、`tasks/TASKS.md`（生成）。
+- 文档：`goal.md` 与 `docs/27_RELEASE_CHECKLIST.md`（发布要逐项核对的需求范围 R001–R063）、`docs/01_PRD.md`（里程碑表与 P0 的条数）、`docs/07_API.md`、`docs/14_UI_UX.md`、`docs/23_ROADMAP_TASKS.md`（生成）、`docs/24_REQUIREMENTS_TRACEABILITY.md`（生成）、`docs/29_REVIEW_CHANGELOG.md`、`README.md`、`START_HERE.md`。
+- 其他：`validation/test_contracts.py`（需求号 R001–R063、任务数 65）、`validation/test_drift.py`（文档里写到的需求与任务条数、目标文档里的需求范围）、`MANIFEST.json`、`reports/evidence/ADR-045/review.md`。
+- 新增一个任务与一条需求，不新增接口、表、列、命令、类型、枚举值。

@@ -76,7 +76,7 @@ SearchHit 至少含 resource_id、title、resource_type、original_url、snippet
 
 ## 7. 稳定性与可演进性
 
-响应添加可选字段为兼容变化；重命名、枚举含义改变或 required 字段增加必须发布新版本。第一次发布之前（版本号带 `-spec`），合同按 ADR 在原版本上修订，服务端与客户端在同一个 PR 里一起升级（ADR-037）。未知输入字段默认拒绝，防止客户端拼错后静默丢数据。分页游标需签名并绑定查询/权限快照，过期返回 CURSOR_EXPIRED。搜索结果游标可在短 TTL 内使用稳定结果 ID 快照，排序字段动态变化不能重复/漏页而不说明。
+响应添加可选字段为兼容变化；重命名、枚举含义改变或 required 字段增加必须发布新版本。第一次发布之前（版本号带 `-spec`），合同按 ADR 在原版本上修订，服务端与客户端在同一个 PR 里一起升级（ADR-037）。未知输入字段默认拒绝，防止客户端拼错后静默丢数据。分页游标需签名并绑定查询/权限快照，过期返回 422（`cursor_expired`）。搜索结果的游标例外（ADR-045 第 3 条）：带着这次查询（查询词、过滤、范围、排序）与调用者（工作区、用户）的摘要和过期时间，不签名，摘要对不上返回 422（`invalid_request`），过期返回 422（`cursor_expired`），每一页都按当时的权限重新过滤。别的列表要照这个例外办，在实现它的任务里另写 ADR。搜索结果游标可在短 TTL 内使用稳定结果 ID 快照，排序字段动态变化不能重复/漏页而不说明。
 
 
 ## 8. 审核补充：首次采集隐私与字段边界
@@ -85,7 +85,7 @@ SearchHit 至少含 resource_id、title、resource_type、original_url、snippet
 
 错误码在OpenAPI逐项列明，并保留default处理未知服务错误。`export:write`只授权发起与查询导出；下载生成的私有artifact还需`resource:read`，创建导出也必须检查所选资源的可见性；常用导出token同时给予这两个scope。
 
-分类API只接受现有工作区的父分类，最大两层并拒绝环。标签API复用TaxonomyWrite时必须要求parent_id为null，业务违例422。用户阅读偏好V1保存在当前浏览器/设备，不额外伪造尚未定义的账户同步API。
+分类API只接受现有工作区的父分类，最大两层并拒绝环。标签API复用TaxonomyWrite时必须要求parent_id为null，业务违例422。用户的外观与阅读偏好（`appearance`）随账号保存，经 `getPreferences`、`setPreferences` 读写（ADR-045 第 8 条）。
 
 <!-- 2.0 增补 -->
 

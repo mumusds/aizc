@@ -101,7 +101,7 @@ python scripts/verify.py --profile db        # 需要 PostgreSQL 17 加 pgvector
 
 以下全部成立：
 
-1. R001–R062 的全部 V1 需求有实现、可用的界面或接口、对应的真实测试，追踪矩阵可复核。
+1. R001–R063 的全部 V1 需求有实现、可用的界面或接口、对应的真实测试，追踪矩阵可复核。
 2. J01–J26 的用户旅程全部通过；Firefox、Chromium、WebKit 与必要的真机、输入法检查有证据。
 3. G0–G9 全部通过；未运行、受阻、未经批准的跳过都算未完成。
 4. `contracts/vectors/` 的全部向量在前端与后端两份实现上逐条通过。
