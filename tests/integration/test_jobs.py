@@ -1,5 +1,6 @@
 """The jobs queue on a real PostgreSQL 17 as the runtime role (T019, docs/16 sections 2-3)."""
 
+import contextlib
 import threading
 import time
 import uuid
@@ -1478,15 +1479,18 @@ def test_a_job_queued_unless_its_key_is_taken_neither_locks_nor_waits_for_the_jo
     assert count_key(live_db, key) == 1
 
 
+@pytest.mark.parametrize("nested", [False, True], ids=["called in the transaction", "called in a savepoint of it"])
 def test_a_job_queued_by_another_transaction_between_the_read_and_the_insert_is_left_as_it_is(
-    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID
+    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID, nested: bool
 ) -> None:
     """T007 slice 9, R8-F01: enqueue_unless_taken reads the key and finds no job; before its insert, another
     transaction queues one with that key (another payload) and commits. The insert inserts nothing (ON CONFLICT DO
-    NOTHING): the call returns None, raises nothing, and its transaction commits: a job the caller queued in it before
-    the call is there, as it queued it (closing check R8-C01); the job of the key is the other's, its payload as that
-    one queued it."""
-    key, mark, theirs = "raced", "raced, the caller's own", uuid.uuid4()
+    NOTHING): the call returns None, raises nothing, and leaves the caller's transaction as it was: the jobs the caller
+    queued in it before the call (and in the savepoint it called it in) are not committed by the call, nor taken back,
+    and are there, as queued, once that transaction commits (closing check R8-C01, fix unit R1-F01); the job of the key
+    is the other's, its payload as that one queued it."""
+    key, theirs = f"raced {workspace}", uuid.uuid4()
+    marks = [f"{key}, the caller's own", f"{key}, the caller's own, in its savepoint"]
     raced: list[uuid.UUID] = []
 
     def scoped(conn: Any) -> Any:
@@ -1502,15 +1506,21 @@ def test_a_job_queued_by_another_transaction_between_the_read_and_the_insert_is_
 
     with engine.begin() as conn:
         payload = {"resource_id": RESOURCE}
-        own = jobs.enqueue(scoped(conn), workspace, "test_fetch", payload, dedupe_key=mark)
-        event.listen(engine, "before_cursor_execute", meanwhile)  # once the caller's own job is queued
-        try:
-            mine = jobs.enqueue_unless_taken(conn, workspace, "test_fetch", payload, dedupe_key=key)
-        finally:
-            event.remove(engine, "before_cursor_execute", meanwhile)
+        own = [jobs.enqueue(scoped(conn), workspace, "test_fetch", payload, dedupe_key=marks[0])]
+        with conn.begin_nested() if nested else contextlib.nullcontext():
+            if nested:
+                own.append(jobs.enqueue(conn, workspace, "test_fetch", payload, dedupe_key=marks[1]))
+            event.listen(engine, "before_cursor_execute", meanwhile)  # once the caller's own jobs are queued
+            try:
+                mine = jobs.enqueue_unless_taken(conn, workspace, "test_fetch", payload, dedupe_key=key)
+            finally:
+                event.remove(engine, "before_cursor_execute", meanwhile)
+        # the caller's transaction still open: what it queued is not committed yet (seen from another connection)
+        assert [count_key(live_db, mark) for mark in marks] == [0, 0], "the call committed the caller's transaction"
     assert mine is None
     assert len(raced) == 2
     assert count_key(live_db, key) == 1
     assert row(live_db, raced[1])["payload"] == {"resource_id": str(theirs)}
-    assert count_key(live_db, mark) == 1, "the caller's own job is gone: its transaction did not commit"
-    assert row(live_db, own)["payload"] == {"resource_id": str(RESOURCE)}
+    queued = [1, 1 if nested else 0]
+    assert [count_key(live_db, mark) for mark in marks] == queued, "the caller's own jobs are gone: rolled back"
+    assert [row(live_db, job)["payload"] for job in own] == [{"resource_id": str(RESOURCE)}] * len(own)
