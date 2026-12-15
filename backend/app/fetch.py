@@ -22,11 +22,15 @@ its address check and its pinned connections.
   at end of file, and a gzip stream that does not end fail too. A body with neither Content-Length nor chunked
   encoding ends where the connection does (HTTP/1.1 allows it), unless the deadline cut it.
 - One deadline covers the lookups, connections and reads of every hop.
+- A caller may have its say before each request is written (`sending`: the first hop's and every redirect's), once
+  the connection is made: what it raises ends the fetch there, nothing written to that address. It is given the
+  address the request is for and the deadline (on time.monotonic's clock): what it waits for counts against it.
 
 Refused means nothing was sent to the address it names; Failed means the exchange did not give a usable reply. Both
 carry a fixed reason code, safe to record, that the fetching job maps to error codes and remedies.
 """
 
+import contextlib
 import datetime
 import functools
 import http.client
@@ -36,7 +40,7 @@ import socket
 import ssl
 import time
 import zlib
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -134,7 +138,8 @@ HTTP_DATES = (
 def http_date(value: str, now: datetime.datetime) -> datetime.datetime | None:
     """An HTTP date in one of its three forms (RFC 9110 section 5.6.7), in GMT; None for anything else, a day that
     does not exist included. A two-digit year makes the latest date that is not more than 50 years after `now` (one
-    that would be is the century before's); a second of 60 is a leap second's."""
+    that would be is the century before's); a second of 60 is a leap second's (the next minute's first, or the latest
+    instant a datetime holds after the year 9999's last minute)."""
     for pattern, order in HTTP_DATES:
         found = pattern.fullmatch(value)
         if found is None:
@@ -153,7 +158,10 @@ def http_date(value: str, now: datetime.datetime) -> datetime.datetime | None:
             start = datetime.datetime(number, months, days, hours, minutes, tzinfo=datetime.UTC)
         except ValueError:
             return None
-        return start + datetime.timedelta(seconds=seconds)
+        try:
+            return start + datetime.timedelta(seconds=seconds)
+        except OverflowError:  # the leap second of 31 December 9999: past what a datetime holds, the last it does
+            return datetime.datetime.max.replace(tzinfo=datetime.UTC)
     return None
 
 
@@ -651,11 +659,23 @@ def _redirect(url: str, response: http.client.HTTPResponse) -> str:
     return _resolve(url, location)  # the next hop's _target refuses what is no address it reaches
 
 
+Sending = Callable[[str, float], contextlib.AbstractContextManager[object]]  # the hop's address, the deadline
+
+
 def _exchange(
-    config: AppConfig, url: str, end: float, accept: str, trust: Path | None, unwanted: tuple[str, ...]
+    config: AppConfig,
+    url: str,
+    end: float,
+    accept: str,
+    trust: Path | None,
+    unwanted: tuple[str, ...],
+    sending: Sending | None,
+    unwanted_url: Callable[[str], bool] | None,
 ) -> Page | str:
     """One hop: the page, or where a redirect points."""
     scheme, host, port, path = _target(config, url)
+    if unwanted_url is not None and unwanted_url(url):  # before its name is looked up or anything is connected
+        raise Failed("unwanted_media")
     try:
         candidates = outbound.resolve(host, port, end, "fetch")
     except outbound.Unavailable:
@@ -689,7 +709,8 @@ def _exchange(
             if deadline.passed():
                 raise TimeoutError("timed out before anything was written")
             headers = {"User-Agent": USER_AGENT, "Accept": accept, "Accept-Encoding": "gzip", "Connection": "close"}
-            conn.request("GET", path, headers=headers)
+            with sending(url, end) if sending is not None else contextlib.nullcontext():
+                conn.request("GET", path, headers=headers)
             with conn.getresponse() as response:
                 if cast(outbound._BoundedResponse, response).cut_off():
                     raise Failed("incomplete_reply", response.status)
@@ -735,14 +756,20 @@ def fetch(
     timeout: float = 30.0,
     trust: Path | None = None,
     unwanted: tuple[str, ...] = (),
+    sending: Sending | None = None,
+    unwanted_url: Callable[[str], bool] | None = None,
 ) -> Page:
     """GETs a public address, following redirects. Raises Refused for an address the fetcher does not reach (the
     first hop's or a redirect's) and Failed when no usable reply came in `timeout` seconds, or when the final reply's
     media type starts with one of `unwanted` ("unwanted_media": its body is not read). `trust` is a PEM file of the
-    certificates a test trusts, in place of the system's."""
+    certificates a test trusts, in place of the system's. `sending`, when given, is entered before each request is
+    written, given the address it is for and the deadline, and left once it has been: what it raises on entering
+    ends the fetch, as it is, nothing sent. `unwanted_url`, when given, says which addresses are not to be asked for
+    (a video site's page): a hop to one ends the fetch as an unwanted media type does, before its name is looked
+    up."""
     end = time.monotonic() + timeout
     for _ in range(MAX_REDIRECTS + 1):
-        got = _exchange(config, url, end, accept, trust, unwanted)
+        got = _exchange(config, url, end, accept, trust, unwanted, sending, unwanted_url)
         if isinstance(got, Page):
             return got
         url = got

@@ -212,3 +212,18 @@ Codex（GPT-6.2-Astra，只读，effort xhigh：SSRF 与出口限制属于隐私
 **门禁**（`67a9a2f`，干净的独立检出，开发虚拟机，PostgreSQL 17 容器 `tv-pg17`）：`run_gates.py`（`--established`）退出码 0，G0、G1、G2、G3、G4、G6 全部 PASS：G1 761 + 3，G2 786，G3 352，G4 187，G6 1777。`gates.json` 在 `reports/runtime/t006-slice1-gates-67a9a2f/gates.json`（SHA-256 `88c8db3ab1b09fd2b24e07b341ee58ed562f1e99e119e7d2f8b4a10aa84dc4e4`），各档日志在同一目录。
 
 **合并前提。** T006 属于 M2。M1 硬检查点的批准还没有签名记录（main 仍是 `68d4c89`），批准生效之前不合并（docs/40 第 7 节第 4 条）。
+
+## 合并前的核对（2026-12-14）
+
+M1 已由所有者签名批准（main 上的 `04a1cdee`），上一节末尾“合并前提”那一条不再成立。本分支先后由 `efa9108a` 与 `f5901699` 合入 main（M1 的证据、签名人与检查点记录），合并没有冲突，也没有碰本片的文件。
+
+**审核通过以后的改动。** `3085d80` 之后本 PR 自己的改动只有 `67a9a2f`（上一节：补两个变异缺口的三个用例、私网站点只在两个地址上监听、ADR-047 的验收）与这份记录；`backend/` 没有改动（`git diff 3085d80 f5901699 -- backend frontend ops` 为空）。`67a9a2f` 改了用例与 ADR，不属于 merge-pr 第 2 步免审的三种提交，所以只对这段差异做了一次收口式复核，不从第 1 轮重审：脚本 `reports/runtime/t006s1-landing/postpass-review.sh`（SHA-256 `4aed5832ae54d5fd55c2e969a2b3bdaf40c4fdbea7b7b14ffd779a6b1c564cc9`），审核 `3085d80..f5901699`，模型 gpt-6.3-astra、xhigh（审核目录 `codex-review-20261214T205746Z-rclosing.xHVIVE` 里 `codex.log` 的 `model:` 行）。结果的副本 `reports/runtime/t006s1-landing/postpass-review.json`（SHA-256 `11b982787d36629d154544bcaaf28cc160962ebd13dfc690b48df3915e5c8146`）：pass，0 高 0 中 1 低。
+
+- **RC4-1（低）**：ADR-047 的验收把“两个都写 chunked 的 Transfer-Encoding 字段”列在 HTTP/1.1 的 204 与临时回复里，用例实际用的是 200 回复。三种回复走同一个分帧检查，用例护得住，但说法夸大了直接覆盖的范围。已改：验收里单列为 200 回复，注明三种回复共用分帧检查（`400a403f`）。
+
+**门禁**（`f5901699`，PR 当时的 HEAD，工作树干净，包含 main；开发虚拟机，PostgreSQL 17 容器 `tv-pg17`；脚本 `reports/runtime/t006s1-landing/final-gates.sh`，SHA-256 `4fd4baf8e6c0d117fd302e39bd51557a9a98616d296f07ea0d0e6702841d59df`，输出 `final-gates.out`，SHA-256 `7e55036b584b558e763a99c625860803e57056abe807ed86d575a13537cd3e85`）：
+- `verify.py` 六档：manifest、docs（551 通过）、reference（413）、design（50）、db（31）、prototype 都通过；`check_contract_adr.py --base origin/main` 通过。
+- `run_gates.py --established`：退出码 0，G0、G1、G2、G3、G4、G6 PASS（G1 761 + 3，G2 786，G3 352，G4 187，G6 1777；final-gates.sh 全程 1789 秒）；`gates.json` 的副本 `reports/runtime/t006s1-landing/gates-f5901699.json`，SHA-256 `5931232b28573b6d1d632c5ce118dacd8630fc47345e009a5fa9d769173625c4`。
+- `approvals.py` 退出码 0（配置齐全，没有违规；merge_to_main 为 true，M1 已批准）；`checkpoint.py` 退出码 0（continue：M2 还有可以开工的任务）。
+
+`400a403f` 与这份记录只改 `docs/26_ADR.md`、`MANIFEST.json` 与本文件。最终候选提交上的 G0 与规格校验、GitHub CI 的结果写在 PR 的说明里。
