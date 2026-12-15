@@ -135,6 +135,11 @@ let numbered = 0; // receipts are numbered across the page's sessions, so kept o
 let begun = 0;
 
 type Kind = 'save' | 'job';
+/** A read a receipt is to make: by when (Date.now()); `inHour`, a job asked again, made only in the receipt's hour. */
+interface Want {
+  due: number;
+  inHour: boolean;
+}
 /**
  * How one receipt is followed (ADR-059 point 2, ADR-040, ADR-053): the reads it is to make, its save's (getIngestion)
  * and its job's (getJob), each by when; at most one timer, for the earliest of them, and one read under way. A read
@@ -145,10 +150,10 @@ type Kind = 'save' | 'job';
  */
 interface Follower {
   session: number; // the session it follows in: its reads, its timer and its check are that session's
-  save: number | null; // when its save is to be read (Date.now()), if it is
-  job: { due: number; inHour: boolean } | null; // when its job is to be read; `inHour`: asked again, only in its hour
+  save: Want | null; // its save's read, if it is to make one
+  job: Want | null; // its job's read, if it is to make one
   timer: ReturnType<typeof setTimeout> | null; // for the earliest read it is to make
-  read: AbortController | null; // the read under way
+  read: { kind: Kind; abort: AbortController } | null; // the read under way
   // A 404 its save's read met, the browser's session not checked yet: nothing of it is read till the check says it is
   // read on. `out` while the check is asked (store.confirm); else it waits for the home page to show (resume), which
   // has the read that met it made again (`redo`): its first read then, held till it is made, made past its hour too
@@ -197,7 +202,7 @@ function stop(id: number) {
   const f = store.followers.get(id);
   if (!f) return;
   clearTimeout(f.timer ?? undefined);
-  f.read?.abort();
+  f.read?.abort.abort();
   store.followers.delete(id);
 }
 function forget() {
@@ -250,7 +255,10 @@ function resume() {
     const ended = receipt.status !== null && ENDED.has(receipt.status.status);
     // in progress, or failed while its job runs again (or what was read of it is older than its job's end)
     const failedButQueued = receipt.status?.status === 'failed' && AGAIN.has(receipt.jobState?.state ?? '');
-    const goingOn = !ended || failedButQueued || stale(receipt);
+    // a refresh answered: a read begun after the answer is owed (the read asked for then may not have been made before
+    // the session ended, or the answer came after it ended)
+    const owed = receipt.refreshing.some((x) => x.after !== null);
+    const goingOn = !ended || failedButQueued || stale(receipt) || owed;
     const unread = receipt.status?.status === 'failed' && receipt.jobState === null; // its job not known yet
     if (!goingOn && !unread) continue;
     // an hour more from now for one past it, a read of this session under way or to come included (it goes on then);
@@ -297,7 +305,7 @@ function follower(id: number, session: number): Follower {
   if (f?.session === session) return f;
   if (f) {
     clearTimeout(f.timer ?? undefined);
-    f.read?.abort();
+    f.read?.abort.abort();
   }
   const next: Follower = {
     session,
@@ -319,8 +327,8 @@ function follower(id: number, session: number): Follower {
 function want(id: number, session: number, kind: Kind, due: number, inHour = false) {
   if (!find(id) || store.unreadable.has(id) || store.current?.() !== session) return;
   const f = follower(id, session);
-  if (kind === 'save') f.save = Math.min(f.save ?? Infinity, due);
-  else if (!f.job || due < f.job.due) f.job = { due, inHour };
+  const was = f[kind];
+  if (!was || due < was.due) f[kind] = { due, inHour };
   pump(id);
 }
 
@@ -338,8 +346,8 @@ function pump(id: number, fired = false): void {
   const job = f.check ? null : f.job; // the read made again before its job's
   const now = Date.now();
   if (job && job.due <= now) return readJob(id, f);
-  if (fired && f.save !== null && f.save <= now) return readSave(id, f);
-  const due = Math.min(job?.due ?? Infinity, f.save ?? Infinity);
+  if (fired && f.save && f.save.due <= now) return readSave(id, f);
+  const due = Math.min(job?.due ?? Infinity, f.save?.due ?? Infinity);
   if (due === Infinity) return;
   const timer = setTimeout(
     () => {
@@ -384,13 +392,13 @@ function readSave(id: number, f: Follower): void {
   if (deadline !== receipt.deadline) update(id, () => ({ deadline }));
   const stage = receipt.recheck; // a read begun once its job was read after a retry ends the recheck
   const { session } = f;
-  const read = new AbortController();
+  const read = { kind: 'save' as const, abort: new AbortController() };
   f.read = read;
   const mine = () => store.followers.get(id) === f && f.read === read; // not stopped, nor of an earlier session
-  const limit = setTimeout(() => read.abort(), Math.min(READ_WAIT_MS, deadline - Date.now()));
+  const limit = setTimeout(() => read.abort.abort(), Math.min(READ_WAIT_MS, deadline - Date.now()));
   const number = (begun += 1);
   store
-    .call<IngestionStatus>('GET', `/ingestions/${ingestion}`, undefined, { signal: read.signal })
+    .call<IngestionStatus>('GET', `/ingestions/${ingestion}`, undefined, { signal: read.abort.signal })
     .then(
       (status) => {
         if (!mine() || !find(id)) return; // a late answer for a receipt cleared, or of an earlier session
@@ -556,11 +564,12 @@ function settleTitles(session = store.current?.() ?? -1) {
         !store.unreadable.has(r.id) &&
         r.status?.items.some((item) => item.resource_id === resource && item.title !== null),
     );
+    // its save read now, or due to be in its hour (a read of its job settles no title)
     const due = (r: Receipt) => {
       const f = store.followers.get(r.id);
       if (!f) return false;
       if (f.check && !f.check.redo) return f.check.out; // its 404 being checked: as read now
-      return f.read !== null || Math.min(f.save ?? Infinity, f.job?.due ?? Infinity) < r.deadline;
+      return f.read?.kind === 'save' || (f.save?.due ?? Infinity) < r.deadline;
     };
     if (showing.some(due)) continue;
     const inHour = showing.filter((r) => r.ingestion !== null && Date.now() < r.deadline);
@@ -568,7 +577,7 @@ function settleTitles(session = store.current?.() ?? -1) {
     // one whose 404 waits for the session to be checked
     const next = inHour.find((r) => {
       const f = store.followers.get(r.id);
-      return !f || (f.save === null && f.job === null && f.check === null);
+      return !f || (f.save === null && f.check === null);
     });
     if (next) want(next.id, session, 'save', Date.now());
     else if (inHour.length === 0) store.titles.set(resource, { ...titled, pending: null });
@@ -603,12 +612,12 @@ function readJob(id: number, f: Follower): void {
   // asked again, its hour over by its turn (a page held asleep meanwhile reads nothing): when the home page shows
   if (asked?.inHour && Date.now() >= (find(id)?.deadline ?? 0)) return pump(id);
   const { session } = f;
-  const read = new AbortController();
+  const read = { kind: 'job' as const, abort: new AbortController() };
   f.read = read;
   const mine = () => store.followers.get(id) === f && f.read === read; // not stopped, nor of an earlier session
-  const limit = setTimeout(() => read.abort(), READ_WAIT_MS);
+  const limit = setTimeout(() => read.abort.abort(), READ_WAIT_MS);
   store
-    .call<{ state?: unknown; attempt?: unknown }>('GET', `/jobs/${job}`, undefined, { signal: read.signal })
+    .call<{ state?: unknown; attempt?: unknown }>('GET', `/jobs/${job}`, undefined, { signal: read.abort.signal })
     .then(
       (answer) => {
         if (!mine() || !find(id)) return;
@@ -626,11 +635,15 @@ function readJob(id: number, f: Follower): void {
       (failure: unknown) => {
         if (!mine()) return;
         f.read = null;
-        // a 401 ends the session: read again once the same user is back (resume)
+        // a 401 ends the session: read again once the same user is back (resume); a 404 of a session that has ended
+        // says nothing of this one (its job is read afresh when the home page shows)
         if (failure instanceof ApiFailure && failure.status === 401) return pump(id);
+        if (failure instanceof ApiFailure && failure.status === 404 && store.current?.() !== session) return pump(id);
+        // asked again in three seconds, in its hour, by this follower only: not one stopped or replaced since (its
+        // receipt's job is read afresh by the one now, or is no longer to be read)
         const askAgain = () => {
           const kept = find(id);
-          if (kept && Date.now() + POLL_LATER_MS < kept.deadline)
+          if (kept && store.followers.get(id) === f && Date.now() + POLL_LATER_MS < kept.deadline)
             want(id, session, 'job', Date.now() + POLL_LATER_MS, true);
         };
         if (failure instanceof ApiFailure && failure.status === 404) {
@@ -638,7 +651,7 @@ function readJob(id: number, f: Follower): void {
           // No such job for the browser's session: its row was cleared (only saving again is left), or the browser is
           // another account's now (signed in in another tab). Taken as cleared only once the server says the browser
           // is still this session's (what the job is, whoever asked); another account's, the page catches up and this
-          // account's receipts go; no answer, the job is read again in its hour.
+          // account's receipts go; no answer, the job is read again in its hour (by this follower only).
           store.confirm?.(
             () => {
               const kept = find(id);
