@@ -22,11 +22,16 @@ its address check and its pinned connections.
   at end of file, and a gzip stream that does not end fail too. A body with neither Content-Length nor chunked
   encoding ends where the connection does (HTTP/1.1 allows it), unless the deadline cut it.
 - One deadline covers the lookups, connections and reads of every hop.
+- A caller may have its say before each request is written (`sending`: the first hop's and every redirect's), once
+  the connection is made: what it raises ends the fetch there, nothing written to that address. It is given the
+  address the request is for and the deadline (on time.monotonic's clock): what it waits for counts against it.
 
 Refused means nothing was sent to the address it names; Failed means the exchange did not give a usable reply. Both
 carry a fixed reason code, safe to record, that the fetching job maps to error codes and remedies.
 """
 
+import contextlib
+import datetime
 import functools
 import http.client
 import ipaddress
@@ -35,18 +40,19 @@ import socket
 import ssl
 import time
 import zlib
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 from urllib.parse import quote, urlsplit
 
 from app.ai import outbound
-from app.config import AppConfig
+from app.config import AppConfig, ProxyEndpoint
 from app.links import reached_host
 
 MAX_BODY = 10 * 1024 * 1024  # a page once decoded, or an image (docs/09 section 5)
 MAX_REDIRECTS = 5
+MAX_PROXY_REPLY = 64 * 1024  # the egress proxy's reply to CONNECT, its status line and field lines together
 READ_CHUNK = 64 * 1024
 DEFAULT_PORT = {"http": 80, "https": 443}
 REDIRECTS = frozenset({301, 302, 303, 307, 308})
@@ -81,12 +87,82 @@ class Refused(Exception):
 
 
 class Failed(Exception):
-    """The fetch did not give a usable reply. `status` is that of the last reply whose status line came, if any."""
+    """The fetch did not give a usable reply. `status` is that of the last reply whose status line came, if any;
+    `retry_after`, for a 429 or 503 reply, the seconds its Retry-After field asks the client to wait (_retry_after)."""
 
-    def __init__(self, reason: str, status: int | None = None) -> None:
+    def __init__(self, reason: str, status: int | None = None, retry_after: float | None = None) -> None:
         super().__init__(reason)
         self.reason = reason
         self.status = status
+        self.retry_after = retry_after
+
+
+RETRY_AFTER_STATUSES = frozenset({429, 503})  # the statuses RFC 9110 section 10.2.3 and RFC 6585 give it with
+RETRY_AFTER_MAX = 10**9  # seconds; a longer number is taken as this (the job caps its wait at an hour anyway)
+RETRY_AFTER_DIGITS = 9  # a number with more significant digits is at least RETRY_AFTER_MAX (ten digits)
+
+
+def _retry_after(response: http.client.HTTPResponse) -> float | None:
+    """The wait a 429 or 503 reply asks for in its one Retry-After field (RFC 9110 section 10.2.3): a number of
+    seconds (leading zeros and all), or an HTTP date in any of its three forms, each in GMT (section 5.6.7; seconds
+    from now, none when it has passed). None for any other status, for no field or more than one, and for a value that
+    is neither."""
+    if response.status not in RETRY_AFTER_STATUSES:
+        return None
+    values = response.headers.get_all("Retry-After") or []
+    if len(values) != 1:
+        return None
+    value = values[0].strip(" \t")
+    if value.isascii() and value.isdigit():
+        digits = value.lstrip("0") or "0"
+        return float(RETRY_AFTER_MAX if len(digits) > RETRY_AFTER_DIGITS else min(int(digits), RETRY_AFTER_MAX))
+    now = datetime.datetime.now(datetime.UTC)
+    when = http_date(value, now)
+    return None if when is None else max(0.0, (when - now).total_seconds())
+
+
+_DAY = "(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)"
+_WEEKDAY = "(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)"
+_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+_MONTH = f"({'|'.join(_MONTHS)})"
+_TIME = r"([0-9]{2}):([0-9]{2}):([0-9]{2})"
+# RFC 9110 section 5.6.7, case-sensitive, ASCII digits only: each form's pattern, and its groups of day, month, year,
+# hour, minute, second
+HTTP_DATES = (
+    (re.compile(rf"{_DAY}, ([0-9]{{2}}) {_MONTH} ([0-9]{{4}}) {_TIME} GMT"), (1, 2, 3, 4, 5, 6)),  # IMF-fixdate
+    (re.compile(rf"{_WEEKDAY}, ([0-9]{{2}})-{_MONTH}-([0-9]{{2}}) {_TIME} GMT"), (1, 2, 3, 4, 5, 6)),  # rfc850-date
+    (re.compile(rf"{_DAY} {_MONTH} ( [0-9]|[0-9]{{2}}) {_TIME} ([0-9]{{4}})"), (2, 1, 6, 3, 4, 5)),  # asctime-date
+)
+
+
+def http_date(value: str, now: datetime.datetime) -> datetime.datetime | None:
+    """An HTTP date in one of its three forms (RFC 9110 section 5.6.7), in GMT; None for anything else, a day that
+    does not exist included. A two-digit year makes the latest date that is not more than 50 years after `now` (one
+    that would be is the century before's); a second of 60 is a leap second's (the next minute's first, or the latest
+    instant a datetime holds after the year 9999's last minute)."""
+    for pattern, order in HTTP_DATES:
+        found = pattern.fullmatch(value)
+        if found is None:
+            continue
+        day, month, year, hour, minute, second = (found.group(index) for index in order)
+        number, months, days = int(year), _MONTHS.index(month) + 1, int(day)
+        hours, minutes, seconds = int(hour), int(minute), int(second)
+        if hours > 23 or minutes > 59 or seconds > 60:
+            return None
+        if len(year) == 2:
+            number = now.year + 50 - (now.year + 50 - number) % 100
+            limit = (now.year + 50, now.month, now.day, now.hour, now.minute, now.second)
+            if (number, months, days, hours, minutes, seconds) > limit:
+                number -= 100
+        try:
+            start = datetime.datetime(number, months, days, hours, minutes, tzinfo=datetime.UTC)
+        except ValueError:
+            return None
+        try:
+            return start + datetime.timedelta(seconds=seconds)
+        except OverflowError:  # the leap second of 31 December 9999: past what a datetime holds, the last it does
+            return datetime.datetime.max.replace(tzinfo=datetime.UTC)
+    return None
 
 
 @dataclass(frozen=True)
@@ -231,13 +307,97 @@ class _PageResponse(outbound._BoundedResponse):
         return int(digits, 16)
 
 
-class _PageHTTPS(outbound._PinnedHTTPS):
-    """The egress's pinned TLS connection, except that a connection closed without TLS's close_notify is an error
-    (suppress_ragged_eofs off), not an end of file: where a body ends where the connection does, a cut then cannot
-    pass for the whole body."""
+def _reach(proxy: ProxyEndpoint | None, candidates: list[outbound.Candidate], port: int, end: float) -> socket.socket:
+    """A TCP connection to the first checked candidate that accepts: directly, or through the egress proxy."""
+    return outbound._connect(candidates, end) if proxy is None else _tunnel(proxy, candidates, port, end)
+
+
+def _tunnel(proxy: ProxyEndpoint, candidates: list[outbound.Candidate], port: int, end: float) -> socket.socket:
+    """A tunnel through the egress proxy (RFC 9110 section 9.3.6) to the first checked candidate it connects to.
+    CONNECT names the checked address, never the host name: the proxy goes where the fetcher checked, resolving
+    nothing itself, and checks the address once more by its own rules. Each candidate gets a connection of its own to
+    the proxy, its name resolved anew (a replaced proxy container answers at its new address); a reply that opens no
+    tunnel (_tunnelled) is that candidate not accepting, and the next is tried."""
+    for candidate in candidates:
+        try:
+            proxies = outbound.resolve(proxy.host, proxy.port, end, "fetch")
+        except outbound.Unavailable:
+            raise TimeoutError("the proxy's name was not resolved in time") from None
+        except outbound.Refused:
+            raise OSError("the proxy's name does not resolve") from None
+        sock = outbound._connect(proxies, end)  # no proxy address accepting: nothing else to try
+        host = f"[{candidate.ip}]" if candidate.ip.version == 6 else str(candidate.ip)
+        authority = f"{host}:{port}".encode("ascii")
+        try:
+            sock.settimeout(outbound._left(end))
+            sock.sendall(b"CONNECT " + authority + b" HTTP/1.1\r\nHost: " + authority + b"\r\n\r\n")
+            if _tunnelled(sock, end):
+                return sock
+        except OSError:
+            pass  # a timeout included: the next _connect raises it again once the time is up
+        sock.close()
+    raise OSError("the proxy reached no checked address")
+
+
+def _tunnelled(sock: socket.socket, end: float) -> bool:
+    """Whether the proxy's reply to CONNECT is 2xx, which opens the tunnel (any Content-Length or Transfer-Encoding in
+    it is ignored, RFC 9110 section 9.3.6). The reply is read up to its blank line one byte at a time, so no byte of
+    the tunnel is read as the proxy's, and at most MAX_PROXY_REPLY bytes; its status line and field lines must be as
+    ADR-047 point 4 has them. A reply that is not, or the proxy closing first, opens nothing."""
+    lines: list[bytes] = []
+    line = bytearray()
+    read = 0
+    while not lines or lines[-1] not in (b"\r\n", b"\n"):
+        if read == MAX_PROXY_REPLY:
+            return False
+        sock.settimeout(outbound._left(end))
+        byte = sock.recv(1)
+        if not byte:
+            return False
+        read += 1
+        line += byte
+        if byte == b"\n":
+            lines.append(bytes(line))
+            line.clear()
+    status, fields = lines[0], lines[1:-1]
+    if not STATUS_LINE.fullmatch(status) or not all(FIELD_LINE.fullmatch(field) for field in fields):
+        return False
+    return status[9:10] == b"2"
+
+
+class _PageHTTP(outbound._PinnedHTTP):
+    """The egress's pinned connection, through the egress proxy when there is one."""
+
+    def __init__(
+        self, host: str, port: int, candidates: list[outbound.Candidate], end: float, proxy: ProxyEndpoint | None
+    ) -> None:
+        super().__init__(host, port, candidates, end)
+        self._proxy = proxy
 
     def connect(self) -> None:
-        raw = outbound._connect(self._candidates, self._end)
+        self.sock = self.pinned = _reach(self._proxy, self._candidates, self.port, self._end)
+
+
+class _PageHTTPS(outbound._PinnedHTTPS):
+    """The egress's pinned TLS connection, through the egress proxy when there is one (TLS then runs inside the
+    tunnel, its certificate checked against the name as ever), except that a connection closed without TLS's
+    close_notify is an error (suppress_ragged_eofs off), not an end of file: where a body ends where the connection
+    does, a cut then cannot pass for the whole body."""
+
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        candidates: list[outbound.Candidate],
+        end: float,
+        context: ssl.SSLContext,
+        proxy: ProxyEndpoint | None,
+    ) -> None:
+        super().__init__(host, port, candidates, end, context)
+        self._proxy = proxy
+
+    def connect(self) -> None:
+        raw = _reach(self._proxy, self._candidates, self.port, self._end)
         try:
             raw.settimeout(outbound._left(self._end))  # the handshake gets only what is left
             self.sock = self.pinned = self._tls.wrap_socket(raw, server_hostname=self.host, suppress_ragged_eofs=False)
@@ -315,6 +475,15 @@ def _target(config: AppConfig, url: str) -> tuple[str, str, int, str]:
     if port != default and not any(site.port == port for site in config.fetch_test_allow):
         raise Refused("port_not_allowed")
     return parts.scheme, host, port, target
+
+
+def request_uri(config: AppConfig, url: str) -> str:
+    """The absolute URI a fetch of `url` asks for: its scheme, the host it reaches (in ASCII; an IPv6 address in
+    brackets), the port unless the scheme's own, and the path and query as the request line carries them; no fragment.
+    Refused as the fetch is."""
+    scheme, host, port, target = _target(config, url)
+    named = f"[{host}]" if ":" in host else host
+    return f"{scheme}://{named}{'' if port == DEFAULT_PORT[scheme] else f':{port}'}{target}"
 
 
 def _allowed(config: AppConfig, candidate: outbound.Candidate, scheme: str, port: int) -> bool:
@@ -490,9 +659,23 @@ def _redirect(url: str, response: http.client.HTTPResponse) -> str:
     return _resolve(url, location)  # the next hop's _target refuses what is no address it reaches
 
 
-def _exchange(config: AppConfig, url: str, end: float, accept: str, trust: Path | None) -> Page | str:
+Sending = Callable[[str, float], contextlib.AbstractContextManager[object]]  # the hop's address, the deadline
+
+
+def _exchange(
+    config: AppConfig,
+    url: str,
+    end: float,
+    accept: str,
+    trust: Path | None,
+    unwanted: tuple[str, ...],
+    sending: Sending | None,
+    unwanted_url: Callable[[str], bool] | None,
+) -> Page | str:
     """One hop: the page, or where a redirect points."""
     scheme, host, port, path = _target(config, url)
+    if unwanted_url is not None and unwanted_url(url):  # before its name is looked up or anything is connected
+        raise Failed("unwanted_media")
     try:
         candidates = outbound.resolve(host, port, end, "fetch")
     except outbound.Unavailable:
@@ -502,15 +685,15 @@ def _exchange(config: AppConfig, url: str, end: float, accept: str, trust: Path 
     if not candidates or not all(_allowed(config, c, scheme, port) for c in candidates):
         raise Refused("address_not_allowed")
     checked = list(dict.fromkeys(candidates))
-    conn: outbound._PinnedHTTP | outbound._PinnedHTTPS
+    conn: _PageHTTP | _PageHTTPS
     if scheme == "https":
         try:
             context = ssl.create_default_context(cafile=None if trust is None else str(trust))
         except (OSError, ValueError):
             raise Failed("connection_failed") from None
-        conn = _PageHTTPS(host, port, checked, end, context)
+        conn = _PageHTTPS(host, port, checked, end, context, config.egress_proxy)
     else:
-        conn = outbound._PinnedHTTP(host, port, checked, end)
+        conn = _PageHTTP(host, port, checked, end, config.egress_proxy)
     conn.response_class = functools.partial(_PageResponse, seen=conn._saw)  # type: ignore[assignment]
     try:  # connect before the timer starts, so the timer never fires while there is no socket to shut down
         conn.connect()
@@ -526,7 +709,8 @@ def _exchange(config: AppConfig, url: str, end: float, accept: str, trust: Path 
             if deadline.passed():
                 raise TimeoutError("timed out before anything was written")
             headers = {"User-Agent": USER_AGENT, "Accept": accept, "Accept-Encoding": "gzip", "Connection": "close"}
-            conn.request("GET", path, headers=headers)
+            with sending(url, end) if sending is not None else contextlib.nullcontext():
+                conn.request("GET", path, headers=headers)
             with conn.getresponse() as response:
                 if cast(outbound._BoundedResponse, response).cut_off():
                     raise Failed("incomplete_reply", response.status)
@@ -536,7 +720,9 @@ def _exchange(config: AppConfig, url: str, end: float, accept: str, trust: Path 
                     raise Failed("bad_framing", response.status)
                 redirect = response.status in REDIRECTS
                 if not redirect and not 200 <= response.status < 300:
-                    raise Failed("http_status", response.status)
+                    raise Failed("http_status", response.status, _retry_after(response))
+                if not redirect and unwanted and _media_type(response).startswith(unwanted):
+                    raise Failed("unwanted_media", response.status)  # its body is not read
                 body = _body(response)  # a redirect's too, then dropped: one cut off or framed wrongly is not followed
                 if cast(outbound._BoundedResponse, response).cut_off():  # a chunked body's trailer cut off
                     raise Failed("incomplete_reply", response.status)
@@ -563,14 +749,27 @@ def _exchange(config: AppConfig, url: str, end: float, accept: str, trust: Path 
 
 
 def fetch(
-    config: AppConfig, url: str, *, accept: str = "*/*", timeout: float = 30.0, trust: Path | None = None
+    config: AppConfig,
+    url: str,
+    *,
+    accept: str = "*/*",
+    timeout: float = 30.0,
+    trust: Path | None = None,
+    unwanted: tuple[str, ...] = (),
+    sending: Sending | None = None,
+    unwanted_url: Callable[[str], bool] | None = None,
 ) -> Page:
     """GETs a public address, following redirects. Raises Refused for an address the fetcher does not reach (the
-    first hop's or a redirect's) and Failed when no usable reply came in `timeout` seconds. `trust` is a PEM file of
-    the certificates a test trusts, in place of the system's."""
+    first hop's or a redirect's) and Failed when no usable reply came in `timeout` seconds, or when the final reply's
+    media type starts with one of `unwanted` ("unwanted_media": its body is not read). `trust` is a PEM file of the
+    certificates a test trusts, in place of the system's. `sending`, when given, is entered before each request is
+    written, given the address it is for and the deadline, and left once it has been: what it raises on entering
+    ends the fetch, as it is, nothing sent. `unwanted_url`, when given, says which addresses are not to be asked for
+    (a video site's page): a hop to one ends the fetch as an unwanted media type does, before its name is looked
+    up."""
     end = time.monotonic() + timeout
     for _ in range(MAX_REDIRECTS + 1):
-        got = _exchange(config, url, end, accept, trust)
+        got = _exchange(config, url, end, accept, trust, unwanted, sending, unwanted_url)
         if isinstance(got, Page):
             return got
         url = got

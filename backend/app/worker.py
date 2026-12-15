@@ -37,6 +37,8 @@ not hold a long lock). Every wait has a bound:
   claim whose reply came so late that its first renewal is due is renewed before the handler starts; unless the
   database confirms that renewal, the handler never starts. The handler's own thread checks the lease once more
   right before it calls the handler, so a pause between the main thread's checks and that call cannot start it late.
+  A lease the heartbeat has given up writes nothing back: the write-back looks at `lost` before it begins and last,
+  under the job's row lock, with the lease's own check (ADR-050 point 2).
 - The loop's own log lines are written under the watchdog (LOG_BOUND): a stderr nobody reads ends the worker rather
   than blocking it. The stuck exit writes its note without blocking.
 A worker killed outright (kill -9, a crash, the machine) leaves its job to the lease expiry. Either way no job stays
@@ -54,9 +56,10 @@ Stop signals (SIGTERM, SIGINT) are blocked before any thread starts and never ca
 that logs can interrupt a log write and fail; see tests/unit/test_cli.py). The worker checks for one before each
 claim, after reaping, and waits for one between cycles: a stop request lets the running job finish within its step
 time, then the worker stops without claiming another. An unreachable database is waited out. A role that could
-bypass row-level security ends the worker, wherever a new connection finds it: in the loop, the heartbeat or the
-write-back. Once a thread has found it, no write-back of the running job goes through: one about to start is
-skipped, one under way rolls back at its check before COMMIT (the same check as the step time's).
+bypass row-level security ends the worker, wherever a new connection finds it: in the loop, the heartbeat, the
+handler (whatever became of its lease or step time meanwhile) or the write-back. Once a thread has found it, no
+write-back of the running job goes through: one about to start is skipped, one under way rolls back at its check
+before COMMIT (the same check as the step time's).
 """
 
 import logging
@@ -100,7 +103,10 @@ class Done:
 
 @dataclass(frozen=True)
 class Retry:
+    """A failure worth another attempt; `after`, when given, the least wait before it (a server's Retry-After)."""
+
     code: str
+    after: timedelta | None = None
 
 
 @dataclass(frozen=True)
@@ -335,24 +341,30 @@ def _within(write: jobs.WriteBack | None, deadline: float) -> jobs.WriteBack:
     return bounded
 
 
-def _before_commit(deadline: float) -> jobs.BeforeCommit:
-    """The last check of every write-back, under the job's row lock: no unsafe role found, the step time not past."""
+def _before_commit(deadline: float, lost: threading.Event) -> jobs.BeforeCommit:
+    """The last check of every write-back, under the job's row lock: no unsafe role found, the lease not given up by
+    the heartbeat (`lost`, on the worker's own clock, which may be before the database's: a write-back that waited,
+    for a row lock say, while it was given up writes nothing), the step time not past."""
 
     def check() -> None:
         if _Fatal.found.is_set():
             raise RuntimeRoleError("found by a worker thread")
+        if lost.is_set():
+            raise jobs.LeaseLost
         if time.monotonic() > deadline:
             raise _PastStep
 
     return check
 
 
-def _write(engine: Engine, job: jobs.Claimed, outcome: Done | Retry | Fail | Block, deadline: float) -> None:
-    last = _before_commit(deadline)  # every write-back's last check, under the job's row lock
+def _write(
+    engine: Engine, job: jobs.Claimed, outcome: Done | Retry | Fail | Block, deadline: float, lost: threading.Event
+) -> None:
+    last = _before_commit(deadline, lost)  # every write-back's last check, under the job's row lock
     if isinstance(outcome, Done):
         jobs.complete(engine, job, _within(outcome.write, deadline), before_commit=last)
     elif isinstance(outcome, Retry):
-        jobs.fail(engine, job, outcome.code, retryable=True, before_commit=last)
+        jobs.fail(engine, job, outcome.code, retryable=True, before_commit=last, not_before=outcome.after)
     elif isinstance(outcome, Fail):
         jobs.fail(engine, job, outcome.code, retryable=False, before_commit=last)
     else:
@@ -360,7 +372,12 @@ def _write(engine: Engine, job: jobs.Claimed, outcome: Done | Retry | Fail | Blo
 
 
 def _write_back(
-    engine: Engine, job: jobs.Claimed, outcome: Outcome | Exception, deadline: float, keeps_outcome: bool = False
+    engine: Engine,
+    job: jobs.Claimed,
+    outcome: Outcome | Exception,
+    deadline: float,
+    lost: threading.Event,
+    keeps_outcome: bool = False,
 ) -> None:
     if _Fatal.found.is_set():
         log.info("job %s: the database role is unsafe, result dropped", job.id)
@@ -368,12 +385,15 @@ def _write_back(
     if isinstance(outcome, Drop):
         log.info("job %s: %s, nothing written back", job.id, outcome.code)
         return
-    last = _before_commit(deadline)
+    if lost.is_set():  # given up since the handler returned: no transaction begun for it
+        log.info("job %s: lease lost, result dropped", job.id)
+        return
+    last = _before_commit(deadline, lost)
     try:
         try:
             if isinstance(outcome, Exception):
                 raise outcome
-            _write(engine, job, outcome, deadline)
+            _write(engine, job, outcome, deadline, lost)
         except (jobs.LeaseLost, RuntimeRoleError, _PastStep):
             raise
         except Exception as exc:
@@ -381,7 +401,7 @@ def _write_back(
                 log.warning("job %s: its write-back raised %s, written back once more", job.id, type(exc).__name__)
                 last()
                 try:
-                    _write(engine, job, outcome, deadline)
+                    _write(engine, job, outcome, deadline, lost)
                 except (jobs.LeaseLost, RuntimeRoleError, _PastStep):
                     raise
                 except Exception as again:
@@ -430,13 +450,16 @@ def run_job(
             return
         try:
             outcome: Outcome | Exception = handler.run(job, beat.lost)
+        except RuntimeRoleError:  # the handler's own new connection found it: the worker stops, whatever became of
+            _Fatal.found.set()  # the lease or the step time meanwhile; nothing is written back
+            return
         except Exception as exc:  # written back as a failed attempt
             outcome = exc
         if time.monotonic() > deadline:
             late.set()
             log.warning("job %s: handler finished past its step time, result dropped", job.id)
             return
-        _write_back(engine, job, outcome, deadline, handler.keeps_outcome)
+        _write_back(engine, job, outcome, deadline, beat.lost, handler.keeps_outcome)
 
     renewing = threading.Thread(target=beat.beat, name=f"lease-{job.id}", daemon=True)
     watching = threading.Thread(target=beat.watch, name=f"watch-{job.id}", daemon=True)
