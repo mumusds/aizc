@@ -20,6 +20,7 @@ import tracemalloc
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 
@@ -121,30 +122,48 @@ def sent(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     return signals
 
 
+EXITS = (os.CLD_EXITED, os.CLD_KILLED, os.CLD_DUMPED)  # a waitid that took these took the child's end
+
+
 @pytest.fixture
 def reaped(monkeypatch: pytest.MonkeyPatch) -> list[str]:
-    """How a child is reaped: through a pidfd ("pidfd": waitid on one, not WNOWAIT), or by its id ("waitpid",
-    "waitid by id"), which spawn must not do once it holds a pidfd (ADR-055, R3-F04). A wait through the pidfd counts
-    only once it took the child's status: one that found none (WNOHANG) reaped nothing (closing check C-F01). A wait by
-    its id counts whatever it found, none too: had the child ended just before, it would have reaped it (fix 2,
-    R1-F01)."""
+    """How a child is reaped: through a pidfd ("pidfd": waitid on one, not WNOWAIT), or by its id or as any child
+    ("waitpid", "waitid by id", "wait", "wait3", "wait4", "Popen.poll"), which spawn must not do once it holds a pidfd
+    (ADR-055, R3-F04). A wait through the pidfd counts only once it took the child's end: one that found none (WNOHANG)
+    or a stop reaped nothing (closing check C-F01, fix 2 R2-F02). Any other wait counts whatever it found, none too:
+    had the child ended just before, it would have reaped it (fix 2 R1-F01). Popen's own poll waits by the child's id
+    through os.waitpid as subprocess bound it when it loaded, so the Popen started while the test runs is watched
+    itself (fix 2 R2-F01); the tests that use this wait for no other child."""
     reaps: list[str] = []
-    waitid, waitpid = os.waitid, os.waitpid
+    waitid = os.waitid
 
     def by_waitid(kind: int, ident: int, options: int) -> os.waitid_result | None:
         if kind != os.P_PIDFD:
             reaps.append("waitid by id")
         result = waitid(kind, ident, options)
-        if kind == os.P_PIDFD and result is not None and not options & os.WNOWAIT:
+        if kind == os.P_PIDFD and result is not None and not options & os.WNOWAIT and result.si_code in EXITS:
             reaps.append("pidfd")
         return result
 
-    def by_waitpid(pid: int, options: int) -> tuple[int, int]:
-        reaps.append("waitpid")
-        return waitpid(pid, options)
+    def by_id(name: str) -> Any:
+        wait = getattr(os, name)
+
+        def waiting(*arguments: int) -> Any:
+            reaps.append(name)
+            return wait(*arguments)
+
+        return waiting
+
+    class Watched(subprocess.Popen[bytes]):
+        def _internal_poll(self, *arguments: Any, **options: Any) -> int | None:
+            if self.returncode is None:  # its end not known yet: it asks the system, by the child's id
+                reaps.append("Popen.poll")
+            return cast(int | None, super()._internal_poll(*arguments, **options))  # type: ignore[misc]
 
     monkeypatch.setattr(os, "waitid", by_waitid)
-    monkeypatch.setattr(os, "waitpid", by_waitpid)
+    for name in ("waitpid", "wait", "wait3", "wait4"):
+        monkeypatch.setattr(os, name, by_id(name))
+    monkeypatch.setattr(subprocess, "Popen", Watched)
     return reaps
 
 
