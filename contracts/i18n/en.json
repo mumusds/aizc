@@ -92,7 +92,7 @@
   "receipt.title": "Just now",
   "receipt.continue": "Keep typing; no need to wait",
   "receipt.saved": "Saved",
-  "receipt.exists": "Already saved; note merged",
+  "receipt.exists": "Already saved; note and tags merged",
   "receipt.encrypted": "Encrypted",
   "receipt.encrypted.detail": "Encrypted on this device. The server stores only ciphertext.",
   "receipt.undo_encrypt": "Undo encryption",
