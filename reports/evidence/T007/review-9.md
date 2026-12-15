@@ -429,3 +429,16 @@
 2. 加上新用例，5 个变异体都被杀（`mutants.log`，SHA-256 `c7955064ef03dad9be7f00ee1f285ae6303ae1377808849fc41f3ee5a60e1764`）：提前提交两个（`COMMIT`、`Connection.commit()`），回滚到调用方的保存点（`ROLLBACK TO SAVEPOINT sa_savepoint_1`），上一次的两个回滚（`Connection.rollback()`、`ROLLBACK`）。批次带 `-x`，保存点的变异体停在第一组（那里没有这个保存点，执行出错）；另用 `nested.sh`（SHA-256 `ee4b47de230300b90743f3c8cead0cd1f6e609a377d5c32d87a9354cc85470dd`）只跑这条用例，保存点的那一组照样失败（“the caller's own jobs are gone: rolled back”）（`nested.out`，SHA-256 `50b26a2e6147a452ed804f3571d120214e1eff7b1a7b6ac9e82b0c2c676ea0f2`；跑完还原 `jobs.py`）。
 3. `tests/integration/test_jobs.py` 160 个通过；ruff、格式、mypy、manifest 通过。产品代码没改，`tests/security/test_structure_job.py` 不重跑。整批 286 秒。
 
+### 修复单元第 2 轮：1 中，已修复
+
+审核 `57bbf9e1..bbee050a`（xhigh，gpt-6.3-astra：审核目录 `codex-review-20261215T051143Z-r2.vo6U5u` 里 `codex.log` 的 `model:` 行；启动脚本 `reports/runtime/t007s9-fix/review-r2.sh`，SHA-256 `4354d703856c65b0331fd0814da24f0e7f475093f22821cad72acebbc8fbe925`）。`reports/runtime/t007-review/t007s9fix-r2.json`（`review.json` 的副本，SHA-256 `3587fed5f94f068c06c376908d821ffd9308114c1e9123121634cbb43afae013`）：要修改，0 高 1 中 0 低，1 条跟进。结论里核对了用例数、提交范围、三个补丁的 SHA-256 与 `MANIFEST.json` 都与记录一致。核实成立：
+
+- **R2-F01（中，只涉及用例）用例看不出调用提前释放了调用方的保存点。** 保存点那一组在退出 `begin_nested()` 以后才查；调用在插入什么也没插入时用 `conn.get_nested_transaction().commit()` 释放保存点，外层事务照旧开着，两个任务提交以前都看不见、提交以后都在，断言照样通过，调用方却已不能单独回滚保存点里的写入。核实（`reports/runtime/t007s9-fix/r2/gap-before.log`，SHA-256 `32f647378b475d0c97f20696c1c5738fffe03a140e5e7c157cb66003306f0339`）：这个变异体在 `bbee050a` 的 `tests/integration/test_jobs.py` 上存活，160 个通过。修复：保存点那组在调用返回以后断言保存点仍是活的、仍是连接当前的保存点，再由用例释放它；另加一组“在保存点里调用，调用方随后回滚它”，断言只撤下保存点里排的，事务里排的与竞争方的任务不变。ADR-062 验收补“调用所在的保存点照旧开着，由调用方释放或回滚（回滚它只撤下保存点里排的）”。第 1 轮加的 `contextlib` 用不到了，删去。
+- 跟进（不是本轮引入的）：竞争方的任务只核对键的计数与载荷，没核对状态等别的列。记在这里，没有改。
+
+**修复 `61bbbf47`**（只改用例、ADR-062 验收一句与重新生成的 `MANIFEST.json`）。证明（`reports/runtime/t007s9-fix/r2/`；`run.sh` SHA-256 `9fa7ab09ea4646dc7a095ceabb4792fc925a3b242cec61172d30753ceb6eb8f7`，`mutants.py` SHA-256 `e6a0f173cc239f44f17bf7a5e90a8d7522eba76abe6985780091150dc2ced08f`，`tests.patch` SHA-256 `ae187e246ce25346d82cdde1d573127081c56e729de133261721b3fcc4b90a20`，`code.patch` SHA-256 `ea48a80f30cfb6eb8d88e9f314c8f030074d8f65724e8469eb78df124d7f425b`，`manifest.patch` SHA-256 `a6afdc865fd2c50e10d52f75b20f507ba0b807c4015a88dcda1c1f15f65dab05`；输出 `run.out` SHA-256 `f2ed8ed87a99829110a9e4ee732f9df779fff2e0b483acb638baa6cc5bdbdb26`；提交里的改动与三个补丁逐字节相同）：
+1. 缺口：见上。
+2. 加上新用例，7 个变异体都被杀（`mutants.log`，SHA-256 `ea6bbe91f1bd0b6039c8df55063f9690a112ee9c5b2696ddf16d1435121c909e`）：本轮的两个（`NestedTransaction.commit()`、直接执行 `RELEASE SAVEPOINT sa_savepoint_1`）与第 1 轮的 5 个。整个文件带 `-x`，直接执行的那几个停在第一组（没有保存点，执行出错）；另把动保存点的 3 个只对两组保存点的参数跑（`-k "between_the_read_and_the_insert and savepoint"`），都被保存点那组杀（`savepoint.log`，SHA-256 `66f2049f9582253f446e14f9f14951edb107d54052592158993a908b13f2956f`）。
+3. `tests/integration/test_jobs.py` 161 个通过；ruff、格式、mypy、manifest 通过。产品代码没改，`tests/security/test_structure_job.py` 不重跑。整批 321 秒。
+4. 收敛：第 1、2 轮都是 1 条中级；第 3 轮仍有 1 条就按停审规则停审。
+
