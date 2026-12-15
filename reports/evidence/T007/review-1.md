@@ -176,3 +176,18 @@
 - 在 `1aa74f93` 上，2 个缺口变异体都存活（`gap-before.log`，SHA-256 `1a73a59d221148ac8c725de46e9960c307f6342676797e4e08acd75c98a80efc`）。
 - 加上用例以后，这 2 个与前两次的 7 个共 9 个都被杀（`mutants-r2.log`，SHA-256 `40f279d108b9b8bd450867f40767878774727352bc3d44bea37af74999357d6f`）。
 - `tests/unit tests/contract` 1031 个通过；ruff、格式、mypy 通过（`run-r2.out`，SHA-256 `a598887683b75b14b64babde6f7aa956b8a93290cddfc6ff97015b63511c0d35`）。
+
+**第 3 轮**（`abc4a9cd..76c5114c`，xhigh，gpt-6.3-astra）：要修改，0 高 1 中 0 低（上一轮 1 条，持平）。`reports/runtime/t007-review/t007s1fix-r3.json` 是审核目录 `codex-review-20261215T015610Z-r3.WpCIVF` 里 `review.json` 的副本，SHA-256 `32aef6cb291c10445c03845759ca658314c485b3b87ecbc030dfbf8ab76d13f3`。审核确认原有 9 类变异都能被拦住、跟踪器的恢复正确，1021、1026、1031 三个用例数与提交一致。
+- **R3-01（中）核实成立：超限位置没有 `children` 非法的字典。** `None`、比较即失败的块都不是字典，父块自己的 `children` 又是合法的列表，所以把“字典的 `children` 不是列表”的检查挪到上限检查之前，用例看不出来。修改：`bad_block` 一处给出各种坏块，超限以后的兄弟位置与三个第一个超限的位置都加一个 `children=None` 的段落块，都应是 `AST_LIMIT_EXCEEDED`。
+- 后续待办之一（不计入本轮，顺手补上）：第 555 行的行数比较在两边都是 0 时也成立，`checked` 先按整层的长度拒绝时看不出来；而这样一来，第一块就坏、长度超限的一层会从 `AST_INVALID` 变成 `AST_LIMIT_EXCEEDED`，与 ADR-054 第 3 条“一个一个地读块”不合。补了对照用例：顶层与一个块下，第一块是 `None` 或 `children=None`、后面再跟 30,000 个块，都应是 `AST_INVALID`。
+- 后续待办之二与前两轮相同（既有的内存用例与 tracemalloc），本轮不改。
+
+**第 3 轮的修复 `681a7a0c`**（只改用例），证明见 `reports/runtime/t007s1-fix/r3/`：
+- 脚本：`tests_r3.py`（SHA-256 `f3191fce32dec6e6b042d57724387eff811d65149e0d0f8e35c9ab4e74bfa68e`）、`mutants-r3.py`（SHA-256 `7cc2ca5f03ec95edf95ae7beebe43996f30c76d75552d2861156d2d2e705a315`）、`run-r3.sh`（SHA-256 `6ce0c07ce018865562a2ef796a9317daf47a343d1872d1b121278806c2b0da4d`）。
+- 在 `76c5114c` 上，3 个缺口变异体都存活（`gap-before.log`，SHA-256 `3a70768a968580c18d6fed665a411d63a3eee32ebc60fb389ceec62b45873c04`）：
+  - 先看块的 `children` 再看上限（R3-01）；
+  - 走之前先数顶层的长度；
+  - 进子块前先数子块的长度。
+- 加上用例以后，这 3 个与前几次的 9 个共 12 个都被杀（`mutants-r3.log`，SHA-256 `9fca64be37a6887f8977abb4de0cd83d904d3c9003e4f51091fee39577b4317f`）；`test_content_canonical.py` 由 196 个用例变成 205 个。
+- `tests/unit tests/contract` 1040 个通过；ruff、格式、mypy 通过（`run-r3.out`，SHA-256 `564193def47f09d61fd4c975ee263f1aec894757933f35e61716fa43e61be262`）。
+- 停审的判断：第 1 至 3 轮依次 2、1、1，第 4 轮还有高、中级问题时，按“连续两轮不减少”停审，做收口复核。
