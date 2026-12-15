@@ -218,6 +218,38 @@ def test_a_child_it_cannot_hold_is_told_nothing_sent_nothing_and_waited_for(
     assert sorted(os.listdir("/proc/self/fd")) == opened
 
 
+@pytest.mark.parametrize("when", ["before it is written", "once it is written"])
+@pytest.mark.parametrize("error", [OSError(errno.EIO, "no write"), KeyboardInterrupt()], ids=["EIO", "interrupt"])
+def test_a_go_ahead_cut_short_kills_and_reaps_the_child(
+    when: str, error: BaseException, left: Path, monkeypatch: pytest.MonkeyPatch, sent: list[str]
+) -> None:
+    """The go-ahead fails or is interrupted once the child is held, before its byte is written or after: the child, told
+    or not, is killed and reaped through its pidfd, and no descriptor is left open; PARSER_CRASHED, or the interrupt
+    (closing check C-F01)."""
+    opened = sorted(os.listdir("/proc/self/fd"))
+    write = os.write
+
+    def cut_short(fd: int, data: bytes) -> int:
+        if data != child.GO:
+            return write(fd, data)
+        deadline = time.monotonic() + 30
+        while not (left.exists() and left.read_text().count(" ") == 1):  # it runs: it wrote where it is
+            assert time.monotonic() < deadline, "the child never wrote where it is"
+            time.sleep(0.02)
+        if when == "once it is written":
+            write(fd, data)
+        raise error
+
+    monkeypatch.setattr(os, "write", cut_short)
+    with pytest.raises(type(error) if isinstance(error, KeyboardInterrupt) else Failed) as caught:
+        sandbox.spawn(recording(left, "import sys\nos.read(int(sys.argv[-1]), 1)\ntime.sleep(60)"), b"")
+    if isinstance(caught.value, Failed):
+        assert caught.value.code == "PARSER_CRASHED"
+    assert stat(int(left.read_text().split()[0])) is None, "killed and reaped"
+    assert sent == ["pidfd"]
+    assert sorted(os.listdir("/proc/self/fd")) == opened
+
+
 def test_a_child_reaped_by_another_wait_before_it_is_held_is_sent_nothing(
     monkeypatch: pytest.MonkeyPatch, sent: list[str]
 ) -> None:
@@ -583,10 +615,12 @@ def test_a_guarded_child_has_the_bounds_it_says() -> None:
 
 
 def test_the_entry_is_loaded_bound_and_parses_sealed() -> None:
-    """child.main as the worker runs it, with an entry of this test's: when the entry loads, the child is bound (its
-    resources, no core file, the death signal, not dumpable) and has read its input, but is not sealed; when it parses,
-    it is sealed (a call the filter refuses fails) (R3-F04, R3-F05, R3-F08)."""
+    """child.main as the worker runs it, with an entry of this test's: when it first reads its input and when the entry
+    loads, the child is bound (its resources, no core file, the death signal, not dumpable), but is not sealed; by the
+    load it has read its input; when it parses, it is sealed (a call the filter refuses fails) (R3-F04, R3-F05, R3-F08;
+    the first read, closing check C-F03)."""
     probe = LOADED + textwrap.dedent(f"""
+        import types
         from app.content import child
         libc = ctypes.CDLL(None, use_errno=True)
 
@@ -597,28 +631,37 @@ def test_the_entry_is_loaded_bound_and_parses_sealed() -> None:
                 return True
             return False
 
-        def load():
+        def bounds():
             death = ctypes.c_int()
             libc.prctl(2, ctypes.byref(death), 0, 0, 0)  # PR_GET_PDEATHSIG
-            loading = {{
+            return {{
                 "memory": resource.getrlimit(resource.RLIMIT_AS)[0], "core": resource.getrlimit(resource.RLIMIT_CORE),
-                "death": death.value, "dumpable": libc.prctl(3, 0, 0, 0, 0), "left": sys.stdin.buffer.read().decode(),
-                "sealed": sealed(),
+                "death": death.value, "dumpable": libc.prctl(3, 0, 0, 0, 0), "sealed": sealed(),
             }}
+
+        given, reading = sys.stdin.buffer, []
+
+        class Watched:  # its input, as child.main reads it: the bounds as they are at the first read
+            def read(self, *size):
+                if not reading:
+                    reading.append(bounds())
+                return given.read(*size)
+
+        sys.stdin = types.SimpleNamespace(buffer=Watched())
+
+        def load():
+            loading = bounds() | {{"left": sys.stdin.buffer.read().decode()}}
             parsing = lambda data: {{"sealed": sealed(), "input": data.decode()}}
-            return lambda data: {{"ok": {{"loading": loading, "parsing": parsing(data)}}}}
+            return lambda data: {{"ok": {{"reading": reading[0], "loading": loading, "parsing": parsing(data)}}}}
 
         child.ENTRIES["probe"] = load
         sys.exit(child.main(["child", "probe", "{os.getpid()}", sys.argv[-1]]))
     """)
     shown = json.loads(sandbox.spawn([*PYTHON, probe], "原件".encode()))
+    bound = {"memory": child.MEMORY, "core": [0, 0], "death": signal.SIGKILL, "dumpable": 0, "sealed": False}
     assert shown == {
-        "ok": {
-            "loading": {"memory": child.MEMORY, "core": [0, 0], "death": signal.SIGKILL, "dumpable": 0, "left": "",
-                        "sealed": False},
-            "parsing": {"sealed": True, "input": "原件"},
-        }
-    }  # fmt: skip
+        "ok": {"reading": bound, "loading": bound | {"left": ""}, "parsing": {"sealed": True, "input": "原件"}}
+    }
 
 
 def test_a_child_reads_its_input_then_bounded_answers() -> None:

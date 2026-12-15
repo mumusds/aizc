@@ -97,7 +97,9 @@ def _held(child: subprocess.Popen[bytes], going: int) -> int:
     to go on (GO on `going`, which is closed either way). One that another wait reaped first gets none (a pidfd opened
     on its id could be another process's) and is sent nothing: PARSER_CRASHED. No pidfd to be had for another reason
     (no kernel support, no descriptor left, an interrupt): the child, told nothing, ends by itself having read nothing,
-    and is waited for; PARSER_CRASHED, or the interrupt."""
+    and is waited for; PARSER_CRASHED, or the interrupt. Telling it to go on fails (but for its having ended) or is
+    interrupted, before the byte is written or after: it is killed and reaped through the pidfd, which is closed;
+    PARSER_CRASHED, or the interrupt (C-F01)."""
     handle = -1
     try:
         handle = os.pidfd_open(child.pid)
@@ -114,10 +116,19 @@ def _held(child: subprocess.Popen[bytes], going: int) -> int:
             raise Failed("PARSER_CRASHED") from None
         raise
     try:
-        with contextlib.suppress(BrokenPipeError):  # it ended already: its end says how
-            os.write(going, parser.GO)
-    finally:
-        os.close(going)
+        try:
+            with contextlib.suppress(BrokenPipeError):  # it ended already: its end says how
+                os.write(going, parser.GO)
+        finally:
+            os.close(going)
+    except BaseException as error:  # told or not, the child does not outlive it
+        try:
+            _end(child, handle)
+        finally:
+            os.close(handle)
+        if isinstance(error, OSError):
+            raise Failed("PARSER_CRASHED") from None
+        raise
     return handle
 
 
