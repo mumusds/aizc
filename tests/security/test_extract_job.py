@@ -342,10 +342,11 @@ def _attrs(block: dict[str, Any], attrs: dict[str, Any]) -> None:
     block["content_hash"] = canonical.block_hash(block)
 
 
-def _fold(found: dict[str, Any], index: int) -> None:
-    """The block folded (attrs.folded true, its hash made again), and listed in the report as folded."""
+def _fold(found: dict[str, Any], index: int, value: object = True) -> None:
+    """The block folded (attrs.folded `value`, true as extract writes it; its hash made again), and listed in the
+    report as folded."""
     block = found["blocks"][index]
-    _attrs(block, block["attrs"] | {"folded": True})
+    _attrs(block, block["attrs"] | {"folded": value})
     found["report"]["folded"] = [block["id"]]
 
 
@@ -402,10 +403,11 @@ def _fold(found: dict[str, Any], index: int) -> None:
         (lambda found: found.update(title="页\ud800"), "PARSER_OUTPUT"),
         (lambda found: found.update(author="\udfff"), "PARSER_OUTPUT"),
         (lambda found: found["blocks"][1]["attrs"].update(x=["\ud800"]), "PARSER_OUTPUT"),  # no hash takes it
-        # R3-F05: only a paragraph folds, attrs.folded true, and it is in the report's list
-        (lambda found: _attrs(found["blocks"][1], {"folded": 1}), "PARSER_OUTPUT"),
-        (lambda found: _attrs(found["blocks"][1], {"folded": "yes"}), "PARSER_OUTPUT"),
-        (lambda found: _attrs(found["blocks"][1], {"folded": False}), "PARSER_OUTPUT"),
+        # R3-F05: only a paragraph folds, attrs.folded true, and it is in the report's list; the paragraph listed, only
+        # its value wrong (closing check C-F01; listed with true, it is trusted: the test after this one)
+        (lambda found: _fold(found, 1, 1), "PARSER_OUTPUT"),
+        (lambda found: _fold(found, 1, "yes"), "PARSER_OUTPUT"),
+        (lambda found: _fold(found, 1, False), "PARSER_OUTPUT"),
         (lambda found: _fold(found, 2), "PARSER_OUTPUT"),  # the code block, listed as folded
     ],
     ids=[
@@ -476,6 +478,28 @@ def test_an_answer_that_is_not_a_document_is_not_trusted(
     monkeypatch.setattr(sandbox, "run", spoiled)
     run(extracts_run=1)
     failed_for_good(saver, url, code)
+
+
+def test_a_paragraph_folded_as_extract_folds_one_is_trusted(
+    saver: Saver, site: Site, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The control of the folded values refused above (closing check C-F01): the same paragraph folded with true and
+    listed in the report is a document; its version keeps it folded, listed."""
+    url = fetched(saver, site, run)
+    real = sandbox.run
+
+    def folding(entry: str, data: bytes, wall_s: float) -> Any:
+        found = real(entry, data, wall_s)
+        _fold(found, 1)
+        return found
+
+    monkeypatch.setattr(sandbox, "run", folding)
+    run(extracts_run=1)
+    ((made_id, _, _, ast, *_, report, _, _),) = versions(saver)
+    paragraph = ast["blocks"][1]
+    assert (paragraph["type"], paragraph["attrs"]) == ("paragraph", {"folded": True})
+    assert report["folded"] == [paragraph["id"]]
+    assert resource(saver, url)[1:3] == ("ready", made_id)
 
 
 def test_a_cancel_of_the_save_cancels_its_extract_jobs(saver: Saver, site: Site, run: Callable[..., None]) -> None:
@@ -1134,7 +1158,8 @@ def test_the_resource_is_never_dated_before_what_its_write_back_waited_for(
 ) -> None:
     """R3-F06: the write-back waits for the resource's row, which another transaction holds and dates (a save merging
     into it does so); the resource's updated_at is never before that date: it is taken once the row is locked, with
-    its version and when the extraction fails for good."""
+    its version and when the extraction fails for good. It is not before a moment taken later in that transaction
+    either, which a write-back that does not date the resource would leave it before (closing check C-F02)."""
     if ends == "with its version":
         url = fetched(saver, site, run)
     else:
@@ -1146,14 +1171,15 @@ def test_the_resource_is_never_dated_before_what_its_write_back_waited_for(
         dated = holder.execute(
             "UPDATE resources SET updated_at = clock_timestamp() WHERE id = %s RETURNING updated_at", (made,)
         ).fetchone()
-    assert dated is not None
+        later = holder.execute("SELECT clock_timestamp()").fetchone()  # the row still held
+    assert dated is not None and later is not None and later[0] > dated[0]
     extraction.finish()
     ((state, changed),) = saver.rows(
         "SELECT processing_state, updated_at FROM resources WHERE workspace_id = %s AND id = %s",
         saver.account.workspace_id,
         made,
     )
-    assert (state, changed >= dated[0]) == ("ready" if ends == "with its version" else "failed", True)
+    assert (state, changed >= later[0]) == ("ready" if ends == "with its version" else "failed", True)
 
 
 def test_a_version_written_meanwhile_is_used(
@@ -1202,5 +1228,7 @@ def test_a_folded_promotion_is_kept_in_the_version(saver: Saver, site: Site, run
     folded = [(block["type"], block["text"], block["id"]) for block in canonical.walk(ast["blocks"])
               if "folded" in block["attrs"]]  # fmt: skip
     assert [kind_text for *kind_text, _ in folded] == [["paragraph", "欢迎关注我们"]]
+    marks = [block["attrs"]["folded"] for block in canonical.walk(ast["blocks"]) if "folded" in block["attrs"]]
+    assert marks == [True] and type(marks[0]) is bool  # stored true, not 1 (closing check C-F01)
     assert report["folded"] == [folded[0][2]]
     assert resource(saver, url)[1:3] == ("ready", made_id)
