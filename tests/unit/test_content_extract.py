@@ -3,6 +3,7 @@ recorded, which part is the body, the blocks its content becomes, their marks, i
 is checked as a Canonical AST (canonical.checked)."""
 
 import copy
+import difflib
 import json
 from pathlib import Path
 from typing import Any
@@ -181,13 +182,17 @@ def _squeezed(text: str) -> str:
 
 def residue(noise: list[str], golden: list[str], seen: list[str]) -> float:
     """Noise characters shown / characters shown (docs/10 section 5), whitespace not counted: the blocks `seen` read
-    on one after another, the golden text taken out (split over blocks too, review R1 F04), a character shown is noise
-    when it is in a run of 4 of a noise's characters (all of a shorter noise) shown there, each time it is (a noise
-    split over blocks or lines, shown in part, or shown twice is found; a run the golden text holds is not noise)
-    (R8-F03, closing check C-F05)."""
-    rest = "".join(map(_squeezed, seen))
-    for each in sorted(map(_squeezed, golden), key=len, reverse=True):
-        rest = rest.replace(each, "\0")
+    on one after another, the characters the golden text accounts for, in order, taken out (split over blocks, or
+    with something shown between its parts, review R1 F04, R2 F03), a character shown is noise when it is in a run of
+    4 of a noise's characters (all of a shorter noise) shown there, each time it is (a noise split over blocks or
+    lines, shown in part, or shown twice is found; a run the golden text holds is not noise) (R8-F03, closing check
+    C-F05)."""
+    joined = "".join(map(_squeezed, seen))
+    kept = list(joined)
+    matcher = difflib.SequenceMatcher(None, "".join(map(_squeezed, golden)), joined, autojunk=False)
+    for match in matcher.get_matching_blocks():
+        kept[match.b : match.b + match.size] = "\0" * match.size
+    rest = "".join(kept)
     covered: set[int] = set()
     for each in map(_squeezed, noise):
         for run in {each[i : i + 4] for i in range(len(each) - 3)} if len(each) >= 4 else {each}:
@@ -246,11 +251,14 @@ def test_the_check_by_blocks_sees_blocks_made_wrong() -> None:
 
 def test_the_residue_does_not_count_the_golden_text_split_over_blocks() -> None:
     # review R1 F04: the blog's third paragraph shown as two blocks, split between "separate" and "database": nothing
-    # is noise, though "separatedatabase" holds "ated" of "Related"
+    # is noise, though "separatedatabase" holds "ated" of "Related"; review R2 F03: split with a noise shown between
+    # its parts, only the noise is
     seen = texts(visible(cleaned(BLOG)))
     at = seen.index("It is not a separate database; queries stay in SQL.")
     split = [*seen[:at], "It is not a separate", "database; queries stay in SQL.", *seen[at + 1 :]]
     assert residue(BLOG_NOISE, BLOG_GOLDEN, split) == 0.0
+    noisy = [*seen[:at], "It is", "Home", "not a separate database; queries stay in SQL.", *seen[at + 1 :]]
+    assert residue(BLOG_NOISE, BLOG_GOLDEN, noisy) == 4 / sum(len(_squeezed(text)) for text in noisy)
 
 
 def test_the_blog_s_marks_code_and_metadata() -> None:
@@ -444,6 +452,36 @@ def test_a_main_the_page_names_around_a_list_s_items_is_read_as_the_list_s_own()
     # the list's items outside it are not the body's
     among = cleaned("<ul><li>前</li><del role=main><li>甲</li>注<li>乙</li></del><li>后</li></ul>")["blocks"]
     assert shape(among) == [("list", "", [("list_item", "甲", [("paragraph", "注")]), ("list_item", "乙")])]
+    # review R2 F04: loose in the list, holding no item, it is the list's too: an item of its own, its mark on it
+    loose = cleaned("<ol start=7><li>前</li><del role=main>独立正文</del><li>后</li></ol>")["blocks"]
+    assert shape(loose) == [("list", "", [("list_item", "", [("paragraph", "独立正文")])])]
+    assert loose[0]["attrs"] == {"ordered": True, "start": 7}
+    assert [b["attrs"].get("marks") for b in canonical.walk(loose)] == [
+        None,
+        None,
+        [{"type": "del", "start": 0, "end": 4}],
+    ]
+
+
+def test_a_main_the_page_names_in_a_container_in_a_list_is_read_alone() -> None:
+    # review R2 F01: a block, container or custom element between the list and the main: the main is not the list's
+    # (as in an item), read alone, no list around it
+    for html in ["<ol start=7><li>前</li><my-card><span role=main>正文内容</span></my-card><li>后</li></ol>",
+                 "<ol start=7><li>前</li><div><span role=main>正文内容</span></div><li>后</li></ol>",
+                 "<ol start=7><li>前</li><li><span role=main>正文内容</span></li><li>后</li></ol>"]:  # fmt: skip
+        assert blocks(html) == [("paragraph", "正文内容")], html
+
+
+def test_a_main_in_a_marked_element_in_a_list_keeps_where_what_is_loose_is() -> None:
+    # review R2 F02: the main an unmarked element in a marked one in the list: what is not in an item is located at
+    # the marked element, as when the page names that element its main
+    def where(html: str) -> list[tuple[str, str, list[str]]]:
+        return [(b["text"], b["origin"]["locator"], [m["type"] for m in b["attrs"].get("marks", [])])
+                for b in canonical.walk(cleaned(html)["blocks"]) if b["type"] == "paragraph"]  # fmt: skip
+
+    inner = where("<ol start=7><del><span role=main><li>甲</li>注<li>乙</li></span></del></ol>")
+    assert inner == [("注", "ol > del", ["del"])]
+    assert inner == where("<ol start=7><del role=main><span><li>甲</li>注<li>乙</li></span></del></ol>")
 
 
 @pytest.mark.parametrize(
