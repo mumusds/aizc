@@ -268,3 +268,13 @@ ADR-050 第 1 条（播放页只看主机与路径）、第 2 条（取连接以
 - `approvals.py` 退出码 0（没有违规）；`checkpoint.py` 退出码 0（continue）。
 
 `.ai/state.json` 去掉本片的 BLOCKED（已由修复解决），下一步改写为当前的收敛顺序。第 1 至 3 片合并以后本分支再合并 main；最终候选提交上的 G0、规格校验与 GitHub CI 的结果写在 PR 的说明里。
+
+**GitHub CI 在 `4d87e7c2` 上没有通过（运行 49429176801），修复 `cd8b6416`**（2026-12-14）：
+- G0、授权核验、G1/G2、G4 通过。`G3 PostgreSQL 17 与 G6 安全` 作业有两个问题：G3 的集成测试 1 个失败（`test_identity.py::test_a_save_takes_the_resources_there_already_in_the_order_a_model_call_does`，5 个任务线程里抛出 KeyError）；G6 跑到作业的 40 分钟时限被取消。
+- G3 的原因：`tests/integration/test_database_isolation.py` 在同一个测试库里重跑 `validation/test_database_live.py` 的用例，这些用例插入了 5 个 payload 是自己写的 `fetch` 任务。从本片起，集成测试的 worker 带上了抓取阶段，并且在每个工作区领取到期任务；这些任务每次运行都抛出 KeyError，最后一次尝试的失败钩子 `_fetch_failed` 在任务线程里再抛 KeyError，测试因此失败。本机跑得快，重试的退避还没到期 `test_identity.py` 就结束了，所以没有暴露。这是测试之间的隔离问题，不是产品缺陷：入队时 `check_payload` 要求两个字段都有。
+- 修复只改测试：`test_database_isolation.py` 的 `db` 夹具在模块结束时，删除本模块运行期间新建的工作区里的任务。
+- 证明：探针 `reports/runtime/t006s4-ci/probe_left_jobs.py`（SHA-256 `b8ca2530c1232d4a1222faa2daae1d463b8a854d5695750576b9c13fa42bc58f`）由 `repro.sh`（SHA-256 `820dda2f9f396aaf77d9fc408dfdbc4bc7f41feba9da4d2262cd7340253ac6b6`）复制进 `tests/integration` 跑一次，跑完删除，不提交。它接在这个模块后面运行，做两项检查：看还剩几个读不了的 `fetch` 任务；让带抓取阶段的 worker 把每个任务的每次尝试都马上跑完。
+  - 修复前（`4d87e7c2`）：2 个失败，剩 5 个，5 个 KeyError，与 CI 相同（`repro-before.out`，SHA-256 `a1ad53a3808c0a7f35410c4f76383914bc472c69db50941307c8262d650998fd`）。
+  - 修复后：33 个通过（`repro-after.out`，SHA-256 `b050efc6bd05c9c2acf50c784fc431afc13f3d05fa1491076c75f5d6e8966f2d`）。
+- 影响范围内的检查：`tests/integration` 386 个通过；ruff、格式、mypy 通过（`checks.out`，SHA-256 `2396dba23f16b39f64c2fc651bc57c74b799b6f19a789505dd7c852e3cd44e65`）。改动只在一个测试夹具里，不另做审核，记在这里。
+- G6 的时限：G3 与 G6 在 GitHub 上合计用时 24–30 分钟（#114 至 #116）。这次的运行器偏慢：G3 集成测试本机 179 秒，CI 上 272 秒；#116 是本机 171 秒、CI 上 193 秒。本片又给 G6 加了测试（本机从 792 秒到 1006 秒）。时限是护栏文件 `.github/workflows/ci.yml` 里的设置，另开 #118（40 改成 60 分钟），由人合并；本 PR 不改它。
