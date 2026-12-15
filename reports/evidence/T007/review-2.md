@@ -123,3 +123,29 @@
 4. 上一节的另外 5 个用例缺口：有主机的别的协议是 `WARC_INVALID`；`ESRCH` 时不按号等待（记下 `os.waitpid` 的调用）；启动失败与正常解析之后描述符数不变；子进程在放行以前结束时照常 `PARSER_CRASHED`、描述符不漏。
 
 本片的结论：BLOCKED（第 1–3 轮的 27 条高、中级意见都成立、都已修复，没有误报；收口复核的 3 条：1 条产品代码的异常路径，1 条读回原件的校验比合同宽，1 条用例；变异测试另有 5 个用例缺口）。
+
+## 修复分支 `agent/T007-sandbox-fix`（C-F01、C-F02、C-F03，2026-12-14）
+
+按 BLOCKED 的标准处理办法（向人提议的 D4，还在等人回复）：修复分支从 `59561fa0` 开出，单独审核修复的差异，轮数上限照旧。
+
+**修复 `b93f9e81`**：
+- C-F01：`sandbox._held` 已经持有子进程以后，写放行字节失败（子进程已经结束的那种除外）或被打断，不论写之前还是写之后，都经 pidfd 杀掉并回收子进程、关掉 pidfd；写失败是 `PARSER_CRASHED`，打断照样传出。
+- C-F02：`page._target` 的方括号里只收 IPv6 地址（不收 IPvFuture；带区域号的 `absolute_uri` 本来就不收）；端口只收 1–65535、没有前导 0 的写法，所以位数多到转不成整数的也不收。
+- C-F03：入口探针包住子进程的标准输入，在第一次读取时记下资源上限、核心转储、死亡信号与不可转储状态。
+- ADR-055 的验收补上这些用例。
+
+证明（`reports/runtime/t007s2-fix/`；脚本 `edits.py` SHA-256 `0bdb9cf8f40baa28e63146c4dc867e06191226704839c499947809d970b5118a`，`mutants.py` SHA-256 `7d8397ae8151648a4684b362ef427e6015948717cf5f461ed80bf7df9e274ddd`，`run.sh` SHA-256 `80336ce9ea7d38b633b4417b5f1c77d7ff0de7e975fee809707c38b8c3113690`）：
+1. 在 `59561fa0` 上，“输入读完以后才设限”的变异体存活（`gap-before.log`，SHA-256 `b658408d067b2d0555e9248de78028ed88d4478a4014eee8e13ff28edf031adc`）。
+2. 新用例在 `59561fa0` 的代码上失败 9 个：放行被打断 4 个；IPvFuture、端口 65536、端口 0、前导 0、超长端口 5 个。对照用例（方括号里的 IPv6、1 与 65535 的端口）与带区域号的用例在旧代码上就通过。
+3. 加上修复以后，8 个变异体都被杀（`mutants-fix.log`，SHA-256 `09fdd9394106bfcf89bbccba416fe0be85ee75c92df199cbc76d992d4f631fa0`）。这 8 个是：
+   - 输入读完以后才设限；
+   - 放行被打断时不杀子进程；
+   - 不关 pidfd；
+   - 写失败不报 `PARSER_CRASHED`；
+   - 方括号里什么都收；
+   - 端口上限放到 65536；
+   - 收前导 0；
+   - 端口不限位数。
+4. `tests/unit tests/contract` 1219 个通过，`tests/security/test_content_sandbox.py` 154 个通过；ruff、格式、mypy 通过（输出 `run.out`，SHA-256 `52f917736154bcbcabc104dd80479898ff67aa208aa18c4a10cc60a1466ca503`）。
+5. 前两次运行作废，留作记录：`run-1-void.out` 里有两处用例写错，`.uri` 应为 `.url`，`sandbox.parser` 应为 `child`；`run-2-mutants-fixed.out` 里有一个变异体的模式不唯一，没有应用，另有一个变异体存活，它是等价变异体，也就是方括号里的区域号检查与 `absolute_uri` 重复（已去掉这项检查）。
+6. 规格校验：manifest、`gen_docs.py --check`、`check_contract_adr.py` 通过。docs 档还是那 1 个既有失败（`test_checkpoints_and_agent_state`：分支上的 `.ai/state.json` 与 main 的 M1 批准不一致，收口复核的后续待办里记过，分支与 main 同步以后再核对）。
