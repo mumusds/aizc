@@ -181,3 +181,19 @@
 2. 加上本轮的用例以后，这 2 个与第 1 轮的 8 个共 10 个都被杀（`mutants-r2.log`，SHA-256 `daac0f89980a84d6d5dcc5bb2dd45e8a2c002b498779a347f4b88937ff921da3`）。
 3. `tests/unit tests/contract` 1219 个通过，`tests/security/test_content_sandbox.py` 155 个通过；ruff、格式、mypy 通过（`run-r2.out`，SHA-256 `17a31e049d2b3f90b8bcf755db90e7fc980db0e284996157a1d44d17bd56fa13`）。
 4. 收敛：第 1、2 轮依次 3、4 条中级。第 3 轮还有不少于 4 条时，按“连续两轮不减少”停审，做收口复核。
+
+**第 3 轮**（`59561fa0..5cc8505f`，xhigh，gpt-6.3-astra）：要修改，0 高 4 中 0 低（上一轮 4 条，没有减少）。`reports/runtime/t007-review/t007s2fix-r3.json` 是审核目录 `codex-review-20261215T031530Z-r3.sj06tG` 里 `review.json` 的副本，SHA-256 `746fd45890fcd3251c338ead801f1afa8c53f4591948e64eae61d6a5bceae91d`。审核核对了 worker 的信号处理、两轮补丁的哈希与 1219、155 的用例数，都与记录相符。逐条核实：
+- **R3-F01（中）成立：启动子进程以后关掉父进程那份放行读端（`os.close(reading)`）在保护范围以外。** 它在 `Popen` 那个 `try` 的 `finally` 里、进 `_held` 以前；它抛出时 `going` 不关，子进程没人等。审核也说没证实 Linux 上关管道会自然出这个错，问题在说明的保证比实现宽。修改：启动失败时两端都关（关读端出错也照样关写端）；启动成功以后，关读端移进 `_held` 的 `try`，它出错或被打断时同取不到 pidfd 一样处理：关掉写端，子进程读到文件结尾自己结束，等它回收，`PARSER_CRASHED` 或中断照样抛出。
+- **R3-F02（中）成立：已知边界漏了已被叫继续、还在运行的子进程。** 超时返回以后、发 `SIGKILL` 以前来的异步中断会留下它，它不再受墙钟限制。处理：同 R2-F01，写明边界，不追逐窗口。模块说明、`_end` 的说明与 ADR-055 第 4 条都补上：这时 CPU 时间与内存的上限照旧，它随父进程结束；`Popen` 下一次启动子进程时回收的，是已经结束的那些。
+- **R3-F03（中）成立：首读探针看不出不移动文件位置的提前读取。** 例如设限以前 `os.pread(0, 3, 0)`，`tell()` 仍是 0。修改：探针先把输入复制到一个自己的描述符，只经 `child.main` 读的那个包装读得到；标准输入换成只写打开的 `/dev/null`，所以在包装以外读它（按位置读或不按位置读）都出错，子进程失败，用例不通过。
+- **R3-F04（中）成立：放行出错的用例没核对回收也经 pidfd。** 修改：新夹具 `reaped` 记录回收的方式（经 pidfd 的 `waitid`，或按进程号的 `waitpid`、`waitid`）；放行出错、放行以后被打断、超时被杀的三个用例都要求只经 pidfd 回收一次。
+- 后续待办（不计入本轮）：`cli.py` 与 `pipeline.HANDLERS` 还没接上 `sandbox.run`，接入时再核对调用位置；显式的默认端口等 `page._target` 的写法；收口复核列出的其余既有用例缺口。
+
+**第 3 轮的修复 `c2bf7c0f`**，证明见 `reports/runtime/t007s2-fix/r3/`（`tests.patch` SHA-256 `989c80e76974905764aa2949cb4dd6e78951ae7919235729b311aa77add7f40c`，`code.patch` SHA-256 `01ccfd4475ac84f737461d2707e45a19fd07eb4804c0e95e7d3048ae4a0aace0`，`mutants.py` SHA-256 `53d87b1281f42227cbf4ce99f5840eff97e11a30259644911b6d05d5749c1e7a`，`run-r3.sh` SHA-256 `c6cff6122e5ce83433b5be4564b83d66abb9664f174bbc9d0d781d55da31d0b8`；提交的差异与两个补丁逐字节一致）：
+1. 在 `5cc8505f` 的代码与用例上，4 个缺口变异体都存活（`gap-before.log`，SHA-256 `9871ae1032cd888b134c2d64efc58608c8ad3766f9bbfbfff891a7a934ae1de0`）：设限以前按位置读 3 个字节；设限以前读 3 个字节、再把位置移回去；放行出错时经 pidfd 杀掉、再按进程号等它；被杀的子进程按进程号回收。
+2. 本轮的用例在 `5cc8505f` 的代码上：只有新的 R3-F01 用例失败（出错、被打断两种），其余 155 个通过。
+3. 加上本轮的代码与用例，这 4 个、本轮的 R3-F01（关读端放回保护范围以外）、第 2 轮的 2 个、第 1 轮的 8 个，共 15 个都被杀（`mutants-r3.log`，SHA-256 `9c56db0dc934c315b5b61d835a6813391bbc037f1b9412c4ce5f402015ccb88e`）。用例与 `spawn` 都改了，所以前两轮的变异体重跑。
+4. `tests/unit tests/contract` 1219 个通过，`tests/security/test_content_sandbox.py` 157 个通过；ruff、格式、mypy 通过；manifest、`gen_docs.py --check`、`check_contract_adr.py --base origin/main` 通过（`run-r3.out`，SHA-256 `239e91f59a7481e1037c8d77803988858939035e994d146f9139d215494e049a`）。
+5. 排队的脚本第一次误把 S3 批次输出里 `mutants.log` 的 `ends` 行当成那一批结束，本批的守卫看到 pytest 还在跑就拒绝了，什么都没执行（`run-r3-refused.out`）；改成等那一批自己的 `took` 行以后重跑。
+
+收敛：第 1、2、3 轮依次 3、4、4 条中级，连续两轮没有减少，按 codex-review 停审。修完本轮以后，只对本轮的修复差异做一次收口复核（不算一轮）：没有高、中级问题就算通过，有就记 BLOCKED。
