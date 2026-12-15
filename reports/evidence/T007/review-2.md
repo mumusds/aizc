@@ -148,4 +148,24 @@
    - 端口不限位数。
 4. `tests/unit tests/contract` 1219 个通过，`tests/security/test_content_sandbox.py` 154 个通过；ruff、格式、mypy 通过（输出 `run.out`，SHA-256 `52f917736154bcbcabc104dd80479898ff67aa208aa18c4a10cc60a1466ca503`）。
 5. 前两次运行作废，留作记录：`run-1-void.out` 里有两处用例写错，`.uri` 应为 `.url`，`sandbox.parser` 应为 `child`；`run-2-mutants-fixed.out` 里有一个变异体的模式不唯一，没有应用，另有一个变异体存活，它是等价变异体，也就是方括号里的区域号检查与 `absolute_uri` 重复（已去掉这项检查）。
-6. 规格校验：manifest、`gen_docs.py --check`、`check_contract_adr.py` 通过。docs 档还是那 1 个既有失败（`test_checkpoints_and_agent_state`：分支上的 `.ai/state.json` 与 main 的 M1 批准不一致，收口复核的后续待办里记过，分支与 main 同步以后再核对）。
+6. 规格校验：manifest、`gen_docs.py --check`、`check_contract_adr.py` 通过。docs 档还是那 1 个既有失败（`test_checkpoints_and_agent_state`：分支还没有同步 main 上 M1 的检查点批准与签名人配置，即 `.ai/checkpoints.json` 与 `.ai/approvers`；收口复核的后续待办里记过，分支与 main 同步以后再核对。第 1 轮 R1-F05 改正：原先误写成 `.ai/state.json`）。
+
+**第 1 轮**（`59561fa0..d8ff3f0e`，xhigh，gpt-6.3-astra）：要修改，0 高 3 中 2 低。`reports/runtime/t007-review/t007s2fix-r1.json` 是审核目录 `codex-review-20261215T015621Z-r1.tZvVgb` 里 `review.json` 的副本，SHA-256 `402c2aa64d03520876e73e07bc963f32837d935efeec51034ddbeddf0e83da01`。C-F02 的规则核对无误。逐条核实：
+- **R1-F01（中）成立：放行成功以后到 `spawn` 接管之间，子进程与 pidfd 可能丢掉。** `_held` 的清理只包住写放行字节，`return handle` 与 `spawn` 的 `try` 之间被打断时，已经叫继续的子进程没人等、没人杀。修改：`_held` 只取并核对 pidfd；新的 `_go` 写放行字节（失败是 `PARSER_CRASHED`，描述符照样关掉），在 `spawn` 那个最终杀掉并回收子进程的 `try` 里面调用，所以叫过继续的子进程一定被杀掉并回收。在这以前，启动与取 pidfd 之间被打断，只可能留下一个一个字节也没读、等着被叫继续的子进程，它随父进程结束；这写进了 `_go` 的说明与 ADR-055 第 4 条。新用例：`_go` 写完以后、开始等待以前被打断，子进程经 pidfd 被杀掉并回收、描述符不留、打断照样传出。
+- **R1-F02（中）按“已知边界”处理：`_end` 自己失败会盖过原来的异常。** 核实：`pidfd_send_signal` 对自己这个用户、不改身份的子进程的 pidfd 不会有 `EPERM`、`EINVAL`、`EBADF`，`ESRCH` 已处理；`waitid(P_PIDFD)` 只有 `ECHILD`（已处理）与 `EINTR`（PEP 475 自动重试，除非信号处理函数抛出）。审核用内存模拟注入的 `PermissionError` 与回收的 `OSError` 在真实环境里碰不到；剩下的是回收时又被打断：这个打断照 Python 的规矩抛出，原异常是它的上下文，已被杀的子进程之后由 `Popen` 按进程号回收（回收以前这个号不会给别的进程）。这些写进了 `_end` 的说明与 ADR-055 第 4 条，代码不改。
+- **R1-F03（中）成立：首读探针没有核对全部资源上限，加载时还能自己补出首读记录。** 修改：探针在第一次读输入时与加载时都记下地址空间、CPU、写入、核心转储四项的软、硬上限；加载时先记下“已经读过输入”，再从原来的输入读剩下的，不经过包装。
+- **R1-F04（低）成立：** ADR-055 的验收把方括号里的合法 IPv6 与端口的正例也写进了 `WARC_INVALID` 那一句。已改成两句。
+- **R1-F05（低）成立：** 本节第 6 项把 docs 档的既有失败归到 `.ai/state.json`，实际是分支还没有同步 main 上 M1 的 `.ai/checkpoints.json` 与 `.ai/approvers`。已改正。
+- 后续待办（不计入本轮）：收口复核另列的既有测试缺口（别的协议、`ESRCH` 以后按号等待、启动失败与正常返回的描述符检查、放行前子进程已结束）；`fetch.request_uri` 省略默认端口，而 `page._target` 仍收显式的 `:443` 与 `:80`，要不要完全一致留给 ADR-055 以后明确。
+
+**第 1 轮的修复 `15dbb317`**，证明见 `reports/runtime/t007s2-fix/r1/`（`tests.patch` SHA-256 `d8f621170da112c829b4d6c18f9b0fa8e9ce14f2ff470c2920f759c05f0921b1`，`code.patch` SHA-256 `19e85a78e2cd36bd29cf0579faa98ae4ec487cc3ee3601fba87b3f1bdcc43def`，`mutants.py` SHA-256 `4822159f13bbb18683b77583bbf0308ad002cf9b3281dca59ecae7394cb71c4b`，`run-r1.sh` SHA-256 `d368832b8366459ce28b22416b4c65451939bac5f56dc80a80632da541f79c19`）：
+1. 在 `d8ff3f0e` 上，4 个缺口变异体都存活（`gap-before.log`，SHA-256 `6471a6bc895a716fc7f98f6f5d3cd9979730d2a780cf321fbb8e7af25f21864b`）：
+   - CPU 上限读完输入以后才设；
+   - 写入上限读完输入以后才设；
+   - 地址空间的硬上限读完输入以后才设；
+   - 输入绕过探针读，CPU 上限在那以后才设。
+   这 4 个变异体都让 `guard()` 仍然设好全部上限，只有 `child.main` 的那条路晚设，所以“设好上限的子进程”那个用例看不出来。
+2. 加上本轮的代码与用例以后，这 4 个与另外 4 个共 8 个都被杀（`mutants-r1.log`，SHA-256 `8379436dbdd3672cc195ec124b459beb61facdbb29bcacbe44d7326c038370d9`）。另外 4 个是：放行在 `spawn` 的清理范围以外（R1-F01）；放行写失败不报 `PARSER_CRASHED`；放行的描述符不关；等待被打断时不杀已叫继续的子进程。
+3. 新的 R1-F01 用例单独就能杀掉“放行在清理范围以外”的变异体（`spot.py` SHA-256 `cafc47245a1d152f6a6c74ab905e6eb80ad62e3590d786989b229b5a9b912aba`，输出 `spot.out` SHA-256 `7eb0b387e11c3f5d998ac20baf82a925ad4dc47fda0e99a03d1d75635cd70e45`：不变异 1 个通过，变异 1 个失败）。这个用例在 `d8ff3f0e` 上跑不了（那时还没有 `_go`），所以修复前的证明就是这个变异体。
+4. `tests/unit tests/contract` 1219 个通过，`tests/security/test_content_sandbox.py` 155 个通过；ruff、格式、mypy 通过（`run-r1.out`，SHA-256 `30834b975925200fc9aabea8e457994914a94417996f8113a06cab7e0ff44824`）。
+
