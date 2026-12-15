@@ -222,3 +222,16 @@
 1. 在 `140b58ee` 的代码与用例上，收口复核说的退化存活（`gap-before.log`，SHA-256 `59d59e70cef99dd629cf61611ed61b6cefa147fb170fa44b060468884ec68489`）：超时以后先用一次非阻塞的 `waitid`，见它还在运行就经 pidfd 发 `SIGKILL`、不再等它（只在超时这一条路上，别的路照旧）。
 2. 加上新用例，它与修复分支三轮的 15 个共 16 个都被杀（`mutants.log`，SHA-256 `40a15295267c1d879a8187412345bef0bb898a0527ada01e78adaa7b63ac6fba`）。用例改了，所以三轮的变异体重跑。
 3. `tests/unit tests/contract` 1219 个通过，`tests/security/test_content_sandbox.py` 157 个通过；ruff、格式、mypy 通过；manifest 通过。
+
+### 第二个修复单元第 1 轮：1 中，已修复
+
+审核 `140b58ee..c97fe9e2`（xhigh，gpt-6.3-astra：审核目录 `codex-review-20261215T043036Z-r1.frxqYz` 里 `codex.log` 的 `model:` 行）。`reports/runtime/t007-review/t007s2fix2-r1.json`（`review.json` 的副本，SHA-256 `62101690efd69dd88ff7c96fd118413b4b9e006ab3f8917b0eb41a0a35082e39`）：要修改，0 高 1 中 0 低，1 条跟进。核实成立：
+
+- **R1-F01（中，只涉及用例）按进程号的等待没取到状态就不记了。** 上一单元的夹具把按进程号的等待与经 pidfd 的等待一样只在取到状态时记，ADR-055 第 4 条要的是持有 pidfd 以后一次也不按进程号等：超时以后先按进程号试等一次（`WNOHANG`），子进程恰好在那之前结束就会被它回收。核实：超时这条路上加一次 `os.waitpid(child.pid, os.WNOHANG)` 或 `os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG)`，`c97fe9e2` 的用例全部通过。修复：按进程号的等待一调用就记，不论取到了什么；经 pidfd 的等待仍只在取到状态时记。ADR-055 验收写明“按进程号的等待一次也不许，没取到状态的也算”。
+- 跟进（不是本轮引入的）：超时用例 2 秒的墙钟包括子进程启动、写进程号文件的时间，机器极忙时可能还没写完就被杀，读文件失败。已有的偶发风险，记在这里，没有改。
+
+**修复 `cdad949e`**。证明（`reports/runtime/t007s2-fix/fix2/r1/`；各文件的 SHA-256 在 `run.out` 开头；`run.out` SHA-256 `babecdcdd49e7d7ff2e57950de1dba3855d79b7864afe6a4cc3f223e8214d3c0`；提交里 ADR 与用例的改动与两个补丁逐字节相同，`MANIFEST.json` 是重新生成的）：
+1. 缺口：上面两个变异体在 `c97fe9e2` 的代码与用例上都存活（`gap-before.log`，SHA-256 `1dd9f2915dd16ae99c4411d630e09d0dcfce5e664dd6c74215ed2e5d6a7648e0`）。
+2. 加上新用例，它们与以前的 16 个共 18 个都被杀（`mutants.log`，SHA-256 `2fad5b78e29cde567d73d83df7497c408fd7455e542d12307c6623228f50167d`）。几个用例共用的夹具改了，所以以前的变异体重跑。
+3. `tests/security/test_content_sandbox.py` 157 个通过；ruff、格式、mypy、manifest 通过。产品代码没改，没跑 `tests/unit tests/contract`。整批 113 秒。
+
