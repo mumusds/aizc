@@ -23,8 +23,10 @@ What spawn sees to holds for anything the calls it makes raise, an error or an i
 exception (one a signal handler raises, which Python runs in the main thread only) never reaches it in the worker: jobs
 run in threads of their own, and the worker blocks its stop signals in all of them (worker.run). In a main thread whose
 signal handler raises (an interactive run, a test), one can fall between two steps, and leave a child that has read
-nothing, waiting to be told (it ends with this process: its death signal), a child killed but not yet reaped (Popen
-reaps it when this process next starts one), or a descriptor open (R2-F01, R2-F02: a limit stated, ADR-055).
+nothing, waiting to be told (it ends with this process: its death signal), a child told to go on and still running
+past its wall time (bounded by its CPU time and memory still, it ends with this process), a child killed but not yet
+reaped (Popen reaps one that has ended when this process next starts one), or a descriptor open (R2-F01, R2-F02, R3-F02:
+a limit stated, ADR-055).
 """
 
 import contextlib
@@ -78,11 +80,12 @@ def spawn(command: Sequence[str], data: bytes, wall_s: float = WALL_S) -> bytes:
                 env={"PATH": os.defpath, "LANG": "C.UTF-8"},  # nothing of the worker's: no database URL, no key
             )
         except BaseException:
-            os.close(going)
+            try:
+                os.close(reading)
+            finally:
+                os.close(going)
             raise
-        finally:
-            os.close(reading)
-        handle = _held(child, going)
+        handle = _held(child, reading, going)
         try:
             try:
                 _go(going)  # once its end is spawn's to see to (R1-F01)
@@ -101,14 +104,15 @@ def spawn(command: Sequence[str], data: bytes, wall_s: float = WALL_S) -> bytes:
         return out.read()
 
 
-def _held(child: subprocess.Popen[bytes], going: int) -> int:
-    """A pidfd on the child, taken while it is still this process's child (alive or not yet reaped); without one,
-    `going` is closed: the child, told nothing, ends by itself having read nothing. One that another wait reaped first
-    gets none (a pidfd opened on its id could be another process's) and is sent nothing: PARSER_CRASHED. No pidfd to be
-    had for another reason (no kernel support, no descriptor left, an interrupt): the child is waited for;
-    PARSER_CRASHED, or the interrupt."""
+def _held(child: subprocess.Popen[bytes], reading: int, going: int) -> int:
+    """`reading` closed (the child has its own), then a pidfd on the child, taken while it is still this process's
+    child (alive or not yet reaped); without one, `going` is closed: the child, told nothing, ends by itself having read
+    nothing. One that another wait reaped first gets none (a pidfd opened on its id could be another process's) and is
+    sent nothing: PARSER_CRASHED. No pidfd to be had for another reason (no kernel support, no descriptor left, the
+    close of `reading` failing, an interrupt): the child is waited for; PARSER_CRASHED, or the interrupt (R3-F01)."""
     handle = -1
     try:
+        os.close(reading)  # once the child is started, in here: whatever it raises, the child is seen to (R3-F01)
         handle = os.pidfd_open(child.pid)
         os.waitid(os.P_PIDFD, handle, os.WEXITED | os.WNOHANG | os.WNOWAIT)
     except BaseException as error:
@@ -150,7 +154,7 @@ def _end(child: subprocess.Popen[bytes], handle: int) -> None:
     but for the child's having been reaped by another wait (handled): the pidfd is the child's, a process of this one's
     user that changes no credentials, in a process allowed to signal and wait for it (pidfd_send_signal(2): EPERM,
     EINVAL, EBADF do not arise; waitid(2): ECHILD, and EINTR, which Python retries). An asynchronous exception is as the
-    module's docstring says (R1-F02, R2-F01: a limit stated, ADR-055)."""
+    module's docstring says (R1-F02, R2-F01, R3-F02: a limit stated, ADR-055)."""
     with contextlib.suppress(ProcessLookupError):  # it was reaped by another wait: the pidfd reaches no other
         signal.pidfd_send_signal(handle, signal.SIGKILL)
     try:
