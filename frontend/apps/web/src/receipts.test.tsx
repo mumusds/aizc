@@ -871,11 +871,15 @@ test('two titles left to settle when the receipt read once more is pushed out: o
     read(save(others.at(-1) ?? 0)),
   ]);
   assert.deepEqual(titles().slice(-1), ['https://e.org/x'], 'its failed item still waits');
-  // R4-F02: the read once more was answered (each read given the answer lined up for it) and settled the title: an
-  // hour on, nothing was read again
+  // closing check C03: each read was given the answer lined up for it: the last save shows its own page, not the
+  // first save's answer (were the first save's read once more answered last, the last save's read would get it)
+  assert.equal(titles()[0], `https://e.org/${others.at(-1)}`);
+  // R4-F02: the read once more was answered and settled the title: nothing is read again, each step of the hour on
   const asked = page.gets.length;
-  await page.wait(POLL_FOR_MS);
-  assert.equal(page.gets.length, asked);
+  for (const step of [POLL_FIRST_MS, POLL_LATER_MS, POLL_SLOW_MS, POLL_FOR_MS]) {
+    await page.wait(step);
+    assert.equal(page.gets.length, asked, `after ${step} ms more`);
+  }
 });
 
 test('a title pending while the save that shows it has its next read due past its hour: the other save is read', async (t) => {
@@ -1061,6 +1065,212 @@ test('a title pending while the save that shows it is being read as its hour end
   );
   await page.wait(POLL_SLOW_MS);
   assert.equal(page.gets.length, 5, 'nothing more: the first save is past its hour');
+});
+
+test('a title pending, a read failed before its hour ends and its next due past it: the other save, in its hour, is read', async (t) => {
+  // closing check C01: the two saves' hours end half a second apart; the first save, under way, is read 4.5 seconds
+  // before its hour ends and fails: its next read would come past its hour, so the second save is read once more
+  let releaseFirst = () => {};
+  const first = new Promise<void>((resolve) => (releaseFirst = resolve));
+  const link = 'https://e.org/a';
+  const other = item({ id: 'x', status: 'processing', title: 'https://e.org/x' });
+  const article = (title: string) =>
+    item({ status: 'succeeded', resource_id: resource(1), resource_type: 'article', title });
+  const duplicate = (title: string) => ({
+    ...status('completed', [
+      item({ id: 'b', status: 'duplicate', resource_id: resource(1), resource_type: 'article', title }),
+    ]),
+    id: OTHER,
+  });
+  const page = await home(t, {
+    post: (_, n) => {
+      const ingestion = n === 1 ? ID : OTHER;
+      return json(202, { ...RECEIPT, ingestion_id: ingestion, status_url: `/api/v1/ingestions/${ingestion}` });
+    },
+    held: (n) => (n === 1 ? first : undefined),
+    statuses: [
+      status('processing', [article('页的标题'), other]),
+      duplicate(link),
+      'fail',
+      'fail',
+      duplicate('页的标题'),
+    ],
+  });
+  await page.type(`${link} https://e.org/x`);
+  await page.enter();
+  await page.wait(0); // the first save's read, held
+  await page.wait(500);
+  await page.type(link); // the second save, half a second on: its hour ends half a second after the first's
+  await page.enter();
+  await page.wait(0);
+  releaseFirst(); // overlapped, two titles: pending; the first save under way, read again in a second
+  await page.wait(0);
+  await page.wait(0);
+  assert.equal(page.gets.length, 2, `${page.gets}`);
+  await page.later(POLL_FOR_MS - 35_000);
+  await page.wait(0); // the first save read 34.5 s before its hour ends: 503, the next in 30 s (in its hour)
+  await page.wait(0);
+  assert.equal(page.gets.length, 3, `${page.gets}`);
+  await page.wait(POLL_SLOW_MS); // read 4.5 s before its hour ends: 503, the next past it; the second has 5 s left
+  await page.wait(0);
+  await page.wait(0);
+  assert.deepEqual(
+    page.gets,
+    [ID, OTHER, ID, ID, OTHER].map((x) => `/ingestions/${x}`),
+  );
+  assert.deepEqual(
+    page.rows().map((row) => row.title),
+    ['页的标题', '页的标题', 'https://e.org/x'],
+  );
+  await page.wait(POLL_SLOW_MS);
+  assert.equal(page.gets.length, 5, 'nothing more: both saves are past their hours');
+});
+
+test('a title pending, the latest save read last failed and its next due past its hour: not read sooner, the other is', async (t) => {
+  // closing check C01: as above, the save under way the later one; it is the latest to show the resource, but waits
+  // for its own next read (past its hour): the earlier save, still in its hour, is read once more instead (reading
+  // the later one again at once would ask it again and again while the server fails)
+  let releaseFirst = () => {};
+  const first = new Promise<void>((resolve) => (releaseFirst = resolve));
+  const link = 'https://e.org/a';
+  const article = status('completed', [
+    item({ status: 'succeeded', resource_id: resource(1), resource_type: 'article', title: '页的标题' }),
+  ]);
+  const underWay = {
+    ...status('processing', [
+      item({ id: 'b', status: 'duplicate', resource_id: resource(1), resource_type: 'article', title: link }),
+      item({ id: 'x', status: 'processing', title: 'https://e.org/x' }),
+    ]),
+    id: OTHER,
+  };
+  const page = await home(t, {
+    post: (_, n) => {
+      const ingestion = n === 1 ? ID : OTHER;
+      return json(202, { ...RECEIPT, ingestion_id: ingestion, status_url: `/api/v1/ingestions/${ingestion}` });
+    },
+    held: (n) => (n === 1 ? first : undefined),
+    statuses: [article, underWay, 'fail', 'fail', article],
+  });
+  await page.type(link);
+  await page.enter();
+  await page.wait(0); // the first save's read, held
+  await page.wait(500);
+  await page.type(`${link} https://e.org/x`); // the second, half a second on: its hour ends half a second later
+  await page.enter();
+  await page.wait(0); // under way: read again in a second
+  releaseFirst(); // overlapped, two titles: pending
+  await page.wait(0);
+  await page.wait(0);
+  assert.equal(page.gets.length, 2, `${page.gets}`);
+  await page.later(POLL_FOR_MS - 35_000);
+  await page.wait(0); // the second save read 34.5 s before its hour ends: 503, the next in 30 s (in its hour)
+  await page.wait(0);
+  assert.equal(page.gets.length, 3, `${page.gets}`);
+  await page.wait(POLL_SLOW_MS); // read 4.5 s before its hour ends: 503, the next past it; the first has 4 s left
+  await page.wait(0);
+  await page.wait(0);
+  assert.deepEqual(
+    page.gets,
+    [ID, OTHER, OTHER, OTHER, ID].map((x) => `/ingestions/${x}`),
+  );
+  assert.deepEqual(
+    page.rows().map((row) => row.title),
+    ['页的标题', 'https://e.org/x', '页的标题'],
+  );
+  await page.wait(POLL_SLOW_MS);
+  assert.equal(page.gets.length, 5, 'nothing more: both saves are past their hours');
+});
+
+test('a title pending, its save read once more answered 404: while the session is checked, and after, it is not read', async (t) => {
+  // closing check C02: the second save, read once more, has no record for the browser's session; while the session
+  // is checked it counts as being read (a third save meanwhile does not have it read again); once the session is the
+  // same, it is read no more, and the first save is read once more
+  let releaseFirst = () => {};
+  let releaseSecond = () => {};
+  const first = new Promise<void>((resolve) => (releaseFirst = resolve));
+  const second = new Promise<void>((resolve) => (releaseSecond = resolve));
+  let hold = false;
+  let checked = () => {};
+  const link = 'https://e.org/a';
+  const ingestion = (n: number) => (n === 1 ? ID : n === 2 ? OTHER : save(n));
+  const article = (title: string) =>
+    status('completed', [item({ status: 'succeeded', resource_id: resource(1), resource_type: 'article', title })]);
+  const page = await home(t, {
+    post: (_, n) =>
+      json(202, { ...RECEIPT, ingestion_id: ingestion(n), status_url: `/api/v1/ingestions/${ingestion(n)}` }),
+    held: (n) => (n === 1 ? first : n === 2 ? second : undefined),
+    meWait: () => (hold ? ((hold = false), new Promise<void>((resolve) => (checked = resolve))) : Promise.resolve()),
+    statuses: [
+      article('页的标题'),
+      {
+        ...status('completed', [
+          item({ id: 'b', status: 'duplicate', resource_id: resource(1), resource_type: 'article', title: link }),
+        ]),
+        id: OTHER,
+      },
+      'gone',
+      {
+        ...status('completed', [
+          item({ id: 'c', status: 'succeeded', resource_id: resource(3), title: 'https://e.org/c' }),
+        ]),
+        id: save(3),
+      },
+      article('页的标题'),
+      'gone',
+    ],
+  });
+  await page.type(link);
+  await page.enter();
+  await page.wait(0);
+  await page.type(link);
+  await page.enter();
+  await page.wait(0);
+  hold = true; // the session check after the 404 is held
+  releaseSecond();
+  await page.wait(0);
+  releaseFirst();
+  for (let i = 0; i < 4; i += 1) await page.wait(0);
+  const read = (ingestion: string) => `/ingestions/${ingestion}`;
+  assert.deepEqual(page.gets, [read(ID), read(OTHER), read(OTHER)], 'the second save read once more: 404');
+  await page.type('https://e.org/c'); // a third save while the session is checked
+  await page.enter();
+  for (let i = 0; i < 4; i += 1) await page.wait(0);
+  assert.deepEqual(page.gets, [read(ID), read(OTHER), read(OTHER), read(save(3))], 'the second save not read');
+  await page.wait(POLL_FIRST_MS);
+  assert.equal(page.gets.length, 4, 'nor a second on');
+  await act(async () => checked()); // the same session
+  for (let i = 0; i < 4; i += 1) await page.wait(0);
+  assert.deepEqual(page.gets, [read(ID), read(OTHER), read(OTHER), read(save(3)), read(ID)]);
+  assert.deepEqual(
+    page.rows().map((row) => row.title),
+    ['https://e.org/c', '页的标题', '页的标题'],
+  );
+  for (const step of [POLL_FIRST_MS, POLL_LATER_MS, POLL_FOR_MS]) {
+    await page.wait(step);
+    assert.equal(page.gets.length, 5, `nothing more after ${step} ms more`);
+  }
+});
+
+test('a save read 404 whose session check gets no answer is read again in its hour, not while the check is out', async (t) => {
+  // the closing check's C02 touched this path: no answer to the check (given up after five seconds), the save is
+  // read again as one whose read failed
+  let checks = 0;
+  const page = await home(t, {
+    statuses: ['gone', status('completed', [item({ status: 'succeeded' })])],
+    meWait: () => ((checks += 1) === 1 ? new Promise<void>(() => {}) : Promise.resolve()),
+  });
+  await page.type('https://e.org/a');
+  await page.enter();
+  await page.wait(0); // read: 404, the session checked, no answer
+  assert.equal(page.gets.length, 1);
+  await page.wait(POLL_FIRST_MS);
+  assert.equal(page.gets.length, 1, 'not read while the session is checked');
+  await page.wait(5000); // the check given up: read again in a second
+  await page.wait(POLL_FIRST_MS);
+  await page.wait(0);
+  assert.equal(page.gets.length, 2);
+  await page.wait(POLL_FOR_MS);
+  assert.equal(page.gets.length, 2, 'ended: read no more');
 });
 
 test('a title pending: a newer save whose row of the resource has no title is not read for it', async (t) => {

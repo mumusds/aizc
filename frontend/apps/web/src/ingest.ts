@@ -267,13 +267,15 @@ function follow(id: number, ingestion: string, wait: number, session = store.cur
     const again = () => {
       const now = find(id);
       if (!now) return; // cleared, or pushed out
-      if (Date.now() >= now.deadline) {
-        settleTitles(session); // past its hour: a title it was to settle is read through another save
-        return;
+      if (Date.now() < now.deadline) {
+        const since = Date.now() - (now.deadline - POLL_FOR_MS);
+        const wait =
+          since < 10 * POLL_FIRST_MS ? POLL_FIRST_MS : since < POLL_FAST_FOR_MS ? POLL_LATER_MS : POLL_SLOW_MS;
+        follow(id, ingestion, wait, session);
       }
-      const since = Date.now() - (now.deadline - POLL_FOR_MS);
-      const wait = since < 10 * POLL_FIRST_MS ? POLL_FIRST_MS : since < POLL_FAST_FOR_MS ? POLL_LATER_MS : POLL_SLOW_MS;
-      follow(id, ingestion, wait, session);
+      // past its hour, or its next read due past it (a title waits only for a read due in its hour): a title it was
+      // to settle is read through another save
+      settleTitles(session);
     };
     store
       .call<IngestionStatus>('GET', `/ingestions/${ingestion}`, undefined, { signal: read.signal })
@@ -298,25 +300,32 @@ function follow(id: number, ingestion: string, wait: number, session = store.cur
         },
         (failure: unknown) => {
           if (!mine()) return;
-          store.reads.delete(id);
-          // the session ended: following stops until the same user signs in again (resume)
-          if (failure instanceof ApiFailure && failure.status === 401) return;
-          if (failure instanceof ApiFailure && failure.status === 404) {
+          if (failure instanceof ApiFailure && failure.status === 404 && store.confirm) {
             // No such save for the browser's session: the browser is another account's now (signed in in another
             // tab), or its record is gone. The session is checked: another account's, this account's receipts go;
-            // this one's, following stops; no answer, it is read again in its hour.
-            store.confirm?.(
+            // this one's, following stops; no answer, it is read again in its hour. Till the answer the read counts
+            // as under way (its entry kept): a title it was to settle waits for it, and it is not read meanwhile.
+            store.confirm(
               () => {
-                // its record is gone: a title it was to settle is read through another save
+                if (!mine()) return; // stopped meanwhile: cleared, pushed out, or of an earlier session
+                // its record is gone: read no more (anything due dropped); a title it was to settle is read through
+                // another save
+                stop(id);
                 store.unreadable.add(id);
                 settleTitles(session);
               },
               (unanswered) => {
-                if (unanswered) again();
+                if (!mine()) return;
+                store.reads.delete(id);
+                if (unanswered) again(); // read again in its hour
               },
             );
             return;
           }
+          store.reads.delete(id);
+          // the session ended (401): following stops until the same user signs in again (resume); a 404 while the
+          // home page does not show (no session to check there): read again once it shows (resume)
+          if (failure instanceof ApiFailure && (failure.status === 401 || failure.status === 404)) return;
           again();
         },
       )
@@ -382,9 +391,10 @@ function share(status: IngestionStatus, number: number) {
 /**
  * A resource's pending title (share) is read once more through the latest receipt that shows it, in its hour, unless
  * one that shows it is read now or due to be in its hour (that read settles it, or ends and comes back here): after a
- * read, when the following resumes (a 401 stopped it), once a receipt is pushed out (its read stopped with it), past a
- * receipt's hour, and once a receipt's save is gone for the session (404; read no more). With none left in its hour,
- * it is given up.
+ * read (answered or not), when the following resumes (a 401 stopped it), once a receipt is pushed out (its read
+ * stopped with it), past a receipt's hour, and once a receipt's save is gone for the session (404; read no more; while
+ * the session is checked it counts as read now). One whose own next read is due past its hour is not read sooner. With
+ * none left in its hour, it is given up.
  */
 function settleTitles(session = store.current?.() ?? -1) {
   for (const [resource, titled] of store.titles) {
@@ -396,7 +406,8 @@ function settleTitles(session = store.current?.() ?? -1) {
     );
     const due = (r: Receipt) => store.reads.has(r.id) || (store.timers.get(r.id)?.due ?? Infinity) < r.deadline;
     if (showing.some(due)) continue;
-    const next = showing.find((r) => r.ingestion !== null && Date.now() < r.deadline);
+    // one waiting for its own next read, due past its hour (after one that failed, a backoff), is not read sooner
+    const next = showing.find((r) => r.ingestion !== null && Date.now() < r.deadline && !store.timers.has(r.id));
     if (next?.ingestion) follow(next.id, next.ingestion, 0, session);
     else store.titles.set(resource, { ...titled, pending: null });
   }
