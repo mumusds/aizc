@@ -162,6 +162,10 @@ const store = {
   // not showing, or the session ended while it was checked, once the home page shows: resume): not read till then;
   // `asked` once a read was asked for one meanwhile (follow), made if the check says it is read on
   checking: new Map<number, { asked: boolean }>(),
+  // retried receipts whose 404 was not checked when the home page showed (resume): their recheck's read of their save,
+  // after their job's, is the read made again; made once its turn comes, past its hour too, and followed an hour from
+  // then (follow), once
+  afterJob: new Set<number>(),
 };
 
 function change(next: Receipt[]) {
@@ -178,6 +182,7 @@ function stop(id: number) {
   store.reads.get(id)?.read.abort();
   store.reads.delete(id);
   store.checking.delete(id);
+  store.afterJob.delete(id);
 }
 function forget() {
   for (const id of [...store.timers.keys(), ...store.reads.keys()]) stop(id);
@@ -185,6 +190,7 @@ function forget() {
   store.titles.clear();
   store.unreadable.clear();
   store.checking.clear();
+  store.afterJob.clear();
   change([]);
 }
 /**
@@ -198,6 +204,7 @@ function resume() {
     const ingestion = receipt.ingestion;
     // a 404 whose session is not checked yet: kept so when its read of an earlier session is stopped (that read met it)
     const held = store.checking.get(receipt.id);
+    const redo = held !== undefined || store.afterJob.has(receipt.id); // after a retry: the same, kept as its job is read
     // a read or a timer of an earlier session: its answer, or its turn, is not this one's
     const reading = store.reads.get(receipt.id) ?? store.timers.get(receipt.id);
     if (reading && reading.session !== session) stop(receipt.id);
@@ -214,12 +221,13 @@ function resume() {
       continue;
     }
     // not held otherwise: nothing of it to read; or retried, its recheck (below) reads its job, then its save, afresh,
-    // and that read of its save is the one made again (readJob: made when its turn comes, an hour from then)
+    // and that read of its save is the one made again (store.afterJob)
     if (held) store.checking.delete(receipt.id);
     if (receipt.phase !== 'saved' || !ingestion) continue;
     if (receipt.recheck) {
       // after a retry, what was read of it before may be old by now: its job, then its save, read afresh first
       stop(receipt.id);
+      if (redo) store.afterJob.add(receipt.id);
       update(receipt.id, () => ({ recheck: 'job', deadline: Math.max(receipt.deadline, Date.now() + POLL_FOR_MS) }));
       readJob(receipt.id, session);
       continue;
@@ -268,18 +276,11 @@ const stale = (r: Receipt) =>
  * Follows a saved receipt's items until it ends: at once, then each second for ten seconds, every three for ten
  * minutes, then every thirty, the times counted from when its hour began. `redo`: the read that met a 404, made again
  * once the home page has checked the session (resume); its receipt stays held (store.checking) till the read is made,
- * and one past its hour by then is followed an hour more from then. `fresh`: a retried save's read after its job's
- * (readJob), made when its turn comes, its hour over by then too, and followed an hour from then (for one whose 404 was
- * not checked when the home page showed again, it is the read made again: resume).
+ * and one past its hour by then is followed an hour more from then. A retried save whose 404 was not checked when the
+ * home page showed again (store.afterJob): its save's read after its job's is the one made again, made when its turn
+ * comes and followed an hour from then, once.
  */
-function follow(
-  id: number,
-  ingestion: string,
-  wait: number,
-  session = store.current?.() ?? -1,
-  redo = false,
-  fresh = false,
-) {
+function follow(id: number, ingestion: string, wait: number, session = store.current?.() ?? -1, redo = false) {
   if (store.unreadable.has(id)) return; // its save gone for the session (404, the session checked): read no more
   const checked = store.checking.get(id);
   if (checked && !redo) {
@@ -291,11 +292,12 @@ function follow(
     store.timers.delete(id);
     const receipt = find(id);
     if (!receipt || !store.call) return;
+    const stage = receipt.recheck; // a read begun once its job was read after a retry ends the recheck
+    const fresh = store.afterJob.has(id);
     if (Date.now() >= receipt.deadline && !redo && !fresh) {
       settleTitles(session); // past its hour: a title it was to settle is read through another save
       return;
     }
-    const stage = receipt.recheck; // a read begun once its job was read after a retry ends the recheck
     // the session it was following in has ended (a 401 anywhere, a sign-out): nothing is asked until the same user is
     // back in the same workspace, when the home page resumes it
     if (store.current?.() !== session) return;
@@ -308,6 +310,7 @@ function follow(
       }
     }
     if (fresh) {
+      store.afterJob.delete(id);
       deadline = Math.max(deadline, Date.now() + POLL_FOR_MS);
       update(id, () => ({ deadline }));
     }
@@ -519,10 +522,9 @@ function readJob(id: number, session: number) {
         const jobState = { state: answer.state, attempt: answer.attempt };
         update(id, (r) => ({ jobState, recheck: r.recheck ? 'save' : null }));
         const now = find(id);
-        // queued again elsewhere, or done since the save was read: the save is read again (after a retry, when its turn
-        // comes, an hour from then)
+        // queued again elsewhere, or done since the save was read: the save is read again
         if (now?.ingestion && (now.recheck || AGAIN.has(jobState.state) || stale(now)))
-          follow(id, now.ingestion, now.recheck ? 0 : POLL_LATER_MS, session, false, now.recheck !== null);
+          follow(id, now.ingestion, now.recheck ? 0 : POLL_LATER_MS, session);
         settleTitles(session);
       },
       (failure: unknown) => {
@@ -537,8 +539,9 @@ function readJob(id: number, session: number) {
           const timer = setTimeout(() => {
             store.timers.delete(id);
             const still = find(id);
-            // not past its hour (a page held asleep meanwhile reads nothing): else when the home page shows
-            if (still && Date.now() < still.deadline) readJob(id, session);
+            // not past its hour (a page held asleep meanwhile reads nothing): else when the home page shows; nor over a
+            // read of it under way (its save's 404 being checked included: what comes next is that one's to say)
+            if (still && Date.now() < still.deadline && !store.reads.has(id)) readJob(id, session);
           }, POLL_LATER_MS);
           store.timers.set(id, { timer, session, due: Date.now() + POLL_LATER_MS });
         };
@@ -552,7 +555,7 @@ function readJob(id: number, session: number) {
               const kept = find(id);
               if (!kept) return;
               update(id, (r) => ({ jobState: { state: GONE, attempt: 0 }, recheck: r.recheck ? 'save' : null }));
-              if (kept.recheck && kept.ingestion) follow(id, kept.ingestion, 0, store.current?.() ?? -1, false, true);
+              if (kept.recheck && kept.ingestion) follow(id, kept.ingestion, 0);
             },
             (unanswered) => {
               if (unanswered) askAgain();
