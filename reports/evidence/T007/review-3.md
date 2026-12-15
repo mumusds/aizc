@@ -386,3 +386,19 @@ ADR-056 第 5 条与验收同步（标题级别不隔着引用、列表、图注
 3. 深度（`depth_before.py`）：本轮的输入（每层一项，正好到上限）在 `3bec4e99` 的代码上是 `RecursionError`，在 `ab61dd6a` 与本轮的代码上是 `AST_LIMIT_EXCEEDED`；原来的输入（多一层）三份代码都是 `AST_LIMIT_EXCEEDED`，在 `_bounded` 就被拒。所以新输入走到了 `list_of`，护的是 C-F03 的修复。
 4. 加上本轮的改动，17 个变异体都被杀（`mutants.log`，SHA-256 `aba82dab16fcb2bcad9fa8d77c19c9772ae21b322e72652afa51c3d3ac5cdbf5`，对整个 `test_content_extract.py`）：本轮 9 个（级别隔着独立块照样继承、标题里的主区固定为一级、列表里的主区单独读、主区的标记在项上加两次、列表的其他项也读进来、没有文字的块看不到、图片自己的文字不读、正文按块去掉、噪声片段只算第一次出现）；修复时的 8 个重跑。修复时的第 9 个（“标题里的主区读成段落”）套不上了：那一行已改写，同一规则由本轮的两个级别变异体守着。
 5. `tests/unit tests/contract` 1589 个通过，`tests/security/test_content_sandbox.py` 164 个通过；ruff、格式、mypy 通过；manifest、`gen_docs.py --check`、`check_contract_adr.py --base origin/main` 通过。整批 585 秒，其中“项以外的内容多一层调用”的变异体占 485 秒（pytest 写 `RecursionError` 的长回溯，同修复时）。
+
+### 修复分支第 2 轮：4 中，全部修复
+
+审核 `3bec4e99..4ee88851`（xhigh，gpt-6.3-astra：审核目录 `codex.log` 的 `model:` 行）。`reports/runtime/t007-review/t007s3fix-r2.json`（审核目录 `codex-review-20261215T033416Z-r2.CWeubB` 里 `review.json` 的副本，SHA-256 `e5c37316fb8d84a91666d58a996722af699ce0147c00ee33f06c531ae9fdca33`）：要修改，0 高 4 中 0 低（上一轮 5 条，减少）。审核核对了补丁哈希与用例数，都与记录相符。都核实成立：
+
+- **F01（中）隔着容器的行内主区也被当成列表的。** 核实：`<ol start=7><li>前</li><my-card><span role=main>正文内容</span></my-card><li>后</li></ol>` 读成带 `start=7` 的列表和空的项。`find_parent(["ul", "ol", "li"])` 越过了中间的自定义元素。修复：主区所在的是它外面第一个会把文字分开的元素（块、容器、自定义元素），只有那是 `ul`、`ol` 时才按列表读；隔着容器、自定义元素或在列表项里的，只读主区自己。补三行（自定义元素、`div`、列表项）。
+- **F02（中）主区在带标记的元素里时，项外内容的定位丢了那个元素。** 核实：`<ol start=7><del><span role=main><li>甲</li>注<li>乙</li></span></del></ol>` 里“注”的定位是 `ol`，`role=main` 移到 `del` 上时是 `ol > del`。修复：列表与主区之间带标记的行内元素作为 `list_of` 来源栈的起点（它们的标记已经加上），`list_of` 只收自己打开的那些。补一条用例：两种写法的定位与标记相同，都是 `ol > del`。
+- **F03（中，只涉及用例）噪声夹在一段黄金正文中间时，正文被算成噪声。** 核实：博客第三段在 `It is` 后断开、中间插一块 `Home`，残留率是 8/222，只有 4 个字符是噪声：整段替换落空，`separatedatabase` 里的 `ated` 又被当成 `Related` 的片段。修复：先用 `difflib` 按顺序对上黄金正文、去掉它占的字符，再在剩下的文字里找噪声。
+- **F04（中，只涉及用例）不包着项的列表主区没有用例。** 补 `<ol start=7><li>前</li><del role=main>独立正文</del><li>后</li></ol>`：自成一项的有序列表，从 7 开始，删除线在那一段上。
+
+**修复 `0ab8848c`**。证明（`reports/runtime/t007s3-fix/r2/`；`tests.patch`、`code.patch`、`mutants.py`、`helpers_before.py`、`run-r2.sh` 的 SHA-256 在 `run-r2.out` 开头；`run-r2.out` SHA-256 `67b6199c1dfed868243e2a60a0b1023cd43af8ccbd6d1074d75cd2ca6463a369`；提交里代码、ADR 与用例的改动与两个补丁逐字节相同，`MANIFEST.json` 是重新生成的）：
+1. 新用例在 `4ee88851` 的代码上失败 2 个（F01、F02），其余 375 个通过。F04 那一行在旧代码上也通过：它护的是规则（下面“不包着项的主区不按列表读”的变异体靠它杀）。
+2. `4ee88851` 的残留率（`helpers_before.py`，直接调用旧文件里的函数）在 F03 的输入上是 8/222。
+3. 加上本轮的改动，21 个变异体都被杀（`mutants.log`，SHA-256 `7e59aa53ad07c5ce54213a5d32b56ed46b2fab1e124d16404b6df536979080af`）：本轮 5 个（隔着容器也按列表读；项外内容定位在列表上；不包着项的主区不按列表读；正文只在整段出现时去掉，即第 1 轮的写法；正文按块去掉，第 1 轮 F04 的变异体改写到新代码上）；第 1 轮的 8 个与修复时的 8 个重跑。
+4. `tests/unit tests/contract` 1591 个通过，`tests/security/test_content_sandbox.py` 164 个通过；ruff、格式、mypy 通过；manifest、`gen_docs.py --check`、`check_contract_adr.py --base origin/main` 通过。整批 585 秒，“项以外的内容多一层调用”的变异体占 481 秒（同前）。
+5. 收敛：第 1、2 轮依次 5、4 条中级。
