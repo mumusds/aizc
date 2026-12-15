@@ -248,3 +248,16 @@
 2. 加上新用例，它们与以前的 18 个共 21 个都被杀（`mutants.log`，SHA-256 `a5a6ade4e3ca8925cbf6f9c2d607b5cee1ba090663bb6865e1c3f33ca039e5fa`）；夹具改了，以前的都重跑。
 3. `tests/security/test_content_sandbox.py` 157 个通过；ruff、格式、mypy、manifest 通过。产品代码没改。整批 126 秒。
 
+### 第二个修复单元第 3 轮：1 中，已修复；停审
+
+审核 `140b58ee..c4a0aa64`（xhigh，gpt-6.3-astra：审核目录 `codex-review-20261215T045024Z-r3.e9Gy7y` 里 `codex.log` 的 `model:` 行）。`reports/runtime/t007-review/t007s2fix2-r3.json`（`review.json` 的副本，SHA-256 `09479b79345e7e4acd7f1dccc4874f55353ffcd31138af877abb6891cefe86e4`）：要修改，0 高 1 中 0 低，1 条跟进。第 1 到 3 轮都是 1 条中级，连续两轮没有减少：按停审规则（`.claude/skills/codex-review/SKILL.md` 第 6 条）本轮修完以后停审，对修复差异做一次收口复核。核实成立：
+
+- **R3-F01（中，只涉及用例）`Popen` 析构时按进程号的等待来得太晚，夹具记不到。** `pytest.raises` 留着异常的回溯，回溯引用着 `Popen`，它在用例的断言以后才被回收；`spawn` 若没把子进程怎么结束告诉 `Popen`（`returncode`），析构时它按进程号去问。核实（`reports/runtime/t007s2-fix/fix2/r3/own-test.out`，SHA-256 `27a8963c81a298c180fcd2f547099d3cb5bb95b2221d4a1e8e48b3d0446f9871`）：`spawn` 因异常结束时不回填 `returncode` 的变异体下，`c4a0aa64` 的放行失败用例（4 组参数，都用 `pytest.raises`）全部通过；换上本轮的夹具，4 组都失败（`Popen left to wait`）。整个文件跑时，这个变异体与第一次写的那个（被 `SIGKILL` 结束时不回填）在 `c4a0aa64` 上也都被杀：`-W error` 下 `Popen` 析构发出的 ResourceWarning（子进程“仍在运行”）让回收它时正在跑的那个用例失败（`which.out`，SHA-256 `e7e84b0c5ce0457aeb47ebf66df9fddab704ff8fcbd9a17ff0f09869c343a5f5`：失败的是两个别的用例），不在出问题的用例上，也不一定发生。修复：夹具包住 `sandbox.spawn`，`spawn` 返回或抛出时，其间启动的 `Popen` 有 `returncode` 还没设的，记一次 `Popen left to wait`。ADR-055 验收补一句。
+- 跟进（不是本轮引入的）：正常结束、等待期间被外面打断的用例只核对进程已不在，没核对回收方式，以后可以也用这个夹具。记在这里，没有改。
+
+**修复 `963dee5c`**。证明（`reports/runtime/t007s2-fix/fix2/r3/`；各文件的 SHA-256 在 `run.out` 开头；`run.out` SHA-256 `e5b178fa9b95be9a0cb2abd2d06b4c7f97800bb6889fc3f4ebe470a0e2842ed6`；提交里 ADR 与用例的改动与两个补丁逐字节相同，`MANIFEST.json` 是重新生成的）：
+1. 缺口：见上（按用例）。整个文件的变异批次里，本轮的变异体在 `c4a0aa64` 上也被杀（`gap-before.log`，SHA-256 `24a30e5441775ec3b27659d811091ccbbd321cc9a9e638f67876653179a3827a`；第一次跑的在 `first/`，`run.out` SHA-256 `07e92bd2374a5036d928ac8795bd8255384b92a4b80eabc60d4f29b7629073df`），原因同上。
+2. 加上新用例，本轮的 2 个与以前的 21 个共 23 个都被杀（`mutants.log`，SHA-256 `f1165a38003bc59d9f17bc42c6795b41f5a2a3da31936105410e9680f23b1e68`）；夹具改了，以前的都重跑。
+3. `tests/security/test_content_sandbox.py` 157 个通过；ruff、格式、mypy、manifest 通过。产品代码没改。整批 116 秒。
+4. 收敛：第 1 到 3 轮都是 1 条中级，停审；下一步对 `c4a0aa64..` 本轮修复的差异做收口复核（不算一轮）。
+
