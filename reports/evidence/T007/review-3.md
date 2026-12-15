@@ -366,3 +366,23 @@ ADR-056 改了第 5、6 条、代价与验收。
 4. 修复前那次运行用了 494 秒：`--durations` 显示最慢的用例只要 1.07 秒，时间花在 pytest 把旧代码约 5000 层的 `RecursionError` 回溯写成失败报告上；“多一层调用”的变异体那次同样用了 485 秒。修复后的代码不走这条路。
 5. 没有重跑系统调用的追踪：本轮只改纯 Python 的读法，不加新的调用。
 
+
+### 修复分支第 1 轮：5 中，全部修复
+
+审核 `3bec4e99..ab61dd6a`（xhigh，gpt-6.3-astra：审核目录 `codex.log` 的 `model:` 行）。`reports/runtime/t007-review/t007s3fix-r1.json`（审核目录 `codex-review-20261215T030149Z-r1.wVxUwS` 里 `review.json` 的副本，SHA-256 `78eb5acb340346624f11edfb78563b1a1067844d7425e124a65e897bb0dcb047`）：要修改，0 高 5 中 0 低，另有 1 条后续。都核实成立：
+
+- **F01（中）行内主区从标题外面继承级别，隔着引用、列表也继承。** 核实：`<h2>题<blockquote><p><span role=main>…</span></p></blockquote></h2>` 读成二级标题。`extract` 往上看祖先时遇到标题就设级别，没有像 `_Cleaner.of` 那样在不是容器的独立块（`OWN_BLOCKS`）处清掉。修复：祖先是 `OWN_BLOCKS` 时级别清空，标题设自己的级别；补引用（里面另有自定义元素）、列表项、图注三行，另有一条核对二、三级标题的用例。
+- **F02（中）包着列表项的行内主区丢了列表。** 核实：`<ol start=7><del role=main><li>甲</li>注<li>乙</li></del></ol>` 读成三个顶层块，`start=7` 没了，“注”不再归第一项。修复：选中的行内主区在列表里（包着项，或者散在项之间）时，按那个列表读它（`list_of` 新加 `within`，只读主区这一段），主区的标记加在各项上、不重复加；补有序列表带删除线、无标记的 `span`、主区以外还有项三行。
+- **F03（中，只涉及用例）逐块核对看不到图片自己的文字与没有文字的块。** 核实：在图片的 `text` 里放噪声、插一个分隔线，旧的 `visible` 照样相等。修复：`visible` 列出每一块的类型与它自己的文字（空的也列），图片后面再列地址、alt、图注；样本的期望补上列表、引用、图片这几块。
+- **F04（中，只涉及用例）正文拆在两块里时被误报为噪声。** 核实：博客样本第三段在 separate 与 database 之间拆成两块，残留率 4/218（约 1.83%，拼起来的 `separatedatabase` 含噪声 `Related` 的四字符片段 `ated`）。修复：先把各块去空白后接起来，再从整串里去掉正文（长的先去），剩下的才找噪声。
+- **F05（中，只涉及用例）每层带一项的深度用例超过了 DOM 上限。** 核实：`"<ul><li>a</li>" * DOM_DEPTH + "x"` 最里层的项在第 1025 层，在 `_bounded` 就被拒，走不到 `list_of`。修复：改成 `"<ul><li>a</li>" * (DOM_DEPTH - 1) + "<ul>x"`，正好到上限。
+- 后续（低，基线已有）：残留率按噪声里的位置计数，`Home` 显示两次只算 4 个字符。已改成按输出里的位置取并集（两次算 8 个），补一行。
+
+ADR-056 第 5 条与验收同步（标题级别不隔着引用、列表、图注继承；列表里的行内主区按那个列表读；逐块核对与残留率的说法）。
+
+**修复 `e5c0e5bc`**。证明（`reports/runtime/t007s3-fix/r1/`；`tests.patch` SHA-256 `cdbee59e41c09d0847beeb2645ca3a0033a2b9a32517bbf2628d631a41f04527`，`code.patch` SHA-256 `a834538bfb025a19610b5002a481a289b4616beec8744bf892273b04e3b03b0e`，`mutants.py` SHA-256 `c332d1a0bec0e230571b398ad58043748cc11c3048cdb88b32879c4ae01f5c22`，`helpers_before.py` SHA-256 `82caf82fbd772c45de87ff3791484a64fdc3eb61e83fee23720cdd11ded04a46`，`depth_before.py` SHA-256 `3ba70bde540d1f4117ca5b729f42232454325d9a190d7d71902f80c9aab69640`，`run-r1.sh` SHA-256 `65399b40328f62706e582623ee98b4d81373bfc822494a3b0fba0d4b951efbb3`；输出 `run-r1.out` SHA-256 `4a5af045f0d04d2288120ef6256f8b580468ce812a1d8fa0f20a0695db730ac2`；提交的改动与两个补丁逐字节相同）：
+1. 新用例在 `ab61dd6a` 的代码上失败 4 个：标题里隔着引用、列表项、图注的主区 3 个（F01），列表里的主区 1 个（F02）；其余 371 个通过。二、三级标题里的主区那条在旧代码上也通过，它护的是级别本身（下面“固定为一级”的变异体靠它杀）。
+2. `ab61dd6a` 的核对函数（`helpers_before.py`，直接调用旧文件里的函数）：正文拆在两块里，残留率 0.0183（4/218，F04）；`Home` 显示两次只算 4 个字符（后续）；插一个分隔线、图片自己的文字里放噪声，逐块比对照样相等（F03）。
+3. 深度（`depth_before.py`）：本轮的输入（每层一项，正好到上限）在 `3bec4e99` 的代码上是 `RecursionError`，在 `ab61dd6a` 与本轮的代码上是 `AST_LIMIT_EXCEEDED`；原来的输入（多一层）三份代码都是 `AST_LIMIT_EXCEEDED`，在 `_bounded` 就被拒。所以新输入走到了 `list_of`，护的是 C-F03 的修复。
+4. 加上本轮的改动，17 个变异体都被杀（`mutants.log`，SHA-256 `aba82dab16fcb2bcad9fa8d77c19c9772ae21b322e72652afa51c3d3ac5cdbf5`，对整个 `test_content_extract.py`）：本轮 9 个（级别隔着独立块照样继承、标题里的主区固定为一级、列表里的主区单独读、主区的标记在项上加两次、列表的其他项也读进来、没有文字的块看不到、图片自己的文字不读、正文按块去掉、噪声片段只算第一次出现）；修复时的 8 个重跑。修复时的第 9 个（“标题里的主区读成段落”）套不上了：那一行已改写，同一规则由本轮的两个级别变异体守着。
+5. `tests/unit tests/contract` 1589 个通过，`tests/security/test_content_sandbox.py` 164 个通过；ruff、格式、mypy 通过；manifest、`gen_docs.py --check`、`check_contract_adr.py --base origin/main` 通过。整批 585 秒，其中“项以外的内容多一层调用”的变异体占 485 秒（pytest 写 `RecursionError` 的长回溯，同修复时）。
