@@ -124,22 +124,24 @@ def sent(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 @pytest.fixture
 def reaped(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     """How a child is reaped: through a pidfd ("pidfd": waitid on one, not WNOWAIT), or by its id ("waitpid",
-    "waitid by id"), which spawn must not do once it holds a pidfd (ADR-055, R3-F04). Only a wait that took a child's
-    status counts: one that found none (WNOHANG) reaped nothing (closing check C-F01)."""
+    "waitid by id"), which spawn must not do once it holds a pidfd (ADR-055, R3-F04). A wait through the pidfd counts
+    only once it took the child's status: one that found none (WNOHANG) reaped nothing (closing check C-F01). A wait by
+    its id counts whatever it found, none too: had the child ended just before, it would have reaped it (fix 2,
+    R1-F01)."""
     reaps: list[str] = []
     waitid, waitpid = os.waitid, os.waitpid
 
     def by_waitid(kind: int, ident: int, options: int) -> os.waitid_result | None:
+        if kind != os.P_PIDFD:
+            reaps.append("waitid by id")
         result = waitid(kind, ident, options)
-        if result is not None and not options & os.WNOWAIT:
-            reaps.append("pidfd" if kind == os.P_PIDFD else "waitid by id")
+        if kind == os.P_PIDFD and result is not None and not options & os.WNOWAIT:
+            reaps.append("pidfd")
         return result
 
     def by_waitpid(pid: int, options: int) -> tuple[int, int]:
-        result = waitpid(pid, options)
-        if result[0] != 0:  # 0: none ended yet (WNOHANG)
-            reaps.append("waitpid")
-        return result
+        reaps.append("waitpid")
+        return waitpid(pid, options)
 
     monkeypatch.setattr(os, "waitid", by_waitid)
     monkeypatch.setattr(os, "waitpid", by_waitpid)
