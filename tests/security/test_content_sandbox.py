@@ -133,7 +133,11 @@ def reaped(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     or a stop reaped nothing (closing check C-F01, fix 2 R2-F02). Any other wait counts whatever it found, none too:
     had the child ended just before, it would have reaped it (fix 2 R1-F01). Popen's own poll waits by the child's id
     through os.waitpid as subprocess bound it when it loaded, so the Popen started while the test runs is watched
-    itself (fix 2 R2-F01); the tests that use this wait for no other child."""
+    itself (fix 2 R2-F01); the tests that use this wait for no other child. A Popen whose end spawn has not told it
+    when spawn returns or raises ("Popen left to wait") polls by the child's id once it is collected, which may be
+    after the test's asserts (a traceback pytest.raises keeps holds it): it counts as soon as spawn ends (fix 2
+    R3-F01)."""
+    started: list[subprocess.Popen[bytes]] = []
     reaps: list[str] = []
     waitid = os.waitid
 
@@ -155,6 +159,10 @@ def reaped(monkeypatch: pytest.MonkeyPatch) -> list[str]:
         return waiting
 
     class Watched(subprocess.Popen[bytes]):
+        def __init__(self, *arguments: Any, **options: Any) -> None:
+            super().__init__(*arguments, **options)
+            started.append(self)
+
         def _internal_poll(self, *arguments: Any, **options: Any) -> int | None:
             if self.returncode is None:  # its end not known yet: it asks the system, by the child's id
                 reaps.append("Popen.poll")
@@ -163,7 +171,18 @@ def reaped(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     monkeypatch.setattr(os, "waitid", by_waitid)
     for name in ("waitpid", "wait", "wait3", "wait4"):
         monkeypatch.setattr(os, name, by_id(name))
+    spawn = sandbox.spawn
+
+    def spawned(*arguments: Any, **options: Any) -> bytes:
+        try:
+            return spawn(*arguments, **options)
+        finally:
+            if any(child.returncode is None for child in started):
+                reaps.append("Popen left to wait")
+            started.clear()
+
     monkeypatch.setattr(subprocess, "Popen", Watched)
+    monkeypatch.setattr(sandbox, "spawn", spawned)
     return reaps
 
 
