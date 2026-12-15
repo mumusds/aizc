@@ -16,7 +16,15 @@ the answer is bounded by the child's RLIMIT_FSIZE, and read only if it is ASCII 
 needed, its strings are closed and what is outside them, their quotes counted, is at most SKELETON_MAX bytes (a bound
 on how many values it holds). A child that is killed, crashes, or answers anything but JSON with an `ok` or an `error`
 code its entry answers (child.ERRORS) is Failed, with a fixed code and no content. Linux 5.4 or later (pidfd_open,
-waitid on a pidfd).
+waitid on a pidfd), in a process allowed to signal and wait for its own child through a pidfd (no seccomp or LSM policy
+that forbids it).
+
+What spawn sees to holds for anything the calls it makes raise, an error or an interrupt raised there. An asynchronous
+exception (one a signal handler raises, which Python runs in the main thread only) never reaches it in the worker: jobs
+run in threads of their own, and the worker blocks its stop signals in all of them (worker.run). In a main thread whose
+signal handler raises (an interactive run, a test), one can fall between two steps, and leave a child that has read
+nothing, waiting to be told (it ends with this process: its death signal), a child killed but not yet reaped (Popen
+reaps it when this process next starts one), or a descriptor open (R2-F01, R2-F02: a limit stated, ADR-055).
 """
 
 import contextlib
@@ -120,9 +128,7 @@ def _held(child: subprocess.Popen[bytes], going: int) -> int:
 def _go(going: int) -> None:
     """The child told to go on (GO on `going`, which is closed either way), only once it is held and spawn is set to
     kill and reap it whatever comes next: telling it fails (but for its having ended: its end says how), PARSER_CRASHED,
-    or is interrupted, before the byte is written or after (closing check C-F01, R1-F01). Before that, an interrupt
-    between the steps that start the child and hold it can leave one that has read nothing, waiting to be told, with
-    its descriptors: it ends with this process (its death signal), having parsed nothing."""
+    or is interrupted, before the byte is written or after (closing check C-F01, R1-F01)."""
     try:
         with contextlib.suppress(BrokenPipeError):  # it ended already: its end says how
             os.write(going, parser.GO)
@@ -141,11 +147,10 @@ def _ended(handle: int, wall_s: float) -> bool:
 
 def _end(child: subprocess.Popen[bytes], handle: int) -> None:
     """The child killed if it still runs, then reaped, both through its pidfd; its end noted for Popen. Neither fails
-    but for the child's having been reaped by another wait (handled) or an interrupt: the pidfd is the child's, a
-    process of this one's user that changes no credentials (pidfd_send_signal(2): EPERM, EINVAL, EBADF do not arise;
-    waitid(2): ECHILD, EINTR). An interrupt while it is reaped is raised (with what was being raised as its context, as
-    Python chains it); the child, killed, is then reaped by Popen by its id, which no other process takes until then
-    (R1-F02: a limit stated, ADR-055)."""
+    but for the child's having been reaped by another wait (handled): the pidfd is the child's, a process of this one's
+    user that changes no credentials, in a process allowed to signal and wait for it (pidfd_send_signal(2): EPERM,
+    EINVAL, EBADF do not arise; waitid(2): ECHILD, and EINTR, which Python retries). An asynchronous exception is as the
+    module's docstring says (R1-F02, R2-F01: a limit stated, ADR-055)."""
     with contextlib.suppress(ProcessLookupError):  # it was reaped by another wait: the pidfd reaches no other
         signal.pidfd_send_signal(handle, signal.SIGKILL)
     try:

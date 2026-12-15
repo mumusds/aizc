@@ -100,18 +100,20 @@ def recording(where: Path, then: str) -> list[str]:
 
 @pytest.fixture
 def sent(monkeypatch: pytest.MonkeyPatch) -> list[str]:
-    """The signals spawn sends: through a pidfd, and whether it reached a process; any to a process id (kill, killpg)
-    too, which it must never send."""
+    """The signals spawn sends: through a pidfd ("pidfd" for SIGKILL, which nothing blocks or catches; any other is
+    named, R2-F04), and whether it reached a process; any to a process id (kill, killpg) too, which it must never
+    send."""
     signals: list[str] = []
     through = signal.pidfd_send_signal
 
     def by_pidfd(handle: int, number: int, *rest: object) -> None:
+        kind = "pidfd" if number == signal.SIGKILL else f"pidfd {signal.Signals(number).name}"
         try:
             through(handle, number, *rest)  # type: ignore[arg-type]
         except ProcessLookupError:
-            signals.append("pidfd: no process")
+            signals.append(f"{kind}: no process")
             raise
-        signals.append("pidfd")
+        signals.append(kind)
 
     monkeypatch.setattr(signal, "pidfd_send_signal", by_pidfd)
     monkeypatch.setattr(os, "kill", lambda pid, number: signals.append(f"kill {pid}"))
@@ -644,7 +646,7 @@ def test_the_entry_is_loaded_bound_and_parses_sealed() -> None:
     load it has read its input; when it parses, it is sealed (a call the filter refuses fails) (R3-F04, R3-F05, R3-F08;
     the first read, closing check C-F03). Each bound on its resources, soft and hard, is looked at; whether the input
     was first read through what child.main reads is noted before the load looks at what is left, read from the input
-    itself (R1-F03)."""
+    itself (R1-F03); at the first read, nothing of the input has been read yet, through anything (R2-F03)."""
     probe = LOADED + textwrap.dedent(f"""
         import types
         from app.content import child
@@ -668,10 +670,10 @@ def test_the_entry_is_loaded_bound_and_parses_sealed() -> None:
 
         given, reading = sys.stdin.buffer, []
 
-        class Watched:  # its input, as child.main reads it: the bounds as they are at the first read
+        class Watched:  # its input, as child.main reads it: the bounds, and how much was read, at the first read
             def read(self, *size):
                 if not reading:
-                    reading.append(bounds())
+                    reading.append(bounds() | {{"at": given.tell()}})
                 return given.read(*size)
 
         sys.stdin = types.SimpleNamespace(buffer=Watched())
@@ -688,8 +690,8 @@ def test_the_entry_is_loaded_bound_and_parses_sealed() -> None:
     shown = json.loads(sandbox.spawn([*PYTHON, probe], "原件".encode()))
     limits = [[child.MEMORY] * 2, [child.CPU_S] * 2, [child.OUTPUT_MAX] * 2, [0, 0]]
     bound = {"limits": limits, "death": signal.SIGKILL, "dumpable": 0, "sealed": False}
-    loading = bound | {"read": True, "left": ""}
-    assert shown == {"ok": {"reading": bound, "loading": loading, "parsing": {"sealed": True, "input": "原件"}}}
+    reading, loading = bound | {"at": 0}, bound | {"read": True, "left": ""}
+    assert shown == {"ok": {"reading": reading, "loading": loading, "parsing": {"sealed": True, "input": "原件"}}}
 
 
 def test_a_child_reads_its_input_then_bounded_answers() -> None:
