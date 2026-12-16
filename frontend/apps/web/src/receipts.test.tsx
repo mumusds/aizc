@@ -7018,7 +7018,8 @@ const otherInProgress = {
  * till then, gives the page's title; the two differ, and the last is read for it (in progress), as in the test of
  * ADR-085 point 3. `third`: a save between them, its read held till `releaseThird`. The session checks are held
  * while `flags.hold` (`checks`); while `flags.another`, the server says another session of the same user, and the
- * page's own check to catch up gets no answer.
+ * page's own check to catch up gets no answer. `jobHeld`: as home's. `refuse`: the save of that number (one more after
+ * these) meets a 401; the same user signs in again after.
  */
 async function retryOut(
   t: TestContext,
@@ -7026,10 +7027,14 @@ async function retryOut(
     later,
     jobs,
     third,
+    jobHeld,
+    refuse,
   }: {
     later: (IngestionStatus | 'fail' | 'gone')[];
     jobs: (Job | 'fail' | 'gone' | 'hang')[];
     third?: IngestionStatus;
+    jobHeld?: (n: number) => Promise<void> | undefined;
+    refuse?: number;
   },
 ) {
   let releaseFirst = () => {};
@@ -7042,12 +7047,14 @@ async function retryOut(
   const user = lin();
   const saves = third ? [ID, THIRD_SAVE, OTHER] : [ID, OTHER];
   const page = await home(t, {
-    users: [user],
+    users: [user, user],
     me: () => (flags.another ? { ...user, csrf_token: 'another' } : user),
     post: (_, n) => {
+      if (n === refuse) return json(401, { error: { code: 'not_authenticated' } });
       const ingestion = saves[n - 1] ?? OTHER;
       return json(202, { ...RECEIPT, ingestion_id: ingestion, status_url: `/api/v1/ingestions/${ingestion}` });
     },
+    jobHeld,
     held: (n) => (n === 1 ? first : third && n === 2 ? thirdOut : undefined),
     statuses: [
       { ...status('completed', [titledItem('succeeded', '页的标题')]), id: ID },
@@ -7430,4 +7437,192 @@ test('R1-F02: a save’s job read 404 off the home page while its retry is out, 
     await page.wait(step);
     assert.deepEqual([page.gets.length, page.jobGets.length], [4, 2], `read no more (${step} ms on)`);
   }
+});
+
+// ------------------------------------------------------- ADR-085's fix unit, review round 2 (R2-F01 to R2-F04)
+
+for (const answer of ['202', '409', '404'] as const) {
+  test(`R2-F01: a title pending while a save’s job 404 is checked, the session ended by another save’s 401, its retry answered ${answer} then: nothing read signed out; back as the same user, read on`, async (t) => {
+    // ADR-085 point 3: a retry's answer (or its 404) that comes in a session not checked asks nothing in it, a title
+    // included; the home page reads on once the same user is back (point 4): the recheck reads its job, then its save,
+    // the title read through the save between; the job gone (404), the title read through that save
+    const gone = answer === '404';
+    const third = { ...status('completed', [titledItem('succeeded', PAGE_LINK)]), id: THIRD_SAVE };
+    const titled = { ...status('completed', [titledItem('succeeded', '页的标题')]), id: THIRD_SAVE };
+    const { page, answerRetry, checks, flags, releaseThird, other } = await retryOut(t, {
+      third,
+      refuse: 4,
+      later: gone ? [failedTitled, failedTitled] : [failedTitled, titled, failedTitled],
+      jobs: [job({ attempt: 1 }), 'gone', job({ attempt: 2 })],
+    });
+    flags.hold = true;
+    await page.wait(POLL_FIRST_MS); // read again: failed; its job read: 404, its check out
+    assert.deepEqual([page.gets.length, page.jobGets.length, checks.length], [5, 2, 1]);
+    await act(async () => releaseThird()); // the save between, late: the title pending again, waiting for the check
+    await settle();
+    await page.wait(0);
+    assert.equal(page.gets.length, 5);
+    await page.type('https://e.org/c');
+    await page.enter();
+    await page.wait(0); // a fourth save meets a 401: the session ends
+    assert.equal(page.bar(), null, 'signed out');
+    const answers = {
+      '202': json(202, { job_id: JOB, status_url: `/api/v1/jobs/${JOB}` }),
+      '409': json(409, { error: { code: 'invalid_state' } }),
+      '404': json(404, { error: { code: 'not_found' } }),
+    };
+    await act(async () => answerRetry(answers[answer]));
+    await settle();
+    for (const step of [0, POLL_LATER_MS, POLL_SLOW_MS]) {
+      await page.wait(step);
+      assert.deepEqual([page.gets.length, page.jobGets.length], [5, 2], `nothing read signed out (${step} ms on)`);
+    }
+    flags.hold = false;
+    await page.signIn(); // the same user: the home page checks the session and reads on
+    await page.wait(0);
+    if (gone) {
+      assert.deepEqual([page.gets.slice(5), page.jobGets.length], [[path(OTHER)], 2], 'the title read through it');
+      assert.equal(other()?.jobState?.state, 'gone');
+    } else {
+      assert.deepEqual(
+        [page.gets.slice(5), page.jobGets.length],
+        [[path(THIRD_SAVE), path(OTHER)], 3],
+        'its job read, then its save; the title read through the save between',
+      );
+      assert.equal(other()?.recheck, null, 'the recheck at its end');
+    }
+    for (const step of [POLL_LATER_MS, POLL_SLOW_MS]) {
+      await page.wait(step);
+      assert.deepEqual([page.gets.length, page.jobGets.length], gone ? [6, 2] : [7, 3], `read no more (${step} ms on)`);
+    }
+    assert.deepEqual(
+      page
+        .rows()
+        .slice(1)
+        .map((row) => row.title),
+      ['页的标题', '页的标题', '页的标题'],
+    );
+  });
+}
+
+test('R2-F02: a retried save’s job read 404 off the home page with a read of its save held (a refresh answered); back home its job read still out, the home page shows again: that read is still made though the recheck’s job read fails', async (t) => {
+  // ADR-085 point 4: a read a refresh's answer still owes is kept by the recheck each time the home page shows again,
+  // not only the time its job's hold is let go: after the job's read, and before it when that one fails (503)
+  let answerJob = () => {};
+  const jobOut = new Promise<void>((resolve) => (answerJob = resolve));
+  const fetched = [article('a', { status: 'failed', warnings: ['handler_error'] }), article('b')];
+  const page = await home(t, {
+    statuses: [status('failed', failedAndStuck()), status('failed', fetched)],
+    jobs: [job({ attempt: 1 }), 'gone', 'hang', 'fail', job({ attempt: 2 })],
+    jobHeld: (n) => (n === 2 ? jobOut : undefined),
+    retried: () => json(409, { error: { code: 'invalid_state' } }),
+  });
+  await page.type('https://e.org/a https://e.org/b 两篇');
+  await page.enter();
+  await page.wait(0); // failed: its job read, failed with attempts left
+  await act(async () => buttonsNamed(page, AGAIN)[0]?.click()); // 409: rechecked, its job read again, held
+  await settle();
+  await page.wait(0);
+  await act(async () => buttonsNamed(page, AGAIN)[0]?.click()); // b fetched again: 202, a read of its save asked
+  await settle();
+  assert.equal(page.refreshes.length, 1);
+  await act(async () => navigate('/settings'));
+  await settle();
+  await act(async () => answerJob()); // 404 off the home page: held till it shows
+  await settle();
+  await act(async () => navigate('/')); // the same session: the recheck's job read afresh, no answer yet
+  await settle();
+  await page.wait(0);
+  assert.deepEqual([page.gets.length, page.jobGets.length], [1, 3], 'its job read first, its answer still out');
+  await act(async () => navigate('/settings'));
+  await settle();
+  await act(async () => navigate('/')); // again: the recheck reads its job afresh (503)
+  await settle();
+  assert.equal(page.jobGets.length, 4);
+  await page.wait(0);
+  assert.equal(page.gets.length, 2, 'the read owed, made after its job’s read failed, not three seconds on');
+  await page.wait(POLL_LATER_MS);
+  await page.wait(0);
+  assert.deepEqual([page.gets.length, page.jobGets.length], [3, 5], 'its job read three seconds on, then its save');
+  assert.equal(keptReceipts()[0]?.recheck, null, 'the recheck at its end');
+  for (const step of [POLL_LATER_MS, POLL_SLOW_MS]) {
+    await page.wait(step);
+    assert.deepEqual([page.gets.length, page.jobGets.length], [3, 5], `nothing more read (${step} ms on)`);
+  }
+});
+
+test('R2-F03: a save’s job read 404 off the home page with a read of its save held (a refresh answered); back home, the hold let go: its job read though that read keeps failing (503)', async (t) => {
+  // ADR-085 point 4: the hold let go in the same session, a failed save's job, not known, is read (first), whatever
+  // comes of the read held: its retry offered again though its save cannot be read
+  let answerJob = () => {};
+  const jobOut = new Promise<void>((resolve) => (answerJob = resolve));
+  const page = await home(t, {
+    statuses: [status('failed', failedAndStuck()), 'fail'],
+    jobs: ['gone', job({ attempt: 1 })],
+    jobHeld: (n) => (n === 1 ? jobOut : undefined),
+  });
+  await page.type('https://e.org/a https://e.org/b 两篇');
+  await page.enter();
+  await page.wait(0); // failed; its job read, its answer held
+  await act(async () => page.button(AGAIN)?.click()); // b fetched again: 202, a read of its save asked
+  await settle();
+  assert.equal(page.refreshes.length, 1);
+  await act(async () => navigate('/settings'));
+  await settle();
+  await act(async () => answerJob()); // 404, off the home page: held till it shows
+  await settle();
+  await act(async () => navigate('/')); // the session checked: the same
+  await settle();
+  await page.wait(0);
+  assert.equal(page.jobGets.length, 2, 'its job, not known, read');
+  assert.ok(
+    page.events.indexOf('job 2') < page.events.indexOf('save 2'),
+    'its job first, then the read held (ADR-085 point 4)',
+  );
+  assert.equal(page.gets.length, 2, 'the read held, made (503)');
+  assert.ok(page.button(zh['error.retry']), 'its job failed with attempts left: retried from here');
+  for (const step of [POLL_LATER_MS, POLL_SLOW_MS]) {
+    await page.wait(step);
+    assert.equal(page.jobGets.length, 2, `its job read no more (${step} ms on)`);
+  }
+  assert.ok(page.gets.length > 2, 'its save read again in its hour');
+});
+
+test('R2-F04: a title left to settle while a save’s job is read, then that read 404 off the home page and the title settled through another save: back home, the read asked of it for the title is not made', async (t) => {
+  // ADR-059 point 2 (a title read once more, once) and ADR-085 point 1: a read asked of a save only for a title waits
+  // behind its job's read, then its 404's hold; once another save's read has settled the title, it is not made
+  let answerJob = () => {};
+  const jobOut = new Promise<void>((resolve) => (answerJob = resolve));
+  const third = { ...status('completed', [titledItem('succeeded', PAGE_LINK)]), id: THIRD_SAVE };
+  const { page, answerRetry, releaseThird, other } = await retryOut(t, {
+    third,
+    later: [failedTitled, { ...status('completed', [titledItem('succeeded', '页的标题')]), id: THIRD_SAVE }],
+    jobs: [job({ attempt: 1 }), 'gone'],
+    jobHeld: (n) => (n === 2 ? jobOut : undefined),
+  });
+  await page.wait(POLL_FIRST_MS); // read again: failed; its job read, its answer held
+  assert.deepEqual([page.gets.length, page.jobGets.length], [5, 2]);
+  await act(async () => releaseThird()); // the save between, late: the title pending again
+  await settle();
+  await page.wait(0);
+  assert.equal(page.gets.length, 5, 'the title waits for the read asked of the last save, behind its job’s');
+  await act(async () => navigate('/settings'));
+  await settle();
+  await act(async () => answerJob()); // 404 off the home page: held; the title read through the save between
+  await settle();
+  await page.wait(0);
+  assert.deepEqual(page.gets.slice(5), [path(THIRD_SAVE)]);
+  await act(async () => answerRetry(json(404, { error: { code: 'not_found' } }))); // the job gone; still held
+  await settle();
+  assert.equal(other()?.jobState?.state, 'gone');
+  await act(async () => navigate('/')); // the session checked: the hold let go
+  await settle();
+  for (const step of [0, POLL_LATER_MS, POLL_SLOW_MS]) {
+    await page.wait(step);
+    assert.deepEqual([page.gets.length, page.jobGets.length], [6, 2], `nothing more read (${step} ms on)`);
+  }
+  assert.deepEqual(
+    page.rows().map((row) => row.title),
+    ['页的标题', '页的标题', '页的标题'],
+  );
 });

@@ -135,10 +135,14 @@ let numbered = 0; // receipts are numbered across the page's sessions, so kept o
 let begun = 0;
 
 type Kind = 'save' | 'job';
-/** A read a receipt is to make: by when (Date.now()); `inHour`, a job asked again, made only in the receipt's hour. */
+/**
+ * A read a receipt is to make: by when (Date.now()); `inHour`, a job asked again, made only in the receipt's hour;
+ * `title`, a save's asked only for a title to settle (settleTitles), by nothing else since.
+ */
 interface Want {
   due: number;
   inHour: boolean;
+  title: boolean;
 }
 /**
  * How one receipt is followed (ADR-059 point 2, ADR-040, ADR-053, ADR-085): the reads it is to make, its save's
@@ -255,14 +259,20 @@ function resume() {
     // (ADR-085 point 4): what it held in this session is made now, and its job read as below.
     if (f && held) {
       f.check = null;
-      if (!saveHeld && !receipt.recheck) pump(id);
+      if (!saveHeld && !receipt.recheck) {
+        // a failed save's job not known (ADR-040): asked too, whatever comes of the read held (its job's first)
+        if (receipt.phase === 'saved' && receipt.status?.status === 'failed' && !jobRead(receipt))
+          want(id, session, 'job', Date.now());
+        pump(id);
+      }
     }
     if (receipt.phase !== 'saved' || !ingestion) continue;
     if (receipt.recheck) {
       // after a retry, what was read of it before may be old by now: its job, then its save, read afresh first. A read
-      // of its save its job's 404 held in this session (a refresh answered meanwhile) is still made (ADR-085 point 4):
-      // after the job's read, and before it if that one fails
-      const kept = f && held && !saveHeld ? f.save : null;
+      // of its save its job's 404 held in this session, or one a refresh's answer still owes (a later visit of the home
+      // page included), is still made (ADR-085 point 4): after the job's read, and before it if that one fails
+      const owes = receipt.refreshing.some((x) => x.after !== null);
+      const kept = owes ? { due: Date.now(), inHour: false, title: false } : f && held && !saveHeld ? f.save : null;
       stop(id);
       if (redo) follower(id, session).fresh = true;
       update(id, () => ({ recheck: 'job', deadline: Math.max(receipt.deadline, Date.now() + POLL_FOR_MS) }));
@@ -342,11 +352,13 @@ function follower(id: number, session: number): Follower {
  * Asks for a read of the receipt's save or its job by `due`; one asked for already stays if it is due sooner. Nothing
  * is asked in a session that has ended (the home page resumes it then), nor of a save gone for the session.
  */
-function want(id: number, session: number, kind: Kind, due: number, inHour = false) {
+function want(id: number, session: number, kind: Kind, due: number, inHour = false, forTitle = false) {
   if (!find(id) || store.unreadable.has(id) || store.current?.() !== session) return;
   const f = follower(id, session);
   const was = f[kind];
-  if (!was || due < was.due) f[kind] = { due, inHour };
+  const title = forTitle && (was?.title ?? true); // only for a title while nothing else asks for it
+  if (!was || due < was.due) f[kind] = { due, inHour, title };
+  else if (was.title !== title) f[kind] = { ...was, title };
   pump(id);
 }
 
@@ -388,10 +400,14 @@ function pump(id: number, fired = false): void {
  * settle, a refresh's answer), which takes none of those marks.
  */
 function readSave(id: number, f: Follower): void {
+  const asked = f.save;
   f.save = null;
   const receipt = find(id);
   const ingestion = receipt?.ingestion;
   if (!receipt || !ingestion || !store.call) return pump(id);
+  // asked only for a title that another save's read has settled since (its job's read, or a 404's hold, kept it that
+  // long): not made, a title being read once more, once (ADR-059 point 2, ADR-085 point 1)
+  if (asked?.title && !titleWaits(receipt)) return pump(id);
   const redo = f.check?.redo ?? false;
   const ends = receipt.recheck === 'save';
   const fresh = ends && f.fresh;
@@ -638,11 +654,19 @@ function settleTitles(session = store.current?.() ?? -1) {
       const f = store.followers.get(r.id);
       return r.recheck === null && (!f || (f.save === null && f.check === null));
     });
-    if (next) want(next.id, session, 'save', Date.now());
+    if (next) want(next.id, session, 'save', Date.now(), false, true);
     else if (inHour.length === 0) store.titles.set(resource, { ...titled, pending: null });
   }
 }
 
+/** A row of the receipt shows a resource whose title is still to settle (settleTitles). */
+const titleWaits = (r: Receipt) =>
+  r.status?.items.some(
+    (item) =>
+      item.resource_id !== null &&
+      item.title !== null &&
+      (store.titles.get(item.resource_id)?.pending ?? null) !== null,
+  ) ?? false;
 /** Of a failed save, an item its job's failure marked (not one that failed for its own data). */
 const markedByJob = (r: Receipt | undefined) =>
   r?.status?.items.some((item) => item.status === 'failed' && !item.warnings.includes(OWN_FAILURE)) ?? false;
@@ -1135,10 +1159,9 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
         const voided = voidJobCheck(id);
         const session = store.current?.() ?? -1;
         if (session !== from && store.verified !== session) {
-          if (voided) {
-            pump(id);
-            settleTitles(session);
-          }
+          // a session not checked (signed out since, or another): what the check held let go, nothing asked in it; a
+          // title waits for the home page to show in the same user's session (resume)
+          if (voided) pump(id);
           return;
         }
         want(id, session, queued ? 'save' : 'job', Date.now());
@@ -1170,7 +1193,10 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
                   if (status === 403) void recheck(from);
                 } else if (status === 404) {
                   update(id, () => ({ retrying: false })); // its row cleared
-                  jobGone(id, store.current?.() ?? -1);
+                  // in a session not checked (signed out since, or another), nothing is asked: the session it was asked
+                  // in reads nothing (want), and the home page reads on in the same user's session (resume)
+                  const session = store.current?.() ?? -1;
+                  jobGone(id, session === from || store.verified === session ? session : from);
                 } else again(false);
               },
             )
