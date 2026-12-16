@@ -2079,7 +2079,11 @@ test('a retried save read 404 off the home page, back home twice while its job i
   assert.equal(page.gets.length, 3, 'the save read again: 404, its check out');
   for (const step of [0, POLL_FIRST_MS, POLL_FIRST_MS]) {
     await page.wait(step);
-    assert.deepEqual([page.gets.length, page.jobGets.length], [3, 2], `nothing read while its 404 is checked (${step} ms on)`);
+    assert.deepEqual(
+      [page.gets.length, page.jobGets.length],
+      [3, 2],
+      `nothing read while its 404 is checked (${step} ms on)`,
+    );
   }
   await answer(); // the save's 404 check: the same session, the save gone for it
   for (const step of [0, POLL_FIRST_MS, POLL_LATER_MS]) {
@@ -2254,7 +2258,11 @@ for (const goneFirst of [false, true]) {
     await act(async () => answerJob()); // 404: its check out, held
     await settle();
     await page.wait(0);
-    assert.deepEqual([page.gets.length, page.jobGets.length], [2, 1], 'its save not read while its job’s 404 is checked');
+    assert.deepEqual(
+      [page.gets.length, page.jobGets.length],
+      [2, 1],
+      'its save not read while its job’s 404 is checked',
+    );
     await respond(goneFirst); // the job gone, or no answer (its job asked again three seconds on)
     await page.wait(0); // the read held: failed; not answered, its job read at once: 404, checked
     assert.deepEqual([page.gets.length, page.jobGets.length], [3, goneFirst ? 1 : 2]);
@@ -2263,7 +2271,11 @@ for (const goneFirst of [false, true]) {
     assert.equal(keptReceipts().find((r) => r.ingestion === OTHER)?.jobState?.state, 'gone');
     for (const step of [0, POLL_LATER_MS, POLL_LATER_MS, POLL_SLOW_MS]) {
       await page.wait(step);
-      assert.deepEqual([page.gets.length, page.jobGets.length], [3, goneFirst ? 1 : 2], `its job not read again (${step} ms on)`);
+      assert.deepEqual(
+        [page.gets.length, page.jobGets.length],
+        [3, goneFirst ? 1 : 2],
+        `its job not read again (${step} ms on)`,
+      );
     }
   });
 }
@@ -2278,7 +2290,7 @@ test('a save’s job read under way when its retry answers 404 (the job gone): t
   const first = new Promise<void>((resolve) => (releaseFirst = resolve));
   let answerJob2 = () => {};
   const job2 = new Promise<void>((resolve) => (answerJob2 = resolve));
-  let answerRetry = (_: Response) => {};
+  let answerRetry: (response: Response) => void = () => {};
   const link = 'https://e.org/a';
   const failedB = item({
     id: 'b',
@@ -2417,8 +2429,7 @@ test('ADR-085, closing check C02 and C03: a failed save’s job read 404 checked
     jobs: ['gone', job({ attempt: 1 })],
     jobHeld: (n) => (n === 1 ? jobOut : undefined),
     retried: () => json(404, { error: { code: 'not_found' } }),
-    meWait: () =>
-      hold ? new Promise<void>((resolve, reject) => checks.push({ resolve, reject })) : Promise.resolve(),
+    meWait: () => (hold ? new Promise<void>((resolve, reject) => checks.push({ resolve, reject })) : Promise.resolve()),
   });
   await page.type(LINKS);
   await page.enter();
@@ -2701,7 +2712,11 @@ test('a retried save read 404 off the home page again after its job was found go
   assert.equal(page.gets.length, 3);
   for (const step of [POLL_LATER_MS, CHECK_AGAIN_MS, POLL_SLOW_MS]) {
     await page.wait(step);
-    assert.deepEqual([page.gets.length, page.jobGets.length], [3, 2], 'nothing read while its 404 waits for the home page');
+    assert.deepEqual(
+      [page.gets.length, page.jobGets.length],
+      [3, 2],
+      'nothing read while its 404 waits for the home page',
+    );
   }
   await act(async () => navigate('/')); // the home page's check, held
   await settle();
@@ -6782,7 +6797,7 @@ test('ADR-085: a save’s job read 404 checked while its retry is out: the retry
   // check answered the same session after that makes nothing of its job
   let releaseFirst = () => {};
   const first = new Promise<void>((resolve) => (releaseFirst = resolve));
-  let answerRetry = (_: Response) => {};
+  let answerRetry: (response: Response) => void = () => {};
   const checks: (() => void)[] = [];
   let hold = false;
   const link = 'https://e.org/a';
@@ -6808,7 +6823,13 @@ test('ADR-085: a save’s job read 404 checked while its retry is out: the retry
       return json(202, { ...RECEIPT, ingestion_id: ingestion, status_url: `/api/v1/ingestions/${ingestion}` });
     },
     held: (n) => (n === 1 ? first : undefined),
-    statuses: [done, { ...status('failed', [failedB]), id: OTHER }, inProgress, { ...status('failed', [titled]), id: OTHER }, inProgress],
+    statuses: [
+      done,
+      { ...status('failed', [failedB]), id: OTHER },
+      inProgress,
+      { ...status('failed', [titled]), id: OTHER },
+      inProgress,
+    ],
     jobs: [job({ attempt: 1 }), 'gone'],
     retried: () => new Promise<Response>((resolve) => (answerRetry = resolve)),
     meWait: () => (hold ? new Promise<void>((resolve) => checks.push(resolve)) : Promise.resolve()),
@@ -6879,4 +6900,97 @@ test('ADR-085, closing check C04: a session check given up before it began is re
   assert.ok(!page.events.includes(`check ${page.checks()} answered`), 'not answered');
   assert.equal(page.checksOut(), 0);
   assert.equal(keptReceipts()[0]?.jobState?.state, 'gone');
+});
+
+test('ADR-085: a save’s job read 404 off the home page holds every read of it there; back home, the session checked, what it held is made and its job read afresh', async (t) => {
+  // point 1 (the home page not showing: held all the same) and point 4: a refresh answered asks a read of its save while
+  // its job is read; that read meets a 404 off the home page. Nothing of it is read there; back home, the session
+  // checked, the hold is let go: the read held made at once (failed), its job, not known, read then (ADR-040)
+  let answerJob = () => {};
+  const jobOut = new Promise<void>((resolve) => (answerJob = resolve));
+  const page = await home(t, {
+    statuses: [
+      status('failed', failedAndStuck()),
+      status('failed', [article('a', { status: 'failed', warnings: ['handler_error'] }), article('b')]),
+    ],
+    jobs: ['gone', job({ attempt: 1 })],
+    jobHeld: (n) => (n === 1 ? jobOut : undefined),
+  });
+  await page.type('https://e.org/a https://e.org/b 两篇');
+  await page.enter();
+  await page.wait(0); // failed; its job read, its answer held
+  await act(async () => page.button(AGAIN)?.click()); // b fetched again: 202, a read of its save asked
+  await settle();
+  assert.equal(page.refreshes.length, 1);
+  await act(async () => navigate('/settings'));
+  await settle();
+  await act(async () => answerJob()); // 404, off the home page: held till it shows
+  await settle();
+  for (const step of [0, POLL_FIRST_MS, POLL_LATER_MS, POLL_SLOW_MS]) {
+    await page.wait(step);
+    assert.deepEqual(
+      [page.gets.length, page.jobGets.length],
+      [1, 1],
+      `nothing of it read off the home page (${step} ms on)`,
+    );
+  }
+  await act(async () => navigate('/')); // the session checked: the same
+  await settle();
+  await page.wait(0);
+  assert.deepEqual(page.gets, [path(ID), path(ID)], 'the read held, made once back home');
+  assert.equal(page.jobGets.length, 2, 'its job, not known, read afresh');
+  assert.ok(page.button(zh['error.retry']), 'its job failed with attempts left: retried from here');
+  assert.equal(page.checksOut(), 0);
+});
+
+test('ADR-085: a save’s job read 404 whose session check finds the same user in another session, the page not caught up: nothing of it read; back home, its save and its job read afresh', async (t) => {
+  // point 2 (a check that does not count) and point 4: the check ends without saying the session is this one; the
+  // page cannot take the other session yet (its own check not answered). Nothing of the receipt is read, its job not
+  // asked again. Back home, the session checked: the page's session is another by then, the follower of the earlier
+  // one replaced (what it held not that session's to read); its save (a refresh owed) and its job read afresh. Its
+  // retry is offered only in the session that saved it (ADR-040): it can be put back
+  const me = lin();
+  let asked = 0;
+  let answerJob = () => {};
+  const jobOut = new Promise<void>((resolve) => (answerJob = resolve));
+  const page = await home(t, {
+    users: [me],
+    statuses: [
+      status('failed', failedAndStuck()),
+      status('failed', [article('a', { status: 'failed', warnings: ['handler_error'] }), article('b')]),
+    ],
+    jobs: ['gone', job({ attempt: 1 })],
+    jobHeld: (n) => (n === 1 ? jobOut : undefined),
+    // the refresh's check: this session; the 404's: another session's token; the page's own catching up: no answer;
+    // then the page's session again
+    me: () => (asked === 2 ? { ...me, csrf_token: 'another' } : me),
+    meWait: () => ((asked += 1) === 3 ? Promise.reject(new Error('no answer')) : Promise.resolve()),
+  });
+  await page.type('https://e.org/a https://e.org/b 两篇');
+  await page.enter();
+  await page.wait(0); // failed; its job read, its answer held
+  await act(async () => page.button(AGAIN)?.click()); // b fetched again (checked: this session): 202
+  await settle();
+  assert.equal(page.refreshes.length, 1);
+  await act(async () => answerJob()); // 404: checked, another session of the same user; the page not caught up
+  await settle();
+  assert.equal(asked, 3);
+  for (const step of [0, POLL_FIRST_MS, POLL_LATER_MS, POLL_SLOW_MS]) {
+    await page.wait(step);
+    assert.deepEqual(
+      [page.gets.length, page.jobGets.length],
+      [1, 1],
+      `nothing read till the home page checks (${step} ms on)`,
+    );
+  }
+  await act(async () => navigate('/settings'));
+  await settle();
+  await act(async () => navigate('/')); // the session checked: this page's
+  await settle();
+  await page.wait(0);
+  assert.equal(asked, 4);
+  assert.deepEqual(page.gets, [path(ID), path(ID)], 'its save read afresh once back home');
+  assert.equal(page.jobGets.length, 2, 'its job, not known, read afresh');
+  assert.deepEqual(metas(page), [FAILED + zh['receipt.restore'], zh['receipt.done']]);
+  assert.equal(page.button(zh['error.retry']), null);
 });
