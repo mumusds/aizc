@@ -446,6 +446,12 @@ def test_the_blog_s_marks_code_and_metadata() -> None:
         ("<h2>题<ul><li><span role=main>正文内容很长</span></li></ul></h2>", [("paragraph", "正文内容很长")]),
         ("<h2>题<figure><figcaption><span role=main>正文内容很长</span></figcaption></figure></h2>",
          [("paragraph", "正文内容很长")]),
+        # a table in a heading as slice 4 reads one: one that holds data is a block of its own, outside the heading;
+        # one that lays out the page is containers, the heading's text (the S3 fix carried onto slice 4)
+        ("<div>旁注<h2><table><tr><td>甲</td><td><span role=main>正文内容很长很长很长</span></td></tr><tr><td>1</td>"
+         "<td>2</td></tr></table></h2>尾注</div>", [("paragraph", "正文内容很长很长很长")]),
+        ("<div>旁注<h2><table role=presentation><tr><td><span role=main>正文内容很长</span></td></tr></table></h2>尾注"
+         "</div>", [("heading", "正文内容很长")]),
         # text between two links is the part's, as text before and after them is
         ("<article><p><a href='/a'>甲</a>这里是正文的文字<a href='/b'>乙</a></p></article><main><p>短</p></main>",
          [("paragraph", "甲这里是正文的文字乙")]),
