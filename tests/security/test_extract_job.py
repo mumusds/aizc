@@ -1116,11 +1116,15 @@ def test_an_attempt_that_raised_once_the_lease_was_lost_writes_nothing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """R3-F02: the heartbeat finds the lease lost, and the attempt then raises (here the child cannot be started): the
-    worker writes nothing, not even at the job's last attempt (no handler_error, the resource not failed)."""
+    handler drops the attempt itself (worker.Drop, not the error: ADR-058 point 4), and the worker writes nothing, not
+    even at the job's last attempt (no handler_error, the resource not failed). The worker's own check before it
+    writes back (ADR-050 point 2) would drop the error too, so what the handler returns is checked as well (landing
+    review R1 F04)."""
     url = fetched(saver, site, run)
     ((job, *_),) = jobs_of(saver)
     admin(saver, "UPDATE jobs SET attempt = max_attempts - 1 WHERE id = %s", job)
     events: list[threading.Event] = []
+    returned: list[worker.Outcome] = []
 
     def unstartable(entry: str, data: bytes, wall_s: float) -> Any:
         events[0].set()  # the worker's own event: its heartbeat finds the lease lost
@@ -1128,10 +1132,13 @@ def test_an_attempt_that_raised_once_the_lease_was_lost_writes_nothing(
 
     def handled(claimed: jobs.Claimed, lost: threading.Event) -> worker.Outcome:
         events.append(lost)
-        return extracting.run(engine, config, claimed, lost)
+        outcome = extracting.run(engine, config, claimed, lost)
+        returned.append(outcome)
+        return outcome
 
     monkeypatch.setattr(sandbox, "run", unstartable)
     assert worker.cycle(engine, {extracting.EXTRACT: worker.Handler(handled)}, timedelta(seconds=30))
+    assert [type(outcome) for outcome in returned] == [worker.Drop]
     assert [row[1:4] for row in jobs_of(saver)] == [("running", 3, None)]
     assert resource(saver, url)[1:3] == ("partial", None)
 
@@ -1239,4 +1246,19 @@ def test_a_folded_promotion_is_kept_in_the_version(saver: Saver, site: Site, run
     marks = [block["attrs"]["folded"] for block in canonical.walk(ast["blocks"]) if "folded" in block["attrs"]]
     assert marks == [True] and type(marks[0]) is bool  # stored true, not 1 (closing check C-F01)
     assert report["folded"] == [folded[0][2]]
+    assert resource(saver, url)[1:3] == ("ready", made_id)
+
+
+def test_a_page_whose_charset_was_written_quoted_is_read_in_it(
+    saver: Saver, site: Site, run: Callable[..., None]
+) -> None:
+    """The fetch job writes a charset that is no token as a quoted string (ADR-050 point 3): the extract job reads the
+    original back and decodes the page in it (landing review R1 F01)."""
+    text = "Zażółć gęślą jaźń: zdanie dość długie, aby było treścią strony."
+    body = f"<article><p>{text}</p></article>".encode("iso-8859-2")
+    url = fetched(saver, site, run, body, ("Content-Type", 'text/html; charset="ISO_8859-2:1987"'))
+    run()
+    assert [row[1:4] for row in jobs_of(saver)] == [("succeeded", 1, None)]
+    ((made_id, _, _, ast, *_),) = versions(saver)
+    assert [block["text"] for block in canonical.walk(ast["blocks"])] == [text]
     assert resource(saver, url)[1:3] == ("ready", made_id)
