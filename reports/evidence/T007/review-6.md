@@ -462,3 +462,31 @@ ADR-059 第 1 条与验收随之修改；新用例：重定向到有孤立 `%`�
 跟进三条：`b570096c` 的提交说明写的“18 + 2 mutants killed”不准，应为第一批 18 个里抓到 15 个、第二批 2 个都抓到、另一个是撤回的改动（以本记录的“证明”一节为准，提交说明不改写历史）；只有 FETCH_BLOCKED 的 `partial` 由 `unsettled` 长期保留（基线已有）；若改选乙，设备休眠越过一小时以后可能失去原来保证的 404 补读，使用者要再回首页才看到更新，而且简化期限规则解决不了 C01（已失效的核对取消新的任务读）。
 
 **结论。** 按所有者对甲的授权：收口复核仍有高、中级问题，本片维持 BLOCKED，不再修补，不加轮次。`agent/T007-title-fix` 停在本记录。C01、C02 都出在任务 404 的核对与 GONE 的收尾（核对“结束”以后成功回调仍生效；任务状态读到以后旧核对仍能排退避），不在 `fresh`、`redo` 里；审核给的修法范围很小（成功回调先看登记是否还在、保留被换掉的跟随者的核对定 GONE 的能力；`retryJob` 的 404 复用 `jobGone`，或任务状态读到以后早先的核对不再排退避），连同 C03 估计代码十几行、用例三四个。是否再授权一次这样的修复，或改选乙、丙，交所有者决定。
+
+### 所有者授权的最后一次修复：任务 404 核对的有效性规则（C01–C03，2026-12-16）
+
+所有者合并 #114 以后要我深入分析剩下要定的事、给出建议并照建议执行。我的分析与建议（已报告所有者）：乙解决不了 C01、C02（两条都在任务 404 的核对上，乙不动它），还会让休眠或离开首页越过一小时的回执失去补读、要改 ADR；丙让叠在本片之上的第 7–14 片、T046、T008、T027、T023、T003、T033 都合不进去。C01、C02 与 R4-F02、R5-F01 是同一类，第三次出现，根因不在某个交错，而在任务 404 的核对没有有效性规则：它的结果在 404 之后知道了任务的新情况（别的核对已确定任务不存在、任务读到了状态、存入又在处理、重试已答复）时仍被采用。所以按规则修一次、写成不变量，再做一次收口复核；仍不过就维持 BLOCKED，下一步建议把任务 404 与存入 404 改用同一种挂起机制（改 ADR，所有者合并）。本次不重置轮数。
+
+**规则与修复 `c4d5c0e9`**（`ingest.ts`、`receipts.test.tsx`）：
+
+- 回执记下“对它的任务知道的事”被写过几次（`Receipt.jobWord`）：`update` 每次写 `jobState`（任务读的答复、存入读到仍在处理、确定任务不存在、重试的答复）都加一，不靠各个入口自己记得。
+- 任务读 404 的核对记下那时的次数，成功（同一会话）时确定任务不存在、没有答复时由自己的跟随者再问任务，都只在次数没变时做；变了就说明它说的是更早的任务读，什么也不做。C01：第一次核对确定任务不存在（写了一次），第二次核对就不再中止首页恢复以后重新读任务的退避；C02：任务读到 `failed` 以后（写了一次），旧核对没有答复也不再排退避。
+- 甲加的按跟随者登记核对（`jobChecks`）由这条规则取代，删去；再问只由自己的跟随者做照旧在 `askAgain` 里。被换掉的跟随者的核对在次数没变时仍能确定任务不存在（审核在 C01 的建议里要求保留）。
+- 重试得到 404 也经过 `jobGone`，所有“任务不存在”走同一处。
+- C03：测试替身把会话核对单独记（不算进同时在外的状态读），每次核对只记一次结局：`check n answered`、`check n not answered`（没有答复）或 `check n given up`（页面先放弃）；以前已答复的核对在之后被放弃时也会多记一条“given up”，一并改掉。
+
+**用例。** 先在 `998959d6` 的代码上写复现，逐个单独跑都失败在要护的断言上（`reports/runtime/t007s6-fix4/run.out`、`r2/run.out`）：
+
+- C01：“a retried save’s two job reads 404, the home page’s check between their checks: once the first finds the job gone, the second says nothing of its job read afresh”（断言第二次核对答复以后没有读开始或被放弃：旧代码最后一条是 `save 3 answered`，应为 `check 6 answered`）；之后退避的任务读照样做，读到 `failed`，回执再提供重试，不提供“放回命令栏”。
+- C02：“a failed save’s job read 404 while the home page checks the session, its job then read failed, that 404’s check not answered: its job is not asked again, nor after its retry’s 404”（“its job not read again (3000 ms on)” 3 对 2）。
+- 存入又在处理：“a failed save’s job read 404, its check out while a read for a title finds its save in progress: that check then says nothing of its job”（“its job not made gone”：旧代码 `{ state: 'gone' }`，应为 `null`）；之后存入再读到失败，读任务、提供重试。为第一批存活的变异体补（见下）。
+
+原有回执用例全部保留，没有删、没有放宽断言；连同测试替身的改动在旧代码上，其余 214 个照样通过；共 217 个。
+
+**证明**（`reports/runtime/t007s6-fix4/` 与 `r2/`；提交 `c4d5c0e9` 相对 `998959d6` 的改动与 `r2/code.patch` SHA-256 `e3fafaf50177ecd48f2fc06c637fab48c1287516ab5551ebcd3eb6601286f87c`、`r2/tests.patch` `df209e7584d8ca1d54acc93d70a58c3faf603be6fe289bc74bfb81630263beba` 逐字节相同）：
+
+- 第一批（`run.sh` `148673fbf98e4f5b33c5d59ae4c5f475406fb379bdfd467534efdbff1cc74225`，输出 `run.out` `91c7a6bdf63a82e7dd4aac53f954dc106767e83277676f84316fc20bf2926542`，`code.patch` `e3fafaf5…`（与第二批相同），`tests.patch` `4bb9491349684e9980f13ec08befff0773d487cae527135281f92f5c50109927`，`mutants.py` `8e88b26e71a78e9c9abf8837f7501195de5e790cd86e1c29b4c74b5f63fa2e50`，日志 `mutants.log` `49c7e3c0d005a874f63484685ab90b21e58d69028d368ed5b67090beabd05a93`）：C01、C02 的用例在旧代码上失败；变异体 6 个（核对不看次数、成功时不看次数、没有答复时不看次数、写 `jobState` 不计次数、只有写入非空状态才计次数、重试的 404 不经 `jobGone`），4 个被抓到，2 个存活；B 类 web 单元测试 852 个全部通过（回执 216 个），`tsc --noEmit`、prettier、eslint 退出码 0，manifest PASS。第一次启动被批次自己的守卫拦下（`pgrep` 匹配到了正在运行的审核进程命令行里的 `run_gates.py` 字样），改成只匹配解释器启动的门禁脚本后重跑，`run.sh` 的哈希是改后的。
+- 第二批（`r2/run.sh` `f161a993f79811b6a48b76aac85383854966f34dbd72f9a537bae9e2cbe830a9`，输出 `r2/run.out` `f74b9fec1ed72536e59797a73155bbcd72b016825c4dd8958bdbe6e5c798ede1`，`r2/mutants.py` `41ea1e6e6ff4e3b8442365b8a8540e55d573c26c83a9fbf74f59071c4cf55871`，日志 `r2/mutants.log` `aad5c6017a6e10c5a5cece885dbd5b79135411b014b2762eb5c562ea7be9c81f`）：补了“存入又在处理”的用例（在旧代码上失败），只重跑两个存活的：“只有写入非空状态才计次数”被它抓到；“重试的 404 不经 `jobGone`”仍存活（下一条）。其余 4 个代码没动、用例只增不减，不重跑。B 类 web 单元测试 853 个全部通过（回执 217 个），`tsc --noEmit`、prettier、eslint 退出码 0，manifest PASS。
+- 存活的一个是等价的，按代码逐条列出能让任务读在外、排着或在核对的入口：提供重试要求任务读到 `failed`、存入的失败项是任务标的、不在重查、不在重试中。那时：任务读的答复只会要读存入；存入读到失败时因 `jobRead` 为真不读任务；首页恢复只为 `jobState` 为空（`unread`）或重查中的回执读任务；`askAgain` 只来自任务读的失败或 404 的核对，前者要有之后的任务读（上面三处都不会发起），后者在读到 `failed` 写过一次以后不再生效；重试进行中首页恢复对这张回执什么也不读。所以重试的 404 到达时没有可中止、可丢掉的任务读，`jobGone` 多做的几步都落空，结果相同。保留它是为了让“任务不存在”只有一个处理处，不是为了修某个交错；C02 上一次的错误在于论证漏了没有答复的旧核对，这一次由次数规则关上，且上面逐条列出了入口。
+
+**审核轮数。** 不重置：这是所有者授权的最后一次修复，之后只做一次收口复核（审 `998959d6` 以后的修复差异与本记录）；有任何高、中级问题即维持 BLOCKED，不再修补。
