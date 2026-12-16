@@ -316,6 +316,23 @@ def test_a_cell_s_text_keeps_its_lines_code_and_images_as_text(cell: str, text: 
 
 
 @pytest.mark.parametrize(
+    ("custom", "container"),
+    [("1<x-value>2</x-value>3", "1<div>2</div>3"), ("<del>1<x-v>2</x-v></del>3", "<del>1<div>2</div></del>3"),
+     ("<x-a>1</x-a><x-a><b>2</b></x-a>", "<div>1</div><div><b>2</b></div>")],
+)  # fmt: skip
+def test_a_custom_element_in_a_cell_is_a_line_as_a_container_is(custom: str, container: str) -> None:
+    """The S3 fix reads a custom element as a container (closing check C-F01); so does a cell (ADR-057 point 3):
+    its text a line of its own, the marks where a <div> has them (landing review R1 F03)."""
+
+    def entry(cell: str) -> dict[str, Any]:
+        found: dict[str, Any] = table(f"<table><tr><td>{cell}<td>b</table>")["attrs"]["cells"][0][0]
+        return found
+
+    assert entry(custom) == entry(container)
+    assert "\n" in entry(custom)["text"]
+
+
+@pytest.mark.parametrize(
     ("html", "expected"),
     [
         ("<table role=presentation><tr><td>a<td>b</table>", [("paragraph", "a"), ("paragraph", "b")]),
@@ -665,9 +682,12 @@ def test_the_body_is_never_in_math_nor_scored_by_what_math_does_not_show() -> No
     [("<p><math><mi>x</mi><annotation-xml>" + "q" * 1001 + "</annotation-xml></math></p>", False),
      ("<img src=/i.png alt='" + "a" * 1001 + "'>", True), ("<img src=/i.png alt='" + "a" * 1000 + "'>", False),
      ("<p>" + "w" * 500 + "</p><p>" + "w" * 500 + "</p>", True), ("<p>" + "w" * 500 + "</p>" + "w" * 499, False),
+     ("<x-a>" + "w" * 500 + "</x-a><x-a>" + "w" * 500 + "</x-a>", True),
+     ("<x-a>" + "w" * 500 + "</x-a>" + "w" * 499, False),
      ("<pre>  " + "w" * 999 + "</pre>", True), ("<pre> " + "w" * 999 + "</pre>", False),
      ("<math><mi>x</mi><annotation-xml><h2>h</h2><table><tr><td>1<td>2</table></annotation-xml></math>", False)],
-    ids=["an annotation", "an alt past", "an alt at", "lines past", "lines at", "code past", "code at", "in math"],
+    ids=["an annotation", "an alt past", "an alt at", "lines past", "lines at", "custom lines past", "custom lines at",
+         "code past", "code at", "in math"],
 )  # fmt: skip
 def test_a_cell_lays_out_the_page_by_its_text_as_read(cell: str, laid_out: bool) -> None:
     """ADR-057 point 2: a cell's text (as point 3 reads it) of more than 1000 characters, or a heading or a table in it
@@ -1124,6 +1144,19 @@ def test_a_formula_named_the_main_is_read_from_its_block() -> None:
     math = "<math display=block role=main><mi>x</mi><annotation encoding='application/x-tex'>" + "t" * 20
     assert _kinds(f"<div>{math}</annotation></math><p>旁注</p></div><aside><p>其他十个字其他十个字</p></aside>") == [
         ("math", "t" * 20), ("paragraph", "旁注")]  # fmt: skip
+
+
+def test_an_inline_formula_named_the_main_is_read_from_its_block() -> None:
+    """The main the page names inline is the body alone (the S3 fix, closing check C-F02), but not a formula: it is read
+    whole, its TeX and its MathML, from the block it is in, as one shown as a block is (landing review R1 F02)."""
+    tex = "\\frac{a}{b}" * 3
+    found = cleaned(f"<div><p>注<math role=main><mi>x</mi><annotation encoding='application/x-tex'>{tex}</annotation>"
+                    "<annotation-xml><div>不是正文</div></annotation-xml></math></p></div>")  # fmt: skip
+    assert [(b["type"], b["text"]) for b in found] == [("paragraph", "注" + tex)]
+    (mark,) = found[0]["attrs"]["marks"]
+    assert (mark["type"], mark["notation"], mark["start"], mark["end"]) == ("math", "tex", 1, 1 + len(tex))
+    assert mark["mathml"].startswith("<math")
+    assert "<annotation-xml><div>不是正文</div></annotation-xml>" in mark["mathml"]
 
 
 def test_a_formula_is_read_once_however_deep_the_candidates(monkeypatch: pytest.MonkeyPatch) -> None:

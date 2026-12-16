@@ -510,11 +510,12 @@ def _root(soup: BeautifulSoup, data: Container[int]) -> Tag:
     paragraph, quote, code or heading it is in, through any wrapper (an article in a quote, a main that is a <pre>, a
     quote in a <div> in a heading); an inline element (a span around paragraphs) read whole from the block or container
     around it, as its text runs on with the text around it (step 4), unless the page names it its main: then it is
-    the body, in a paragraph or a heading too (closing check C-F02), not in code, read whole as written (D11)."""
+    the body, in a paragraph or a heading too (closing check C-F02), not in code, read whole as written (D11), and not
+    a formula, read whole from its block as any formula is (ADR-057; landing review R1 F02)."""
     whole = soup  # the whole page, outside its <body> too, as its candidates are found in it (a browser moves what
     # follows </body> into the body)
     found = _found(soup, whole)
-    if _flows(found) and found.get("role") == "main" and found.find_parent("pre") is None:
+    if _flows(found) and found.name != "math" and found.get("role") == "main" and found.find_parent("pre") is None:
         return found
     outer: Tag | None = None
     node: PageElement | None = found
@@ -612,7 +613,7 @@ class _Inline:
         if self.cell and node.name == "img":  # its text equivalent (a ✓ in a comparison table), in its line
             self.add(_collapsed(str(node.get("alt") or "")))
             return
-        lined = self.cell and _is_block(node)  # a block in a cell: a line of its own
+        lined = self.cell and _parts(node)  # a block in a cell, a custom element too (R1 F03): a line of its own
         if lined:
             self.line()
         start = self.length
