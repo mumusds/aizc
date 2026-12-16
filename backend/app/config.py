@@ -138,13 +138,43 @@ class HostModel(BaseModel):
 
 
 class RecordingEndpoint(BaseModel):
-    """A recording endpoint a remote entry may reach although its address is not public, for development and tests
-    only (ADR-028 point 6). Exact address and port, so other services on the same address stay out of reach."""
+    """A recording endpoint a remote entry (ADR-028 point 6) or the fetcher (ADR-047 point 5) may reach although its
+    address is not public, for development and tests only. Exact address and port, so other services on the same
+    address stay out of reach."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     ip: IPvAnyAddress
     port: int = Field(ge=1, le=65535)
+
+
+# A DNS name: labels as RFC 1123 has them, with _ too (Compose names services with it, and its DNS answers for them),
+# and a final root dot, which keeps the resolver's search domains off an absolute name.
+LABEL = r"[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?"
+HOST_NAME = re.compile(rf"(?=.{{1,253}}\.?\Z){LABEL}(?:\.{LABEL})*\.?")
+
+
+class ProxyEndpoint(BaseModel):
+    """The egress proxy the fetcher goes out through (ADR-049): a host name or IP address on the deployment's internal
+    network, and its port. Its own address is not held to the public-address rules: the deployment gives it."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    host: str
+    port: int = Field(ge=1, le=65535)
+
+    @field_validator("host")
+    @classmethod
+    def _host(cls, value: str) -> str:
+        """A host name, or an IP address without a zone: ipaddress takes any text after % as an IPv6 zone."""
+        try:
+            ipaddress.ip_address(value)
+        except ValueError:
+            if not HOST_NAME.fullmatch(value):
+                raise ValueError("host must be a host name or an IP address") from None
+        if "%" in value:
+            raise ValueError("host must be an IP address without a zone")
+        return value
 
 
 def secret_key_bytes(text: str) -> bytes | None:
@@ -173,9 +203,18 @@ class AppConfig(BaseModel):
     # Recording endpoints remote entries may reach although not public. Empty in production; only for development
     # and tests (ADR-028 point 6).
     egress_test_allow: tuple[RecordingEndpoint, ...] = ()
+    # Test sites the fetcher may reach although not public, on their own port. Empty in production; only for
+    # development and tests (ADR-047 point 5). Apart from egress_test_allow: neither list lets the other's through.
+    fetch_test_allow: tuple[RecordingEndpoint, ...] = ()
+    # The egress proxy every fetch goes out through, by CONNECT to the address the fetcher checked (ADR-049). Without
+    # it the fetcher connects directly: development and tests only, as the production worker has no way out but this.
+    egress_proxy: ProxyEndpoint | None = None
     # The server's encryption key for the model keys users enter (ADR-036 point 1; docs/21 section 4): 32 random
     # bytes in standard Base64. Without it no model key can be saved. Kept apart from database backups.
     secret_key: SecretStr | None = None
+    # The directory that holds stored originals, pages and images (ADR-048 point 1): absolute, owned by the program's
+    # user, 0700, on a volume of its own. Without it nothing can be stored.
+    object_store_path: Path | None = None
 
     _database_url = field_validator("database_url")(_check_database_url)
 
@@ -186,6 +225,13 @@ class AppConfig(BaseModel):
         # found when the program starts, not when the first key cannot be saved.
         if value is None or secret_key_bytes(value.get_secret_value()) is None:
             raise ValueError("secret_key must be 32 bytes in standard Base64")  # never the value
+        return value
+
+    @field_validator("object_store_path")
+    @classmethod
+    def _object_store_path(cls, value: Path | None) -> Path | None:
+        if value is not None and not value.is_absolute():
+            raise ValueError("object_store_path must be an absolute path")
         return value
 
     @property

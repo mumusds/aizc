@@ -16,7 +16,7 @@ from typing import Any
 
 import httpx2 as httpx
 import pytest
-from conftest import Account, Contract, LiveDatabase, bearer, browser, sign_in, writes
+from conftest import Account, Contract, LiveDatabase, Stages, bearer, browser, sign_in, writes
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from jsonschema import Draft202012Validator, FormatChecker
@@ -100,12 +100,13 @@ def saver(live_app: FastAPI, live_db: LiveDatabase, make_account: Callable[..., 
 
 
 @pytest.fixture
-def run_jobs(live_db: LiveDatabase) -> Iterator[Callable[[], None]]:
-    """Runs the worker's pipeline handlers until no job is left to take."""
+def run_jobs(live_db: LiveDatabase, stages: Stages) -> Iterator[Callable[[], None]]:
+    """Runs the save's stages (conftest.stages) until no job is left to take."""
     engine = create_db_engine(live_db.app_url, pool_size=2)
+    handlers = stages(engine)
 
     def run() -> None:
-        while worker.cycle(engine, pipeline.HANDLERS, timedelta(seconds=30)):
+        while worker.cycle(engine, handlers, timedelta(seconds=30)):
             pass
 
     yield run
@@ -413,7 +414,10 @@ def test_a_link_keeps_the_brackets_it_opened_and_a_bad_item_fails_alone(
     run_jobs()
     status = saver.status(receipt["ingestion_id"])
     assert status["status"] == "partial"
-    assert [(i["status"], i["warnings"]) for i in status["items"]] == [("failed", ["ITEM_FAILED"]), ("succeeded", [])]
+    assert [(i["status"], i["warnings"]) for i in status["items"]] == [
+        ("failed", ["ITEM_FAILED"]),
+        ("needs_action", ["FETCH_BLOCKED"]),  # made; its page not fetched: 2001:db8::/32 is no public address
+    ]
     assert saver.rows("SELECT input_url FROM ingestion_items WHERE ingestion_id = %s ORDER BY ordinal",
                       receipt["ingestion_id"]) == [(wiki,), (ipv6,)]  # fmt: skip
     assert saver.rows("SELECT original_url FROM resources WHERE workspace_id = %s", saver.account.workspace_id) == [

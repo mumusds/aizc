@@ -17,8 +17,9 @@ that did, in the transaction that stores its tags. What is taken is stored on ea
 AI (`assignment_source='ai'`, with the confidence), none the resource has from its user (same key); of suggestions with
 one key, the first. The evidence is only checked: there is no column for it.
 
-No model (none routed, AI off, the content may go nowhere), a resource gone or a save changed since: nothing is
-generated, and the user's tags and note stay as the ingest job wrote them. A connector's entry has the job wait (T052).
+No model (none routed, AI off, the content may go nowhere), a resource gone, a save changed since or cancelled (a job
+an administrator retried after the cancel, ADR-050 point 5): nothing is generated, and the user's tags and note stay as
+the ingest job wrote them. A connector's entry has the job wait (T052).
 A model that gives no reply to read (not reached, timed out, an answer not 2xx or missing what a generation gives) has
 the job tried again later, as its attempts allow; any other refusal (a budget, a policy) fails it.
 """
@@ -85,7 +86,8 @@ READ_SAVE = text(
               (SELECT COALESCE(us.ai_output_locale, s.output_locale, u.locale) FROM users u
                LEFT JOIN user_settings us ON us.workspace_id = :ws AND us.user_id = u.id
                LEFT JOIN ai_settings s ON s.workspace_id = :ws
-               WHERE u.id = :user) AS locale"""
+               WHERE u.id = :user) AS locale,
+              (SELECT g.state FROM ingestions g WHERE g.workspace_id = :ws AND g.id = :id) AS saved"""
 )
 
 
@@ -199,14 +201,27 @@ def _checked(w: jobs.Writes | Connection, ws: UUID, run: UUID | None, valid: boo
         w.execute(CHECKED, {"ws": ws, "run": run, "valid": valid})
 
 
+LOCK_SAVE = text("SELECT state FROM ingestions WHERE workspace_id = :ws AND id = :id FOR UPDATE")
+
+
 def _store(
-    w: jobs.Writes, ws: UUID, run: UUID | None, resources: Sequence[UUID], suggested: Sequence[Suggested]
+    w: jobs.Writes,
+    ws: UUID,
+    ingestion: UUID,
+    run: UUID | None,
+    resources: Sequence[UUID],
+    suggested: Sequence[Suggested],
 ) -> None:
     """The call's output passed; each suggested tag on each resource, from AI, unless the resource has it from its
     user, with this reply's confidence (one the AI gave it before takes the new one, unless locked: R6-03); in key
-    order. The resources are locked first, in id order, as a save merging into one locks it before it writes its
-    user's tags (pipeline._merge, pipeline._tag): a user's tag and the AI's of one key never both stand."""
+    order. The save's row is locked first, as cancelIngestion and the fetch job take it before the save's jobs and
+    resources (ADR-050), so a cancel that trashes them never waits on this in a circle; then the resources, in id
+    order, as a save merging into one locks it before it writes its user's tags (pipeline._merge, pipeline._tag): a
+    user's tag and the AI's of one key never both stand. A save found cancelled under its lock has nothing stored."""
+    saved = w.execute(LOCK_SAVE, {"ws": ws, "id": ingestion}).scalar_one_or_none()
     _checked(w, ws, run, True)
+    if saved == "cancelled":
+        return
     w.execute(
         text("SELECT id FROM resources WHERE workspace_id = :ws AND id = ANY(:ids) ORDER BY id FOR UPDATE"),
         {"ws": ws, "ids": sorted(set(resources))},
@@ -283,14 +298,16 @@ def run(engine: Engine, config: AppConfig, job: jobs.Claimed, *, fake: Fake | No
         set_context(conn, workspace_id=ws, user_id=UUID(str(job.payload["requested_by"])))
         row = conn.execute(READ_SAVE, {"ws": ws, "id": ingestion, "user": job.payload["requested_by"]}).one()
     resources = sorted(row.made)
-    if not resources:
+    if not resources or row.saved == "cancelled":  # a job an administrator retried after the cancel asks nothing
         return worker.Done()
     while _spent(engine, job) < TRIES:  # none left: the job's replies were not taken as often as it may ask
         got = _ask(engine, config, job, resources, row.locale, fake)
         if not isinstance(got, Answer):
             return got
         if got.suggested is not None:
-            store = functools.partial(_store, ws=ws, run=got.run, resources=resources, suggested=got.suggested)
+            store = functools.partial(
+                _store, ws=ws, ingestion=ingestion, run=got.run, resources=resources, suggested=got.suggested
+            )
             return worker.Done(write=store)
         _dropped(engine, job, got.run)
     return worker.Fail(INVALID_OUTPUT)  # its warning is the job's end's (pipeline._intent_ended), the reaper's too
