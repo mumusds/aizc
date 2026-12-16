@@ -1262,3 +1262,36 @@ def test_a_page_whose_charset_was_written_quoted_is_read_in_it(
     ((made_id, _, _, ast, *_),) = versions(saver)
     assert [block["text"] for block in canonical.walk(ast["blocks"])] == [text]
     assert resource(saver, url)[1:3] == ("ready", made_id)
+
+
+def test_a_failure_written_back_once_the_lease_was_lost_while_it_waited_writes_nothing(
+    saver: Saver, site: Site, run: Callable[..., None], engine: Engine, config: AppConfig
+) -> None:
+    """The attempt fails for good (the original is no page: NOT_HTML) and the handler returns that; its write-back (the
+    job failed, and with it the resource and the item: when_failed) waits for the resource's row another transaction
+    holds, and the heartbeat finds the lease lost meanwhile. Though the database still holds the lease, the worker's
+    check under the locks (worker._before_commit, ADR-050 point 2) sees it and rolls the write-back back whole: the job,
+    the resource and the save as they were (ADR-058; landing review R2-F01)."""
+    url = fetched(saver, site, run, b"plain text", ("Content-Type", "text/plain"))
+    made, *_ = resource(saver, url)
+    ((*_, ingestion, _, _, _),) = jobs_of(saver)
+    events: list[threading.Event] = []
+    returned: list[worker.Outcome] = []
+
+    def handled(claimed: jobs.Claimed, lost: threading.Event) -> worker.Outcome:
+        events.append(lost)
+        outcome = extracting.run(engine, config, claimed, lost)
+        returned.append(outcome)
+        return outcome
+
+    handlers = {extracting.EXTRACT: worker.Handler(handled)}
+    with saver.db.admin() as holder, holder.transaction():
+        holder.execute("SELECT 1 FROM resources WHERE id = %s FOR UPDATE", (made,))
+        cycled = behind(saver, holder, lambda: worker.cycle(engine, handlers, timedelta(seconds=30)))
+        # the handler has returned: what waits for the lock is the write-back of its failure
+        assert [(type(outcome), getattr(outcome, "code", None)) for outcome in returned] == [(worker.Fail, "NOT_HTML")]
+        events[0].set()  # the worker's own event: its heartbeat finds the lease lost
+    assert cycled.finish()
+    assert [row[1:4] for row in jobs_of(saver)] == [("running", 1, None)]
+    assert resource(saver, url)[1:3] == ("partial", None)
+    assert saver.status(str(ingestion))["status"] == "processing"

@@ -387,14 +387,16 @@ def get_ingestion(
 
 
 def fetching_now(state: str, error_code: str | None, fetch_job: str | None, job_code: str | None) -> str:
-    """An item's state as its fetch job has it now, when the item has not caught up with it (ADR-050), the job's
-    state and error code given; once its page is kept, its extract job's (ADR-058), which ends it in turn, the fetch
-    having succeeded. An administrator (admin_job_action) cancelled the job while the item waited for it: cancelled.
-    Or queued it again after it failed for good, and the worker has not taken it back yet (pipeline.reopen_fetch):
-    processing; and cancelled it then, before the worker did: cancelled. A retry clears the job's error code, which a
-    cancel leaves as it is; a job taken again that failed before it took its item back has a code no handler gives
-    (the worker's handler_error, or reaping's lease_expired). A job that blocked and was cancelled keeps the reason it
-    blocked with, a fetch's, and its item, which had ended, keeps its state."""
+    """An item's state as its fetch job has it now, when the item has not caught up with it (ADR-050), the job's state
+    and error code given; once its page is kept, its extract job's (ADR-058), which ends it in turn, the fetch having
+    succeeded: an item waiting for its first extraction is processing (cancelled once an administrator cancels that
+    job); one that failed for good ended its item, which a retry of it leaves ended (ADR-058 point 3). An administrator
+    (admin_job_action) cancelled the job while the item waited for it: cancelled. Or queued it again after it failed for
+    good, and the worker has not taken it back yet (pipeline.reopen_fetch): processing; and cancelled it then, before
+    the worker did: cancelled. A retry clears the job's error code, which a cancel leaves as it is; a job taken again
+    that failed before it took its item back has a code no handler gives (the worker's handler_error, or reaping's
+    lease_expired). A job that blocked and was cancelled keeps the reason it blocked with, a fetch's, and its item,
+    which had ended, keeps its state."""
     if state == "processing" and fetch_job == "cancelled":
         return "cancelled"
     if state == "needs_action" and error_code == FETCH_BLOCKED:
@@ -494,15 +496,16 @@ def cancel_ingestion(
     """Stops a save still in progress (ADR-040, J04, ADR-050 point 5).
 
     In progress is what getIngestion shows as accepted or processing: the save is accepted or processing, or it failed
-    and its first job is queued again (retried), or an item's fetch or extract job is (fetching_now). The save's row
-    first, then its jobs' (the order the worker's write-backs take them in): the save, and each job not yet ended,
-    become cancelled (a running job's lease cleared, so its write-back is rolled back whole); so do its items with work
-    left (CANCEL_ITEMS). The first job's writes and its end are one transaction, so a cancel comes either before them
-    (nothing is made) or after; after, the save is in progress only while its articles' pages are fetched and read
-    (ADR-050, ADR-058: its extract jobs are its jobs too), and what it made goes to the trash when the caller may delete
-    and no one else has a hand in it (TRASH); a caller that may only save leaves it. A save done is 409. One already
-    shown cancelled is answered 200 (a repeat whose answer was lost; or its first job was cancelled by an administrator,
-    and the rest of it is cancelled now); another workspace's, or none, 404.
+    and its first job is queued again (retried), or an item's fetch job is (fetching_now; an extract job queued again
+    after it failed for good leaves its item ended: ADR-058 point 3). The save's row first, then its jobs' (the order
+    the worker's write-backs take them in): the save, and each job not yet ended, become cancelled (a running job's
+    lease cleared, so its write-back is rolled back whole); so do its items with work left (CANCEL_ITEMS). The first
+    job's writes and its end are one transaction, so a cancel comes either before them (nothing is made) or after;
+    after, the save is in progress only while its articles' pages are fetched and read (ADR-050, ADR-058: its extract
+    jobs are its jobs too), and what it made goes to the trash when the caller may delete and no one else has a hand in
+    it (TRASH); a caller that may only save leaves it. A save done is 409. One already shown cancelled is answered 200
+    (a repeat whose answer was lost; or its first job was cancelled by an administrator, and the rest of it is cancelled
+    now); another workspace's, or none, 404.
     """
     conn, p = ctx.conn, ctx.principal
     params = {"ws": p.workspace_id, "id": ingestion_id}
