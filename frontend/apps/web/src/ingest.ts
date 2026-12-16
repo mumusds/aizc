@@ -15,15 +15,22 @@
 // The receipts live in this page's memory, for the user and workspace they were made in, not in the home page: they
 // are there again after going to another page and back, and after the same user signs in to the same workspace
 // again (their drafts to be put back, never retried: another session); another user or workspace drops them, unsent.
-// Their items are followed by the page too, whichever page shows, until each ingestion ends or ten minutes pass.
+// Their items are followed by the page too, whichever page shows, until each ingestion ends or an hour passes (a fetch's
+// retries wait up to an hour, ADR-053).
 // A receipt not settled (sending, unknown, or not saved with its draft not back in the bar) is never pushed out by
 // newer ones: only the settled ones beyond twelve are.
 // A save that ended with items it did not make has one remedy at a time (ADR-040): its job's retry (retryJob) when the
 // job failed for good with attempts left, within a day and in the same account and workspace; else its draft put back
 // into the bar, to be changed and saved anew (an item failed for its own data, the attempts spent, or the day over).
-// After a retry, whatever its answer, the save is read and followed again; one still in progress when its ten minutes
-// are over is read and followed again when the home page shows again.
+// After a retry, whatever its answer, the save is read and followed again; one still in progress when its hour is over
+// is read and followed again when the home page shows again.
+// An item whose page was not to be had (FETCH_BLOCKED: its link saved, ADR-050) has remedies of its own (ADR-053): its
+// page fetched again (refreshResource), in the session that saved it, until the server says there is nothing more to
+// fetch; or its link kept as it is, on this receipt only (nothing is sent). A save whose only items not made are such
+// does not wait for the user, and its draft is not offered back (Receipts.tsx: only failed items wait, and the remedy
+// is on the first of them): its links are saved.
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import { ApiFailure } from './api.ts';
 import { type Call, useApi, useSession } from './session.tsx';
 
@@ -86,6 +93,13 @@ export interface Receipt {
   // After a retry, read before any remedy (ADR-040): 'job', its job and then its save (the retry refused or not
   // answered); 'save', its save (queued again). A save read begun at 'save' ends it.
   recheck: 'job' | 'save' | null;
+  // Of its items whose page was not to be had (ADR-053): those asked to be fetched again, each until a status read
+  // begun after the answer lands (`after`: the reads begun by the answer; null till it comes), and while the click
+  // waits for its session check (`asking`: the click's number; a read that finds the item no longer blocked spends
+  // it); those the server said have nothing more to fetch (409, 404); those the user kept as their link.
+  refreshing: { item: string; after: number | null; asking?: number }[];
+  refused: string[];
+  linkOnly: string[];
 }
 
 /** What getJob says of a save's job that the receipt needs. */
@@ -101,18 +115,25 @@ export const READ_WAIT_MS = 10_000; // a status read with no answer by then is g
 export const CHECK_AGAIN_MS = 5000; // whose session it is, asked again after a check that got no answer
 const REFUSED = new Set([400, 413, 422]); // the same payload is refused again: it was not, and will not be, written
 const ENDED = new Set(['completed', 'partial', 'failed', 'cancelled']);
-// getIngestion: at once, then each second for ten seconds, then every three, for ten minutes at most.
+// getIngestion: at once, then each second for ten seconds, every three for ten minutes, then every thirty, for an hour
+// at most (ADR-053).
 export const POLL_FIRST_MS = 1000;
 export const POLL_LATER_MS = 3000;
-export const POLL_FOR_MS = 10 * 60 * 1000;
+export const POLL_SLOW_MS = 30_000;
+export const POLL_FAST_FOR_MS = 10 * 60 * 1000;
+export const POLL_FOR_MS = 60 * 60 * 1000;
 export const ATTEMPTS_MAX = 12; // a job's attempts in all, its user's retries included (ADR-040)
 const AGAIN = new Set(['queued', 'retry_wait', 'running']); // a job queued again (by a retry from elsewhere)
 // getJob's 404, not a job state: the job's row was cleared after its retention (docs/16); only saving again is left
 const GONE = 'gone';
 const OWN_FAILURE = 'ITEM_FAILED'; // an item that failed for its own data, not for its job's failure (ADR-040)
+const FETCH_BLOCKED = 'FETCH_BLOCKED'; // an article whose page was not to be had: its link saved (ADR-050)
+/** An item whose page was not to be had: made, its link saved, its page wanted (ADR-053). */
+export const blocked = (item: IngestionItem) => item.status === 'needs_action' && item.warnings.includes(FETCH_BLOCKED);
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 let numbered = 0; // receipts are numbered across the page's sessions, so kept ones never meet another's number
+let clicks = 0; // the clicks of "retry" on a blocked item (ADR-053), numbered: a spent one sends nothing
 let begun = 0; // status reads are numbered as they begin: a later one's answer is as new as an earlier one's, or newer
 
 /** The receipts of this page, for the user and workspace they belong to; a change of either empties it. */
@@ -127,6 +148,9 @@ const store = {
   confirm: null as ((go: () => void, not: (unanswered: boolean) => void) => void) | null,
   visits: 0, // the home page's visits, numbered: a receipt made in this visit shows before the check
   verified: null as number | null, // the session the server last said these receipts belong to
+  // in the browser's back-forward cache, or back from it and its session not checked since (ADR-053 point 6): nothing
+  // is read, a late answer included (R8-02); the check, once answered, resumes what is followed
+  held: false,
   current: null as (() => number) | null, // the page's session, to tie each status read to the one it was made in
   timers: new Map<number, { timer: ReturnType<typeof setTimeout>; session: number }>(),
   reads: new Map<number, { read: AbortController; session: number }>(),
@@ -156,8 +180,9 @@ function forget() {
 }
 /**
  * When the home page shows: following stops while no one is signed in (a 401), and the same user and workspace signing
- * in again resumes it; a save still in progress after its ten minutes is read and followed ten minutes more, and a
- * failed save's job is read if it is not known (ADR-040).
+ * in again resumes it; a save still in progress, or one with an item fetched again and not read since, is followed an
+ * hour from now, read at once and each second at first (ADR-053 point 6), and a failed save's job is read if it is not
+ * known (ADR-040).
  */
 function resume() {
   const session = store.current?.() ?? -1;
@@ -177,30 +202,53 @@ function resume() {
     const ended = receipt.status !== null && ENDED.has(receipt.status.status);
     // in progress, or failed while its job runs again (or what was read of it is older than its job's end)
     const failedButQueued = receipt.status?.status === 'failed' && AGAIN.has(receipt.jobState?.state ?? '');
-    const goingOn = !ended || failedButQueued || stale(receipt);
+    // an item fetched again (ADR-053) whose save was not read since the answer (the session ended, or its hour did):
+    // what was read of it is from before, and the item has no remedy till it is read
+    const refetched = receipt.refreshing.some((x) => x.after !== null);
+    const goingOn = !ended || failedButQueued || stale(receipt) || refetched;
     const unread = receipt.status?.status === 'failed' && receipt.jobState === null; // its job not known yet
-    if (!goingOn && !unread) continue;
-    // ten minutes more from now for one past them, a read or a timer of this session still to come included (it goes
-    // on then); its job, if read now and queued again, is followed
-    if (Date.now() >= receipt.deadline) update(receipt.id, () => ({ deadline: Date.now() + POLL_FOR_MS }));
-    if (store.timers.has(receipt.id) || store.reads.has(receipt.id)) continue;
-    if (goingOn) follow(receipt.id, ingestion, 0);
-    else readJob(receipt.id, session);
+    if (goingOn) {
+      // an hour from now, its reads timed from now: a read of this session on its way goes on, and the next one is
+      // timed so; else it is read at once (follow replaces a timer still to come)
+      update(receipt.id, () => ({ deadline: Date.now() + POLL_FOR_MS }));
+      if (!store.reads.has(receipt.id)) follow(receipt.id, ingestion, 0);
+    } else if (unread) {
+      // an hour more from now for one past it, a read or a timer of this session still to come included (it goes on
+      // then); its job, if read now and queued again, is followed
+      if (Date.now() >= receipt.deadline) update(receipt.id, () => ({ deadline: Date.now() + POLL_FOR_MS }));
+      if (!store.timers.has(receipt.id) && !store.reads.has(receipt.id)) readJob(receipt.id, session);
+    }
   }
 }
 /**
  * Not settled: its outcome or its draft still waits for the user; so does a saved one still in progress (it may yet
- * fail), or one that did not make all its items, its draft not back in the bar (ADR-040).
+ * fail), or one that did not make all its items, its draft not back in the bar (ADR-040). A partial one whose items not
+ * made are all pages not to be had (none failed) waits no more: their links are saved; but one with an item asked to
+ * be fetched again and not read since does, its outcome to come (ADR-053 point 5).
  */
 export const unsettled = (r: Receipt) =>
   r.phase === 'sending' ||
   ((r.phase === 'unknown' || r.phase === 'offline' || r.phase === 'refused') && !r.back) ||
+  (r.phase === 'saved' && r.refreshing.length > 0) ||
   (r.phase === 'saved' &&
     !r.back &&
     (r.status === null ||
       !ENDED.has(r.status.status) ||
       r.status.status === 'failed' ||
-      r.status.status === 'partial'));
+      (r.status.status === 'partial' && r.status.items.some((item) => item.status === 'failed'))));
+
+/**
+ * A receipt past the latest twelve that waits no more goes (ADR-053 point 5): settled, and its draft not in the bar
+ * (leaving the home page, its receipt offers it again: reopen; the bar is not kept across pages). Whether it went.
+ */
+function letGo(id: number): boolean {
+  const at = store.receipts.findIndex((r) => r.id === id);
+  const receipt = store.receipts[at];
+  if (!receipt || at < RECEIPTS_KEPT || unsettled(receipt) || receipt.back) return false;
+  stop(id);
+  change(store.receipts.filter((r) => r.id !== id));
+  return true;
+}
 /**
  * A failed save read before its job ran again and ended: the job says it is done (not failed, not queued again), yet an
  * item its failure marked (no ITEM_FAILED of its own) is still shown failed. It is read again.
@@ -213,8 +261,21 @@ const stale = (r: Receipt) =>
   !AGAIN.has(r.jobState.state) &&
   r.status.items.some((item) => item.status === 'failed' && !item.warnings.includes(OWN_FAILURE));
 
-/** Follows a saved receipt's items: at once, then each second for ten seconds, then every three, until it ends. */
+/**
+ * Follows a saved receipt's items until it ends: at once, then each second for ten seconds, every three for ten
+ * minutes, then every thirty, the times counted from when its hour began.
+ */
+/**
+ * How long till a receipt's next read, by how far into its hour it is (ADR-053): each second for ten seconds, every
+ * three for ten minutes, then every thirty. A read asked again of its job starts at every three (`first`).
+ */
+function pollWait(receipt: Receipt, first = POLL_FIRST_MS): number {
+  const since = Date.now() - (receipt.deadline - POLL_FOR_MS);
+  return since < 10 * POLL_FIRST_MS ? first : since < POLL_FAST_FOR_MS ? POLL_LATER_MS : POLL_SLOW_MS;
+}
+
 function follow(id: number, ingestion: string, wait: number, session = store.current?.() ?? -1) {
+  if (store.held) return; // the home page's check resumes it (R8-02)
   clearTimeout(store.timers.get(id)?.timer); // one timer for a receipt at a time
   const timer = setTimeout(() => {
     store.timers.delete(id);
@@ -231,13 +292,8 @@ function follow(id: number, ingestion: string, wait: number, session = store.cur
     const number = (begun += 1);
     const again = () => {
       const now = find(id);
-      if (!now || Date.now() >= now.deadline) return; // cleared, pushed out, or past its ten minutes
-      follow(
-        id,
-        ingestion,
-        Date.now() < now.deadline - POLL_FOR_MS + 10 * POLL_FIRST_MS ? POLL_FIRST_MS : POLL_LATER_MS,
-        session,
-      );
+      if (!now || Date.now() >= now.deadline) return; // cleared, pushed out, or past its hour
+      follow(id, ingestion, pollWait(now), session);
     };
     store
       .call<IngestionStatus>('GET', `/ingestions/${ingestion}`, undefined, { signal: read.signal })
@@ -248,9 +304,21 @@ function follow(id: number, ingestion: string, wait: number, session = store.cur
           // in progress again: what was read of its job before is no longer so (read again if it ends failed)
           update(id, (r) => {
             const recheck = stage === 'save' && r.recheck === 'save' ? null : r.recheck;
-            return ENDED.has(status.status) ? { status, recheck } : { status, recheck, jobState: null };
+            // an item asked to be fetched again is shown as this read has it, once the read began after the answer; one
+            // whose click still waits for its session check, as soon as it is no longer blocked (fetched again
+            // elsewhere): the click is spent, and if it is blocked again the user decides again (R7-02)
+            const refreshing = r.refreshing.filter(
+              (x) =>
+                (x.after === null || number <= x.after) &&
+                !(x.asking !== undefined && !status.items.some((one) => one.id === x.item && blocked(one))),
+            );
+            return ENDED.has(status.status)
+              ? { status, recheck, refreshing }
+              : { status, recheck, refreshing, jobState: null };
           });
           share(status, number);
+          // read so and past the latest twelve, it goes if it waits no more (letGo); no other receipt goes here
+          if (letGo(id)) return;
           if (!ENDED.has(status.status)) again();
           // whether its job can be retried, unless it was just read as failed for good, or as no longer there
           else if (status.status === 'failed' && !jobRead(find(id))) readJob(id, session);
@@ -263,7 +331,7 @@ function follow(id: number, ingestion: string, wait: number, session = store.cur
           if (failure instanceof ApiFailure && failure.status === 404) {
             // No such save for the browser's session: the browser is another account's now (signed in in another
             // tab), or its record is gone. The session is checked: another account's, this account's receipts go;
-            // this one's, following stops; no answer, it is read again in its ten minutes.
+            // this one's, following stops; no answer, it is read again in its hour.
             store.confirm?.(
               () => {},
               (unanswered) => {
@@ -327,7 +395,7 @@ const jobRead = (r: Receipt | undefined) =>
  */
 function readJob(id: number, session: number) {
   const job = find(id)?.job;
-  if (!job || !store.call || store.current?.() !== session) return;
+  if (!job || !store.call || store.held || store.current?.() !== session) return; // held: resumed after the check
   const read = new AbortController();
   const mine = () => store.reads.get(id)?.read === read;
   store.reads.set(id, { read, session });
@@ -354,20 +422,22 @@ function readJob(id: number, session: number) {
         if (failure instanceof ApiFailure && failure.status === 401) return;
         const askAgain = () => {
           const kept = find(id);
-          if (!kept || Date.now() + POLL_LATER_MS >= kept.deadline) return;
+          if (!kept) return;
+          const wait = pollWait(kept, POLL_LATER_MS); // every thirty past ten minutes, as its save's reads (R6-02)
+          if (Date.now() + wait >= kept.deadline) return;
           const timer = setTimeout(() => {
             store.timers.delete(id);
             const still = find(id);
-            // not past its ten minutes (a page held asleep meanwhile reads nothing): else when the home page shows
+            // not past its hour (a page held asleep meanwhile reads nothing): else when the home page shows
             if (still && Date.now() < still.deadline) readJob(id, session);
-          }, POLL_LATER_MS);
+          }, wait);
           store.timers.set(id, { timer, session });
         };
         if (failure instanceof ApiFailure && failure.status === 404) {
           // No such job for the browser's session: its row was cleared (only saving again is left), or the browser is
           // another account's now (signed in in another tab). Taken as cleared only once the server says the browser
           // is still this session's; another account's, the page catches up and this account's receipts go; no
-          // answer, the job is read again in its ten minutes.
+          // answer, the job is read again in its hour.
           store.confirm?.(
             () => {
               const kept = find(id);
@@ -386,6 +456,9 @@ function readJob(id: number, session: number) {
     )
     .finally(() => clearTimeout(limit));
 }
+
+/** How many receipts the page keeps, shown or not (its memory, for tests). */
+export const receiptsKept = () => store.receipts.length;
 
 /** Drops this page's receipts and stops following them (a page's memory between tests, which share the module). */
 export function forgetReceipts() {
@@ -435,11 +508,17 @@ function receiptOf(answer: unknown): { ingestion: string; job: string } | null {
 
 export interface Receipts {
   receipts: Receipt[];
+  /** Back from the browser's back-forward cache (or in it), whose session it is not answered yet: Enter waits. */
+  held: boolean;
   save: (draft: Draft, sent: Sent) => void;
   retry: (id: number) => void;
   retryable: (receipt: Receipt) => boolean;
   retryJob: (id: number) => void;
   jobRetryable: (receipt: Receipt) => boolean;
+  refresh: (id: number, item: string) => void;
+  refreshable: (receipt: Receipt, item: IngestionItem) => boolean;
+  keepLink: (id: number, item: string) => void;
+  linkKeepable: (receipt: Receipt, item: IngestionItem) => boolean;
   restorable: (receipt: Receipt) => boolean;
   restore: (id: number) => void;
   clear: () => void;
@@ -467,6 +546,10 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
   // in this visit shows at once.
   const [checked, setChecked] = useState(() => store.receipts.length === 0);
   const checkedNow = useRef(checked);
+  // in the browser's back-forward cache, or back from it and not checked yet: nothing of this account shows (R7-01)
+  // (a page back from the cache whose check was not answered before the home page went is checked anew, R8-03)
+  const [away, setAway] = useState(() => store.held);
+  const awayNow = useRef(store.held);
   const receipts = store.receipts;
   const putBackRef = useRef(putBack);
   putBackRef.current = putBack;
@@ -475,13 +558,17 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
     const listener = () => redraw((n) => n + 1);
     store.changed.add(listener);
     // before the check, only a receipt made in this visit may fill the bar: an earlier one may be another account's
-    store.putBack = (receipt) => (checkedNow.current || receipt.visit === visit) && putBackRef.current(receipt);
+    store.putBack = (receipt) =>
+      !awayNow.current && (checkedNow.current || receipt.visit === visit) && putBackRef.current(receipt);
     let live = true;
     let again: ReturnType<typeof setTimeout> | undefined;
     let asking: AbortController | undefined;
     const show = () => {
       checkedNow.current = true;
       setChecked(true);
+      awayNow.current = false;
+      store.held = false;
+      setAway(false);
       store.verified = current();
       // the latest draft from before that was not saved goes into the bar if it is empty (an unknown one stays in its
       // receipt: Enter would save it again)
@@ -489,7 +576,11 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
       if (waiting && putBackRef.current(waiting)) update(waiting.id, () => ({ back: true }));
       resume();
     };
+    // the page's checks, counted as the page goes into the back-forward cache: one asked before it went is given up
+    // (its answer of before), and not asked again till the page is back (R8-01)
+    let round = 0;
     const check = () => {
+      const mine = round;
       const from = current();
       asking = new AbortController();
       const given = asking;
@@ -501,11 +592,15 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
         signal.addEventListener('abort', giveUp);
         let me: { id?: unknown; workspace_id?: unknown; csrf_token?: unknown };
         try {
-          me = await call<typeof me>('GET', '/auth/me', undefined, { signal: given.signal });
+          // given up as the page went into the cache: a 401 whose body was still coming ends no session (C-02)
+          me = await call<typeof me>('GET', '/auth/me', undefined, {
+            signal: given.signal,
+            stale: () => !live || mine !== round,
+          });
         } catch (failure) {
           // not answered (offline, a server error, no answer in time): asked again, what was kept staying out of sight
           // till then; a 401 ends the session
-          if (live && !(failure instanceof ApiFailure && failure.status === 401))
+          if (live && mine === round && !(failure instanceof ApiFailure && failure.status === 401))
             again = setTimeout(check, given.signal.aborted ? 0 : CHECK_AGAIN_MS);
           return;
         } finally {
@@ -513,23 +608,66 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
           signal.removeEventListener('abort', giveUp);
         }
         if (!live || current() !== from) return;
-        if (`${String(me.id)}:${String(me.workspace_id)}` !== owner) {
+        const someoneElse = `${String(me.id)}:${String(me.workspace_id)}` !== owner;
+        if (!someoneElse && me.csrf_token === token) {
+          show();
+          return;
+        }
+        // the page catching up with the session found: given up as the document goes into the cache, whichever page of
+        // the app shows then (a 401 whose body is still coming ends no session, RC1-01, RC3-01), by a listener of its
+        // own, added only for that ask and taken off as it ends (RC4-01); not as the home page goes, the session the
+        // whole app's (RC2-01). If that ask is not answered either (the session not taken), checked again (C-03)
+        const catching = new AbortController();
+        const intoCache = (event: PageTransitionEvent) => {
+          if (event.persisted) catching.abort();
+        };
+        window.addEventListener('pagehide', intoCache);
+        const caught = catching.signal;
+        const caughtUp = () => {
+          window.removeEventListener('pagehide', intoCache);
+          if (live && mine === round && current() === from) again = setTimeout(check, CHECK_AGAIN_MS);
+        };
+        if (someoneElse) {
           forget(); // someone else's browser now: this account's receipts go, unseen
-          void recheck(from);
-        } else if (me.csrf_token !== token) {
+        } else {
           // the same user, another session: its receipts are retried no more (their drafts can come back) once the
           // page has caught up
           change(store.receipts.map((r) => (r.session === from ? { ...r, session: -1 } : r)));
-          void recheck(from);
-        } else show();
+        }
+        void recheck(from, caught).then(caughtUp);
       });
     };
-    if (store.receipts.length === 0) show();
+    if (store.receipts.length === 0 && !store.held) show();
     else check();
+    // Back from the browser's back-forward cache (the page kept as it was, its timers stopped meanwhile, not shown again
+    // by the router): its session checked again and what it kept resumed, as on another visit (ADR-053 point 6); with
+    // no receipts too, Enter waiting till then (R8-03).
+    const restored = (event: PageTransitionEvent) => {
+      if (!event.persisted || !live) return;
+      clearTimeout(again);
+      check();
+    };
+    // Into the cache: the page may come back under another account (signed in elsewhere meanwhile), so what it shows
+    // of this one goes out of sight at once, before the page is kept, and its reads stop; back, it shows again once
+    // its session is checked (restored). The bar empties as when the page goes (App).
+    const hidden = (event: PageTransitionEvent) => {
+      if (!event.persisted || !live) return;
+      round += 1; // a check on its way is of before: given up, and asked again when the page is back (R8-01)
+      asking?.abort();
+      clearTimeout(again);
+      awayNow.current = true;
+      store.held = true;
+      for (const receipt of store.receipts) stop(receipt.id);
+      flushSync(() => setAway(true));
+    };
+    window.addEventListener('pageshow', restored);
+    window.addEventListener('pagehide', hidden);
     return () => {
       live = false;
       clearTimeout(again);
       asking?.abort();
+      window.removeEventListener('pageshow', restored);
+      window.removeEventListener('pagehide', hidden);
       store.changed.delete(listener);
       store.putBack = null;
     };
@@ -614,6 +752,9 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
         jobState: null,
         retrying: false,
         recheck: null,
+        refreshing: [],
+        refused: [],
+        linkOnly: [],
       };
       // the latest twelve, and every one not settled however far back (its draft or its outcome waits)
       const next = [receipt, ...store.receipts];
@@ -754,7 +895,7 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
       const { job, ingestion } = receipt;
       const from = current();
       update(id, () => ({ retrying: true }));
-      // Queued (202): the save is followed again, ten minutes (ADR-040). A 409, a server error or no answer in time:
+      // Queued (202): the save is followed again, an hour (ADR-040, ADR-053). A 409, a server error or no answer in time:
       // the job is read again, then the save (readJob), as a retry whose answer was lost may have queued it and a 409
       // may say another page did. No remedy either way until the save is read after that (recheck). Either in the
       // session that asked, or one the server has since said these receipts belong to (the same user signed in again);
@@ -808,6 +949,125 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
     },
     [jobRetryable, inThisSession, call, current, recheck],
   );
+  // An item whose page was not to be had, fetched again (ADR-053): in the session that saved it, not kept as its link,
+  // not refused by the server before, not asked and still unread since.
+  const refreshable = useCallback(
+    (receipt: Receipt, item: IngestionItem) =>
+      receipt.phase === 'saved' &&
+      blocked(item) &&
+      item.resource_id !== null &&
+      !receipt.linkOnly.includes(item.id) &&
+      !receipt.refused.includes(item.id) &&
+      !receipt.refreshing.some((x) => x.item === item.id) &&
+      receipt.session === current(),
+    [current],
+  );
+  const linkKeepable = useCallback(
+    (receipt: Receipt, item: IngestionItem) =>
+      receipt.phase === 'saved' &&
+      blocked(item) &&
+      !receipt.linkOnly.includes(item.id) &&
+      !receipt.refreshing.some((x) => x.item === item.id),
+    [],
+  );
+  const refresh = useCallback(
+    (id: number, item: string) => {
+      const receipt = find(id);
+      const asked = receipt?.status?.items.find((x) => x.id === item);
+      if (!receipt?.ingestion || !asked?.resource_id || !refreshable(receipt, asked)) return;
+      const { ingestion } = receipt;
+      const resource = asked.resource_id;
+      const from = current();
+      const click = (clicks += 1);
+      update(id, (r) => ({ refreshing: [...r.refreshing, { item, after: null, asking: click }] }));
+      // not asked (the session check not answered, or another session): waiting no more, past the twelve it goes
+      const dropped = () => {
+        update(id, (r) => ({ refreshing: r.refreshing.filter((x) => !(x.item === item && x.asking === click)) }));
+        letGo(id);
+      };
+      // Not done, the session ended or the browser's another: the save is read once the same user is back, the item
+      // without its remedies till then, followed an hour from now (ADR-053 point 2); at once if the answer comes once
+      // the same user is back and checked (resume has been), else when the home page resumes it.
+      const unread = () => {
+        if (!find(id)) return;
+        update(id, (r) => ({
+          refreshing: r.refreshing.map((x) => (x.item === item ? { item, after: begun } : x)),
+          deadline: Date.now() + POLL_FOR_MS,
+        }));
+        const session = store.current?.() ?? -1;
+        if (session !== from && store.verified === session) follow(id, ingestion, 0, session);
+      };
+      // Answered (queued, refused, or not answered in time): the save is read again and followed an hour from now,
+      // the item without its retry till a read begun after this lands; one the server refused has none on this
+      // receipt from now on. Either in the session that asked, or one the server has since said these receipts
+      // belong to; else once the same user is back (resume).
+      const answered = (refused: boolean) => {
+        if (!find(id)) return;
+        update(id, (r) => ({
+          refreshing: r.refreshing.map((x) => (x.item === item ? { item, after: begun } : x)),
+          refused: refused && !r.refused.includes(item) ? [...r.refused, item] : r.refused,
+          deadline: Date.now() + POLL_FOR_MS,
+        }));
+        const session = store.current?.() ?? -1;
+        if (session !== from && store.verified !== session) return;
+        follow(id, ingestion, 0, session);
+      };
+      inThisSession(() => {
+        const now = find(id);
+        // this click still waiting: not spent by a read that found the item fetched again meanwhile (R7-02)
+        if (!now?.refreshing.some((x) => x.item === item && x.asking === click)) return;
+        // read meanwhile as no longer blocked (fetched again elsewhere, say): nothing to ask, its save followed on
+        const still = now.status?.items.find((x) => x.id === item);
+        if (!still || !blocked(still) || still.resource_id !== resource) {
+          dropped();
+          return;
+        }
+        update(id, (r) => ({ refreshing: r.refreshing.map((x) => (x.asking === click ? { item, after: null } : x)) }));
+        const wait = new AbortController();
+        const timer = setTimeout(() => wait.abort(), SAVE_WAIT_MS);
+        call<unknown>(
+          'POST',
+          `/resources/${resource}/refresh`,
+          { target: 'content' },
+          { signal: wait.signal, status: 202 },
+        )
+          .then(
+            () => answered(false),
+            (failure: unknown) => {
+              const status = failure instanceof ApiFailure ? failure.status : -1;
+              // queued (202, though its body did not come whole); nothing to fetch again (409), or no such resource
+              // for the browser's session (404); the session ended, or the browser's is another (as retryJob);
+              // anything else, no answer included: the save is read again and the item can be asked again
+              if (status === 202) answered(false);
+              else if (status === 409 || status === 404) answered(true);
+              else if (status === 401) unread();
+              else if (status === 403) {
+                // a 403 has the session checked (as for a retry): one refused for its token, by useApi already (the
+                // turn after that check). The item waits till then (a read on its way does not give its remedies
+                // back): then as a 401, and a page still in this session after it (no answer) reads the save now
+                const token = failure instanceof ApiFailure && failure.code === 'csrf_failed';
+                void (token ? turn(async () => undefined) : recheck(from)).then(() => {
+                  unread();
+                  if (store.current?.() === from && find(id)) follow(id, ingestion, 0, from);
+                });
+              } else answered(false);
+            },
+          )
+          .finally(() => clearTimeout(timer));
+      }, dropped);
+    },
+    [refreshable, inThisSession, call, current, recheck, turn],
+  );
+  // The item's link kept as it is: on this receipt only, nothing sent (no operation makes an article a bookmark).
+  const keepLink = useCallback(
+    (id: number, item: string) => {
+      const receipt = find(id);
+      const kept = receipt?.status?.items.find((x) => x.id === item);
+      if (!receipt || !kept || !linkKeepable(receipt, kept)) return;
+      update(id, (r) => ({ linkOnly: [...r.linkOnly, item] }));
+    },
+    [linkKeepable],
+  );
   const restore = useCallback(
     (id: number) => {
       const receipt = find(id);
@@ -829,12 +1089,17 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
   const clear = useCallback(() => forget(), []);
 
   return {
-    receipts: checked ? receipts : receipts.filter((r) => r.visit === visit),
+    receipts: away ? [] : checked ? receipts : receipts.filter((r) => r.visit === visit),
+    held: away,
     save,
     retry,
     retryable,
     retryJob,
     jobRetryable,
+    refresh,
+    refreshable,
+    keepLink,
+    linkKeepable,
     restorable,
     restore,
     clear,

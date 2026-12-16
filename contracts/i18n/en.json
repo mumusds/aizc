@@ -109,6 +109,7 @@
   "receipt.saved_snippet": "Saved as a snippet",
   "receipt.sending": "Saving",
   "receipt.failed": "Processing failed in the background; the original input is kept.",
+  "receipt.fetch_blocked": "The link is saved, but its page can't be read for now.",
   "receipt.cancelled": "Cancelled",
   "receipt.error": "Not saved: the server did not take it. Your input is still here.",
   "receipt.unknown": "Not sure yet whether it was saved. Your input is still here.",

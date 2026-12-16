@@ -1,5 +1,6 @@
 // What a test asks of the worker tests/e2e/backend.py runs, through the directory TV_E2E_WORKER_PAUSE names: hold it
-// back (T001's save tests), or let a retry account's saves' jobs go (T035's retry test, ADR-040).
+// back (T001's save tests), or let a retry account's saves' jobs go (T035's retry test, ADR-040) or a blocked account's
+// pages be had (T006's blocked test, ADR-053).
 import { randomUUID } from 'node:crypto';
 import { existsSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
@@ -29,8 +30,9 @@ export async function holdWorker(): Promise<() => void> {
 }
 
 /**
- * Lets the worker run `username`'s saves' jobs as the pipeline does anywhere (tests/e2e/backend.py fails a retry
- * account's until a release of a live process is there); the function returned takes the release back.
+ * Lets the worker run `username`'s saves' jobs and fetches as the pipeline does anywhere (tests/e2e/backend.py fails a
+ * retry account's saves' jobs, and refuses a blocked account's pages, until a release of a live process is there); the
+ * function returned takes the release back.
  */
 export function release(username: string): () => void {
   const file = path.join(holds(), `${process.pid}-${username}.release`);

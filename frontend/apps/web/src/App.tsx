@@ -1,4 +1,5 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import { COMMANDS, commandWord, parseCommand, trim } from '../../../packages/command-core/src/commands.ts';
 import {
   type AutoMode,
@@ -132,6 +133,24 @@ export function App() {
     },
     [],
   );
+  // Into the browser's back-forward cache: the page may come back under another account, so the bar empties now, before
+  // the page is kept, as when the page goes (a draft put back is offered again by its receipt; ADR-053 point 6, R7-01).
+  useEffect(() => {
+    const hidden = (event: PageTransitionEvent) => {
+      if (!event.persisted) return;
+      if (fromReceipt.current !== null) reopen(fromReceipt.current.id);
+      fromReceipt.current = null;
+      barNow.current = { typed: '', files: 0 };
+      flushSync(() => {
+        setTyped('');
+        setForced(null);
+        setFiles([]);
+        setWaiting(null); // an Enter waiting was for the bar emptied here (C-04)
+      });
+    };
+    window.addEventListener('pagehide', hidden);
+    return () => window.removeEventListener('pagehide', hidden);
+  }, []);
   const field = useRef<HTMLTextAreaElement>(null);
   const listId = useId();
   // The result Up and Down are on, in the answer it belongs to (a new answer starts again from none), and the answer
@@ -162,18 +181,21 @@ export function App() {
   }, [call]);
 
   const { later, clear } = search;
+  // back from the back-forward cache, whose session it is not answered yet: nothing is searched, and Enter waits
+  // (ADR-053 point 6, R8-03, closing check C-01)
+  const held = receipts.held;
   useEffect(() => {
     const query = trim(typed);
     // A command word being typed (the menu open, / alone included) is no search yet: Enter decides what it is.
     // Text an input method is still composing (pinyin before its characters are chosen) is not sent either: the
     // search waits for the composed text and rests from there.
     const sendable = query !== '' && commandWord(typed) === null && !tooLong(query) && liveSearchAllowed(typed);
-    if (preferences && mode === 'search' && found.command === null && sendable && !composing) {
+    if (preferences && !held && mode === 'search' && found.command === null && sendable && !composing) {
       later(query);
     } else {
       clear();
     }
-  }, [typed, preferences, mode, found.command, composing, later, clear]);
+  }, [typed, preferences, held, mode, found.command, composing, later, clear]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -242,6 +264,12 @@ export function App() {
     receipts.save(draft, sent);
   };
   const submit = (value: string) => {
+    if (receipts.held) {
+      // back from the back-forward cache, whose session it is not answered yet: done once it is, the text the same
+      // (ADR-053 point 6, R8-03); another account's, the page goes to its home page, nothing sent
+      setWaiting({ value, mode });
+      return;
+    }
     if (!preferences) {
       // A save whatever the preferences say (a link, a save command, long text) is saved now: the bar is free at once
       // and nothing is lost to what is typed next. Anything else is done once the preferences come, if it is still
@@ -264,13 +292,14 @@ export function App() {
     const asked = searchOf(value, run.found.command);
     if (run.mode === 'search' && asked.query !== '' && !tooLong(asked.query)) search.run(asked.query, asked.scope);
   };
-  // Enter pressed before the preferences came searches, or saves, once they have, when the text is still the same and
-  // Enter does it both by what the label said then and by the preferences now; anything else, and it is dropped.
+  // Enter pressed before the preferences came, or before the session is checked after the back-forward cache, searches,
+  // or saves, once they have, when the text is still the same and Enter does it both by what the label said then and by
+  // the preferences now; anything else, and it is dropped.
   const { run: searchNow } = search;
   const saveLater = useRef(saveNow);
   saveLater.current = saveNow;
   useEffect(() => {
-    if (!preferences || !waiting || composing) return; // text being composed: decided on what it becomes
+    if (!preferences || !waiting || composing || held) return; // text being composed: decided on what it becomes
     setWaiting(null);
     if (waiting.value !== typed || waiting.mode !== mode) return;
     if (mode === 'save') {
@@ -279,7 +308,7 @@ export function App() {
     }
     const asked = searchOf(typed, found.command);
     if (mode === 'search' && asked.query !== '' && !tooLong(asked.query)) searchNow(asked.query, asked.scope);
-  }, [preferences, waiting, composing, typed, mode, found.command, forced, searchNow]);
+  }, [preferences, waiting, composing, held, typed, mode, found.command, forced, searchNow]);
   // Results show under the text they answer: while other text waits for its own, the earlier ones do not; Escape
   // closes this answer (or failure).
   const current = searchOf(typed, found.command);

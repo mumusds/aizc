@@ -686,3 +686,7 @@ class TestProviderRequest(Body):
 class JobReceipt(Body):
     job_id: UUID
     status_url: str
+
+
+class RefreshRequest(Body):
+    target: Literal["metadata", "content", "ai", "index"]

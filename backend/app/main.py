@@ -13,7 +13,7 @@ from sqlalchemy import Engine
 
 from app import commands, errors
 from app.ai.fake import Fake
-from app.api import ai_probe, ai_settings, auth, ingestions, preferences, search, tokens
+from app.api import ai_probe, ai_settings, assets, auth, ingestions, preferences, resources, search, tokens
 from app.api import commands as commands_api
 from app.api import jobs as jobs_api
 from app.config import AppConfig, load_app_config
@@ -60,6 +60,8 @@ def create_app(config: AppConfig | None = None, *, engine: Engine | None = None,
             *search.router.routes,
             *ingestions.router.routes,
             *jobs_api.router.routes,
+            *assets.router.routes,
+            *resources.router.routes,
         ],
     )
     app.state.config = config
@@ -67,7 +69,7 @@ def create_app(config: AppConfig | None = None, *, engine: Engine | None = None,
     app.state.fake = fake  # setAISettings takes fake entries only while one is registered
     app.state.limiters = auth.Limiters.default()
     errors.install(app)
-    app.add_middleware(ingestions.BodyLimit)  # createIngestion's 2 MiB, counted before the body is read
+    app.add_middleware(ingestions.BodyLimit)  # createIngestion's and refreshResource's 2 MiB, counted before read
 
     @app.get("/health/live", operation_id="liveness")
     def liveness() -> Health:

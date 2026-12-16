@@ -11,6 +11,7 @@ import { catalogs } from './i18n.ts';
 import { Providers } from './Providers.tsx';
 import { Root } from './Root.tsx';
 import {
+  CHECK_AGAIN_MS,
   firstLine,
   forgetReceipts,
   type IngestionItem,
@@ -18,13 +19,16 @@ import {
   POLL_FIRST_MS,
   POLL_FOR_MS,
   POLL_LATER_MS,
+  POLL_SLOW_MS,
   READ_WAIT_MS,
   RECEIPTS_KEPT,
+  receiptsKept,
   SAVE_WAIT_MS,
 } from './ingest.ts';
 import { readFileSync } from 'node:fs';
 import { rulesOf } from './css.testing.ts';
 import { navigate } from './router.ts';
+import { AUTH_TURN_MS } from './session.tsx';
 
 const { document } = dom.window;
 const original = globalThis.fetch;
@@ -55,6 +59,7 @@ const RECEIPT = {
 };
 const DAY_MS = 24 * 60 * 60 * 1000;
 const JOB = RECEIPT.job_id;
+const FETCH_JOB = '77777777-7777-4777-8777-777777777777'; // an article's fetch job, queued again (refreshResource)
 /** The contract's Job (getJob), every field. */
 interface Job {
   id: string;
@@ -131,6 +136,7 @@ async function home(
     meWait,
     jobs = [],
     retried,
+    refreshed,
   }: {
     locale?: 'zh-CN' | 'en';
     post?: (sent: Sent, n: number) => Promise<Response> | Response;
@@ -143,20 +149,28 @@ async function home(
     // each GET of the save's job, the next of these (the last again when they run out); 'hang' never answers
     jobs?: (Job | 'fail' | 'gone' | 'hang')[];
     retried?: (n: number) => Promise<Response> | Response; // each POST of its retry (202 with its JobReceipt by default)
+    // each refreshResource (202 with a JobReceipt by default); 'hang' never answers
+    refreshed?: (n: number) => Promise<Response> | Response | 'hang';
   } = {},
 ) {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.UTC(2026, 11, 3) });
   let started = false;
   let checksOut = 0; // GET /auth/me requests the page has not had answered nor given up
   let checks = 0; // GET /auth/me requests once the page is up
+  let requests = 0; // every request once the page is up
   let hangReads = false; // status reads that never answer (until given up)
   const posts: Sent[] = [];
   const gets: string[] = [];
   const jobGets: string[] = [];
   let retries = 0;
+  const refreshes: { resource: string; body: unknown }[] = [];
+  const searches: unknown[] = []; // POST /search, the live search's included
+  const tokens: (string | null)[] = []; // the CSRF token each save carried: whose session sent it
+  const preferenceTokens: (string | null)[] = []; // the CSRF token each preferences write carried (the settings page)
   globalThis.fetch = (async (url: string, init?: RequestInit) => {
     const path = url.replace('/api/v1', '');
     const method = init?.method ?? 'GET';
+    if (started) requests += 1;
     if (path === '/auth/me') {
       if (started) {
         const given = new Promise<never>((_, reject) =>
@@ -177,6 +191,7 @@ async function home(
       return json(200, { ...users[0], locale });
     }
     if (path === '/settings/preferences') {
+      if (method !== 'GET') preferenceTokens.push(new Headers(init?.headers).get('X-CSRF-Token'));
       await preferences;
       return json(200, { ...SAVED, locale });
     }
@@ -187,6 +202,7 @@ async function home(
         body: JSON.parse(String(init?.body)) as Record<string, unknown>,
       };
       posts.push(sent);
+      tokens.push(headers.get('X-CSRF-Token'));
       const answer = post
         ? post(sent, posts.length)
         : json(202, { ...RECEIPT, status_url: `/api/v1/ingestions/${ID}` });
@@ -230,6 +246,21 @@ async function home(
         init?.signal?.addEventListener('abort', () => reject(new DOMException('given up', 'AbortError')));
         Promise.resolve(answer).then(resolve, reject);
       });
+    }
+    const refreshing = /^\/resources\/([^/]+)\/refresh$/.exec(path);
+    if (refreshing && method === 'POST') {
+      refreshes.push({ resource: refreshing[1] ?? '', body: JSON.parse(String(init?.body)) as unknown });
+      const answer = refreshed
+        ? refreshed(refreshes.length)
+        : json(202, { job_id: FETCH_JOB, status_url: `/api/v1/jobs/${FETCH_JOB}` });
+      return new Promise<Response>((resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(new DOMException('given up', 'AbortError')));
+        if (answer !== 'hang') Promise.resolve(answer).then(resolve, reject);
+      });
+    }
+    if (path === '/search' && method === 'POST') {
+      searches.push(JSON.parse(String(init?.body)) as unknown);
+      return json(200, { results: [] });
     }
     throw new Error(`unexpected ${method} ${url}`);
   }) as typeof fetch;
@@ -322,8 +353,13 @@ async function home(
     gets,
     jobGets,
     retries: () => retries,
+    refreshes,
+    searches,
+    tokens,
+    preferenceTokens,
     checksOut: () => checksOut,
     checks: () => checks,
+    requests: () => requests,
   };
 }
 
@@ -877,7 +913,7 @@ test('before the preferences come, a save whatever they say is saved at once; on
   assert.equal(page.field.value, long);
 });
 
-test('polling stops when the receipts are cleared, even with a read on its way, and after ten minutes', async (t) => {
+test('polling stops when the receipts are cleared, even with a read on its way, and after its hour', async (t) => {
   let late: (response: Response) => void = () => {};
   const page = await home(t, { statuses: [status('processing', [item({ status: 'processing' })])] });
   await page.type('https://e.org/a');
@@ -901,10 +937,11 @@ test('polling stops when the receipts are cleared, even with a read on its way, 
   await page.type('https://e.org/b');
   await page.enter();
   await page.wait(0);
-  for (let i = 0; i < 230; i += 1) await page.wait(3000);
+  for (let i = 0; i < 200; i += 1) await page.wait(POLL_LATER_MS); // ten minutes, a read every three seconds
+  for (let i = 0; i < 100; i += 1) await page.wait(POLL_SLOW_MS); // then every thirty, to the end of its hour
   const at = page.gets.length;
   await page.wait(60_000);
-  assert.equal(page.gets.length, at, 'ten minutes on, no more reads');
+  assert.equal(page.gets.length, at, 'an hour on, no more reads');
 });
 
 test('the rows are the latest twelve, however many items one save had', async (t) => {
@@ -2030,7 +2067,7 @@ test('a job not read (no answer) is asked again while the save is followed', asy
   assert.deepEqual(metas(page), [FAILED + zh['error.retry'], FAILED]);
 });
 
-test('a save still in progress after its ten minutes is read again, ten minutes more, when the home page shows again', async (t) => {
+test('a save still in progress after its hour is read again, an hour more, when the home page shows again', async (t) => {
   const page = await home(t, { statuses: [status('processing', [item({ status: 'processing' })])] });
   await page.type(LINKS);
   await page.enter();
@@ -2038,7 +2075,7 @@ test('a save still in progress after its ten minutes is read again, ten minutes 
   await page.wait(POLL_FOR_MS);
   const stopped = page.gets.length;
   await page.wait(60_000);
-  assert.equal(page.gets.length, stopped, 'followed ten minutes, then not');
+  assert.equal(page.gets.length, stopped, 'followed an hour, then not');
   await act(async () => navigate('/settings'));
   await settle();
   await act(async () => navigate('/'));
@@ -2050,7 +2087,7 @@ test('a save still in progress after its ten minutes is read again, ten minutes 
   await page.wait(POLL_FOR_MS);
   const again = page.gets.length;
   await page.wait(60_000);
-  assert.equal(page.gets.length, again, 'ten minutes more');
+  assert.equal(page.gets.length, again, 'an hour more');
 });
 
 test('a retry asked once the browser is signed in as another account sends nothing, and the receipts go', async (t) => {
@@ -2293,7 +2330,7 @@ test('a failed save whose job is no longer there can be put back, and its job is
   assert.equal(page.jobGets.length, 1);
 });
 
-test('a failed save whose job was queued again as its ten minutes ended is followed when the home page shows', async (t) => {
+test('a failed save whose job was queued again as its hour ended is followed when the home page shows', async (t) => {
   const page = await home(t, {
     statuses: [
       status('processing', [item({ status: 'processing' })]),
@@ -2310,7 +2347,7 @@ test('a failed save whose job was queued again as its ten minutes ended is follo
   await page.wait(1000); // failed, and its job queued again
   assert.equal(page.jobGets.length, 1);
   await page.wait(60_000);
-  assert.equal(page.gets.length, 2, 'its ten minutes are over');
+  assert.equal(page.gets.length, 2, 'its hour is over');
   await act(async () => navigate('/settings'));
   await settle();
   await act(async () => navigate('/'));
@@ -2522,7 +2559,7 @@ test('a retry answered once the same user is signed in again and checked is foll
   assert.deepEqual(metas(page).slice(-2), [zh['receipt.done'], zh['receipt.done']]);
 });
 
-test('a failed save whose job could not be read in its ten minutes is read again, ten minutes more, on the way back', async (t) => {
+test('a failed save whose job could not be read in its hour is read again, an hour more, on the way back', async (t) => {
   const page = await home(t, {
     statuses: [
       status('failed', failed()),
@@ -2534,10 +2571,10 @@ test('a failed save whose job could not be read in its ten minutes is read again
   await page.type(LINKS);
   await page.enter();
   await page.wait(0);
-  await page.later(POLL_FOR_MS); // the page held asleep past its ten minutes
+  await page.later(POLL_FOR_MS); // the page held asleep past its hour
   await page.wait(POLL_LATER_MS);
   await page.wait(60_000);
-  assert.equal(page.jobGets.length, 1, 'nothing read past the ten minutes');
+  assert.equal(page.jobGets.length, 1, 'nothing read past the hour');
   await act(async () => navigate('/settings'));
   await settle();
   await act(async () => navigate('/'));
@@ -2627,7 +2664,7 @@ test('a retry refused (409) reads the job, and the save after it, even when the 
   assert.deepEqual([page.jobGets.length, page.gets.length], [2, 2], 'each read once');
 });
 
-test('back on the home page past its ten minutes, a read still to come goes on: ten minutes more', async (t) => {
+test('back on the home page past its hour, a read still to come goes on: an hour more', async (t) => {
   const processing = status('processing', [item({ status: 'processing' })]);
   const page = await home(t, {
     statuses: [processing, processing, status('completed', [item({ status: 'succeeded' })])],
@@ -2636,9 +2673,9 @@ test('back on the home page past its ten minutes, a read still to come goes on: 
   await page.enter();
   await page.wait(0);
   await page.later(POLL_FOR_MS - 1500);
-  await page.wait(0); // the read due: the next one three seconds on, after the ten minutes
+  await page.wait(0); // the read due: the next one thirty seconds on, after the hour
   assert.equal(page.gets.length, 2);
-  await page.later(2000); // past the ten minutes, that read still to come
+  await page.later(POLL_SLOW_MS - 1000); // past the hour, that read still to come
   await act(async () => navigate('/settings'));
   await settle();
   await act(async () => navigate('/'));
@@ -2739,7 +2776,7 @@ test('after a 409, no remedy is offered while the save read after the job has no
   assert.deepEqual(metas(page), [FAILED + zh['error.retry'], FAILED], 'the job and then the save read: a retry');
 });
 
-test('after a 409, the job and the save still to read past the ten minutes are read on the way back', async (t) => {
+test('after a 409, the job and the save still to read past the hour are read on the way back', async (t) => {
   const page = await home(t, {
     statuses: [status('failed', failed())],
     jobs: [job(), 'fail', job({ attempt: 6 })],
@@ -2754,7 +2791,7 @@ test('after a 409, the job and the save still to read past the ten minutes are r
   assert.deepEqual([page.jobGets.length, page.gets.length], [2, 1], 'the job read, not answered');
   await page.later(POLL_FOR_MS);
   await page.wait(POLL_LATER_MS);
-  assert.deepEqual([page.jobGets.length, page.gets.length], [2, 1], 'past the ten minutes: not asked again here');
+  assert.deepEqual([page.jobGets.length, page.gets.length], [2, 1], 'past the hour: not asked again here');
   assert.deepEqual(metas(page), [FAILED, FAILED], 'nor a remedy offered');
   await act(async () => navigate('/settings'));
   await settle();
@@ -2766,7 +2803,7 @@ test('after a 409, the job and the save still to read past the ten minutes are r
   assert.deepEqual(metas(page), [FAILED + zh['error.retry'], FAILED]);
 });
 
-test('after a 409, the job read but the save not answered past the ten minutes: both read on the way back', async (t) => {
+test('after a 409, the job read but the save not answered past the hour: both read on the way back', async (t) => {
   const page = await home(t, {
     statuses: [status('failed', failed())],
     jobs: [job(), job({ attempt: 6 })],
@@ -2783,7 +2820,7 @@ test('after a 409, the job read but the save not answered past the ten minutes: 
   await page.later(POLL_FOR_MS);
   await page.wait(READ_WAIT_MS);
   await page.wait(POLL_LATER_MS);
-  assert.deepEqual([page.jobGets.length, page.gets.length], [2, 2], 'past the ten minutes: not asked again here');
+  assert.deepEqual([page.jobGets.length, page.gets.length], [2, 2], 'past the hour: not asked again here');
   assert.deepEqual(metas(page), [FAILED, FAILED], 'nor a remedy offered on the job alone');
   page.hang(false);
   await act(async () => navigate('/settings'));
@@ -2897,7 +2934,7 @@ test('after a 409, a save read that was to come is not made while the job read a
   assert.ok(page.button(zh['receipt.restore']));
 });
 
-test('a retry queued (202), its save not read in its ten minutes: back home, a job no longer there has the save read first', async (t) => {
+test('a retry queued (202), its save not read in its hour: back home, a job no longer there has the save read first', async (t) => {
   const page = await home(t, {
     statuses: [status('failed', failed()), status('failed', failed()), status('completed', made())],
     jobs: [job(), 'gone'],
@@ -3013,7 +3050,7 @@ test('after a 409, a job read failed but a save read with only its items’ own 
   assert.deepEqual(metas(page), [FAILED + zh['receipt.restore'], FAILED], 'its job is done: the draft, not a retry');
 });
 
-test('a job read 404 whose session check gets no answer is read again in its ten minutes', async (t) => {
+test('a job read 404 whose session check gets no answer is read again in its hour', async (t) => {
   let checks = 0;
   const page = await home(t, {
     statuses: [status('failed', failed())],
@@ -3046,4 +3083,1454 @@ test('a failed job read with a save whose items all failed for their own data ha
   await page.wait(0);
   assert.equal(page.jobGets.length, 3);
   assert.equal(page.button(zh['error.retry']), null, 'what was read of the job does not fit the save: no retry');
+});
+
+// ---------------------------------------------------------------- an item whose page was not to be had (T006, ADR-053)
+
+/** An article of a save, made: `b`'s resource is resource(2). */
+const article = (id: 'a' | 'b', over: Partial<IngestionItem> = {}) =>
+  item({
+    id,
+    status: 'succeeded',
+    resource_id: resource(id === 'a' ? 1 : 2),
+    resource_type: 'article',
+    title: `https://e.org/${id}`,
+    ...over,
+  });
+/** One whose page was not to be had: made, its link saved, its fetch blocked (ADR-050). */
+const stuck = (id: 'a' | 'b') => article(id, { status: 'needs_action', warnings: ['FETCH_BLOCKED'] });
+const ARTICLE = 'https://e.org/b 一篇';
+const NEEDS = zh['state.processing.needs_action'];
+const KEEP = zh['error.fetch.keep_link'];
+const AGAIN = zh['error.retry'];
+const subs = (page: Awaited<ReturnType<typeof home>>) => page.rows().map((row) => row.sub);
+
+test('an item whose page was not to be had says so, and offers its link kept or its page fetched again', async (t) => {
+  const page = await home(t, { statuses: [status('partial', [article('a'), stuck('b')])] });
+  await page.type('https://e.org/a https://e.org/b 两篇');
+  await page.enter();
+  await page.wait(0);
+  assert.deepEqual(subs(page), [zh['receipt.saved_processing'], zh['receipt.fetch_blocked']]);
+  assert.deepEqual(metas(page), [zh['receipt.done'], NEEDS + KEEP + AGAIN]);
+  assert.equal(page.button(zh['receipt.restore']), null, 'its link is saved: no draft to put back');
+  await page.wait(60_000);
+  assert.equal(page.gets.length, 1, 'ended: read no more');
+  assert.equal(page.refreshes.length, 0);
+});
+
+test('in English, the item says its link is saved and its page cannot be read for now', async (t) => {
+  const page = await home(t, { locale: 'en', statuses: [status('partial', [stuck('b')])] });
+  await page.type(ARTICLE);
+  await page.enter();
+  await page.wait(0);
+  assert.deepEqual(subs(page), [en['receipt.fetch_blocked']]);
+  assert.deepEqual(metas(page), [
+    en['state.processing.needs_action'] + en['error.fetch.keep_link'] + en['error.retry'],
+  ]);
+});
+
+test('fetched again in the session that saved it: the save is read at once and followed to its end', async (t) => {
+  const page = await home(t, {
+    statuses: [
+      status('partial', [article('a'), stuck('b')]),
+      status('processing', [article('a'), article('b', { status: 'processing' })]),
+      status('completed', [article('a'), article('b')]),
+    ],
+  });
+  await page.type('https://e.org/a https://e.org/b 两篇');
+  await page.enter();
+  await page.wait(0);
+  const checks = page.checks();
+  await act(async () => page.button(AGAIN)?.click());
+  await settle();
+  assert.equal(page.checks(), checks + 1, 'whose session it is, asked first');
+  assert.deepEqual(page.refreshes, [{ resource: resource(2), body: { target: 'content' } }]);
+  assert.equal(page.button(AGAIN), null, 'asked: no retry until the save is read after the answer');
+  assert.equal(page.button(KEEP), null, 'nor its link kept meanwhile');
+  await page.wait(0); // read again at once
+  assert.deepEqual(metas(page), [zh['receipt.done'], zh['state.processing.processing']]);
+  await page.wait(1000);
+  assert.deepEqual(metas(page), [zh['receipt.done'], zh['receipt.done']]);
+  assert.equal(page.refreshes.length, 1);
+});
+
+for (const [refused, code] of [
+  [409, 'invalid_state'],
+  [404, 'not_found'],
+] as const) {
+  test(`fetched again and refused (${refused}): the save is read again, and the item has no retry on this receipt`, async (t) => {
+    const page = await home(t, {
+      statuses: [status('partial', [stuck('b')])],
+      refreshed: () => json(refused, { error: { code } }),
+    });
+    await page.type(ARTICLE);
+    await page.enter();
+    await page.wait(0);
+    await act(async () => page.button(AGAIN)?.click());
+    await settle();
+    await page.wait(0);
+    assert.equal(page.gets.length, 2, 'read again');
+    assert.deepEqual(metas(page), [NEEDS + KEEP], 'nothing more to fetch: its link can still be kept');
+    await page.wait(60_000);
+    assert.equal(page.refreshes.length, 1);
+  });
+}
+
+test('fetched again with no good answer (a server error, or none in time): the retry is back once the save is read', async (t) => {
+  const page = await home(t, {
+    statuses: [status('partial', [stuck('b')])],
+    refreshed: (n) => (n === 1 ? json(503, { error: { code: 'unavailable' } }) : 'hang'),
+  });
+  await page.type(ARTICLE);
+  await page.enter();
+  await page.wait(0);
+  await act(async () => page.button(AGAIN)?.click());
+  await settle();
+  await page.wait(0);
+  assert.equal(page.gets.length, 2);
+  assert.deepEqual(metas(page), [NEEDS + KEEP + AGAIN]);
+  await act(async () => page.button(AGAIN)?.click());
+  await settle();
+  await page.wait(SAVE_WAIT_MS - 1);
+  assert.deepEqual([page.gets.length, metas(page)], [2, [NEEDS]], 'no answer yet: waiting');
+  await page.wait(1); // given up
+  await page.wait(0);
+  assert.equal(page.gets.length, 3);
+  assert.deepEqual(metas(page), [NEEDS + KEEP + AGAIN]);
+  assert.equal(page.refreshes.length, 2);
+});
+
+test('fetched again and answered 403: nothing is read, and the browser is another session now, as for a retry', async (t) => {
+  const page = await home(t, {
+    statuses: [status('partial', [stuck('b')])],
+    refreshed: () => json(403, { error: { code: 'csrf_failed' } }),
+  });
+  await page.type(ARTICLE);
+  await page.enter();
+  await page.wait(0);
+  const checks = page.checks();
+  await act(async () => page.button(AGAIN)?.click());
+  await settle();
+  await page.wait(10_000);
+  assert.equal(page.refreshes.length, 1);
+  assert.equal(page.gets.length, 2, 'not done: the save read again once the page has caught up (ADR-053 point 2)');
+  // before it is sent (inThisSession); after its 403, once (recheck); then the home page's own check of its session
+  assert.equal(page.checks() - checks, 3);
+  assert.deepEqual(metas(page), [NEEDS + KEEP], 'saved in another session now: not fetched again (ADR-037)');
+});
+
+test('fetched again and refused (403) with a body that never came whole: whose session it is is asked all the same', async (t) => {
+  const page = await home(t, {
+    statuses: [status('partial', [stuck('b')])],
+    refreshed: () => new Response('<html>', { status: 403, headers: { 'Content-Type': 'text/html' } }),
+  });
+  await page.type(ARTICLE);
+  await page.enter();
+  await page.wait(0);
+  const checks = page.checks();
+  await act(async () => page.button(AGAIN)?.click());
+  await settle();
+  await page.wait(10_000);
+  assert.equal(page.refreshes.length, 1);
+  assert.equal(page.gets.length, 2, 'not done: the save read again once the page has caught up (ADR-053 point 2)');
+  // before it is sent (inThisSession); after its 403 (recheck: useApi asks nothing for this body); then the home
+  // page's own check of its session
+  assert.equal(page.checks() - checks, 3);
+  assert.deepEqual(metas(page), [NEEDS + KEEP], 'the session checked again: not fetched again in it (ADR-037)');
+});
+
+test('a read begun before the answer, landing after it, does not give the retry back', async (t) => {
+  let land = () => {};
+  const going = [article('a', { status: 'processing' }), stuck('b')];
+  const page = await home(t, {
+    statuses: [
+      status('processing', going),
+      status('processing', going),
+      status('processing', [article('a', { status: 'processing' }), article('b', { status: 'processing' })]),
+    ],
+    held: (n) =>
+      n === 2
+        ? new Promise<void>((resolve) => {
+            land = resolve;
+          })
+        : undefined,
+  });
+  await page.type('https://e.org/a https://e.org/b 两篇');
+  await page.enter();
+  await page.wait(0);
+  await page.wait(POLL_FIRST_MS); // the next read begins, its answer held
+  assert.equal(page.gets.length, 2);
+  await act(async () => page.button(AGAIN)?.click());
+  await settle();
+  assert.equal(page.refreshes.length, 1);
+  await act(async () => land());
+  await settle();
+  assert.equal(page.button(AGAIN), null, 'read before the answer: not what the item is now');
+  await page.wait(POLL_FIRST_MS);
+  assert.equal(page.gets.length, 3);
+  assert.deepEqual(metas(page), [zh['state.processing.processing'], zh['state.processing.processing']]);
+});
+
+test('fetched again late in its hour: the save is followed an hour from the answer, each second at first', async (t) => {
+  const page = await home(t, {
+    statuses: [status('partial', [stuck('b')]), status('processing', [article('b', { status: 'processing' })])],
+  });
+  await page.type(ARTICLE);
+  await page.enter();
+  await page.wait(0);
+  await page.later(POLL_FOR_MS - 1000); // a second of its hour left
+  await act(async () => page.button(AGAIN)?.click());
+  await settle();
+  await page.wait(0);
+  assert.equal(page.gets.length, 2);
+  for (let n = 0; n < 10; n += 1) await page.wait(POLL_FIRST_MS);
+  assert.equal(page.gets.length, 12, 'each second, its hour begun again');
+});
+
+test('signed in again as the same user, an item of the earlier session is not fetched again; its link can be kept', async (t) => {
+  const me = lin();
+  const page = await home(t, { users: [me, me], statuses: [status('partial', [stuck('b')])] });
+  await page.type(ARTICLE);
+  await page.enter();
+  await page.wait(0);
+  const original = globalThis.fetch;
+  let ended = false;
+  globalThis.fetch = (async (url: string, init?: RequestInit) =>
+    url.endsWith('/auth/me') && !ended
+      ? ((ended = true), json(401, { error: { code: 'not_authenticated' } }))
+      : original(url, init)) as typeof fetch;
+  await act(async () => page.button(AGAIN)?.click()); // the session has ended meanwhile
+  await settle();
+  assert.equal(page.bar(), null, 'signed out');
+  await page.signIn();
+  await page.wait(0);
+  assert.equal(page.refreshes.length, 0);
+  assert.deepEqual(metas(page), [NEEDS + KEEP], 'saved in an earlier session: not fetched again in this one');
+});
+
+test('its link kept: nothing is sent, and the item shows saved and done, read again or not', async (t) => {
+  const page = await home(t, {
+    statuses: [status('partial', [stuck('a'), stuck('b')])],
+    refreshed: () => json(409, { error: { code: 'invalid_state' } }),
+  });
+  await page.type('https://e.org/a https://e.org/b 两篇');
+  await page.enter();
+  await page.wait(0);
+  const [keepA] = [...(page.section()?.querySelectorAll('button') ?? [])].filter((b) => b.textContent === KEEP);
+  const before = page.requests();
+  await act(async () => keepA?.click());
+  await settle();
+  await page.wait(0);
+  assert.equal(page.requests(), before, 'nothing sent, nor asked');
+  assert.deepEqual(subs(page), [zh['receipt.saved'], zh['receipt.fetch_blocked']]);
+  assert.deepEqual(metas(page), [zh['receipt.done'], NEEDS + KEEP + AGAIN]);
+  await act(async () => page.button(AGAIN)?.click()); // the other item, fetched again: the save is read again
+  await settle();
+  await page.wait(0);
+  assert.equal(page.gets.length, 2);
+  assert.deepEqual(metas(page), [zh['receipt.done'], NEEDS + KEEP], 'still kept as its link');
+  assert.deepEqual(
+    page.refreshes.map((r) => r.resource),
+    [resource(2)],
+  );
+});
+
+test('a save whose only items not made are pages not to be had does not wait: the twelve after it push it out', async (t) => {
+  const page = await home(t, {
+    statuses: [status('partial', [stuck('b')]), status('completed', [item({ status: 'succeeded' })])],
+  });
+  await page.type(ARTICLE);
+  await page.enter();
+  await page.wait(0);
+  for (let n = 0; n < RECEIPTS_KEPT; n += 1) {
+    await page.type(`https://e.org/${n}`);
+    await page.enter();
+    await page.wait(0);
+  }
+  assert.equal(page.rows().length, RECEIPTS_KEPT);
+  assert.equal(page.button(KEEP), null, 'pushed out');
+  assert.equal(receiptsKept(), RECEIPTS_KEPT, 'and not kept out of sight either');
+});
+
+test('a save with a failed item too: its draft back on the failed one, the blocked one with its own remedies', async (t) => {
+  const own = item({ id: 'x', status: 'failed', warnings: ['ITEM_FAILED'], title: 'https://e.org/x' });
+  const page = await home(t, { statuses: [status('partial', [own, stuck('b')])] });
+  await page.type('https://e.org/x https://e.org/b 两篇');
+  await page.enter();
+  await page.wait(0);
+  assert.deepEqual(metas(page), [FAILED + zh['receipt.restore'], NEEDS + KEEP + AGAIN]);
+});
+
+// ADR-053's times, written out rather than taken from the implementation
+const SECOND = 1000;
+const MINUTE = 60 * SECOND;
+const HOUR = 60 * MINUTE;
+
+test('a save is followed an hour: each second for ten seconds, every three for ten minutes, then every thirty', async (t) => {
+  const page = await home(t, { statuses: [status('processing', [item({ status: 'processing' })])] });
+  await page.type(ARTICLE);
+  await page.enter();
+  const saved = Date.now();
+  await page.wait(0);
+  for (let n = 0; n < 10; n += 1) await page.wait(SECOND);
+  assert.equal(page.gets.length, 11, 'each second for ten seconds');
+  await page.wait(3 * SECOND);
+  assert.equal(page.gets.length, 12, 'then every three');
+  await page.later(saved + 10 * MINUTE - 5 * SECOND - Date.now()); // five seconds short of ten minutes: the read due
+  await page.wait(0);
+  assert.equal(page.gets.length, 13);
+  await page.wait(3 * SECOND);
+  assert.equal(page.gets.length, 14, 'every three till ten minutes');
+  await page.later(saved + 10 * MINUTE + SECOND - Date.now()); // past ten minutes: the read due, the next thirty on
+  await page.wait(0);
+  assert.equal(page.gets.length, 15);
+  await page.wait(30 * SECOND - 1);
+  assert.equal(page.gets.length, 15);
+  await page.wait(1);
+  assert.equal(page.gets.length, 16, 'every thirty');
+  await page.later(saved + HOUR - MINUTE - Date.now()); // a minute of its hour left: the read due now
+  await page.wait(0);
+  assert.equal(page.gets.length, 17, 'still followed in its last minute');
+  await page.later(saved + HOUR + SECOND - Date.now()); // its hour over
+  await page.wait(30 * SECOND);
+  assert.equal(page.gets.length, 17, 'its hour over: read no more');
+});
+
+test('fetched again, the save read after the answer met an ended session: the same user back, it is followed', async (t) => {
+  const me = lin();
+  const page = await home(t, {
+    users: [me, me],
+    statuses: [
+      status('partial', [stuck('b')]),
+      status('processing', [article('b', { status: 'processing' })]),
+      status('completed', [article('b')]),
+    ],
+  });
+  await page.type(ARTICLE);
+  await page.enter();
+  await page.wait(0);
+  const original = globalThis.fetch;
+  let ended = false;
+  globalThis.fetch = (async (url: string, init?: RequestInit) =>
+    url.includes('/ingestions/') && !ended
+      ? ((ended = true), json(401, { error: { code: 'not_authenticated' } }))
+      : original(url, init)) as typeof fetch;
+  await act(async () => page.button(AGAIN)?.click());
+  await settle();
+  assert.equal(page.refreshes.length, 1);
+  await page.wait(0); // the save read after the answer: the session has ended
+  assert.equal(page.bar(), null, 'signed out');
+  await page.signIn();
+  await page.wait(0);
+  assert.equal(page.gets.length, 2, 'read once the same user is back, though last read as partial');
+  assert.deepEqual(metas(page), [zh['state.processing.processing']]);
+  await page.wait(POLL_FIRST_MS);
+  assert.deepEqual(metas(page), [zh['receipt.done']]);
+});
+
+test('fetched again, its save not read in its hour: back on the home page, it is read and followed', async (t) => {
+  const page = await home(t, {
+    statuses: [status('partial', [stuck('b')]), status('completed', [article('b')])],
+  });
+  await page.type(ARTICLE);
+  await page.enter();
+  await page.wait(0);
+  await act(async () => page.button(AGAIN)?.click());
+  await settle();
+  assert.equal(page.refreshes.length, 1);
+  await page.later(POLL_FOR_MS); // the page held asleep before the save was read after the answer
+  await page.wait(0);
+  assert.equal(page.gets.length, 1, 'past its hour: not read');
+  assert.deepEqual(metas(page), [NEEDS], 'asked and not read since: no remedy meanwhile');
+  await act(async () => navigate('/settings'));
+  await settle();
+  await act(async () => navigate('/'));
+  await settle();
+  await page.wait(0);
+  assert.equal(page.gets.length, 2, 'read when the home page shows');
+  assert.deepEqual(metas(page), [zh['receipt.done']]);
+});
+
+test('its link kept, the item shows saved and done whatever later reads say of it (fetched again elsewhere)', async (t) => {
+  const page = await home(t, {
+    statuses: [
+      status('partial', [stuck('a'), stuck('b')]),
+      status('processing', [article('a', { status: 'processing' }), article('b', { status: 'processing' })]),
+      status('completed', [article('a'), article('b')]),
+    ],
+  });
+  await page.type('https://e.org/a https://e.org/b 两篇');
+  await page.enter();
+  await page.wait(0);
+  const [keepA] = [...(page.section()?.querySelectorAll('button') ?? [])].filter((b) => b.textContent === KEEP);
+  await act(async () => keepA?.click());
+  await settle();
+  await act(async () => page.button(AGAIN)?.click()); // the other item, fetched again: the save is read again
+  await settle();
+  await page.wait(0);
+  assert.equal(page.gets.length, 2);
+  assert.equal(subs(page)[0], zh['receipt.saved'], 'shown processing by the server: still kept as its link');
+  assert.deepEqual(metas(page), [zh['receipt.done'], zh['state.processing.processing']]);
+  await page.wait(POLL_FIRST_MS);
+  assert.equal(page.gets.length, 3);
+  assert.deepEqual(subs(page), [zh['receipt.saved'], zh['receipt.saved_processing']]);
+  assert.deepEqual(metas(page), [zh['receipt.done'], zh['receipt.done']]);
+});
+
+test('back on the home page within its hour, a save in progress is followed an hour from then, each second at first', async (t) => {
+  const page = await home(t, { statuses: [status('processing', [item({ status: 'processing' })])] });
+  await page.type(ARTICLE);
+  await page.enter();
+  await page.wait(0);
+  await page.later(HOUR - MINUTE); // a minute of its hour left
+  await page.wait(0); // the read due: the next thirty seconds on
+  const before = page.gets.length;
+  await act(async () => navigate('/settings'));
+  await settle();
+  await act(async () => navigate('/'));
+  await settle();
+  await page.wait(0);
+  assert.equal(page.gets.length, before + 1, 'read at once');
+  for (let n = 0; n < 10; n += 1) await page.wait(SECOND);
+  assert.equal(page.gets.length, before + 11, 'each second, its hour begun again');
+  await page.later(HOUR - 2 * MINUTE); // past the hour it had, within the new one
+  await page.wait(0);
+  assert.equal(page.gets.length, before + 12, 'still followed');
+});
+
+test('fetched again and answered 401: once the same user is back, the save is read again', async (t) => {
+  const me = lin();
+  const page = await home(t, {
+    users: [me, me],
+    statuses: [status('partial', [stuck('b')]), status('completed', [article('b')])],
+    refreshed: () => json(401, { error: { code: 'not_authenticated' } }),
+  });
+  await page.type(ARTICLE);
+  await page.enter();
+  await page.wait(0);
+  await act(async () => page.button(AGAIN)?.click());
+  await settle();
+  assert.equal(page.refreshes.length, 1);
+  assert.equal(page.bar(), null, 'signed out');
+  await page.signIn();
+  await page.wait(0);
+  assert.equal(page.gets.length, 2, 'read again once the same user is back (fetched elsewhere meanwhile)');
+  assert.deepEqual(metas(page), [zh['receipt.done']]);
+});
+
+test('fetched again while the session is checked, a new save does not push its receipt out: the fetch is asked', async (t) => {
+  let release = () => {};
+  let holding = false;
+  const page = await home(t, {
+    statuses: [status('partial', [stuck('b')]), status('completed', [item({ status: 'succeeded' })])],
+    meWait: () =>
+      holding
+        ? new Promise<void>((resolve) => {
+            release = resolve;
+          })
+        : Promise.resolve(),
+  });
+  await page.type(ARTICLE);
+  await page.enter();
+  await page.wait(0);
+  for (let n = 1; n < RECEIPTS_KEPT; n += 1) {
+    await page.type(`https://e.org/${n}`);
+    await page.enter();
+    await page.wait(0);
+  }
+  assert.ok(page.button(AGAIN), 'the twelfth receipt, still in view');
+  holding = true;
+  await act(async () => page.button(AGAIN)?.click()); // whose session it is, asked: not answered yet
+  await settle();
+  await page.type('https://e.org/last');
+  await page.enter();
+  await page.wait(0);
+  holding = false;
+  await act(async () => release());
+  await settle();
+  assert.equal(page.refreshes.length, 1, 'the fetch asked for is asked');
+  assert.equal(receiptsKept(), RECEIPTS_KEPT + 1, 'its receipt kept while it is asked');
+  await page.wait(0);
+  assert.equal(receiptsKept(), RECEIPTS_KEPT, 'read since: its receipt goes, the latest twelve left');
+});
+
+test('a save of more items than rows: its item whose page was not to be had is among the twelve, with its remedies', async (t) => {
+  const stored = Array.from({ length: RECEIPTS_KEPT }, (_, n) =>
+    item({ id: `i${n}`, title: `https://e.org/${n}`, status: 'succeeded' }),
+  );
+  const page = await home(t, { statuses: [status('partial', [...stored, stuck('b')])] });
+  await page.type([...stored.map((i) => i.title), 'https://e.org/b'].join(' '));
+  await page.enter();
+  await page.wait(0);
+  assert.equal(page.rows().length, RECEIPTS_KEPT);
+  assert.equal(page.rows().at(-1)?.meta, NEEDS + KEEP + AGAIN, 'shown, in its place after the items made');
+  assert.equal(page.rows().at(-2)?.title, 'https://e.org/10', 'the last item made gives it its place');
+});
+
+test('a receipt kept while in progress goes once it is read with only pages not to be had, past the latest twelve', async (t) => {
+  const page = await home(t, {
+    post: (_, n) =>
+      json(202, n === 1 ? RECEIPT : { ...RECEIPT, ingestion_id: save(n), status_url: `/api/v1/ingestions/${save(n)}` }),
+    statuses: [
+      status('processing', [article('b', { status: 'processing' })]),
+      ...Array.from({ length: RECEIPTS_KEPT }, (_, n) => ({
+        ...status('completed', [item({ status: 'succeeded' })]),
+        id: save(n + 2),
+      })),
+      status('partial', [stuck('b')]),
+    ],
+  });
+  await page.type(ARTICLE);
+  await page.enter();
+  await page.wait(0);
+  for (let n = 0; n < RECEIPTS_KEPT; n += 1) {
+    await page.type(`https://e.org/${n}`);
+    await page.enter();
+    await page.wait(0);
+  }
+  assert.equal(receiptsKept(), RECEIPTS_KEPT + 1, 'in progress: kept');
+  await page.wait(SECOND);
+  assert.equal(page.gets.length, RECEIPTS_KEPT + 2);
+  assert.equal(receiptsKept(), RECEIPTS_KEPT, 'read with only pages not to be had: it goes');
+});
+
+test('fetched again and refused (403), the check of the session unanswered: the page still in it reads the save', async (t) => {
+  const page = await home(t, {
+    statuses: [status('partial', [stuck('b')])],
+    refreshed: () => new Response('<html>', { status: 403, headers: { 'Content-Type': 'text/html' } }),
+  });
+  await page.type(ARTICLE);
+  await page.enter();
+  await page.wait(0);
+  const original = globalThis.fetch;
+  let asked = 0;
+  globalThis.fetch = (async (url: string, init?: RequestInit) =>
+    url.endsWith('/auth/me') && (asked += 1) === 2
+      ? json(503, { error: { code: 'unavailable' } })
+      : original(url, init)) as typeof fetch;
+  await act(async () => page.button(AGAIN)?.click()); // asked before it is sent, then after its 403: no answer
+  await settle();
+  await page.wait(0);
+  assert.equal(page.refreshes.length, 1);
+  assert.equal(asked, 2);
+  assert.equal(page.gets.length, 2, 'still this session: the save read at once');
+  assert.deepEqual(metas(page), [NEEDS + KEEP + AGAIN], 'read since: its remedies back');
+});
+
+test('a draft put back from a receipt past the latest twelve is offered again after another page, other saves read', async (t) => {
+  const page = await home(t, {
+    statuses: [status('failed', failed()), status('processing', [item({ status: 'processing' })])],
+    jobs: [job({ attempt: SPENT })],
+  });
+  await page.type(LINKS);
+  await page.enter();
+  await page.wait(0);
+  for (let n = 0; n < RECEIPTS_KEPT; n += 1) {
+    await page.type(`https://e.org/${n}`);
+    await page.enter();
+    await page.wait(0);
+  }
+  await act(async () => page.button(zh['receipt.restore'])?.click());
+  await settle();
+  assert.equal(page.bar()?.value, LINKS);
+  await page.wait(SECOND); // the later saves read again, still in progress
+  await act(async () => navigate('/settings'));
+  await settle();
+  await act(async () => navigate('/'));
+  await settle();
+  await act(async () => page.button(zh['receipt.restore'])?.click());
+  await settle();
+  assert.equal(page.bar()?.value, LINKS, 'its receipt offers its draft again (ADR-037)');
+});
+
+test('fetched again, its answer (401) coming once the same user is back: the save is read then', async (t) => {
+  const me = lin();
+  let answer: (response: Response) => void = () => {};
+  const page = await home(t, {
+    users: [me, me],
+    post: (_, n) => (n === 2 ? json(401, { error: { code: 'not_authenticated' } }) : json(202, RECEIPT)),
+    statuses: [status('partial', [stuck('b')]), status('completed', [article('b')])],
+    refreshed: () =>
+      new Promise<Response>((resolve) => {
+        answer = resolve;
+      }),
+  });
+  await page.type(ARTICLE);
+  await page.enter();
+  await page.wait(0);
+  await act(async () => page.button(AGAIN)?.click());
+  await settle();
+  assert.equal(page.refreshes.length, 1, 'asked, not answered yet');
+  await page.type('https://e.org/other');
+  await page.enter(); // its answer ends the session
+  assert.equal(page.bar(), null, 'signed out');
+  await page.signIn();
+  await page.wait(0);
+  assert.equal(page.gets.length, 1, 'the fetch not answered: not read yet');
+  await act(async () => answer(json(401, { error: { code: 'not_authenticated' } })));
+  await settle();
+  await page.wait(0);
+  assert.equal(page.gets.length, 2, 'answered once the same user is back: read then');
+  assert.equal(metas(page).at(-1), zh['receipt.done']);
+});
+
+test('fetched again past its hour and refused (403), the check of the session unanswered: the save is read at once', async (t) => {
+  const page = await home(t, {
+    statuses: [status('partial', [stuck('b')])],
+    refreshed: () => new Response('<html>', { status: 403, headers: { 'Content-Type': 'text/html' } }),
+  });
+  await page.type(ARTICLE);
+  await page.enter();
+  await page.wait(0);
+  await page.later(HOUR + MINUTE); // its hour over
+  const original = globalThis.fetch;
+  let asked = 0;
+  globalThis.fetch = (async (url: string, init?: RequestInit) =>
+    url.endsWith('/auth/me') && (asked += 1) === 2
+      ? json(503, { error: { code: 'unavailable' } })
+      : original(url, init)) as typeof fetch;
+  await act(async () => page.button(AGAIN)?.click());
+  await settle();
+  await page.wait(0);
+  assert.equal(page.refreshes.length, 1);
+  assert.equal(page.gets.length, 2, 'read at once, an hour from the answer');
+  assert.deepEqual(metas(page), [NEEDS + KEEP + AGAIN]);
+});
+
+test('a receipt with a failed item, its blocked one fetched again and its draft put back past the twelve: a read keeps it', async (t) => {
+  let answer: (response: Response) => void = () => {};
+  const own = item({ id: 'x', status: 'failed', warnings: ['ITEM_FAILED'], title: 'https://e.org/x' });
+  const mixed = status('partial', [own, stuck('b')]);
+  const page = await home(t, {
+    post: (_, n) =>
+      json(202, n === 1 ? RECEIPT : { ...RECEIPT, ingestion_id: save(n), status_url: `/api/v1/ingestions/${save(n)}` }),
+    statuses: [
+      mixed,
+      ...Array.from({ length: RECEIPTS_KEPT }, (_, n) => ({
+        ...status('completed', [item({ status: 'succeeded' })]),
+        id: save(n + 2),
+      })),
+      mixed,
+    ],
+    refreshed: () =>
+      new Promise<Response>((resolve) => {
+        answer = resolve;
+      }),
+  });
+  const draft = 'https://e.org/x https://e.org/b 两篇';
+  await page.type(draft);
+  await page.enter();
+  await page.wait(0);
+  await act(async () => page.button(AGAIN)?.click()); // asked, not answered yet: its receipt waits
+  await settle();
+  for (let n = 0; n < RECEIPTS_KEPT; n += 1) {
+    await page.type(`https://e.org/${n}`);
+    await page.enter();
+    await page.wait(0);
+  }
+  assert.equal(receiptsKept(), RECEIPTS_KEPT + 1, 'the fetch asked: kept');
+  await act(async () => page.button(zh['receipt.restore'])?.click());
+  await settle();
+  assert.equal(page.bar()?.value, draft);
+  await act(async () => answer(json(202, { job_id: FETCH_JOB, status_url: `/api/v1/jobs/${FETCH_JOB}` })));
+  await settle();
+  await page.wait(0);
+  assert.equal(page.gets.length, RECEIPTS_KEPT + 2, 'read after the answer');
+  assert.equal(receiptsKept(), RECEIPTS_KEPT + 1, 'its draft in the bar: kept');
+  await act(async () => navigate('/settings'));
+  await settle();
+  await act(async () => navigate('/'));
+  await settle();
+  await act(async () => page.button(zh['receipt.restore'])?.click());
+  await settle();
+  assert.equal(page.bar()?.value, draft, 'its receipt offers its draft again (ADR-037)');
+});
+
+test('fetched again and refused for its token (403 csrf_failed), that check unanswered: the save read, no second check', async (t) => {
+  const page = await home(t, {
+    statuses: [status('partial', [stuck('b')])],
+    refreshed: () => json(403, { error: { code: 'csrf_failed' } }),
+  });
+  await page.type(ARTICLE);
+  await page.enter();
+  await page.wait(0);
+  const original = globalThis.fetch;
+  let asked = 0;
+  globalThis.fetch = (async (url: string, init?: RequestInit) =>
+    url.endsWith('/auth/me') && (asked += 1) > 1
+      ? json(503, { error: { code: 'unavailable' } })
+      : original(url, init)) as typeof fetch;
+  await act(async () => page.button(AGAIN)?.click()); // asked before it is sent, then once for its token: no answer
+  await settle();
+  await page.wait(0);
+  assert.equal(page.refreshes.length, 1);
+  assert.equal(asked, 2, 'whose session it is, asked once after the 403');
+  assert.equal(page.gets.length, 2, 'still this session: the save read at once');
+  assert.deepEqual(metas(page), [NEEDS + KEEP + AGAIN], 'read since: its remedies back');
+});
+
+test('fetched again and refused (403), another item still read meanwhile: its remedies wait for the check, then a read', async (t) => {
+  const items = [stuck('a'), article('b', { status: 'processing' })];
+  const page = await home(t, {
+    statuses: [status('processing', items)],
+    refreshed: () => new Response('<html>', { status: 403, headers: { 'Content-Type': 'text/html' } }),
+  });
+  await page.type('https://e.org/a https://e.org/b 两篇');
+  await page.enter();
+  await page.wait(0);
+  const original = globalThis.fetch;
+  let asked = 0;
+  let release = () => {};
+  t.after(() => release()); // the check let go whatever the test found: the turns after it are not held
+  globalThis.fetch = (async (url: string, init?: RequestInit) => {
+    if (url.endsWith('/auth/me') && (asked += 1) === 2) {
+      await new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      return json(503, { error: { code: 'unavailable' } });
+    }
+    return original(url, init);
+  }) as typeof fetch;
+  await act(async () => page.button(AGAIN)?.click()); // asked before it is sent, then after its 403: not answered yet
+  await settle();
+  assert.equal(page.refreshes.length, 1);
+  await page.wait(SECOND); // the save, still in progress, read on its way
+  assert.equal(page.gets.length, 2);
+  assert.equal(metas(page)[0], NEEDS, 'whose session it is, still asked: no remedies yet');
+  await act(async () => release());
+  await settle();
+  await page.wait(0);
+  assert.equal(page.gets.length, 3, 'read once the check is over');
+  assert.equal(metas(page)[0], NEEDS + KEEP + AGAIN, 'read since: its remedies back');
+});
+
+test('fetched again on the twelfth receipt, pushed out while the session is checked, the check unanswered: it goes', async (t) => {
+  let holding = false;
+  const page = await home(t, {
+    statuses: [status('partial', [stuck('b')]), status('completed', [item({ status: 'succeeded' })])],
+    meWait: () => (holding ? new Promise<void>(() => {}) : Promise.resolve()),
+  });
+  await page.type(ARTICLE);
+  await page.enter();
+  await page.wait(0);
+  for (let n = 1; n < RECEIPTS_KEPT; n += 1) {
+    await page.type(`https://e.org/${n}`);
+    await page.enter();
+    await page.wait(0);
+  }
+  holding = true;
+  await act(async () => page.button(AGAIN)?.click()); // whose session it is, asked: never answered
+  await settle();
+  await page.type('https://e.org/last');
+  await page.enter();
+  await page.wait(0);
+  assert.equal(receiptsKept(), RECEIPTS_KEPT + 1, 'its receipt kept while it is asked');
+  await page.wait(CHECK_AGAIN_MS); // the check given up: nothing sent
+  holding = false;
+  assert.equal(page.refreshes.length, 0, 'not asked');
+  assert.equal(receiptsKept(), RECEIPTS_KEPT, 'waiting no more: it goes, the latest twelve left');
+});
+
+test('fetched again elsewhere while the session is checked: nothing sent, the item followed, its retry back if blocked again', async (t) => {
+  let release = () => {};
+  let holding = false;
+  const page = await home(t, {
+    statuses: [
+      status('processing', [stuck('a'), article('b', { status: 'processing' })]),
+      status('processing', [article('a', { status: 'processing' }), article('b', { status: 'processing' })]),
+      status('partial', [stuck('a'), article('b')]),
+    ],
+    meWait: () =>
+      holding
+        ? new Promise<void>((resolve) => {
+            release = resolve;
+          })
+        : Promise.resolve(),
+  });
+  t.after(() => release()); // the check let go whatever the test found: the turns after it are not held
+  await page.type('https://e.org/a https://e.org/b 两篇');
+  await page.enter();
+  await page.wait(0);
+  holding = true;
+  await act(async () => page.button(AGAIN)?.click()); // whose session it is, asked: not answered yet
+  await settle();
+  await page.wait(SECOND); // read meanwhile: its page being fetched again (a retry elsewhere)
+  assert.equal(page.gets.length, 2);
+  holding = false;
+  await act(async () => release());
+  await settle();
+  await page.wait(0);
+  assert.equal(page.refreshes.length, 0, 'not asked: its fetch already under way');
+  await page.wait(SECOND); // followed: blocked again
+  assert.equal(page.gets.length, 3);
+  assert.equal(metas(page)[0], NEEDS + KEEP + AGAIN, 'its retry back');
+});
+
+test('a failed save whose job cannot be read: asked every three seconds, every thirty past ten minutes, not past its hour', async (t) => {
+  const page = await home(t, { statuses: [status('failed', failed())], jobs: ['fail'] });
+  await page.type(LINKS);
+  await page.enter();
+  const saved = Date.now();
+  await page.wait(0);
+  assert.equal(page.jobGets.length, 1);
+  await page.wait(3 * SECOND);
+  assert.equal(page.jobGets.length, 2, 'every three');
+  await page.later(saved + 10 * MINUTE - 5 * SECOND - Date.now()); // five seconds short of ten minutes: the read due
+  await page.wait(0);
+  assert.equal(page.jobGets.length, 3);
+  await page.wait(3 * SECOND);
+  assert.equal(page.jobGets.length, 4, 'every three till ten minutes');
+  await page.later(saved + 10 * MINUTE + SECOND - Date.now()); // past ten minutes: the read due, the next thirty on
+  await page.wait(0);
+  assert.equal(page.jobGets.length, 5);
+  await page.wait(30 * SECOND - 1);
+  assert.equal(page.jobGets.length, 5);
+  await page.wait(1);
+  assert.equal(page.jobGets.length, 6, 'every thirty');
+  await page.later(saved + HOUR + SECOND - Date.now()); // its hour over
+  await page.wait(30 * SECOND);
+  assert.equal(page.jobGets.length, 6, 'its hour over: read no more');
+});
+
+test('back from the browser’s back-forward cache past its hour: the session checked, the save read at once, an hour on', async (t) => {
+  const page = await home(t, { statuses: [status('processing', [article('b', { status: 'processing' })])] });
+  await page.type(ARTICLE);
+  await page.enter();
+  await page.wait(0);
+  assert.equal(page.gets.length, 1);
+  await page.later(HOUR + MINUTE); // the page kept asleep, no timer run
+  await page.wait(SECOND); // its read due long ago: past its hour, not read
+  assert.equal(page.gets.length, 1);
+  const checks = page.checks();
+  const shown = (persisted: boolean) =>
+    act(async () => {
+      dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pageshow', { persisted }));
+    });
+  await shown(false); // a page loaded anew: the home page's own check does that
+  await settle();
+  assert.equal(page.checks(), checks);
+  await shown(true);
+  await settle();
+  await page.wait(0);
+  assert.equal(page.checks(), checks + 1, 'whose session it is, asked again');
+  assert.equal(page.gets.length, 2, 'read at once');
+  await page.wait(SECOND);
+  assert.equal(page.gets.length, 3, 'each second at first, an hour from now');
+});
+
+test('read twice while the session is checked, its fetch begun and then blocked again: that click spent, a later one asks', async (t) => {
+  let release = () => {};
+  let holding = false;
+  const page = await home(t, {
+    statuses: [
+      status('processing', [stuck('a'), article('b', { status: 'processing' })]),
+      status('processing', [article('a', { status: 'processing' }), article('b', { status: 'processing' })]),
+      status('processing', [stuck('a'), article('b', { status: 'processing' })]),
+    ],
+    meWait: () =>
+      holding
+        ? new Promise<void>((resolve) => {
+            release = resolve;
+          })
+        : Promise.resolve(),
+  });
+  t.after(() => release()); // the check let go whatever the test found: the turns after it are not held
+  await page.type('https://e.org/a https://e.org/b 两篇');
+  await page.enter();
+  await page.wait(0);
+  holding = true;
+  await act(async () => page.button(AGAIN)?.click()); // whose session it is, asked: not answered yet
+  await settle();
+  await page.wait(SECOND); // its page being fetched again (a retry elsewhere)
+  await page.wait(SECOND); // and blocked again, the check still asked
+  assert.equal(page.gets.length, 3);
+  assert.equal(metas(page)[0], NEEDS + KEEP + AGAIN, 'the user decides again');
+  await act(async () => page.button(AGAIN)?.click()); // asked again by hand: its check after the first one's
+  await settle();
+  holding = false;
+  await act(async () => release());
+  await settle();
+  await page.wait(0);
+  assert.equal(page.refreshes.length, 1, 'the earlier click spent: only the later one asks');
+});
+
+test('into the back-forward cache: receipts and bar out of sight; back under another workspace, none of it shows', async (t) => {
+  const first = lin();
+  let other = false;
+  let release = () => {};
+  let holding = false;
+  const page = await home(t, {
+    users: [first],
+    statuses: [status('processing', [article('b', { status: 'processing' })])],
+    me: () => (other ? { ...first, id: 'u-other', workspace_id: 'w-other' } : first),
+    meWait: () =>
+      holding
+        ? new Promise<void>((resolve) => {
+            release = resolve;
+          })
+        : Promise.resolve(),
+  });
+  t.after(() => release());
+  await page.type(ARTICLE);
+  await page.enter();
+  await page.wait(0);
+  await page.type('还没存的话');
+  assert.equal(page.rows().length, 1);
+  const moved = (type: 'pagehide' | 'pageshow') =>
+    act(async () => {
+      dom.window.dispatchEvent(new dom.window.PageTransitionEvent(type, { persisted: true }));
+    });
+  await moved('pagehide');
+  assert.deepEqual([page.rows().length, page.bar()?.value], [0, ''], 'out of sight as the page goes');
+  const reads = page.gets.length;
+  other = true;
+  holding = true;
+  await moved('pageshow');
+  await settle();
+  await page.wait(SECOND);
+  assert.deepEqual(
+    [page.rows().length, page.bar()?.value],
+    [0, ''],
+    'whose session it is, not answered: nothing shown',
+  );
+  assert.equal(page.gets.length, reads, 'nor read');
+  holding = false;
+  await act(async () => release());
+  await settle();
+  await settle();
+  assert.deepEqual([page.rows().length, page.bar()?.value ?? ''], [0, ''], 'another workspace: none of it is theirs');
+});
+
+test('into the back-forward cache and back under the same session: the receipts show once checked, the draft offered again', async (t) => {
+  const page = await home(t, {
+    statuses: [status('failed', failed())],
+    jobs: [job({ attempt: SPENT })],
+  });
+  await page.type(LINKS);
+  await page.enter();
+  await page.wait(0);
+  await act(async () => page.button(zh['receipt.restore'])?.click());
+  await settle();
+  assert.equal(page.bar()?.value, LINKS);
+  const moved = (type: 'pagehide' | 'pageshow') =>
+    act(async () => {
+      dom.window.dispatchEvent(new dom.window.PageTransitionEvent(type, { persisted: true }));
+    });
+  await moved('pagehide');
+  assert.deepEqual([page.rows().length, page.bar()?.value], [0, '']);
+  await moved('pageshow');
+  await settle();
+  assert.equal(page.rows().length, 2, 'checked: shown again');
+  await act(async () => page.button(zh['receipt.restore'])?.click());
+  await settle();
+  assert.equal(page.bar()?.value, LINKS, 'its receipt offers its draft again');
+});
+
+test('a save answered while the page is in the back-forward cache: its draft back in the bar once the session is checked', async (t) => {
+  let answer: (response: Response) => void = () => {};
+  const page = await home(t, {
+    post: () =>
+      new Promise<Response>((resolve) => {
+        answer = resolve;
+      }),
+  });
+  await page.type(ARTICLE);
+  await page.enter();
+  const moved = (type: 'pagehide' | 'pageshow') =>
+    act(async () => {
+      dom.window.dispatchEvent(new dom.window.PageTransitionEvent(type, { persisted: true }));
+    });
+  await moved('pagehide');
+  await act(async () => answer(json(422, { error: { code: 'invalid_request' } }))); // refused: its draft waits
+  await settle();
+  assert.equal(page.bar()?.value, '', 'out of sight: not put back');
+  await moved('pageshow');
+  await settle();
+  assert.equal(page.bar()?.value, ARTICLE, 'checked: back in the bar');
+});
+
+/** The page put into the browser's back-forward cache (pagehide), or back from it (pageshow). */
+const cached = (type: 'pagehide' | 'pageshow') =>
+  act(async () => {
+    dom.window.dispatchEvent(new dom.window.PageTransitionEvent(type, { persisted: true }));
+  });
+
+/** GET /auth/me held while `holding()`: each such check answers once its release (in order) is called. */
+function heldChecks() {
+  const releases: (() => void)[] = [];
+  const state = { holding: false };
+  const meWait = () =>
+    state.holding
+      ? new Promise<void>((resolve) => {
+          releases.push(resolve);
+        })
+      : Promise.resolve();
+  return { releases, state, meWait, all: () => releases.forEach((release) => release()) };
+}
+
+test('into the back-forward cache twice, the first check answered after the page went again: nothing shows till the latest is (R8-01)', async (t) => {
+  const held = heldChecks();
+  const page = await home(t, { post: () => json(422, { error: { code: 'invalid_request' } }), meWait: held.meWait });
+  t.after(held.all); // the checks let go whatever the test found: the turns after them are not held
+  await page.type(ARTICLE);
+  await page.enter(); // refused: its draft back in the bar
+  assert.deepEqual([page.rows().length, page.bar()?.value], [1, ARTICLE]);
+  const checks = page.checks();
+  held.state.holding = true;
+  await cached('pagehide');
+  await cached('pageshow'); // whose session it is, asked: not answered
+  await settle();
+  assert.equal(page.checks(), checks + 1);
+  await cached('pagehide'); // into the cache again, that check still on its way: given up
+  await page.wait(0);
+  assert.equal(page.checks(), checks + 1, 'in the cache: not asked again');
+  await cached('pageshow');
+  await settle();
+  assert.equal(page.checks(), checks + 2, 'asked again as the page came back, the earlier check not in its way');
+  await act(async () => held.releases[0]?.()); // the first check answered only now: of before the page went again
+  await settle();
+  assert.deepEqual([page.rows().length, page.bar()?.value], [0, ''], 'the latest check not answered: nothing shown');
+  held.state.holding = false;
+  await act(async () => held.releases[1]?.());
+  await settle();
+  assert.deepEqual([page.rows().length, page.bar()?.value], [1, ARTICLE], 'the latest check answered: shown again');
+});
+
+test('a fetch asked again, answered while the page is back from the back-forward cache: nothing read till the session is checked (R8-02)', async (t) => {
+  const held = heldChecks();
+  let answer: (response: Response) => void = () => {};
+  const page = await home(t, {
+    statuses: [status('processing', [stuck('a'), article('b', { status: 'processing' })])],
+    refreshed: () =>
+      new Promise<Response>((resolve) => {
+        answer = resolve;
+      }),
+    meWait: held.meWait,
+  });
+  t.after(held.all);
+  await page.type('https://e.org/a https://e.org/b 两篇');
+  await page.enter();
+  await page.wait(0);
+  await act(async () => page.button(AGAIN)?.click()); // the session checked, its fetch asked again: not answered yet
+  await settle();
+  assert.equal(page.refreshes.length, 1);
+  await cached('pagehide');
+  held.state.holding = true;
+  await cached('pageshow'); // whose session it is, asked: not answered
+  await settle();
+  const reads = page.gets.length;
+  await act(async () => answer(json(202, { job_id: FETCH_JOB, status_url: `/api/v1/jobs/${FETCH_JOB}` })));
+  await settle();
+  await page.wait(SECOND);
+  assert.equal(page.gets.length, reads, 'the session not checked: its save not read');
+  held.state.holding = false;
+  await act(async () => held.releases[0]?.());
+  await settle();
+  await page.wait(0);
+  assert.equal(page.gets.length, reads + 1, 'checked: read at once');
+});
+
+test('a retry of a save refused (409) while the page is back from the back-forward cache: its job not read till the session is checked (R8-02)', async (t) => {
+  const held = heldChecks();
+  let answer: (response: Response) => void = () => {};
+  const page = await home(t, {
+    statuses: [status('failed', failed())],
+    jobs: [job(), job({ attempt: 6 })],
+    retried: () =>
+      new Promise<Response>((resolve) => {
+        answer = resolve;
+      }),
+    meWait: held.meWait,
+  });
+  t.after(held.all);
+  await page.type(LINKS);
+  await page.enter();
+  await page.wait(0);
+  await act(async () => page.button(zh['error.retry'])?.click()); // the session checked, the retry sent: not answered
+  await settle();
+  await cached('pagehide');
+  held.state.holding = true;
+  await cached('pageshow');
+  await settle();
+  const reads = page.jobGets.length;
+  await act(async () => answer(json(409, { error: { code: 'invalid_state' } })));
+  await settle();
+  await page.wait(SECOND);
+  assert.equal(page.jobGets.length, reads, 'the session not checked: its job not read');
+  held.state.holding = false;
+  await act(async () => held.releases[0]?.());
+  await settle();
+  await page.wait(0);
+  assert.equal(page.jobGets.length, reads + 1, 'checked: its job read');
+});
+
+test('back from the back-forward cache, the receipts cleared, under another account: its session checked, Enter waits, nothing sent (R8-03)', async (t) => {
+  const first = lin();
+  let other = false;
+  const held = heldChecks();
+  const page = await home(t, {
+    users: [first],
+    me: () => (other ? { ...first, id: 'u-other', workspace_id: 'w-other', csrf_token: 'elsewhere' } : first),
+    meWait: held.meWait,
+  });
+  t.after(held.all);
+  await page.type(ARTICLE);
+  await page.enter();
+  await page.wait(0);
+  await act(async () => page.button(zh['receipt.clear'])?.click());
+  await settle();
+  assert.equal(page.rows().length, 0, 'cleared');
+  const [posts, checks] = [page.posts.length, page.checks()];
+  await cached('pagehide');
+  other = true; // another account signed in in another tab meanwhile
+  held.state.holding = true;
+  await cached('pageshow');
+  await settle();
+  assert.equal(page.checks(), checks + 1, 'whose session it is, asked as the page came back');
+  await page.type('回来以后写的');
+  await page.enter();
+  await page.wait(SECOND); // past the live search's wait
+  assert.equal(page.bar()?.value, '回来以后写的', 'Enter waits for the check: the text stays in the bar');
+  assert.deepEqual([page.posts.length, page.searches.length], [posts, 0], 'nothing sent before it, searched neither');
+  held.state.holding = false;
+  await act(async () => held.releases[0]?.());
+  await settle();
+  await settle();
+  await page.wait(SECOND);
+  assert.deepEqual([page.posts.length, page.searches.length], [posts, 0], "another account's browser: nothing sent");
+  assert.equal(page.field.isConnected, false, "the other account's home page");
+  assert.deepEqual([page.rows().length, page.bar()?.value ?? ''], [0, '']);
+});
+
+test('back from the back-forward cache with no receipts, the same session: Enter waits for the check, then saves (R8-03)', async (t) => {
+  const held = heldChecks();
+  const page = await home(t, { meWait: held.meWait });
+  t.after(held.all);
+  const checks = page.checks();
+  await cached('pagehide');
+  held.state.holding = true;
+  await cached('pageshow');
+  await settle();
+  assert.equal(page.checks(), checks + 1, 'whose session it is, asked as the page came back');
+  await page.type(ARTICLE);
+  await page.enter();
+  assert.deepEqual([page.posts.length, page.bar()?.value], [0, ARTICLE], 'Enter waits for the check');
+  held.state.holding = false;
+  await act(async () => held.releases[0]?.());
+  await settle();
+  assert.deepEqual([page.posts.length, page.bar()?.value, page.rows().length], [1, '', 1], 'checked: saved');
+});
+
+test('back from the back-forward cache, the home page left before its check was answered: checked again as it shows, Enter waits (R8-03)', async (t) => {
+  const held = heldChecks();
+  const page = await home(t, { meWait: held.meWait });
+  t.after(held.all);
+  await cached('pagehide');
+  held.state.holding = true;
+  await cached('pageshow'); // whose session it is, asked: not answered
+  await settle();
+  const checks = page.checks();
+  await act(async () => navigate('/settings')); // the home page left: its check given up
+  await settle();
+  await act(async () => navigate('/'));
+  await settle();
+  assert.ok(page.checks() > checks, 'asked again as the home page shows');
+  await page.type(ARTICLE);
+  await page.enter();
+  assert.deepEqual([page.posts.length, page.bar()?.value], [0, ARTICLE], 'Enter waits for the check');
+  held.state.holding = false;
+  for (const release of held.releases) await act(async () => release());
+  await settle();
+  assert.deepEqual([page.posts.length, page.bar()?.value, page.rows().length], [1, '', 1], 'checked: saved');
+});
+
+test('back from the back-forward cache, the same session: text typed before the check is searched once, after it (C-01)', async (t) => {
+  const held = heldChecks();
+  const page = await home(t, { meWait: held.meWait });
+  t.after(held.all);
+  await cached('pagehide');
+  held.state.holding = true;
+  await cached('pageshow');
+  await settle();
+  await page.type('向量数据库');
+  await page.wait(SECOND); // past the live search's wait
+  assert.equal(page.searches.length, 0, 'the session not checked: not searched');
+  await page.enter();
+  assert.equal(page.searches.length, 0, 'Enter waits for the check');
+  held.state.holding = false;
+  await act(async () => held.releases[0]?.());
+  await settle();
+  await page.wait(SECOND);
+  assert.equal(page.searches.length, 1, 'checked: searched once');
+});
+
+test('back from the back-forward cache, the same session: text typed alone before the check is searched once it is answered (C-01)', async (t) => {
+  const held = heldChecks();
+  const page = await home(t, { meWait: held.meWait });
+  t.after(held.all);
+  await cached('pagehide');
+  held.state.holding = true;
+  await cached('pageshow');
+  await settle();
+  await page.type('向量数据库');
+  await page.wait(SECOND); // past the live search's wait
+  assert.equal(page.searches.length, 0, 'the session not checked: not searched');
+  held.state.holding = false;
+  await act(async () => held.releases[0]?.());
+  await settle();
+  await page.wait(SECOND); // the live search's wait
+  assert.deepEqual(
+    page.searches.map((sent) => (sent as { query?: unknown }).query),
+    ['向量数据库'],
+    'checked: the text searched, once',
+  );
+});
+
+test('a check given up as the page goes into the cache again, its 401 come before its body: no sign-in page, asked again (C-02)', async (t) => {
+  const page = await home(t, { post: () => json(422, { error: { code: 'invalid_request' } }) });
+  await page.type(ARTICLE);
+  await page.enter(); // refused: its draft back in the bar
+  const harness = globalThis.fetch;
+  let cut = true; // GET /auth/me answers 401 at once, its body coming till the request is given up
+  globalThis.fetch = (async (url: string, init?: RequestInit) => {
+    if (!cut || !url.endsWith('/auth/me')) return harness(url, init);
+    const body = new ReadableStream({
+      start(controller) {
+        init?.signal?.addEventListener('abort', () => controller.error(new DOMException('given up', 'AbortError')));
+      },
+    });
+    return new Response(body, { status: 401, headers: { 'Content-Type': 'application/json' } });
+  }) as typeof fetch;
+  await cached('pagehide');
+  await cached('pageshow'); // asked: a 401's head, its body not come
+  await settle();
+  await cached('pagehide'); // into the cache again: that check given up
+  await settle();
+  assert.ok(page.bar(), 'no sign-in page: the 401 is of a check given up');
+  cut = false;
+  await cached('pageshow');
+  await settle();
+  assert.deepEqual([page.rows().length, page.bar()?.value], [1, ARTICLE], 'asked again, the same session: shown');
+});
+
+for (const [whose, other] of [
+  ['another account', { id: 'u-other', workspace_id: 'w-other', csrf_token: 'elsewhere' }],
+  ['the same user in another session', { csrf_token: 'signed-in-again' }],
+] as const) {
+  test(`back under ${whose}, the second ask of who is signed in not answered: asked again till it is, nothing sent (C-03)`, async (t) => {
+    const first = lin();
+    let changed = false;
+    let asked = 0; // GET /auth/me once the page is up: the second is not answered
+    const page = await home(t, {
+      users: [first],
+      me: () => (changed ? { ...first, ...other } : first),
+      meWait: () => ((asked += 1) === 2 ? Promise.reject(new TypeError('offline')) : Promise.resolve()),
+    });
+    await cached('pagehide');
+    changed = true;
+    await cached('pageshow'); // another session: who is signed in asked again, not answered
+    await settle();
+    assert.equal(asked, 2);
+    await page.type(ARTICLE);
+    await page.enter();
+    assert.deepEqual([page.posts.length, page.bar()?.value], [0, ARTICLE], 'Enter waits');
+    await page.wait(CHECK_AGAIN_MS); // checked again: asked again, answered
+    await settle();
+    assert.ok(asked >= 4, 'who is signed in asked again, and answered');
+    assert.equal(page.field.isConnected, false, 'the earlier home page gone');
+    assert.equal(page.bar()?.value, '', "that session's home page, its bar empty (no sign-in page)");
+    assert.equal(page.posts.length, 0, 'nothing sent');
+    await page.type(ARTICLE);
+    await page.enter();
+    assert.deepEqual(page.tokens, [other.csrf_token], "the next save is that session's");
+  });
+}
+
+for (const [whose, other] of [
+  ['another account', { id: 'u-other', workspace_id: 'w-other', csrf_token: 'elsewhere' }],
+  ['the same user in another session', { csrf_token: 'signed-in-again' }],
+] as const) {
+  test(`back under ${whose}, the second ask a 401 whose body is still coming as the page goes into the cache again: no sign-in page, the next check decides (RC1-01)`, async (t) => {
+    const first = lin();
+    let changed = false;
+    const page = await home(t, { users: [first], me: () => (changed ? { ...first, ...other } : first) });
+    const harness = globalThis.fetch;
+    let asked = 0; // GET /auth/me from here on: the second answers a 401's head at once, its body coming till given up
+    globalThis.fetch = (async (url: string, init?: RequestInit) => {
+      if (!url.endsWith('/auth/me') || (asked += 1) !== 2) return harness(url, init);
+      const body = new ReadableStream({
+        start(controller) {
+          init?.signal?.addEventListener('abort', () => controller.error(new DOMException('given up', 'AbortError')));
+        },
+      });
+      return new Response(body, { status: 401, headers: { 'Content-Type': 'application/json' } });
+    }) as typeof fetch;
+    await cached('pagehide');
+    changed = true;
+    await cached('pageshow'); // another session: who is signed in asked again, a 401's head, its body not come
+    await settle();
+    assert.equal(asked, 2);
+    await cached('pagehide'); // into the cache again: that ask given up with the check
+    await page.wait(AUTH_TURN_MS); // past the limit of the turn it is asked in
+    assert.equal(page.field.isConnected, true, 'no sign-in page: the 401 is of an ask given up');
+    await cached('pageshow'); // checked anew: that session's, taken
+    await settle();
+    await settle();
+    assert.equal(page.field.isConnected, false, 'the earlier home page gone');
+    assert.equal(page.bar()?.value, '', "that session's home page");
+    await page.type(ARTICLE);
+    await page.enter();
+    assert.deepEqual(page.tokens, [other.csrf_token], "the next save is that session's");
+  });
+}
+
+for (const [whose, other] of [
+  ['another account', { id: 'u-other', workspace_id: 'w-other', username: 'other', csrf_token: 'elsewhere' }],
+  ['the same user in another session', { csrf_token: 'signed-in-again' }],
+] as const) {
+  test(`back under ${whose}, the settings opened while the page catches up: the session is that one there too (RC2-01)`, async (t) => {
+    const first = lin();
+    const now = { ...first, ...other };
+    let changed = false;
+    const held = heldChecks();
+    const page = await home(t, { users: [first], me: () => (changed ? now : first), meWait: held.meWait });
+    await cached('pagehide');
+    changed = true;
+    held.state.holding = true;
+    await cached('pageshow');
+    await settle();
+    held.releases[0]?.(); // the check: another session than the page's
+    await settle();
+    assert.equal(held.releases.length, 2, 'who is signed in asked again (the page catching up), not answered yet');
+    await act(async () => navigate('/settings')); // the home page goes, the session the whole app's
+    await settle();
+    held.state.holding = false;
+    held.releases[1]?.();
+    await settle();
+    const account = [...page.container.querySelectorAll('section.panel')]
+      .find((panel) => panel.querySelector('.panel__head')?.textContent === zh['settings.account'])
+      ?.querySelector('.setrow div')?.childNodes[0]?.textContent;
+    assert.equal(account, now.username, "the settings are that session's");
+    await act(async () =>
+      page.container.querySelector<HTMLButtonElement>('.language-switcher button[lang="en"]')?.click(),
+    );
+    await settle();
+    assert.deepEqual(page.preferenceTokens, [now.csrf_token], "a write there is that session's");
+    await act(async () => navigate('/'));
+    await settle();
+    await page.type(ARTICLE);
+    await page.enter();
+    assert.deepEqual(page.tokens, [now.csrf_token], "the next save is that session's");
+  });
+}
+
+for (const [whose, other] of [
+  ['another account', { id: 'u-other', workspace_id: 'w-other', username: 'other', csrf_token: 'elsewhere' }],
+  ['the same user in another session', { csrf_token: 'signed-in-again' }],
+] as const) {
+  test(`back under ${whose}, the settings opened as the second ask gets a 401 whose body is still coming, then into the cache: no sign-in page (RC3-01)`, async (t) => {
+    const first = lin();
+    const now = { ...first, ...other };
+    let changed = false;
+    const page = await home(t, { users: [first], me: () => (changed ? now : first) });
+    const harness = globalThis.fetch;
+    let asked = 0; // GET /auth/me from here on: the second answers a 401's head at once, its body coming till given up
+    globalThis.fetch = (async (url: string, init?: RequestInit) => {
+      if (!url.endsWith('/auth/me') || (asked += 1) !== 2) return harness(url, init);
+      const body = new ReadableStream({
+        start(controller) {
+          init?.signal?.addEventListener('abort', () => controller.error(new DOMException('given up', 'AbortError')));
+        },
+      });
+      return new Response(body, { status: 401, headers: { 'Content-Type': 'application/json' } });
+    }) as typeof fetch;
+    await cached('pagehide');
+    changed = true;
+    await cached('pageshow'); // another session: who is signed in asked again, a 401's head, its body not come
+    await settle();
+    assert.equal(asked, 2);
+    await act(async () => navigate('/settings')); // the home page goes; the ask goes on
+    await settle();
+    await cached('pagehide'); // the settings page into the cache: that ask given up
+    await page.wait(AUTH_TURN_MS); // past the limit of the turn it is asked in
+    const onSettings = () =>
+      [...page.container.querySelectorAll('.panel__head')].some((head) => head.textContent === zh['settings.account']);
+    assert.ok(onSettings(), 'no sign-in page: the 401 is of an ask given up');
+    await cached('pageshow');
+    await act(async () => navigate('/')); // the home page checks again: that session's, taken
+    await settle();
+    await settle();
+    assert.equal(page.bar()?.value, '', "that session's home page");
+    await page.type(ARTICLE);
+    await page.enter();
+    assert.deepEqual(page.tokens, [now.csrf_token], "the next save is that session's");
+  });
+}
+
+for (const [whose, other] of [
+  ['the same session', {}],
+  ['the same user in another session', { csrf_token: 'signed-in-again' }],
+] as const) {
+  test(`back to the home page under ${whose} again and again, from the cache and from another page: no check leaves a listener of its own behind (RC4-01)`, async (t) => {
+    const listening = new Set<unknown>(); // what listens for pagehide on the window, taken off or not
+    const { addEventListener: add, removeEventListener: remove } = dom.window;
+    dom.window.addEventListener = ((type: string, listener: unknown, options?: unknown) => {
+      if (type === 'pagehide') listening.add(listener);
+      return Reflect.apply(add, dom.window, [type, listener, options]);
+    }) as typeof add;
+    dom.window.removeEventListener = ((type: string, listener: unknown, options?: unknown) => {
+      if (type === 'pagehide') listening.delete(listener);
+      return Reflect.apply(remove, dom.window, [type, listener, options]);
+    }) as typeof remove;
+    t.after(() => {
+      Reflect.deleteProperty(dom.window, 'addEventListener');
+      Reflect.deleteProperty(dom.window, 'removeEventListener');
+    });
+    const first = lin();
+    const now = { ...first, ...other };
+    let changed = false;
+    const page = await home(t, { users: [first], me: () => (changed ? now : first) });
+    await page.type(ARTICLE);
+    await page.enter(); // a receipt: the home page checks its session as it comes back from another page too
+    await settle();
+    const before = listening.size;
+    changed = true;
+    for (let n = 1; n <= 3; n += 1) {
+      const checks = page.checks();
+      await cached('pagehide');
+      await cached('pageshow');
+      await settle();
+      await settle();
+      assert.ok(page.checks() > checks, `back from the cache ${n} times: checked`);
+      assert.equal(listening.size, before, `back from the cache ${n} times: none left`);
+    }
+    await act(async () => navigate('/settings'));
+    await settle();
+    const checks = page.checks();
+    await act(async () => navigate('/'));
+    await settle();
+    await settle();
+    assert.ok(page.checks() > checks, 'back from another page: checked');
+    assert.equal(listening.size, before, 'back from another page: none left');
+  });
+}
+
+test('Enter pressed while the check after the cache waits, the page back in the cache before it is answered: that Enter goes (C-04)', async (t) => {
+  const held = heldChecks();
+  const page = await home(t, { meWait: held.meWait });
+  t.after(held.all);
+  held.state.holding = true;
+  await cached('pagehide');
+  await cached('pageshow');
+  await settle();
+  await page.type(ARTICLE);
+  await page.enter(); // waits for the check
+  await cached('pagehide'); // the bar emptied, the check given up
+  await cached('pageshow');
+  await settle();
+  await page.type(ARTICLE); // the same text again, no Enter
+  held.state.holding = false;
+  await act(async () => held.releases.at(-1)?.());
+  await settle();
+  assert.deepEqual([page.posts.length, page.bar()?.value], [0, ARTICLE], 'checked: nothing sent, the text in the bar');
 });

@@ -25,6 +25,7 @@ gets its receipt whatever happened to them since, and a refusal rolls the whole 
 """
 
 import json
+import re
 from typing import Annotated
 from uuid import UUID
 
@@ -61,6 +62,9 @@ DELETE_SCOPE = "resource:delete"  # a cancel by a caller that has it takes back 
 LINKS_MAX = 200  # top-level links in one request (docs/09 section 5)
 REQUEST_BYTES_MAX = detect.LIMITS["request_text_max_bytes"]  # contracts/enums.json
 PATH = "/api/v1/ingestions"
+# The routes whose JSON body BodyLimit bounds (docs/07: a JSON or text request at most 2 MiB): createIngestion, and
+# refreshResource (ADR-052 point 2).
+LIMITED = re.compile(r"/api/v1/ingestions|/api/v1/resources/[^/]+/refresh")
 
 
 def _check(body: schemas.IngestionRequest) -> list[str]:
@@ -177,17 +181,17 @@ def _create(conn: Connection, ctx: AuthContext, key: str, body: schemas.Ingestio
 
 
 class BodyLimit:
-    """An ASGI middleware: createIngestion's request body is at most request_text_max_bytes (2 MiB, docs/09 section 5),
-    counted in bytes as received, before anything reads it as JSON (docs/11: bytes and characters are two limits).
-    A Content-Length over it is answered 413 at once, nothing read; a body sent in chunks is read up to the limit and
-    answered 413 the moment it goes past, the rest not read. A body within the limit is handed to the route as it came
-    (R2-01)."""
+    """An ASGI middleware: the request body of a POST to a LIMITED route (createIngestion, refreshResource) is at most
+    request_text_max_bytes (2 MiB, docs/07, docs/09 section 5), counted in bytes as received, before anything reads it
+    as JSON (docs/11: bytes and characters are two limits). A Content-Length over it is answered 413 at once, nothing
+    read; a body sent in chunks is read up to the limit and answered 413 the moment it goes past, the rest not read. A
+    body within the limit is handed to the route as it came (R2-01)."""
 
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http" or scope["method"] != "POST" or scope["path"] != PATH:
+        if scope["type"] != "http" or scope["method"] != "POST" or not LIMITED.fullmatch(scope["path"]):
             await self.app(scope, receive, send)
             return
         declared = Headers(scope=scope).get("content-length")
