@@ -468,10 +468,15 @@ def _claim(
                 raise ValueError("another link's alias holds this link's hash")
             return found.resource_id, made
     w.execute(text("RELEASE SAVEPOINT made"))
-    # its page is fetched next (ADR-050 point 1), unless the request keeps the link only (R039)
+    # its page is fetched next (ADR-050 point 1), unless the request keeps the link only (R039), or the link is a video
+    # site's page (url_kind.json's rule, by host and path whatever the link's query or fragment holds), whatever type
+    # the request names (the command bar's /网页 names an article): a video keeps its link, title and description only
+    # (D09)
     options = raw.get("options") or {}
     link_only = options.get("fetch_content") is False or options.get("archive_policy") == "link_only"
-    fetched = made["type"] == "article" and made["url"] is not None and not link_only
+    fetched = (
+        made["type"] == "article" and made["url"] is not None and not link_only and not links.video_page(item.input_url)
+    )
     _source(w, ws, ingestion, raw, capture, item, resource, "processing" if fetched else "succeeded")
     if fetched:
         jobs.enqueue(

@@ -108,7 +108,7 @@
 
 审核 `5a31952..e6ff252`（第 7 轮之后的修复），结果 `reports/runtime/codex-review-20261208T231124Z-rclosing.6czWVJ/review.json`（SHA-256 `e5b5bf416cc37e774e8e98af4d6ac604a8221ee9cf9e1fa38d645d700bc9d092`）：pass，0 高 0 中 0 低，没有后续待办。**收口复核通过**，受审的最后一个提交是 `e6ff252`；没有低级问题要改。
 
-各轮高、中级意见：4、4、2、3、2、2、2，收口复核 0。误报 0；修复带进来的合计 3（R2-04、R4-02、R7-02，都是测试的可靠性或缺口，见各轮）。Codex 对 R5-01 的一半说法（去掉整个异常捕获时用例看不出来）不成立，另一半成立，已按成立的部分补用例。
+各轮高、中级意见：4、4、2、3、2、2、2，收口复核 0。误报 0；修复带进来的合计 5（R2-04、R3-01、R4-02、R6-01、R7-02，都是测试的可靠性或缺口，见各轮；原写作 3，合并前的复核指出漏了 R3-01 与 R6-01，2026-12-14 改正）。Codex 对 R5-01 的一半说法（去掉整个异常捕获时用例看不出来）不成立，另一半成立，已按成立的部分补用例。
 
 **第三片的审核通过，受审的提交是 `e6ff252`。** 之后是合并第二片最终版本（`7347cf0`）、最终变异补的端口用例（`5320d66`）与这份记录。
 
@@ -122,3 +122,16 @@
 **门禁**（`5320d66`；干净的独立检出，开发虚拟机，PostgreSQL 17 容器 `tv-pg17`）：`run_gates.py --established` 退出码 0，G0、G1、G2、G3、G4、G6 全部 PASS：G1 761 + 3，G2 786，G3 385，G4 187，G6 1838。`gates.json` 在 `reports/runtime/t006-slice3-gates-5320d66/20261209T004538-gates/gates.json`（SHA-256 `52d620b119735715eaf98ab274b9a016e4ead0647ac319db80bcc4188aa78dda`），各档日志在同一目录。
 
 **合并前提。** T006 属于 M2。M1 硬检查点的批准还没有签名记录（main 仍是 `68d4c89`），批准生效之前不合并（docs/40 第 7 节第 4 条）。第三片的 PR 以第二片的分支（`agent/T006-object-store`，PR #115）为基，下层合并以后改以它的下一层为基。
+
+## 合并前的核对（2026-12-14）
+
+M1 已由所有者签名批准（main 上的 `04a1cdee`），上一节的合并前提不再成立。第二片（#115）的合并前版本已合入本分支（`72cecf6f` 含 `5d4db704`，之后又合入它的记录 `59d365a2`）；第二片已包含第一片（#114）的最终版本与 main，所以本分支的内容就是 #114、#115 合并以后 main 加上本片。
+
+**审核通过以后的改动。** `e6ff252` 之后本 PR 自己的提交是 `5320d661`（最终变异补的出口代理端口范围用例）与审核记录 `d52e1510`，其余是合并下面两片的提交（各自另行审核）。`5320d661` 改了用例，不属于 merge-pr 第 2 步免审的提交，所以只对它做了一次收口式复核，不从第 1 轮重审：脚本 `reports/runtime/t006s3-landing/postpass-review.sh`（SHA-256 `a274f1407c6fd4232e73b0390dba7de8e5d7ee0d07e113efe8a9e64cce10b25e`），审核 `e6ff252..72cecf6f`、范围限于 `5320d661` 与记录，模型 gpt-6.3-astra、xhigh（审核目录 `codex-review-20261214T224407Z-rclosing.YjweeD` 里 `codex.log` 的 `model:` 行）。结果的副本 `reports/runtime/t006s3-landing/postpass-review.json`（SHA-256 `54d9165c7751721b395723eec16ceeb09bbd71fb50f2d2a3abfbda95b9884f24`）：pass，0 高 0 中 0 低。后续待办 1 条：上面“收口复核”一节的汇总把修复带进来的问题写成 3 条，按各轮记录是 5 条，漏了 R3-01 与 R6-01。已在本次提交改正。
+
+**门禁**（`72cecf6f`，工作树干净，包含 main 与下面两片；开发虚拟机，PostgreSQL 17 容器 `tv-pg17`；脚本 `reports/runtime/t006s3-landing/final-gates.sh`，SHA-256 `1af5cf33e90ce43aca91d2e92e8a3fd4f515d89d9590d93aba42ff4c8f3272fb`，输出 `final-gates.out`，SHA-256 `5de6f4ce9d5d9ae53b1a867221d03c7bf2a71afaf1e3bb6fec7c6b47e396e05c`）：
+- `verify.py` 六档：manifest、docs（551 通过）、reference（413）、design（50）、db（31）、prototype（56）都通过；`check_contract_adr.py --base origin/main` 通过。
+- `run_gates.py --established`：退出码 0，G0、G1、G2、G3、G4、G6 PASS（G1 761 + 3，G2 786，G3 385，G4 187，G6 1838；final-gates.sh 全程 1800 秒）；`gates.json` 的副本 `reports/runtime/t006s3-landing/gates-72cecf6f.json`，SHA-256 `89b8a46fa65836aed6695af401f70d98243ccf55beeba1fa40d11ff26b6e9473`。
+- `approvals.py` 退出码 0（配置齐全，没有违规；merge_to_main 为 true，M1 已批准）；`checkpoint.py` 退出码 0（continue：M2 还有可以开工的任务）。
+
+`72cecf6f` 之后只有合入第二片的记录与这份记录（只改审核记录）。#114、#115 合并以后本分支再合并 main，改以 main 为基；最终候选提交上的 G0、规格校验与 GitHub CI 的结果写在 PR 的说明里。

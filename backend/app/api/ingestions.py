@@ -25,6 +25,7 @@ gets its receipt whatever happened to them since, and a refusal rolls the whole 
 """
 
 import json
+import re
 from typing import Annotated
 from uuid import UUID
 
@@ -33,7 +34,7 @@ from sqlalchemy import Connection, text
 from starlette.datastructures import Headers
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from app import detect, idempotency, jobs
+from app import detect, idempotency, jobs, worker
 from app.api import schemas
 from app.auth import AuthContext, authenticated_transaction, policy, still_signed_in
 from app.errors import ApiError, error_response
@@ -62,6 +63,9 @@ DELETE_SCOPE = "resource:delete"  # a cancel by a caller that has it takes back 
 LINKS_MAX = 200  # top-level links in one request (docs/09 section 5)
 REQUEST_BYTES_MAX = detect.LIMITS["request_text_max_bytes"]  # contracts/enums.json
 PATH = "/api/v1/ingestions"
+# The routes whose JSON body BodyLimit bounds (docs/07: a JSON or text request at most 2 MiB): createIngestion, and
+# refreshResource (ADR-052 point 2).
+LIMITED = re.compile(r"/api/v1/ingestions|/api/v1/resources/[^/]+/refresh")
 
 
 def _check(body: schemas.IngestionRequest) -> list[str]:
@@ -178,17 +182,17 @@ def _create(conn: Connection, ctx: AuthContext, key: str, body: schemas.Ingestio
 
 
 class BodyLimit:
-    """An ASGI middleware: createIngestion's request body is at most request_text_max_bytes (2 MiB, docs/09 section 5),
-    counted in bytes as received, before anything reads it as JSON (docs/11: bytes and characters are two limits).
-    A Content-Length over it is answered 413 at once, nothing read; a body sent in chunks is read up to the limit and
-    answered 413 the moment it goes past, the rest not read. A body within the limit is handed to the route as it came
-    (R2-01)."""
+    """An ASGI middleware: the request body of a POST to a LIMITED route (createIngestion, refreshResource) is at most
+    request_text_max_bytes (2 MiB, docs/07, docs/09 section 5), counted in bytes as received, before anything reads it
+    as JSON (docs/11: bytes and characters are two limits). A Content-Length over it is answered 413 at once, nothing
+    read; a body sent in chunks is read up to the limit and answered 413 the moment it goes past, the rest not read. A
+    body within the limit is handed to the route as it came (R2-01)."""
 
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http" or scope["method"] != "POST" or scope["path"] != PATH:
+        if scope["type"] != "http" or scope["method"] != "POST" or not LIMITED.fullmatch(scope["path"]):
             await self.app(scope, receive, send)
             return
         declared = Headers(scope=scope).get("content-length")
@@ -349,7 +353,13 @@ def get_ingestion(
     shown_states, caught_up = [], True
     for item_id, stored, resource_id, warnings, error_code, link, fetch_job, extract_job, *made in row.items:
         made_type, made_subtype, made_title, made_tags = made  # the resource's, once made
-        state = fetching_now(stored, error_code, *(extract_job or fetch_job or (None, None)))  # the latest stage's
+        # a save cancelled (cancelIngestion) shows its items as the cancel ended them, whatever their jobs do after;
+        # else as the latest stage's job has it
+        state = (
+            stored
+            if row.state == "cancelled"
+            else fetching_now(stored, error_code, *(extract_job or fetch_job or (None, None)))
+        )
         caught_up = caught_up and state == stored
         notes = list(warnings) + ([error_code] if error_code and state == stored else [])  # its code is its warning
         if (
@@ -381,15 +391,16 @@ def fetching_now(state: str, error_code: str | None, fetch_job: str | None, job_
     state and error code given; once its page is kept, its extract job's (ADR-058), which ends it in turn, the fetch
     having succeeded. An administrator (admin_job_action) cancelled the job while the item waited for it: cancelled.
     Or queued it again after it failed for good, and the worker has not taken it back yet (pipeline.reopen_fetch):
-    processing; and cancelled it then, before the worker did: cancelled (a retry clears the job's error code, which a
-    cancel leaves as it is; a job that blocked and was cancelled keeps its own code, and its item, which had ended,
-    keeps its state)."""
+    processing; and cancelled it then, before the worker did: cancelled. A retry clears the job's error code, which a
+    cancel leaves as it is; a job taken again that failed before it took its item back has a code no handler gives
+    (the worker's handler_error, or reaping's lease_expired). A job that blocked and was cancelled keeps the reason it
+    blocked with, a fetch's, and its item, which had ended, keeps its state."""
     if state == "processing" and fetch_job == "cancelled":
         return "cancelled"
     if state == "needs_action" and error_code == FETCH_BLOCKED:
         if fetch_job in AGAIN:
             return "processing"
-        if fetch_job == "cancelled" and job_code is None:
+        if fetch_job == "cancelled" and job_code in (None, worker.HANDLER_ERROR, jobs.LEASE_EXPIRED):
             return "cancelled"
     return state
 
@@ -420,9 +431,11 @@ CANCEL_JOBS = text(
     """UPDATE jobs SET state = 'cancelled', lease_token = NULL, lease_expires_at = NULL, updated_at = clock_timestamp()
        WHERE workspace_id = :ws AND ingestion_id = :id AND state IN ('queued', 'retry_wait', 'running', 'blocked')"""
 )
-# The items with work left: not made yet, made and waiting for their page (ADR-050), blocked but with their fetch job
-# queued again (:again), or failed with their job (its code), waiting for the job queued again. An item's own result,
-# once committed, stays: made, merged, blocked, or failed for its data (ITEM_FAILED).
+# The items with work left: not made yet, made and waiting for their page (ADR-050), shown otherwise than stored as
+# their fetch jobs stand (:again: queued again by an administrator, or cancelled by one, fetching_now), or failed
+# with their job (its code), waiting for the job queued again. An item's own result, once committed, stays: made,
+# merged, blocked, or failed for its data (ITEM_FAILED). What they are then is what getIngestion shows of a save
+# cancelled, whatever an administrator does to their jobs after.
 CANCEL_ITEMS = text(
     """UPDATE ingestion_items SET state = 'cancelled', error_code = NULL
        WHERE workspace_id = :ws AND ingestion_id = :id
@@ -431,7 +444,9 @@ CANCEL_ITEMS = text(
 )
 # What the save made goes to the trash, as a user's delete puts it there (ADR-040 point 1, ADR-050 point 5): each
 # resource one of its items made (not one it was merged into), whatever that item's state, only when this save is its
-# one source, no user has changed it (user_revision is still its first), and it has no annotation. Anything else stays.
+# one source, no user has changed it (user_revision is its first, but for this save's own merges into it: a link it
+# has twice, each later one merged into the first's resource, pipeline._merge), and it has no annotation. Anything
+# else stays.
 # Their rows are locked first, in id order (MADE), and looked at again by a statement of its own (TRASH): a writer that
 # gives one another source (a save merged into it, pipeline._merge) locks its row before it writes, so the trash's
 # statement sees what such a writer committed while the cancel waited for the row.
@@ -443,13 +458,32 @@ MADE = text(
        ORDER BY r.id FOR UPDATE"""
 )
 TRASH = text(
-    """UPDATE resources r SET library_state = 'deleted', deleted_at = clock_timestamp(),
+    """WITH cited AS MATERIALIZED (
+           SELECT DISTINCT c.id FROM ingestions g
+           CROSS JOIN LATERAL jsonb_array_elements_text(g.raw_payload -> 'generated_content' -> 'source_resource_ids')
+               AS c(id)
+           WHERE g.workspace_id = :ws AND g.id <> :id AND g.state IN ('accepted', 'processing', 'failed')
+             AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.workspace_id = g.workspace_id
+                             AND j.dedupe_key = CAST(:ingest AS text) || ':' || g.id::text AND j.state = 'cancelled'))
+       UPDATE resources r SET library_state = 'deleted', deleted_at = clock_timestamp(),
                               updated_at = clock_timestamp(), revision = r.revision + 1
-       WHERE r.workspace_id = :ws AND r.id = ANY(:made) AND r.deleted_at IS NULL AND r.user_revision = 1
+       WHERE r.workspace_id = :ws AND r.id = ANY(:made) AND r.deleted_at IS NULL
+         AND r.user_revision = 1 + (SELECT count(*) FROM ingestion_items d WHERE d.workspace_id = r.workspace_id
+                                    AND d.ingestion_id = :id AND d.resource_id = r.id AND d.state = 'duplicate')
          AND NOT EXISTS (SELECT 1 FROM resource_sources s WHERE s.workspace_id = r.workspace_id
                          AND s.resource_id = r.id AND s.ingestion_id IS DISTINCT FROM :id)
-         AND NOT EXISTS (SELECT 1 FROM annotations a WHERE a.workspace_id = r.workspace_id AND a.resource_id = r.id)"""
-)
+         AND NOT EXISTS (SELECT 1 FROM annotations a WHERE a.workspace_id = r.workspace_id AND a.resource_id = r.id)
+         AND NOT EXISTS (SELECT 1 FROM relations l WHERE l.workspace_id = r.workspace_id AND l.target_resource_id = r.id
+                         AND NOT l.source_resource_id = ANY(:made))
+         AND NOT EXISTS (SELECT 1 FROM cited WHERE cited.id = r.id::text)"""
+)  # another resource points at it (a generated article citing it, ADR-039), or another save cites it for the article
+# its worker is still to make (cited: the relation comes only then, pipeline._article; JC-1): another save's hand in it
+# (ADR-040), whichever runs first. Only saves still to make their article are read (accepted, processing, or failed: a
+# retry may still make it); once made, the relation decides. A save cancelled as getIngestion shows it is left out: its
+# own row, or its first job (first_job_key) an administrator cancelled while the save had not caught up. The ids are
+# taken once per cancel, not once per resource it made (R2-01). raw_payload keeps them as the request's schema wrote
+# them (schemas.GeneratedContent: a list, absent when not sent, so a save without one gives none; lower-case,
+# hyphenated ids, schemas.Uuid), as r.id::text writes them.
 
 
 @router.post("/api/v1/ingestions/{id}/cancel", operation_id="cancelIngestion")
@@ -491,7 +525,7 @@ def cancel_ingestion(
     shown = save.state
     if save.state in ("processing", "partial") and now != [item.state for item in items]:
         shown = state_of(now)  # as getIngestion shows it
-    again = [item.id for item, state in zip(items, now, strict=True) if state != item.state and state == "processing"]
+    again = [item.id for item, state in zip(items, now, strict=True) if state != item.state]
     first = states.get(first_job_id(ingestion_id))
     in_progress = shown in ("accepted", "processing") or (save.state == "failed" and first in AGAIN)
     # Its first job cancelled by an administrator: getIngestion shows the save cancelled already, and the user's cancel
@@ -504,6 +538,7 @@ def cancel_ingestion(
     conn.execute(CANCEL_ITEMS, params | {"own": ITEM_FAILED, "again": again})
     if DELETE_SCOPE in p.scopes:  # a caller that may only save leaves what was made (ADR-040)
         made = list(conn.execute(MADE, params).scalars())
+        still_signed_in(conn, p)  # again: the rows of what it made may have been waited for too
         if made:
-            conn.execute(TRASH, params | {"made": made})
+            conn.execute(TRASH, params | {"made": made, "ingest": INGEST})
     return schemas.OK(ok=True)

@@ -750,3 +750,24 @@ def test_read_keeps_to_the_workspace_it_is_given_even_where_row_level_security_d
             assert storage.read(conn, config, one.workspace_id, theirs.id)[1] == b"one's"  # control
     finally:
         unchecked.dispose()
+
+
+def test_opened_keeps_to_the_workspace_it_is_given_even_where_row_level_security_does_not_apply(
+    config: AppConfig, live_db: LiveDatabase, session: Session, make_account: Callable[..., Account]
+) -> None:
+    """The same second layer for opened (getAsset's read, ADR-051 point 1), whose query is its own."""
+    one, other = make_account(), make_account()
+    with session(one) as conn:
+        theirs = storage.put(conn, config, one.workspace_id, b"one's", "text/plain")
+    unchecked = create_db_engine(live_db.admin_url, check_runtime_role=False, pool_size=1)
+    try:
+        with unchecked.begin() as conn:
+            with pytest.raises(storage.NotAvailable):
+                storage.opened(conn, config, other.workspace_id, theirs.id)
+            found = storage.opened(conn, config, one.workspace_id, theirs.id)  # control
+            try:
+                assert os.read(found.fd, 64) == b"one's"
+            finally:
+                os.close(found.fd)
+    finally:
+        unchecked.dispose()

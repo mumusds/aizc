@@ -29,19 +29,23 @@ from test_fetch_job import (
     fetch_job_id,
     fetch_jobs,
     link,
+    reached,
     resource_of,
     run,
     saver,
     site,
     sites,
+    unlisted,
 )
 from test_ingestions_api import Saver
 
+from app import jobs, pipeline, worker
 from app.api.jobs import ATTEMPTS_MAX
 
 __all__ = ["alone", "config", "dns", "engine", "run", "saver", "site", "sites"]  # fixtures
 PATH = "/api/v1/resources/{id}/refresh"
 CONTENT = {"target": "content"}
+MIB_2 = 2 * 1024 * 1024  # a JSON request's bound (docs/07)
 
 
 def refresh(
@@ -150,10 +154,10 @@ def test_a_page_still_not_there_blocks_the_job_again(saver: Saver, site: Site, r
 
 
 def test_an_address_the_fetcher_refuses_is_refused_again_without_a_request(
-    saver: Saver, site: Site, run: Callable[..., None], dns: dict[str, list[list[str]]]
+    saver: Saver, site: Site, run: Callable[..., None], sites: Callable[..., Site], dns: dict[str, list[list[str]]]
 ) -> None:
-    dns["elsewhere.test"] = [["127.0.0.2"]]  # loopback, not listed
-    url = f"http://elsewhere.test:{site.port}/a"
+    other = unlisted(sites, dns, site)
+    url = other.url("/a", host="elsewhere.test")
     receipt = saver.save(url)
     run()
     assert job_row(saver)[:4] == ("blocked", 1, 3, "address_not_allowed")
@@ -162,7 +166,8 @@ def test_an_address_the_fetcher_refuses_is_refused_again_without_a_request(
     run()
     assert job_row(saver)[:4] == ("blocked", 2, 4, "address_not_allowed")
     assert item_of(saver, receipt) == ("partial", "needs_action", ["FETCH_BLOCKED"])
-    assert site.requests == []
+    assert other.requests == [] and site.requests == []
+    assert reached(other)  # its listener would have shown a request
 
 
 def test_a_job_runs_at_most_twelve_times_however_often_it_is_fetched_again(
@@ -276,6 +281,125 @@ def test_only_the_resource_s_fetch_job_is_queued_again(saver: Saver, site: Site,
     ) == [("failed", 3)]
 
 
+def fetch_rows(saver: Saver) -> list[tuple[Any, ...]]:
+    """The workspace's fetch jobs, oldest first: the resource each is for, its id, state, attempt, max_attempts and
+    error code."""
+    return saver.rows(
+        """SELECT payload->>'resource_id', id, state, attempt, max_attempts, error_code FROM jobs
+           WHERE workspace_id = %s AND type = 'fetch' ORDER BY created_at, id""",
+        saver.account.workspace_id,
+    )
+
+
+def test_of_two_blocked_articles_only_the_one_asked_for_is_fetched_again(
+    saver: Saver, site: Site, run: Callable[..., None]
+) -> None:
+    """Two articles of the workspace, saved one after the other, both blocked: the earlier one fetched again is its
+    own job queued again; the later one's job stays as it was."""
+    _, _, first = blocked(saver, site, run, "/a")
+    _, _, second = blocked(saver, site, run, "/b")
+    (a, a_job, *_), later = fetch_rows(saver)
+    assert (a, later[0]) == (str(first), str(second))
+    answered = refresh(saver, first)
+    assert (answered.status_code, answered.json()["job_id"]) == (202, str(a_job))
+    assert fetch_rows(saver) == [(a, a_job, "queued", 1, 4, None), later]
+    assert later[2:] == ("blocked", 1, 3, "http_404")
+
+
+def one_failed_of_two(saver: Saver, site: Site, engine: Engine, run: Callable[..., None]) -> tuple[str, Any, Any]:
+    """A save of two articles, /a's fetch failed for good, /b's still to come (put off): the save, /a's resource and its
+    job. Each job is told by the resource it is for, not by when it was made (one transaction made both)."""
+    site.routes["/a"] = reply(200, PAGE, HTML)
+    site.routes["/b"] = reply(200, PAGE, HTML)
+    ingestion = str(saver.save(f"{link(site, '/a')} {link(site, '/b')}")["ingestion_id"])
+    run(fetches=0)
+    first, second = (resource_of(saver, link(site, path))[0] for path in ("/a", "/b"))
+    job_of = {row[0]: row[1] for row in fetch_rows(saver)}
+    put_off = "UPDATE jobs SET next_run_at = now() + interval '1 hour' WHERE id = %s RETURNING id"
+    saver.rows(put_off, job_of[str(second)])
+    claimed = jobs.claim(engine, saver.account.workspace_id, [pipeline.FETCH])
+    assert claimed is not None and claimed.id == job_of[str(first)]
+    jobs.fail(engine, claimed, worker.HANDLER_ERROR, retryable=False)
+    return ingestion, first, claimed.id
+
+
+def test_an_article_of_a_cancelled_save_is_invalid_state_and_its_job_left_as_the_cancel_left_it(
+    saver: Saver, site: Site, engine: Engine, run: Callable[..., None]
+) -> None:
+    """Two articles: the first's fetch failed for good, the second's still to come; the save cancelled by a token
+    without resource:delete, which keeps both resources and the first's failed job (ADR-040). Fetching the first again
+    is 409: its save is over (the worker would end the job at once, sending nothing, and show it succeeded)."""
+    ingestion, resource, job = one_failed_of_two(saver, site, engine, run)
+    assert cancel(saver, ingestion, issue(saver, ["ingest:write"])[1]).status_code == 200
+    before = fetch_rows(saver)
+    assert [row[2] for row in before if row[1] == job] == ["failed"]
+    assert resource_of(saver, link(site, "/a"))[4] is None  # kept, not in the trash
+    assert code(refresh(saver, resource)) == (409, "invalid_state")
+    assert fetch_rows(saver) == before
+    run()
+    assert site.requests == []
+
+
+@pytest.mark.parametrize("by", ["a token with ingest:write alone", "the browser session"])
+def test_a_cancel_committed_while_a_refresh_waited_for_the_job_s_row_is_seen(
+    saver: Saver, site: Site, engine: Engine, run: Callable[..., None], by: str
+) -> None:
+    """The cancel takes its save's jobs' rows (in their ids' order) and the refresh waits for the failed one; the cancel
+    commits, keeping that job failed; the refresh then reads the save's state after the row's lock (ADR-052 point 2),
+    finds it cancelled and changes nothing. One read before the lock would find the save still going and queue the
+    job again. The session's cancel has resource:delete: after the jobs it locks the resources the save made, which
+    the refresh read with no lock (one that locked the resource while it waited for the job would wait on the cancel
+    as the cancel waits on it)."""
+    ingestion, resource, job = one_failed_of_two(saver, site, engine, run)
+    token = issue(saver, ["ingest:write"])[1] if by.startswith("a token") else None
+    with saver.db.admin() as holder:
+        holder.autocommit = False
+        # the save's last job in the cancel's order: the cancel waits there, every other row of its save taken
+        holder.execute(
+            "SELECT id FROM jobs WHERE ingestion_id = %s ORDER BY id DESC LIMIT 1 FOR UPDATE", (uuid.UUID(ingestion),)
+        )
+        (cancelling,) = held(saver, holder, [lambda: cancel(saver, ingestion, token)])
+        (holder_pid,) = holder.execute("SELECT pg_backend_pid()").fetchone() or (0,)
+        refreshing = Background(lambda: refresh(saver, resource))
+        deadline = time.monotonic() + 10
+        while behind(saver, holder_pid) < 2:  # the refresh waits too: on the cancel, or behind it for the same row
+            assert time.monotonic() < deadline, "the refresh never waited"
+            time.sleep(0.05)
+        holder.commit()
+    assert cancelling.finish().status_code == 200
+    assert code(refreshing.finish()) == (409, "invalid_state")
+    assert [row[2:] for row in fetch_rows(saver) if row[1] == job] == [("failed", 1, 3, worker.HANDLER_ERROR)]
+    assert (resource_of(saver, link(site, "/a"))[4] is None) == (token is not None)  # the session's put it in the trash
+    run()
+    assert site.requests == []
+
+
+def test_a_refresh_reads_its_save_s_state_without_waiting_for_a_cancel_that_holds_the_save(
+    saver: Saver, site: Site, engine: Engine, run: Callable[..., None]
+) -> None:
+    """A cancel takes its save's row first, then its jobs' rows. The refresh takes the job's row, then reads its save's
+    state with no lock (ADR-052 point 2): it does not wait for the cancel that holds the save, which would then wait
+    for the job's row the refresh holds, the two waiting on each other; it finds the save still going and queues the
+    job, which the cancel then ends."""
+    ingestion, resource, job = one_failed_of_two(saver, site, engine, run)
+    with saver.db.admin() as holder:
+        holder.autocommit = False
+        holder.execute("SELECT state FROM ingestions WHERE id = %s FOR UPDATE", (uuid.UUID(ingestion),))  # LOCK_SAVE
+        (holder_pid,) = holder.execute("SELECT pg_backend_pid()").fetchone() or (0,)
+        refreshing = Background(lambda: refresh(saver, resource))
+        deadline = time.monotonic() + 10
+        while refreshing.is_alive() and behind(saver, holder_pid) == 0:
+            assert time.monotonic() < deadline, "the refresh neither ended nor waited"
+            time.sleep(0.05)
+        waited = behind(saver, holder_pid)
+        holder.commit()
+    assert waited == 0, "the refresh waited for the save's row"
+    assert refreshing.finish().status_code == 202
+    assert [row[2:5] for row in fetch_rows(saver) if row[1] == job] == [("queued", 1, 4)]
+    assert cancel(saver, ingestion).status_code == 200
+    assert [row[2] for row in fetch_rows(saver) if row[1] == job] == ["cancelled"]
+
+
 @pytest.mark.parametrize(
     "change",
     [
@@ -359,6 +483,27 @@ def test_a_body_that_is_no_refresh_request_is_refused(
     assert job_row(saver)[0] == "blocked"
 
 
+def test_a_body_over_2_mib_is_refused_before_it_is_read(saver: Saver, site: Site, run: Callable[..., None]) -> None:
+    """docs/07: a JSON request is at most 2 MiB (request_text_max_bytes), counted in bytes before it is read as JSON
+    (the middleware createIngestion's body goes through): one byte over is 413 payload_too_large, the job left as it
+    is; the same request padded to the limit exactly is read. The limit is docs/07's, not the code's (a body sent in
+    chunks: test_ingestions_api's test of the middleware, for this route too)."""
+    _, _, resource = blocked(saver, site, run)
+    request = json.dumps(CONTENT).encode()
+
+    def sized(size: int) -> bytes:  # the request, white space after it to the size
+        return request + b" " * (size - len(request))
+
+    url, headers = PATH.replace("{id}", str(resource)), writes(saver.csrf) | {"Content-Type": "application/json"}
+    over = saver.page.post(url, content=sized(MIB_2 + 1), headers=headers)
+    saver.contract.check("refreshResource", over)
+    assert code(over) == (413, "payload_too_large")
+    assert job_row(saver)[0] == "blocked"
+    within = saver.page.post(url, content=sized(MIB_2), headers=headers)
+    saver.contract.check("refreshResource", within)
+    assert within.status_code == 202 and job_row(saver)[0] == "queued"
+
+
 def test_an_id_that_is_no_uuid_is_refused(saver: Saver) -> None:
     assert code(refresh(saver, "not-a-uuid"))[0] == 422
 
@@ -419,9 +564,12 @@ def test_two_refreshes_at_once_queue_the_job_once(
 
 
 @pytest.mark.parametrize("via", ["session", "token"])
+@pytest.mark.parametrize("job", ["blocked", "cancelled"])
 def test_a_credential_ended_while_its_request_waited_for_the_job_s_row_changes_nothing(
-    saver: Saver, site: Site, run: Callable[..., None], via: str
+    saver: Saver, site: Site, run: Callable[..., None], via: str, job: str
 ) -> None:
+    """The credential is looked at again once the job's row is had, before anything found under it is answered: 401,
+    even when the job changed meanwhile so that it would be 409 (ADR-052 point 3)."""
     _, _, resource = blocked(saver, site, run)
     headers = issue(saver, ["resource:write"])[1] if via == "token" else None
     with saver.db.admin() as holder:
@@ -429,6 +577,7 @@ def test_a_credential_ended_while_its_request_waited_for_the_job_s_row_changes_n
         holder.execute("SELECT 1 FROM jobs WHERE id = %s FOR UPDATE", (fetch_job_id(saver),))
         (asked,) = held(saver, holder, [lambda: refresh(saver, resource, headers=headers)])
         end(saver, via)
+        holder.execute("UPDATE jobs SET state = %s WHERE id = %s", (job, fetch_job_id(saver)))
         holder.commit()
     assert code(asked.finish()) == (401, "unauthenticated")
-    assert job_row(saver)[:4] == ("blocked", 1, 3, "http_404")
+    assert job_row(saver)[:4] == (job, 1, 3, "http_404")
