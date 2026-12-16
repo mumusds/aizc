@@ -88,9 +88,6 @@ export interface Receipt {
   status: IngestionStatus | null; // getIngestion's latest answer, once saved
   job: string | null; // its job (the 202's job_id), once saved
   jobState: JobState | null; // getJob's latest answer, read once the save ended failed
-  // How many times jobState has been written (update): an answer of its job, an answer of its save in progress, the
-  // job found gone, a retry. A job's 404 checked says something only while it has not been written since (readJob).
-  jobWord: number;
   retrying: boolean; // its job's retry asked, not answered yet
   // After a retry, read before any remedy (ADR-040): 'job', its job and then its save (the retry refused or not
   // answered); 'save', its save (queued again). A save read begun at 'save' ends it.
@@ -144,14 +141,13 @@ interface Want {
   inHour: boolean;
 }
 /**
- * How one receipt is followed (ADR-059 point 2, ADR-040, ADR-053): the reads it is to make, its save's (getIngestion)
- * and its job's (getJob), each by when; at most one timer, for the earliest of them, and one read under way. A read
- * asked for while another is under way is made once that one ends, and one asked for while its save's 404 waits for
- * the session to be checked, once the check says it is read on: none is dropped for another (only `stop` drops them,
- * and a session's end: what was to be read in it is not the next one's). Each timer, read and check acts only while it
- * is still its follower's own: a follower stopped, or replaced in a later session, leaves them doing nothing. One thing
- * outlives that: a job's 404 checked in the session it was met in says the job is gone (jobGone), for whichever
- * follower comes after too, unless something has been learned of the job since the 404 (Receipt.jobWord).
+ * How one receipt is followed (ADR-059 point 2, ADR-040, ADR-053, ADR-085): the reads it is to make, its save's
+ * (getIngestion) and its job's (getJob), each by when; at most one timer, for the earliest of them, and one read under
+ * way. A read asked for while another is under way is made once that one ends, and one asked for while a 404 of its
+ * save or of its job waits for the session to be checked, once the check says it is read on: none is dropped for
+ * another (only `stop` drops them, and a session's end: what was to be read in it is not the next one's). Each timer,
+ * read and check acts only while it is still its follower's own: a follower stopped, or replaced in a later session,
+ * leaves them doing nothing.
  */
 interface Follower {
   session: number; // the session it follows in: its reads, its timer and its check are that session's
@@ -159,11 +155,12 @@ interface Follower {
   job: Want | null; // its job's read, if it is to make one
   timer: ReturnType<typeof setTimeout> | null; // for the earliest read it is to make
   read: { kind: Kind; abort: AbortController } | null; // the read under way
-  // A 404 its save's read met, the browser's session not checked yet: nothing of it is read till the check says it is
-  // read on. `out` while the check is asked (store.confirm); else it waits for the home page to show (resume), which
-  // has the read that met it made again (`redo`): its first read then, held till it is made, made past its hour too
-  // (an hour more from then for one past it).
-  check: { out: boolean; redo: boolean } | null;
+  // A 404 a read of its save or of its job met (`kind`), the browser's session not checked yet: nothing of it is read
+  // till the check says it is read on (ADR-085), and it has no other check meanwhile (no read is under way, none is
+  // made). `out` while the check is asked (store.confirm); else it waits for the home page to show (resume). A save's
+  // has the read that met it made again then (`redo`): its first read, held till it is made, made past its hour too
+  // (an hour more from then for one past it); a job's is let go, and its job read as the home page reads one.
+  check: { kind: Kind; out: boolean; redo: boolean } | null;
   // Retried, its 404 not checked when the home page showed again (resume): its save's next read, after its job's, is
   // the read made again; made when its turn comes, past its hour too, and followed an hour from then. Only that read
   // takes it (readSave: the recheck's, which ends it), not one made meanwhile for a title or a refresh.
@@ -205,7 +202,7 @@ function update(id: number, edit: (r: Receipt) => Partial<Receipt>) {
     store.receipts.map((r) => {
       if (r.id !== id) return r;
       const edited = edit(r);
-      return 'jobState' in edited ? { ...r, ...edited, jobWord: r.jobWord + 1 } : { ...r, ...edited };
+      return { ...r, ...edited };
     }),
   );
 }
@@ -240,21 +237,26 @@ function resume() {
     // its save gone for the session (404, the session checked): read no more, its job neither (a retry's recheck)
     if (store.unreadable.has(id)) continue;
     const held = f?.check ?? null;
-    // its 404's session check still out: what comes next is the check's to say (a retry's read of its job included)
+    // a 404's session check still out: what comes next is the check's to say (a retry's read of its job included)
     if (held?.out) continue;
-    if (f && held && receipt.phase === 'saved' && ingestion && !receipt.recheck) {
-      // a 404 whose session was not checked (off the home page, or the session ended meanwhile): checked now (the home
-      // page's own check), the read that met it is made again, held till it is (readSave: an hour more from then for
-      // one past its hour, not from now)
-      f.check = { out: false, redo: true };
+    const saveHeld = held?.kind === 'save';
+    if (f && saveHeld && receipt.phase === 'saved' && ingestion && !receipt.recheck) {
+      // its save's 404 whose session was not checked (off the home page, or the session ended meanwhile): checked now
+      // (the home page's own check), the read that met it is made again, held till it is (readSave: an hour more from
+      // then for one past its hour, not from now)
+      f.check = { kind: 'save', out: false, redo: true };
       want(id, session, 'save', Date.now());
       continue;
     }
     // after a retry: the read made again is its save's after its job's (below), kept as its job is read
-    const redo = held !== null || (f?.fresh ?? false);
+    const redo = saveHeld || (f?.fresh ?? false);
     // not held otherwise: retried, its recheck (below) stops what it was to read and reads its job, then its save,
-    // afresh (nothing else of it was held: a 404 is met only by a saved one's read)
-    if (f && held) f.check = null;
+    // afresh (nothing else of it was held: a 404 is met only by a saved one's read). A job's 404 not checked is let go
+    // (ADR-085 point 4): what it held in this session is made now, and its job read as below.
+    if (f && held) {
+      f.check = null;
+      if (!saveHeld && !receipt.recheck) pump(id);
+    }
     if (receipt.phase !== 'saved' || !ingestion) continue;
     if (receipt.recheck) {
       // after a retry, what was read of it before may be old by now: its job, then its save, read afresh first
@@ -325,7 +327,7 @@ function follower(id: number, session: number): Follower {
     job: null,
     timer: null,
     read: null,
-    check: f?.check ? { out: false, redo: false } : null,
+    check: f?.check ? { kind: f.check.kind, out: false, redo: false } : null,
     fresh: f?.fresh ?? false,
   };
   store.followers.set(id, next);
@@ -346,7 +348,7 @@ function want(id: number, session: number, kind: Kind, due: number, inHour = fal
 
 /**
  * Makes the receipt's next read when it may, else sets its one timer for it. Nothing while a read is under way (the
- * next is made once it ends) or its save's 404 is not checked (but its read made again); its job's first when both
+ * next is made once it ends) or a 404 of it is not checked (but its save's read made again); its job's first when both
  * are due. A job's read due now is made at once, a save's on the timer.
  */
 function pump(id: number, fired = false): void {
@@ -441,7 +443,7 @@ function readSave(id: number, f: Follower): void {
         if (!mine()) return;
         f.read = null;
         if (failure instanceof ApiFailure && failure.status === 404) {
-          checkGone(id, f);
+          checkGone(id, f, 'save');
           return;
         }
         // the session ended (401): following stops until the same user signs in again (resume)
@@ -467,27 +469,35 @@ function again(id: number, session: number) {
 }
 
 /**
- * Its save read 404: no such save for the browser's session. The browser is another account's now (signed in in
- * another tab), or its record is gone. Till the session is checked nothing of it is read: a read asked for meanwhile
- * (a refresh answered while it was read included) is kept, made only if the check says it is read on.
+ * A read of its save or of its job (`kind`) met a 404: no such save, or job, for the browser's session. The browser is
+ * another account's now (signed in in another tab), or the record is gone (a job's row is cleared after its retention,
+ * docs/16). Till the session is checked nothing of the receipt is read (ADR-085): a read asked for meanwhile (a refresh
+ * answered while it was read included) is kept, made only if the check says it is read on.
  */
-function checkGone(id: number, f: Follower) {
+function checkGone(id: number, f: Follower, kind: Kind) {
   const { session } = f;
-  const check = { out: store.confirm !== null, redo: false };
+  const check = { kind, out: store.confirm !== null, redo: false };
   f.check = check;
   pump(id); // its timer stopped
   if (!store.confirm) {
-    // the home page does not show: checked once it shows (resume), the read that met the 404 made again then;
-    // meanwhile a title it was to settle is read through another save
+    // the home page does not show: checked once it shows (resume); meanwhile a title it was to settle is read through
+    // another save
     settleTitles(session);
     return;
   }
-  // Another account's, this account's receipts go; this one's, following stops; no answer, it is read again in its
-  // hour. Till the answer the check counts as a read under way: a title it was to settle waits for it.
-  const mine = () => store.followers.get(id) === f && f.check === check; // not stopped, nor of an earlier session
+  // Another account's, this account's receipts go; this one's, its save is gone for it (read no more) or its job is;
+  // no answer, it is read on. Till the answer the check counts as a read under way: a title it was to settle waits.
+  // Only while the check is still its follower's own: not stopped, replaced, nor voided by a retry's answer (retried).
+  const mine = () => store.followers.get(id) === f && f.check === check;
   store.confirm(
     () => {
       if (!mine()) return;
+      if (kind === 'job') {
+        // its job's row cleared: the job gone, what was held of its save made now, its job's dropped (jobGone)
+        jobGone(id, session);
+        settleTitles(session);
+        return;
+      }
       // its record is gone: read no more (anything asked dropped, its pages' fetches asked again too: their outcome
       // cannot be read, their links can be kept); a title it was to settle is read through another save
       stop(id);
@@ -498,17 +508,40 @@ function checkGone(id: number, f: Follower) {
     (unanswered) => {
       if (!mine()) return;
       if (!unanswered) {
-        // the session ended (401), or the page moved on: as off the home page, checked once it shows again (resume),
-        // the read that met the 404 made again then
+        // the session ended (401), or the page moved on: as off the home page, checked once it shows again (resume)
         check.out = false;
         return;
       }
       f.check = null;
+      if (kind === 'job') {
+        // a read asked for meanwhile, at once; its job asked again in three seconds, in its hour
+        askJobAgain(id, session);
+        pump(id);
+        settleTitles(session);
+        return;
+      }
       // a read asked for meanwhile, at once; else read again in its hour
       if (f.save === null) again(id, session);
       pump(id);
     },
   );
+}
+
+/** A job's read not answered (or its 404's check): asked again in three seconds, in its receipt's hour. */
+function askJobAgain(id: number, session: number) {
+  const kept = find(id);
+  if (kept && Date.now() + POLL_LATER_MS < kept.deadline) want(id, session, 'job', Date.now() + POLL_LATER_MS, true);
+}
+
+/**
+ * A retry's answer says what its job is now (queued, to be read again, or gone): newer than a 404 of its job being
+ * checked, which says nothing from now on (ADR-085 point 3). Whether there was one.
+ */
+function voidJobCheck(id: number): boolean {
+  const f = store.followers.get(id);
+  if (f?.check?.kind !== 'job') return false;
+  f.check = null;
+  return true;
 }
 
 /**
@@ -658,36 +691,14 @@ function readJob(id: number, f: Follower): void {
         // says nothing of this one (its job is read afresh when the home page shows)
         if (failure instanceof ApiFailure && failure.status === 401) return pump(id);
         if (failure instanceof ApiFailure && failure.status === 404 && store.current?.() !== session) return pump(id);
-        // asked again in three seconds, in its hour, by this follower only: not one stopped or replaced since (its
-        // receipt's job is read afresh by the one now, or is no longer to be read)
-        const askAgain = () => {
-          const kept = find(id);
-          if (kept && store.followers.get(id) === f && Date.now() + POLL_LATER_MS < kept.deadline)
-            want(id, session, 'job', Date.now() + POLL_LATER_MS, true);
-        };
         if (failure instanceof ApiFailure && failure.status === 404) {
-          // off the home page nothing is made of it: no check, its job not asked again
-          if (!store.confirm) return pump(id);
           // No such job for the browser's session: its row was cleared (only saving again is left), or the browser is
-          // another account's now (signed in in another tab). Taken as cleared only once the server says the browser
-          // is still this session's: then it is, whichever follower asked (jobGone); another account's, the page
-          // catches up and this account's receipts go; no answer, the job is read again in its hour (by this follower
-          // only). Either only while nothing has been learned of its job since this 404 (jobWord): not after a later
-          // answer of its job or of its save in progress, the job found gone by another check, or a retry.
-          const word = find(id)?.jobWord;
-          pump(id);
-          const still = () => find(id)?.jobWord === word;
-          store.confirm(
-            () => {
-              if (still()) jobGone(id, store.current?.() ?? -1);
-            },
-            (unanswered) => {
-              if (unanswered && still()) askAgain();
-            },
-          );
+          // another account's now (signed in in another tab). Nothing of the receipt is read till the session is
+          // checked (ADR-085); off the home page, till it shows.
+          checkGone(id, f, 'job');
           return;
         }
-        askAgain();
+        askJobAgain(id, session);
         pump(id);
       },
     )
@@ -695,11 +706,10 @@ function readJob(id: number, f: Follower): void {
 }
 
 /**
- * Its job is no longer there for this session (a 404 the session was checked for, whichever follower's read met it, or
- * its retry's 404): its follower now gives up a read of it under way and drops one asked for; what it writes is a new
- * word of its job, so the checks of 404s met before say nothing after it (readJob); nothing else asks for its job
- * (readSave: jobRead), and a recheck goes on to its save's read. A recheck the home page begins again later still
- * reads it afresh first (resume).
+ * Its job is no longer there for this session (a 404 the session was checked for, or its retry's 404): a 404 of its job
+ * being checked says nothing more, its follower gives up a read of its job under way and drops one asked for; nothing
+ * else asks for its job (readSave: jobRead), and a recheck goes on to its save's read, what was held made now. A
+ * recheck the home page begins again later still reads it afresh first (resume).
  */
 function jobGone(id: number, session: number) {
   const kept = find(id);
@@ -707,6 +717,7 @@ function jobGone(id: number, session: number) {
   update(id, (r) => ({ jobState: { state: GONE, attempt: 0 }, recheck: r.recheck ? 'save' : null }));
   const f = store.followers.get(id);
   if (f) {
+    if (f.check?.kind === 'job') f.check = null;
     if (f.read?.kind === 'job') {
       f.read.abort.abort();
       f.read = null;
@@ -950,7 +961,6 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
         status: null,
         job: null,
         jobState: null,
-        jobWord: 0,
         retrying: false,
         recheck: null,
         refreshing: [],
@@ -1111,8 +1121,13 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
           jobState: null,
           deadline: Date.now() + POLL_FOR_MS,
         }));
+        // newer than a 404 of its job being checked: that check is void, what it held let go (ADR-085 point 3)
+        const voided = voidJobCheck(id);
         const session = store.current?.() ?? -1;
-        if (session !== from && store.verified !== session) return;
+        if (session !== from && store.verified !== session) {
+          if (voided) pump(id);
+          return;
+        }
         want(id, session, queued ? 'save' : 'job', Date.now());
       };
       inThisSession(
