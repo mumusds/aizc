@@ -138,3 +138,73 @@
 2. CLOSE-02：`_lines_walked` 进入时保存 `sys.gettrace()`，`finally` 里恢复它；或者在第 1 条的用例加上以后去掉行数探针（行数探针能发现的 Python 层扫描，第 1 条的用例在扫描看内容时也能发现）。
 
 本片的结论：BLOCKED（第 1–6 轮的 23 条高、中级意见里 22 条成立、都已修复，1 条误报，收口复核的 2 条只涉及用例，产品代码 `canonical.py`、`fidelity.py` 在收口复核里没有新的意见）。
+
+## 修复分支 `agent/T007-ast-fix`（CLOSE-01、CLOSE-02，2026-12-14）
+
+按 BLOCKED 的标准处理办法（向人提议的 D4，还在等人回复）：修复分支从 `abc4a9cd` 开出，单独审核修复的差异，轮数上限照旧。只改了用例，`canonical.py` 没动。
+
+**修复 `d8ce76e2`**：
+- CLOSE-01：在顶层与一个块下，第 30,001 个兄弟位置放一个 `None`，`checked` 仍是 `AST_LIMIT_EXCEEDED`。
+- CLOSE-02：`_lines_walked` 进入时保存线程已有的跟踪器，退出时放回去；另加一个用例，核对预先装好的跟踪器在探针退出以后仍收到事件。
+
+证明（`reports/runtime/t007s1-fix/`，脚本 `mutants-t007s1-fix.py`，SHA-256 `5fcd38dd3cfa4d423fb38924b45dbbe4b20be461d4d313614a0bc5e3c844c476`）：
+- 在 `abc4a9cd` 上，“先把整层扫一遍”（`None in blocks`、`None in children`）的 2 个变异体都存活（`gap-before.log`，SHA-256 `c321c20ed6d432cf7d8c1edc9e6f635b454bf6388edc11f9d8bd4037a685a1d9`）。
+- 加上用例以后，这 2 个和“探针不放回跟踪器”共 3 个变异体都被杀（`mutants-fix.log`，SHA-256 `ce9b0bba7c80ff12c4e5a75596112ef665762d2aa30f2ca98405aaa9c3894726`）。
+- `tests/unit tests/contract` 1021 个通过；ruff、格式、mypy 通过（`run-fix.out`，SHA-256 `ccc1e55b189ab59ccd150a51885c2d5105c9a7764a35925338a699f76e126fd9`）。
+
+**第 1 轮**（`abc4a9cd..d8ce76e2`，xhigh，gpt-6.3-astra）：要修改，0 高 2 中 0 低。`reports/runtime/t007-review/t007s1fix-r1.json` 是审核目录 `codex-review-20261215T010436Z-r1.roNJHu` 里 `review.json` 的副本，SHA-256 `f6df09bd45424c8427a0c8d2763da39e517bc8abdf9870c2a6298bf5e01c4c39`。审核确认探针的恢复是对的，没有发现新的高级问题。2 条都核实成立：
+- **R1-01（中）按比较扫描整层仍能通过。** `{} in children` 把整层读完，但末尾的 `None` 与空字典不相等，用例看不出来。修改：超限以后的位置另放一个“一比较就让用例失败”的块，与 `None` 一起作为参数。
+- **R1-02（中）第一个超限的块本身非法时，用例分不出错误码的先后。** 修改：第 20,001 个块、第 20,000 个以后的子块、第 33 层的块各放一个 `None`，都应是 `AST_LIMIT_EXCEEDED`。
+- 后续待办（不计入本轮）：既有的内存用例会关掉调用方已经开着的 tracemalloc，峰值也会把已有分配算进去。这是本片原来的用例，修复分支没有改它。
+
+**第 1 轮的修复 `ae3817e4`**（只改用例），证明见 `reports/runtime/t007s1-fix/r1/`：
+- 脚本：`tests_r1.py`（SHA-256 `e27b20d8529c70cfe723336d59be068ed18691cedf7f1d75bad5ef606fe43c78`）、`mutants-r1.py`（SHA-256 `e392cfca116e60e803cb60412d61f95049add253197bf1781bc39ad004c71146`）。
+- 在 `d8ce76e2` 上，4 个缺口变异体都存活（`gap-before.log`，SHA-256 `3cbcd26e565a27955bc033e2a688acb971ef3193b17afddb88c63df10c56647d`）：
+  - 顶层先 `{} in blocks`；
+  - 进子块前 `{} in children`；
+  - 超过块数以后先看块的类型；
+  - 超过深度以后先看块的类型。
+- 加上用例以后，这 4 个和修复前的 3 个共 7 个都被杀（`mutants-r1.log`，SHA-256 `dd46cc76cea76b9bc7154726f2ebe986aafea7ef51da10863080a85ef369567b`）。
+- `tests/unit tests/contract` 1026 个通过；ruff、格式、mypy 通过（`run-r1.out`，SHA-256 `470c3a413bcf48e96abaf499245d5fa7ea24bad76fa0d785f56fd84457b1c38f`）。
+
+**第 2 轮**（`abc4a9cd..1aa74f93`，xhigh，gpt-6.3-astra）：要修改，0 高 1 中 0 低（上一轮 2 条，减少）。`reports/runtime/t007-review/t007s1fix-r2.json` 是审核目录 `codex-review-20261215T014803Z-r2.XW1Pd5` 里 `review.json` 的副本，SHA-256 `dd87e0847c2c5fce23562e2154b1735b8019195b80987d91b0da3d932b83d1d3`。审核复现了 7 个变异体，核对了跟踪器的恢复，以及 1021、1026 两个用例数与提交一致。
+- **R2-01（中）核实成立：第一个超限的位置只放了 `None`。** 把找环的检查挪到上限检查之前，或把“这一层读完了”的判断从 `is` 改成 `==`，用例都看不出来。修改：三个位置依次放 `None`、一比较就失败的块，有父块的两个位置再放父块自己；每种都应是 `AST_LIMIT_EXCEEDED`。
+- 后续待办与上一轮相同（既有的内存用例与 tracemalloc），本轮不改。
+
+**第 2 轮的修复 `5f69b946`**（只改用例），证明见 `reports/runtime/t007s1-fix/r2/`：
+- 脚本：`tests_r2.py`（SHA-256 `0db5f303612092b503fd4beed7e569f728e0676c6895047006dac15b3c5770c6`）、`mutants-r2.py`（SHA-256 `d507267efad7d73b8e5c1bec33faf0177030a72134da54e236b7ec60aebf95f4`）。
+- 在 `1aa74f93` 上，2 个缺口变异体都存活（`gap-before.log`，SHA-256 `1a73a59d221148ac8c725de46e9960c307f6342676797e4e08acd75c98a80efc`）。
+- 加上用例以后，这 2 个与前两次的 7 个共 9 个都被杀（`mutants-r2.log`，SHA-256 `40f279d108b9b8bd450867f40767878774727352bc3d44bea37af74999357d6f`）。
+- `tests/unit tests/contract` 1031 个通过；ruff、格式、mypy 通过（`run-r2.out`，SHA-256 `a598887683b75b14b64babde6f7aa956b8a93290cddfc6ff97015b63511c0d35`）。
+
+**第 3 轮**（`abc4a9cd..76c5114c`，xhigh，gpt-6.3-astra）：要修改，0 高 1 中 0 低（上一轮 1 条，持平）。`reports/runtime/t007-review/t007s1fix-r3.json` 是审核目录 `codex-review-20261215T015610Z-r3.WpCIVF` 里 `review.json` 的副本，SHA-256 `32aef6cb291c10445c03845759ca658314c485b3b87ecbc030dfbf8ab76d13f3`。审核确认原有 9 类变异都能被拦住、跟踪器的恢复正确，1021、1026、1031 三个用例数与提交一致。
+- **R3-01（中）核实成立：超限位置没有 `children` 非法的字典。** `None`、比较即失败的块都不是字典，父块自己的 `children` 又是合法的列表，所以把“字典的 `children` 不是列表”的检查挪到上限检查之前，用例看不出来。修改：`bad_block` 一处给出各种坏块，超限以后的兄弟位置与三个第一个超限的位置都加一个 `children=None` 的段落块，都应是 `AST_LIMIT_EXCEEDED`。
+- 后续待办之一（不计入本轮，顺手补上）：第 555 行的行数比较在两边都是 0 时也成立，`checked` 先按整层的长度拒绝时看不出来；而这样一来，第一块就坏、长度超限的一层会从 `AST_INVALID` 变成 `AST_LIMIT_EXCEEDED`，与 ADR-054 第 3 条“一个一个地读块”不合。补了对照用例：顶层与一个块下，第一块是 `None` 或 `children=None`、后面再跟 30,000 个块，都应是 `AST_INVALID`。
+- 后续待办之二与前两轮相同（既有的内存用例与 tracemalloc），本轮不改。
+
+**第 3 轮的修复 `681a7a0c`**（只改用例），证明见 `reports/runtime/t007s1-fix/r3/`：
+- 脚本：`tests_r3.py`（SHA-256 `f3191fce32dec6e6b042d57724387eff811d65149e0d0f8e35c9ab4e74bfa68e`）、`mutants-r3.py`（SHA-256 `7cc2ca5f03ec95edf95ae7beebe43996f30c76d75552d2861156d2d2e705a315`）、`run-r3.sh`（SHA-256 `6ce0c07ce018865562a2ef796a9317daf47a343d1872d1b121278806c2b0da4d`）。
+- 在 `76c5114c` 上，3 个缺口变异体都存活（`gap-before.log`，SHA-256 `3a70768a968580c18d6fed665a411d63a3eee32ebc60fb389ceec62b45873c04`）：
+  - 先看块的 `children` 再看上限（R3-01）；
+  - 走之前先数顶层的长度；
+  - 进子块前先数子块的长度。
+- 加上用例以后，这 3 个与前几次的 9 个共 12 个都被杀（`mutants-r3.log`，SHA-256 `9fca64be37a6887f8977abb4de0cd83d904d3c9003e4f51091fee39577b4317f`）；`test_content_canonical.py` 由 196 个用例变成 205 个。
+- `tests/unit tests/contract` 1040 个通过；ruff、格式、mypy 通过（`run-r3.out`，SHA-256 `564193def47f09d61fd4c975ee263f1aec894757933f35e61716fa43e61be262`）。
+- 停审的判断：第 1 至 3 轮依次 2、1、1，第 4 轮还有高、中级问题时，按“连续两轮不减少”停审，做收口复核。
+
+**第 4 轮**（`abc4a9cd..59a45422`，xhigh，gpt-6.3-astra）：要修改，0 高 2 中 0 低。`reports/runtime/t007-review/t007s1fix-r4.json` 是审核目录 `codex-review-20261215T025946Z-r4.KTzzfA` 里 `review.json` 的副本，SHA-256 `0b402e5c34346e6f3a181106d1faf4cbe0ff8509bbbff7f2dbc3ef6fe994cca0`。审核重建的 12 类变异都被拦住，各阶段的用例数（1018、1021、1026、1031、1040）与提交一致。2 条都核实成立：
+- **R4-01（中）超限的用例都由同一层的叶块触发，漏了按文档顺序跨子树用完限额的情形。** 在整层里只扫到上限（`None in blocks[:MAX_BLOCKS]`）的变异能通过：两棵子树各 1 + 9,999 个块正好用完 20,000 个，第三个顶层元素是 `None` 时被提前判成 `AST_INVALID`；`[nested(33), None]` 同样。修改：新用例 `test_a_bad_block_after_a_subtree_that_goes_past_a_limit_is_never_looked_at`，顶层与一个块下，前面的子树用完块数或超过深度，后面的兄弟位置放各种坏块，都应是 `AST_LIMIT_EXCEEDED`。
+- **R4-02（中）`children=None` 的哨兵看不出提前读取缺失的字段。** 所有坏的字典都有 `children` 键；把读 `block["children"]` 提前到上限之前、`KeyError` 时报 `AST_INVALID` 的变异能通过。修改：坏块里加一个根本没有 `children` 键的块，超限位置、超限以后的兄弟位置都用它，也加进“第一块就坏”的对照组（应是 `AST_INVALID`）。
+- 后续待办与前几轮相同（既有的内存用例与 tracemalloc），本轮不改。
+
+**第 4 轮的修复 `2eec8d84`**（只改用例），证明见 `reports/runtime/t007s1-fix/r4/`：
+- 脚本：`tests_r4.py`（SHA-256 `0306ffb4df4827129ee037fcc3711d57989f643fd623c35c417e153bbb4703bd`）、`mutants-r4.py`（SHA-256 `2916543497414f673ecced4afc1cf5f6ee72ee8bea8cd55b3e87b9ac35497f50`）、`run-r4.sh`（SHA-256 `3f61004d757830136fa5ca110ea4269ad2b7cf09b5195d68197743c109020b9f`）。
+- 在 `59a45422` 上，3 个缺口变异体都存活（`gap-before.log`，SHA-256 `53e21fd2ae7f7bbcb8fd619e1238a263cf2402ffb4bd9efcaa403f25df1f1005`）：顶层扫到上限；子块扫到剩下的限额（只在子块不超深度时）；在上限之前读块的 `children`。
+- 加上用例以后，这 3 个与前几次的 12 个共 15 个都被杀（`mutants-r4.log`，SHA-256 `4dfd96e006ace6270bc2ea4e749de5d5911870947a7e5e25e148e38a7c55e205`）；`test_content_canonical.py` 由 205 个用例变成 228 个。
+- `tests/unit tests/contract` 1063 个通过；格式、mypy 通过；ruff 在批次里报了 1 处（新用例注释里的乘号 `×`，RUF003），改成文字以后 ruff 通过、本文件 228 个通过；改动只在注释里，变异的结果不受影响，`tests_r4.py` 也同样改了，按它重做的文件与提交一致（`run-r4.out`，SHA-256 `1870a06c322da0ac460d4a7b216313fb35ee0a763021f727049966115289c1be`）。
+
+**停审。** 第 2 至 4 轮依次 1、1、2，第 4 轮不少于第 3 轮、第 3 轮不少于第 2 轮，按收敛规则停审，对第 4 轮的修复差异（`59a45422..` 本节的提交）做收口复核，不算一轮。
+
+**收口复核：通过**（`59a45422..07e219bb`，只审第 4 轮的修复差异，xhigh，gpt-6.3-astra，不算一轮）：0 高 0 中 0 低。`reports/runtime/t007-review/t007s1fix-closing.json` 是审核目录 `codex-review-20261215T031047Z-rclosing.IfklZi` 里 `review.json` 的副本，SHA-256 `a75b06a6d0995da555cbabc6e852119e3b384786b1bbef094969127835576028`。审核确认三个缺口变异体修复前都存活、修复后分别有 4、4、5 个用例失败；20,000 块与深度 33 的构造准确；没有 `children` 键的对照组有效；记录里的用例数、变异体数与停审判断与提交一致。后续待办仍是既有的内存用例与 tracemalloc（第 688–694 行），不在本分支改。
+
+修复分支的结论：收口复核的 CLOSE-01、CLOSE-02 已修，修复差异的审核 4 轮（2、1、1、2 条中级，全部成立并修复）加一次收口复核通过。按向人提议的 D4，修复分支与第 1 片一起作为一个 PR 交付；第 1 片叠在 T006 第七片上，等 T006 那几片合并以后再开 PR。
