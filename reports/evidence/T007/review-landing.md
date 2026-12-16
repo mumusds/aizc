@@ -118,3 +118,18 @@ T007 第 1–5 片（ADR-054 至 058）各自叠在前一片原来的头上，�
 - 把读取器换回 `4c4db141` 的写法，端到端用例失败。
 - 单元测试里新加的用例在修复前的代码上都失败：读取器 4 个，表格与公式 5 个。我先单独跑过，记在这里，没有另存日志。
 - 变异体 7 个，每个撤掉一条修复，全部被杀。
+
+### 第 2 轮：1 中 1 低，全部修复
+
+审到 `d2f7b5ac`，xhigh，gpt-6.3-astra（`r2-codex.log` `9ad011be643ef9bb1b98563aad13ff7550917715811d6df1cab80965228936a3`；启动脚本 `review-r2.sh` `d4addb49883ade59ca8af701009870fa3aa01ebe30cac74ffea5a71eea8e9c2d`；`reports/runtime/t007-review/t007landing-r2.json` `1302ff12322c9810cb280b7d65bad2a0082c9da86941224f7c0013cfee4bc9b5`）。审核确认第 1 轮的修复已经落实。它的内存探针核对了 9120 种 charset 的往返与 5 个 URI 反例，没有跑测试。
+
+- **R2-F01（中）失败写回在等锁期间丢了租约，这条规则没有用例护住。**
+  - 第 1 轮在 ADR-058 里写明失败写回也看心跳，但现有用例要么在尝试结束以前就丢了租约（处理器直接放弃），要么只覆盖写回成功、直接调用 `jobs.complete`。
+  - 修复 `3dd0b03f`：新用例走真实的 `worker.cycle`。原件不是网页，处理器返回 `worker.Fail("NOT_HTML")`，用例断言了这一点；写回卡在另一个事务持有的资源行锁上时，worker 的心跳事件置位；放锁以后任务仍是 `running`、资源 `partial`、存入 `processing`。
+  - 把 worker 失败写回的 `before_commit=last` 去掉，这个用例失败：任务变成 `failed`、`NOT_HTML`（`r2-fix/mutant.out` `3bfefd1e2ee3f524565ea3d692275ebac759602ff6842339123d90bcc8eed570`）。
+  - 未变异时连跑 3 次都通过；`test_extract_job.py` 116 个通过（`extract-job.out` `7ca46b71ea972a7a48b05c576ecdc7dd8203a91c264aa891931ec8cad97639fd`）；ruff、format、mypy 通过（`run.out` `05de79af91bdedabfaaec68552603edc77bd1c1ce16c77218a17dcd89868323b`，`run.sh` `cd9693e1b3865e7b519cf317c2a90be0c9bf08e34d0cbebc96b1c3c1f02cf8f2`）。
+  - 跑检查时改动还没提交。它的差异哈希 `e53eac20…` 与提交进去的差异相同。
+- **R2-F02（低）第 1 轮改的 `cancel_ingestion` 说明，把管理员重试抽取也算成存入重新进行。**
+  - 修复 `3dd0b03f`：改成只有抓取任务被重新排队时才算。失败到底的抽取已经结束了它的项，重试不改回（ADR-058 第 3 条）。`fetching_now` 的说明也写明了：等第一次抽取的项是处理中，管理员取消那个任务就显示已取消。
+
+第 1、2 轮的高、中级条数是 4、1。
