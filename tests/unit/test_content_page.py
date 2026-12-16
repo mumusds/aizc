@@ -29,6 +29,22 @@ def test_the_fetch_job_s_record_is_read_back_as_it_was_written(body: bytes, char
     )
 
 
+@pytest.mark.parametrize("charset", ["iso_8859-2:1987", 'a "b" \\c', "x y"])
+def test_a_charset_that_is_no_token_is_read_back_from_its_quoted_string(charset: str) -> None:
+    """warc_record writes such a charset as a quoted string, its " and \\ escaped (ADR-050 point 3): read back as the
+    reply named it (landing review R1 F01)."""
+    written = record(b"<p>x</p>", charset=charset)
+    assert b'; charset="' in written
+    assert page.read_record(written) == Captured("https://e.org/a?b=1", "text/html", charset, b"<p>x</p>", WHEN)
+
+
+def test_a_page_sent_in_an_encoding_named_by_a_quoted_string_is_decoded_in_it() -> None:
+    body = "<p>Zażółć gęślą jaźń</p>".encode("iso-8859-2")
+    captured = page.read_record(record(body, charset="ISO_8859-2:1987"))
+    assert page.encoding(captured) == "ISO-8859-2"
+    assert page.decoded(captured) == "<p>Zażółć gęślą jaźń</p>"
+
+
 def test_a_reply_that_named_no_type_is_read_with_none() -> None:
     assert page.read_record(record(b"x", media_type="")) == Captured(
         "https://e.org/a?b=1", "application/octet-stream", None, b"x", WHEN
@@ -69,6 +85,13 @@ def _broken() -> list[tuple[str, bytes]]:
         ("a type in capitals", good.replace(b"Content-Type: text/html", b"Content-Type: TEXT/HTML", 1)),
         ("a type no media type", good.replace(b"Content-Type: text/html", b"Content-Type: html", 1)),
         ("a type with another parameter", good.replace(b"Content-Type: text/html", b"Content-Type: text/html; a=b", 1)),
+        # a charset quoted only as warc_record quotes one: a name that is no token, " and \\ escaped, nothing else
+        ("a token quoted", good.replace(b"text/html", b'text/html; charset="utf-8"', 1)),
+        ("an empty quoted charset", good.replace(b"text/html", b'text/html; charset=""', 1)),
+        ("a quote not escaped", good.replace(b"text/html", b'text/html; charset="a"b"', 1)),
+        ("another escape", good.replace(b"text/html", b'text/html; charset="a\\:b"', 1)),
+        ("a quoted charset not closed", good.replace(b"text/html", b'text/html; charset="a:b', 1)),
+        ("a tab in a quoted charset", good.replace(b"text/html", b'text/html; charset="a\tb"', 1)),
         ("a length with a leading zero", good.replace(b"Content-Length: 8", b"Content-Length: 08", 1)),
         ("a length past what int reads", good.replace(b"Content-Length: 8", b"Content-Length: " + b"9" * 5000, 1)),
         ("a length with a sign", good.replace(b"Content-Length: 8", b"Content-Length: +8", 1)),

@@ -5,7 +5,8 @@
 value as it writes them, the body exactly Content-Length long and then the record's end. It gives the URI the page came
 from (as fetch.request_uri writes it: a % that starts no escape in its path or query taken as the fetch sent it), when
 it was fetched (WARC-Date, as the fetch job writes it: ADR-058 point 5), its media type and charset as the reply named
-them, and the body; anything else is NotAPage, with a fixed code.
+them (a charset that is no token is written as a quoted string, its " and \\ escaped: read unescaped), and the body;
+anything else is NotAPage, with a fixed code.
 
 `encoding` takes the steps of the WHATWG encoding sniffing algorithm a server can take: a byte order mark, then the
 reply's charset, then the HTML standard's prescan of the first 1024 bytes (a <meta>, failing that an XML declaration),
@@ -27,7 +28,9 @@ HTML = frozenset({"text/html", "application/xhtml+xml"})
 BOMS = ((codecs.BOM_UTF8, "UTF-8"), (codecs.BOM_UTF16_BE, "UTF-16BE"), (codecs.BOM_UTF16_LE, "UTF-16LE"))
 PRESCAN = 1024
 _LOWER = r"[!#$%&'*+\-.^_`|~0-9a-z]+"  # an RFC 9110 token as fetch.MEDIA_TYPE has it, lowercased
-_CHARSET = r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+"  # a token, as warc_record writes a charset
+_CHARSET = r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+"  # a token, as warc_record writes a charset that is one
+_QUOTED = r'(?:[ !#-\[\]-~]|\\[\\"])+'  # else a quoted string: visible ASCII and spaces, " and \ escaped
+_ESCAPED = re.compile(r'\\([\\"])')  # a quoted-pair in it
 _LONE_PERCENT = re.compile(r"%(?![0-9A-Fa-f]{2})")
 # The URI fetch.request_uri writes: http or https, a host (a name or address, an IPv6 address in brackets) with a port
 # or none and no user information, a path, a query or none, no fragment.
@@ -42,7 +45,7 @@ HEAD = re.compile(
     r"WARC-Record-ID: <urn:uuid:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}>\r\n"
     r"WARC-Date: (?P<date>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z)\r\n"
     r"WARC-Target-URI: (?P<uri>[!-~]+)\r\n"
-    rf"Content-Type: (?P<media>{_LOWER}/{_LOWER})(?:; charset=(?P<charset>{_CHARSET}))?\r\n"
+    rf'Content-Type: (?P<media>{_LOWER}/{_LOWER})(?:; charset=(?:(?P<charset>{_CHARSET})|"(?P<quoted>{_QUOTED})"))?\r\n'
     r"Content-Length: (?P<length>0|[1-9][0-9]*)"
 )
 # The WHATWG Encoding standard's encodings (https://encoding.spec.whatwg.org/encodings.json): each one's Python codec
@@ -136,7 +139,12 @@ def read_record(record: bytes) -> Captured:
     uri = found["uri"]
     if not _moment(found["date"]) or not _target(uri):
         raise NotAPage("WARC_INVALID")
-    return Captured(uri, found["media"], found["charset"], rest[:-4], found["date"])
+    charset = found["charset"]
+    if found["quoted"] is not None:
+        charset = _ESCAPED.sub(r"\1", found["quoted"])
+        if re.fullmatch(_CHARSET, charset):  # warc_record quotes a name only when it is no token
+            raise NotAPage("WARC_INVALID")
+    return Captured(uri, found["media"], charset, rest[:-4], found["date"])
 
 
 def _target(uri: str) -> bool:
