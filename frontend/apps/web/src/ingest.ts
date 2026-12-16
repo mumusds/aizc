@@ -259,10 +259,14 @@ function resume() {
     }
     if (receipt.phase !== 'saved' || !ingestion) continue;
     if (receipt.recheck) {
-      // after a retry, what was read of it before may be old by now: its job, then its save, read afresh first
+      // after a retry, what was read of it before may be old by now: its job, then its save, read afresh first. A read
+      // of its save its job's 404 held in this session (a refresh answered meanwhile) is still made (ADR-085 point 4):
+      // after the job's read, and before it if that one fails
+      const kept = f && held && !saveHeld ? f.save : null;
       stop(id);
       if (redo) follower(id, session).fresh = true;
       update(id, () => ({ recheck: 'job', deadline: Math.max(receipt.deadline, Date.now() + POLL_FOR_MS) }));
+      if (kept) follower(id, session).save = kept;
       want(id, session, 'job', Date.now());
       continue;
     }
@@ -495,7 +499,6 @@ function checkGone(id: number, f: Follower, kind: Kind) {
       if (kind === 'job') {
         // its job's row cleared: the job gone, what was held of its save made now, its job's dropped (jobGone)
         jobGone(id, session);
-        settleTitles(session);
         return;
       }
       // its record is gone: read no more (anything asked dropped, its pages' fetches asked again too: their outcome
@@ -508,8 +511,10 @@ function checkGone(id: number, f: Follower, kind: Kind) {
     (unanswered) => {
       if (!mine()) return;
       if (!unanswered) {
-        // the session ended (401), or the page moved on: as off the home page, checked once it shows again (resume)
+        // the session ended (401), or the page moved on: as off the home page, checked once it shows again (resume);
+        // meanwhile a title it was to settle is read through another save
         check.out = false;
+        settleTitles(session);
         return;
       }
       f.check = null;
@@ -535,11 +540,13 @@ function askJobAgain(id: number, session: number) {
 
 /**
  * A retry's answer says what its job is now (queued, to be read again, or gone): newer than a 404 of its job being
- * checked, which says nothing from now on (ADR-085 point 3). Whether there was one.
+ * checked, which says nothing from now on (ADR-085 point 3). Only a check out: a 404 that waits for the home page (met
+ * off it, or its check did not count) holds the receipt till then, what the answer asks kept for it. Whether there
+ * was one.
  */
 function voidJobCheck(id: number): boolean {
   const f = store.followers.get(id);
-  if (f?.check?.kind !== 'job') return false;
+  if (f?.check?.kind !== 'job' || !f.check.out) return false;
   f.check = null;
   return true;
 }
@@ -707,9 +714,10 @@ function readJob(id: number, f: Follower): void {
 
 /**
  * Its job is no longer there for this session (a 404 the session was checked for, or its retry's 404): a 404 of its job
- * being checked says nothing more, its follower gives up a read of its job under way and drops one asked for; nothing
- * else asks for its job (readSave: jobRead), and a recheck goes on to its save's read, what was held made now. A
- * recheck the home page begins again later still reads it afresh first (resume).
+ * being checked says nothing more (one that waits for the home page still holds the receipt till then), its follower
+ * gives up a read of its job under way and drops one asked for; nothing else asks for its job (readSave: jobRead), and
+ * a recheck goes on to its save's read, what was held made now; a title it was to settle is looked at again (the check
+ * counted as a read under way). A recheck the home page begins again later still reads it afresh first (resume).
  */
 function jobGone(id: number, session: number) {
   const kept = find(id);
@@ -717,7 +725,7 @@ function jobGone(id: number, session: number) {
   update(id, (r) => ({ jobState: { state: GONE, attempt: 0 }, recheck: r.recheck ? 'save' : null }));
   const f = store.followers.get(id);
   if (f) {
-    if (f.check?.kind === 'job') f.check = null;
+    if (f.check?.kind === 'job' && f.check.out) f.check = null;
     if (f.read?.kind === 'job') {
       f.read.abort.abort();
       f.read = null;
@@ -726,6 +734,7 @@ function jobGone(id: number, session: number) {
   }
   if (kept.recheck) want(id, session, 'save', Date.now());
   else pump(id); // its next read, its job's dropped
+  settleTitles(session);
 }
 
 /** The receipts the page keeps, the rows not shown included (the list shows twelve rows): what the tests read. */
@@ -1121,14 +1130,19 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
           jobState: null,
           deadline: Date.now() + POLL_FOR_MS,
         }));
-        // newer than a 404 of its job being checked: that check is void, what it held let go (ADR-085 point 3)
+        // newer than a 404 of its job being checked: that check is void, what it held let go, a title it was to settle
+        // looked at again (ADR-085 point 3)
         const voided = voidJobCheck(id);
         const session = store.current?.() ?? -1;
         if (session !== from && store.verified !== session) {
-          if (voided) pump(id);
+          if (voided) {
+            pump(id);
+            settleTitles(session);
+          }
           return;
         }
         want(id, session, queued ? 'save' : 'job', Date.now());
+        if (voided) settleTitles(session);
       };
       inThisSession(
         () => {
