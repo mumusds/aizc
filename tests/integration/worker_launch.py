@@ -3,6 +3,8 @@
 usage: TECHVAULT_TEST_WORKER_URL=<database url> python tests/integration/worker_launch.py <lease seconds>
        <step seconds> <gate directory>
 The database URL comes from the environment, not the command line, so its password never shows in a process list.
+With TECHVAULT_TEST_WORKER_LISTINGS=<file>, each listing of the workspaces adds a line to that file as the loop begins
+it (before its database call).
 
 The test job type `test_step` says in its payload what its handler does:
 - finish: succeeds at once;
@@ -29,12 +31,13 @@ import re
 import sys
 import threading
 import time
+import uuid
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from pathlib import Path
 
-from sqlalchemy import text
+from sqlalchemy import Engine, text
 
 from app import jobs, worker
 
@@ -148,6 +151,16 @@ def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
     for job_type in (STEP, MARK, STAGE, RESULT):
         jobs.register(job_type)
+    listings = os.environ.get("TECHVAULT_TEST_WORKER_LISTINGS")
+    if listings:  # a line per listing of the workspaces, as the loop begins it (before its database call)
+        lists = worker._workspaces
+
+        def counted(engine: Engine) -> list[uuid.UUID]:
+            with open(listings, "a") as out:
+                out.write("listing\n")
+            return lists(engine)
+
+        worker._workspaces = counted
     handlers = {
         "test_step": worker.Handler(handler(gates), step=timedelta(seconds=step)),
         "test_stage": worker.Handler(stages(gates), step=timedelta(seconds=step)),

@@ -108,10 +108,12 @@ def wait_for(condition: Callable[[], bool], what: str, timeout: float = 20) -> N
 class Worker:
     """A real worker process; its log goes to a file the test can read while it runs."""
 
-    def __init__(self, url: str, gates: Path, *, lease: float, step: float) -> None:
+    def __init__(self, url: str, gates: Path, *, lease: float, step: float, listings: Path | None = None) -> None:
         self.log = gates / f"worker-{uuid.uuid4().hex[:8]}.log"
         self.log_file = self.log.open("w")
         env = {**os.environ, "TECHVAULT_TEST_WORKER_URL": url}  # never on the command line
+        if listings is not None:  # a line per listing of the workspaces (worker_launch.py)
+            env["TECHVAULT_TEST_WORKER_LISTINGS"] = str(listings)
         self.proc = subprocess.Popen(
             [sys.executable, str(LAUNCH), str(lease), str(step), str(gates)], stderr=self.log_file, env=env
         )
@@ -140,9 +142,15 @@ def gates(tmp_path: Path) -> Path:
 
 @contextmanager
 def running(
-    live_db: LiveDatabase, gates: Path, *, lease: float = 2, step: float = 60, url: str | None = None
+    live_db: LiveDatabase,
+    gates: Path,
+    *,
+    lease: float = 2,
+    step: float = 60,
+    url: str | None = None,
+    listings: Path | None = None,
 ) -> Iterator[Worker]:
-    started = Worker(url or live_db.app_url, gates, lease=lease, step=step)
+    started = Worker(url or live_db.app_url, gates, lease=lease, step=step, listings=listings)
     try:
         yield started
     finally:
@@ -524,16 +532,30 @@ class Freezer:
 def test_a_database_that_stops_answering_an_open_connection_ends_the_worker(
     engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID, gates: Path
 ) -> None:
+    # The server stops answering once the loop has listed the workspaces again after the job: the job, its write-back
+    # and its last renewal are over then, and every database call left is the loop's, bounded by db_bound. Freezing as
+    # soon as the job read succeeded could land before the reply to its COMMIT, or its session reset, came through the
+    # relay: the job's bound (step time plus a margin) held then (CI, 2026-12-16). The worker's process counts its own
+    # listings, as each begins; the relay reads nothing of what it passes on (TLS or not).
     parts = urlsplit(live_db.app_url)
     relay = Freezer((parts.hostname or "127.0.0.1", parts.port or 5432))
+    listings = gates / "listings"
+
+    def listed() -> int:
+        return listings.read_text().count("\n") if listings.exists() else 0
+
     try:
         through = urlunsplit(parts._replace(netloc=f"{parts.netloc.rsplit('@', 1)[0]}@127.0.0.1:{relay.port}"))
         job_id = put(engine, workspace, "finish")
-        with running(live_db, gates, lease=2, url=through) as proc:
+        with running(live_db, gates, lease=2, url=through, listings=listings) as proc:
             wait_for(lambda: state_of(live_db, job_id)[0] == "succeeded", "the worker to work through the relay")
+            seen = listed()  # the first cycle's included; none begins while the job is still in hand
+            # the first cycle goes on through every other workspace first, however many earlier tests made
+            wait_for(lambda: listed() > seen, "the loop to list the workspaces again", timeout=120)
             relay.frozen.set()  # the server now answers nothing on the open connections
             assert proc.proc.wait(timeout=worker.db_bound(timedelta(seconds=2)) + 8) == -signal.SIGKILL
-            wait_for(lambda: proc.logged("worker watchdog:"), "the watchdog's note", timeout=5)
+            notes = [f"worker watchdog: {call} took too long" for call in ("listing workspaces", "reaping", "claiming")]
+            wait_for(lambda: any(proc.logged(note) for note in notes), "the watchdog's note on the loop", timeout=5)
     finally:
         relay.frozen.clear()
         relay.close()
