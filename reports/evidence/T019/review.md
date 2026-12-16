@@ -439,3 +439,19 @@
 高、中级条数：各轮 9、8、6、6、6；收口复核及之后的复核 4、3、3、1、1、0。
 
 **结论：第 2 片在收口复核之后的第 5 次复核通过（受审提交 `a14f4bd`）。** 之后只有本记录、T019 的证据摘要与任务状态的提交。
+
+## CI 偶发失败的修复：数据库停止应答的用例（2026-12-16）
+
+**现象。** PR #121 的 CI 运行 49806516594 第 1 次尝试，G3 门禁里 `tests/integration/test_worker.py::test_a_database_that_stops_answering_an_open_connection_ends_the_worker` 失败，用时 35.7 s：等 worker 被杀的 20 s 超时，再加夹具停 worker 的 15 s 也超时。同一提交重跑通过（G3 389 个、G6 2357 个）。#121 没有改 worker 与这个用例。
+
+**根因。** 用例在服务端读到任务 `succeeded` 时就冻结中继。那一刻任务写回的 COMMIT 应答、连接归还连接池时的重置语句可能还没经过中继，worker 还在任务阶段，看门狗的界限是任务的（步长 60 s 加 10 s），不是循环的 `db_bound(2 s)`（12 s），20 s 内不会被杀。夹具 `leave_no_test_jobs` 在每个用例之后取消剩下的任务，别的用例留下的任务不是原因。
+
+**复现。** 在用例文件里临时加一个把写回的 COMMIT 应答推迟 1.5 s 的中继（`reports/runtime/t019f/repro.py`，SHA-256 `37b49c4559044cab3987c03fb4f000e64d72deedb30d15868b08ffb7cdf33aef`；加进去以后的整份文件 `test_worker.with-repro.py` `a89be365fef47b06ba9da1d660ed6ce09a14a3f2388a4378f9e3df5004c7ce01`）：原来的做法 20 s 超时、停 worker 又 15 s 超时，与 CI 相同；新的做法通过，记录的是“listing workspaces took too long”；修好的用例本身也通过。输出 `reports/runtime/t019f/repro.out`（`5ad8d14411fd73d2c5a95c95d138beaeaa4f4ab7fb8ebbaeaab5274704bed6a1`）：1 失败（原来的做法，预期如此）、2 通过。复现代码没有提交。
+
+**修复（只改用例）。** 中继在客户端第 2 次发出循环列出工作区的查询（`SELECT id FROM workspaces ORDER BY id`，每个循环的第一个数据库调用）时冻结：第一个循环做完任务以后才有第二次，那时 worker 在循环阶段。界限从冻结算起：先等冻结（最长 120 s，第一个循环还要走完以前的用例留下的工作区），再断言 `db_bound + 8` 秒内被 SIGKILL，并要求看门狗的记录正是“列出工作区超时”那一条（原来只看前缀）。psycopg 同一连接执行同一查询 5 次以后才改用预备语句（`prepare_threshold=5`），第 2 次的请求里还带着查询文本。中继任何一端断开时两端都先 `shutdown` 再 `close`，唤醒另一方向的线程。
+
+**验证**（`agent/T019-freeze-flake`，基于 `b8a9ee1d`）：
+
+- 整份 `test_worker.py`：`uv run --frozen python -m pytest tests/integration/test_worker.py -W error` → 59 个通过，101 s（`reports/runtime/t019f/worker-full.out`，`a5e1a4504c6560f4ec9086c0da6c1db205394ad25bedbad695b664e0fa02e2ee`）。
+- 修好的用例单独连跑 5 次，都通过，每次 12.45 s（`worker-repeat.out`，`085fdfb9c0f8bbff08b51ceb535a424c6a955f69aafcc073c528b129acb7efc7`）。
+- `ruff check`、`ruff format --check`、按项目配置的 `mypy`（123 个源文件）都通过（`lint.out`，`53f90cd47be8f7aa5451db5ab15dd22e8a460518c2d960350c80cb9d7be99a97`）。

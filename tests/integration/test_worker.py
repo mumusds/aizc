@@ -490,10 +490,12 @@ def test_a_full_log_pipe_cannot_keep_the_worker_from_ending(live_db: LiveDatabas
 
 
 class Freezer:
-    """A TCP relay to the database that can stop passing bytes while keeping every connection open."""
+    """A TCP relay to the database that stops passing bytes, keeping every connection open, as the `at`-th request
+    holding `asked` comes: that request and everything after it wait (until `frozen` is cleared)."""
 
-    def __init__(self, target: tuple[str, int]) -> None:
+    def __init__(self, target: tuple[str, int], *, asked: bytes, at: int) -> None:
         self.target, self.frozen = target, threading.Event()
+        self.asked, self.left, self.counting = asked, at, threading.Lock()
         self.listener = socket.create_server(("127.0.0.1", 0))
         self.port = self.listener.getsockname()[1]
         threading.Thread(target=self._accept, daemon=True).start()
@@ -506,34 +508,55 @@ class Freezer:
                 return
             upstream = socket.create_connection(self.target)
             for source, sink in ((client, upstream), (upstream, client)):
-                threading.Thread(target=self._pipe, args=(source, sink), daemon=True).start()
+                threading.Thread(target=self._pipe, args=(source, sink, source is client), daemon=True).start()
 
-    def _pipe(self, source: socket.socket, sink: socket.socket) -> None:
+    def _pipe(self, source: socket.socket, sink: socket.socket, asking: bool) -> None:
         try:
             while data := source.recv(65536):
+                if asking and self.asked in data:
+                    with self.counting:
+                        self.left -= 1
+                        if self.left == 0:
+                            self.frozen.set()
                 while self.frozen.is_set():
                     time.sleep(0.05)
                 sink.sendall(data)
         except OSError:
             pass
+        finally:  # either side gone: both ends shut (waking the other direction's thread) and closed
+            for end in (source, sink):
+                with contextlib.suppress(OSError):
+                    end.shutdown(socket.SHUT_RDWR)
+                end.close()
 
     def close(self) -> None:
         self.listener.close()
 
 
+# The loop's listing of the workspaces (worker._workspaces), the first database call of each cycle.
+LISTING = b"SELECT id FROM workspaces ORDER BY id"
+
+
 def test_a_database_that_stops_answering_an_open_connection_ends_the_worker(
     engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID, gates: Path
 ) -> None:
+    # The server stops answering at the second cycle's listing, on an open connection. The first cycle runs the job,
+    # so that listing comes only once the job and its last renewal are over: the loop's bound (db_bound) holds then,
+    # not the job's (step time plus a margin). Freezing as soon as the job reads succeeded could land before the
+    # reply to its COMMIT, or its session reset, came through the relay, under the job's bound (CI, 2026-12-16). The
+    # first cycle goes on through every other workspace first, however many earlier tests made: the bound is counted
+    # from the freeze.
     parts = urlsplit(live_db.app_url)
-    relay = Freezer((parts.hostname or "127.0.0.1", parts.port or 5432))
+    relay = Freezer((parts.hostname or "127.0.0.1", parts.port or 5432), asked=LISTING, at=2)
     try:
         through = urlunsplit(parts._replace(netloc=f"{parts.netloc.rsplit('@', 1)[0]}@127.0.0.1:{relay.port}"))
         job_id = put(engine, workspace, "finish")
         with running(live_db, gates, lease=2, url=through) as proc:
             wait_for(lambda: state_of(live_db, job_id)[0] == "succeeded", "the worker to work through the relay")
-            relay.frozen.set()  # the server now answers nothing on the open connections
+            wait_for(relay.frozen.is_set, "the second cycle's listing", timeout=120)
             assert proc.proc.wait(timeout=worker.db_bound(timedelta(seconds=2)) + 8) == -signal.SIGKILL
-            wait_for(lambda: proc.logged("worker watchdog:"), "the watchdog's note", timeout=5)
+            note = "worker watchdog: listing workspaces took too long"
+            wait_for(lambda: proc.logged(note), "the watchdog's note", timeout=5)
     finally:
         relay.frozen.clear()
         relay.close()
