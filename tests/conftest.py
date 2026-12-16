@@ -238,30 +238,39 @@ def live_db() -> Iterator[LiveDatabase]:
 
 
 SECURITY = Path(__file__).parent / "security"  # the security tests (G6)
-# The states a worker cycle acts on in a workspace: reaping takes back `running` jobs whose lease has passed
+# The workspaces a worker cycle walks in a security test: those this test made or queued a job in, whatever their jobs'
+# states, and those with a job a cycle could act on: reaping takes back `running` jobs whose lease has passed
 # (jobs.REAP, jobs.EXPIRED_FOR_GOOD), claiming takes `queued` and `retry_wait` ones (jobs.CLAIM).
-BUSY = "SELECT DISTINCT workspace_id FROM jobs WHERE state IN ('queued', 'retry_wait', 'running')"
+WALKED = """
+SELECT id FROM workspaces WHERE created_at >= %(since)s
+UNION SELECT workspace_id FROM jobs WHERE created_at >= %(since)s OR state IN ('queued', 'retry_wait', 'running')
+"""
 
 
 @pytest.fixture(autouse=True)
 def busy_workspaces(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
-    """In the security tests, a worker cycle visits only the workspaces that have a job it could reap or claim.
+    """In the security tests, a worker cycle leaves out the workspaces earlier tests left with nothing to reap or claim.
 
     worker.cycle reaps and claims in every workspace in turn, and the session's database gains one with each account
     the tests make: by the middle of G6 a cycle took over a second (61 cases of test_intent_job took 250 s with 1500
-    empty workspaces added, 15 s without), so each suite that runs the worker paid for every one before it. A workspace
-    with no job in those states is one where both steps do nothing, so leaving it out changes nothing a cycle does; the
-    list is shuffled as worker._workspaces shuffles it. It is read as the superuser, as row security hides other
-    workspaces' jobs from the app's role. A test that sets worker._workspaces itself (`alone`) still has its own. The
-    worker's own tests (tests/integration) walk every workspace as the product does.
+    empty workspaces added, 15 s without), so each suite that runs the worker paid for every one before it. A
+    workspace an earlier test made, with no job in those states, is one where both steps do nothing. The test's own
+    workspaces (made, or given a job, since it began) are walked whatever their jobs' states, so what a cycle must not
+    take there (a cancelled or a blocked job) still goes through the real claim. Read as the superuser (row security
+    hides other workspaces' jobs from the app's role), shuffled as worker._workspaces shuffles them. A test that sets
+    worker._workspaces itself (`alone`) still has its own. The worker's own tests (tests/integration) walk every
+    workspace as the product does.
     """
     if SECURITY not in request.node.path.parents or "live_db" not in request.fixturenames:
         return  # not a security test, or no database: walked as the product does
     live_db: LiveDatabase = request.getfixturevalue("live_db")
+    with live_db.admin() as su:
+        since = su.execute("SELECT clock_timestamp()").fetchone()
+    assert since is not None
 
     def busy(_engine: Engine) -> list[uuid.UUID]:
         with live_db.admin() as su:
-            found = [row[0] for row in su.execute(BUSY)]
+            found = [row[0] for row in su.execute(WALKED, {"since": since[0]})]
         random.shuffle(found)  # fairness, as worker._workspaces
         return found
 
