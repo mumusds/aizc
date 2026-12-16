@@ -68,4 +68,53 @@ T007 第 1–5 片（ADR-054 至 058）各自叠在前一片原来的头上，�
 
 ## 审核
 
-这些冲突解决与补的用例交 Codex 单独审核（第 1 轮，审核目标 `a65fe12d..HEAD`，只审交付时新做的部分，不重审已经通过的各分支）。结果记在下面。
+这些冲突解决与补的用例交 Codex 单独审核，只审交付时新做的部分，不重审已经通过的各分支。审核目标是 `a65fe12d..HEAD`，轮数从 1 开始，规则与别的审核相同：最多 8 轮，按收敛停审。
+
+### 第 1 轮：2 高 2 中 1 低，全部修复
+
+审到 `4c4db141`。审核参数：xhigh，gpt-6.3-astra（`codex.log` 的 `model:` 行，副本 `reports/runtime/t007-landing/r1-codex.log`，SHA-256 `9e6d473645fc849ed34adb3202c0b2a56d270e9f9452555f2862c3c10611d795`）。启动脚本 `reports/runtime/t007-landing/review-r1.sh`（`0c790cd6d0199198a31d04508e213f507cbb1abf0cceadca5c085e4305e6b705`）。结果的副本 `reports/runtime/t007-review/t007landing-r1.json`（`13bee9db4ef6cbba5d990924b3a413ce43bce95d1325e744329f2225d17195fa`）。
+
+审核说明了三件没做的事：
+
+- 只读环境里 `git show --remerge-diff` 建不了临时对象，改用 `git merge-tree`、`git show --cc` 和对两个父提交的差异核对。
+- 没跑测试，也没核对运行日志。
+- 环境里没有 bs4，公式与表格的两条是按控制流推出来的。
+
+五条我都按代码核实成立，而且都是"两边各自审过、合到一起才出现"的问题：
+
+- **F01（高）抓取任务写成带引号的 charset，读原件时读不回。**
+  - T006 第 4 片的修复把不是 token 的 charset（如 `ISO_8859-2:1987`）写成带引号的字符串（`fetching.warc_record`）。
+  - T007 第 2 片的 `read_record` 只收 token，于是这种网页的原件是 `WARC_INVALID`，抽取失败，资源变成 `failed`。
+  - 修复 `728d91c4`：`read_record` 只收 `warc_record` 写得出的带引号写法，即可见 ASCII 与空格、只转义 `"` 与 `\`、非空、不是 token，并去掉转义读回。ADR-055 第 2 条与验收写明了这一点（`7a0afc66`）。
+  - 新用例：`tests/unit/test_content_page.py` 里 3 个带引号 charset 的往返用例、1 个解码用例、6 个不是它写得出的写法的反例；`tests/security/test_extract_job.py` 里一个端到端用例，带引号的 ISO-8859-2 网页抽取出正文、版本就绪。
+- **F02（高）被标为正文的行内公式，被当成普通元素单独读。**
+  - 第 3 片修复的"行内元素被标为正文时就是正文"（C-F02）也套到了 `<math>` 上，MathML 的注释与 HTML 被读成正文文字。
+  - 修复 `69966e13`：不对公式提前返回，公式照第 5 片的规则从它所在的块整个读。
+  - 新用例：被标为正文的行内公式，只留选中的 TeX 与完整的 MathML 标记，`annotation-xml` 里的 HTML 不成正文。
+- **F03（中）单元格里的自定义元素没有分行。**
+  - 第 3 片修复把自定义元素当容器读（C-F01），第 4 片的单元格还按 `_is_block` 判断。
+  - 修复 `69966e13`：单元格也用 `_parts`。
+  - 新用例：自定义元素在单元格里的读法与 `<div>` 相同，三种写法；排版判断的 1000 字符边界，两个各 500 字的自定义元素算排版用。
+- **F04（中）R3-F02 的用例测不出处理器自己放弃尝试。**
+  - T006 第 4 片的修复在 worker 写回以前先看心跳，所以即使 `extracting.run` 不再把租约丢失以后抛出的错误变成 `worker.Drop`，那条用例也照样通过。我在旧用例上跑了这个变异体，确实存活（`r1-fix/f04-old-test-with-mutant.out`）。
+  - 修复 `20d2cb46`：用例另外断言处理器返回的是 `worker.Drop`。
+- **F05（低）ADR-058 对失败写回的说法已经不对。**
+  - 修复 `7a0afc66`：改成失败写回与别的写回一样看心跳（`worker._before_commit`，ADR-050 第 2 条）。
+- **跟进一条。** `cancel_ingestion` 的说明漏了等待抽取的阶段，在 `7a0afc66` 里一并改了。
+
+证明在 `reports/runtime/t007-landing/r1-fix/`：
+
+| 文件 | SHA-256 |
+|---|---|
+| `run.sh` | `fa4e856aba8b3977bffc2b3c28b3d47e745db900ffa6ce4a9ec5a06a2280aeb4` |
+| `run.out` | `22085bce4229da1102205aac88e9f28a7c0f66638f72f4c8a939fe22845dffdd` |
+| `mutants.py` | `c9b4104ee273543f1b7c647cce4864f678d8487376e53ed1ff7c50dd2e63fd1b` |
+| `mutants.log` | `024d3376e104bb82ce8ab653a6a31b5a49c18f67a0fdb481b855cdd87eb97ddd` |
+
+在 `7a0afc66` 上的结果：
+
+- ruff、format、mypy、manifest、docs（551）通过。
+- 单元与契约测试 1935 个通过；4 个安全测试文件 513 个通过。
+- 把读取器换回 `4c4db141` 的写法，端到端用例失败。
+- 单元测试里新加的用例在修复前的代码上都失败：读取器 4 个，表格与公式 5 个。我先单独跑过，记在这里，没有另存日志。
+- 变异体 7 个，每个撤掉一条修复，全部被杀。
