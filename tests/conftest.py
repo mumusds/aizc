@@ -9,6 +9,7 @@ Without it they fail rather than skip: quality/gates.json counts a skipped isola
 import ipaddress
 import json
 import os
+import random
 import re
 import secrets
 import threading
@@ -234,6 +235,37 @@ def build_database(drop_within: float | None = None) -> Iterator[LiveDatabase]:
 def live_db() -> Iterator[LiveDatabase]:
     with build_database() as db:
         yield db
+
+
+SECURITY = Path(__file__).parent / "security"  # the security tests (G6)
+# The states a worker cycle acts on in a workspace: reaping takes back `running` jobs whose lease has passed
+# (jobs.REAP, jobs.EXPIRED_FOR_GOOD), claiming takes `queued` and `retry_wait` ones (jobs.CLAIM).
+BUSY = "SELECT DISTINCT workspace_id FROM jobs WHERE state IN ('queued', 'retry_wait', 'running')"
+
+
+@pytest.fixture(autouse=True)
+def busy_workspaces(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """In the security tests, a worker cycle visits only the workspaces that have a job it could reap or claim.
+
+    worker.cycle reaps and claims in every workspace in turn, and the session's database gains one with each account
+    the tests make: by the middle of G6 a cycle took over a second (61 cases of test_intent_job took 250 s with 1500
+    empty workspaces added, 15 s without), so each suite that runs the worker paid for every one before it. A workspace
+    with no job in those states is one where both steps do nothing, so leaving it out changes nothing a cycle does; the
+    list is shuffled as worker._workspaces shuffles it. It is read as the superuser, as row security hides other
+    workspaces' jobs from the app's role. A test that sets worker._workspaces itself (`alone`) still has its own. The
+    worker's own tests (tests/integration) walk every workspace as the product does.
+    """
+    if SECURITY not in request.node.path.parents or "live_db" not in request.fixturenames:
+        return  # not a security test, or no database: walked as the product does
+    live_db: LiveDatabase = request.getfixturevalue("live_db")
+
+    def busy(_engine: Engine) -> list[uuid.UUID]:
+        with live_db.admin() as su:
+            found = [row[0] for row in su.execute(BUSY)]
+        random.shuffle(found)  # fairness, as worker._workspaces
+        return found
+
+    monkeypatch.setattr(worker, "_workspaces", busy)
 
 
 @dataclass(frozen=True)
