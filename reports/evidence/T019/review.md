@@ -474,3 +474,9 @@
 - `ruff check`、`ruff format --check`（`tests/integration/`）、按项目配置的 `mypy`（123 个源文件）都通过（`lint-r1.out` `824cd03476d220a7afac1b134d2f99955e3be9275fe785aa0a1c5dfe753681b9`）。
 
 跟进（不改）：`Freezer.close()` 只关监听套接字，不唤醒、不等待阻塞在 `accept()` 上的守护线程；基线就是这样，进程结束时随之结束。
+
+### 第 2 轮：通过
+
+审核 `b8a9ee1d..37456ea8`，重点 `f1e3793a..37456ea8`（xhigh，gpt-6.3-astra：审核目录 `codex-review-20261216T160551Z-r2.Eczr9K` 里 `codex.log` 的 `model:` 行，副本 `reports/runtime/t019f/review/r2-codex.log`，SHA-256 `25253000467613cf118118615e2bbdcedb124b237d342894a459cc646bb753a2`；启动脚本 `review-r2.sh` `dd4291621012fd58b639049743cb1abc8e9e0e6a5eb33945c68510e29e096734`，输出 `review-r2.out` `164db55b3fe76341d91e83ef72e685f25a8aa0acc3b8efba3f1c2e5d522f96f0`）。`review.json` 的副本 `reports/runtime/t019f/review/r2.json`（`786c8c47645c63f4e79ae659e1bb76f16fe85892f363a96f8f625b75af073a71`）：通过，0 高 0 中 0 低，1 条跟进（同第 1 轮：`Freezer.close()` 的线程回收，基线已有，不改）。审核确认 F01–F03 已修好：列出工作区的标记在看门狗的界限之内、数据库调用之前写下，冻结的时机保留了任务交还重领的恢复，20 秒从冻结时立即计算，记录的断言比原来严。
+
+高、中级条数：3、0。**结论：第 2 轮通过（受审提交 `37456ea8`）。** 之后只有本记录的提交。
