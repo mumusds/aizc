@@ -123,3 +123,149 @@
 4. 上一节的另外 5 个用例缺口：有主机的别的协议是 `WARC_INVALID`；`ESRCH` 时不按号等待（记下 `os.waitpid` 的调用）；启动失败与正常解析之后描述符数不变；子进程在放行以前结束时照常 `PARSER_CRASHED`、描述符不漏。
 
 本片的结论：BLOCKED（第 1–3 轮的 27 条高、中级意见都成立、都已修复，没有误报；收口复核的 3 条：1 条产品代码的异常路径，1 条读回原件的校验比合同宽，1 条用例；变异测试另有 5 个用例缺口）。
+
+## 修复分支 `agent/T007-sandbox-fix`（C-F01、C-F02、C-F03，2026-12-14）
+
+按 BLOCKED 的标准处理办法（向人提议的 D4，还在等人回复）：修复分支从 `59561fa0` 开出，单独审核修复的差异，轮数上限照旧。
+
+**修复 `b93f9e81`**：
+- C-F01：`sandbox._held` 已经持有子进程以后，写放行字节失败（子进程已经结束的那种除外）或被打断，不论写之前还是写之后，都经 pidfd 杀掉并回收子进程、关掉 pidfd；写失败是 `PARSER_CRASHED`，打断照样传出。
+- C-F02：`page._target` 的方括号里只收 IPv6 地址（不收 IPvFuture；带区域号的 `absolute_uri` 本来就不收）；端口只收 1–65535、没有前导 0 的写法，所以位数多到转不成整数的也不收。
+- C-F03：入口探针包住子进程的标准输入，在第一次读取时记下资源上限、核心转储、死亡信号与不可转储状态。
+- ADR-055 的验收补上这些用例。
+
+证明（`reports/runtime/t007s2-fix/`；脚本 `edits.py` SHA-256 `0bdb9cf8f40baa28e63146c4dc867e06191226704839c499947809d970b5118a`，`mutants.py` SHA-256 `7d8397ae8151648a4684b362ef427e6015948717cf5f461ed80bf7df9e274ddd`，`run.sh` SHA-256 `80336ce9ea7d38b633b4417b5f1c77d7ff0de7e975fee809707c38b8c3113690`）：
+1. 在 `59561fa0` 上，“输入读完以后才设限”的变异体存活（`gap-before.log`，SHA-256 `b658408d067b2d0555e9248de78028ed88d4478a4014eee8e13ff28edf031adc`）。
+2. 新用例在 `59561fa0` 的代码上失败 9 个：放行被打断 4 个；IPvFuture、端口 65536、端口 0、前导 0、超长端口 5 个。对照用例（方括号里的 IPv6、1 与 65535 的端口）与带区域号的用例在旧代码上就通过。
+3. 加上修复以后，8 个变异体都被杀（`mutants-fix.log`，SHA-256 `09fdd9394106bfcf89bbccba416fe0be85ee75c92df199cbc76d992d4f631fa0`）。这 8 个是：
+   - 输入读完以后才设限；
+   - 放行被打断时不杀子进程；
+   - 不关 pidfd；
+   - 写失败不报 `PARSER_CRASHED`；
+   - 方括号里什么都收；
+   - 端口上限放到 65536；
+   - 收前导 0；
+   - 端口不限位数。
+4. `tests/unit tests/contract` 1219 个通过，`tests/security/test_content_sandbox.py` 154 个通过；ruff、格式、mypy 通过（输出 `run.out`，SHA-256 `52f917736154bcbcabc104dd80479898ff67aa208aa18c4a10cc60a1466ca503`）。
+5. 前两次运行作废，留作记录：`run-1-void.out` 里有两处用例写错，`.uri` 应为 `.url`，`sandbox.parser` 应为 `child`；`run-2-mutants-fixed.out` 里有一个变异体的模式不唯一，没有应用，另有一个变异体存活，它是等价变异体，也就是方括号里的区域号检查与 `absolute_uri` 重复（已去掉这项检查）。
+6. 规格校验：manifest、`gen_docs.py --check`、`check_contract_adr.py` 通过。docs 档还是那 1 个既有失败（`test_checkpoints_and_agent_state`：分支还没有同步 main 上 M1 的检查点批准与签名人配置，即 `.ai/checkpoints.json` 与 `.ai/approvers`；收口复核的后续待办里记过，分支与 main 同步以后再核对。第 1 轮 R1-F05 改正：原先误写成 `.ai/state.json`）。
+
+**第 1 轮**（`59561fa0..d8ff3f0e`，xhigh，gpt-6.3-astra）：要修改，0 高 3 中 2 低。`reports/runtime/t007-review/t007s2fix-r1.json` 是审核目录 `codex-review-20261215T015621Z-r1.tZvVgb` 里 `review.json` 的副本，SHA-256 `402c2aa64d03520876e73e07bc963f32837d935efeec51034ddbeddf0e83da01`。C-F02 的规则核对无误。逐条核实：
+- **R1-F01（中）成立：放行成功以后到 `spawn` 接管之间，子进程与 pidfd 可能丢掉。** `_held` 的清理只包住写放行字节，`return handle` 与 `spawn` 的 `try` 之间被打断时，已经叫继续的子进程没人等、没人杀。修改：`_held` 只取并核对 pidfd；新的 `_go` 写放行字节（失败是 `PARSER_CRASHED`，描述符照样关掉），在 `spawn` 那个最终杀掉并回收子进程的 `try` 里面调用，所以叫过继续的子进程一定被杀掉并回收。在这以前，启动与取 pidfd 之间被打断，只可能留下一个一个字节也没读、等着被叫继续的子进程，它随父进程结束；这写进了 `_go` 的说明与 ADR-055 第 4 条。新用例：`_go` 写完以后、开始等待以前被打断，子进程经 pidfd 被杀掉并回收、描述符不留、打断照样传出。
+- **R1-F02（中）按“已知边界”处理：`_end` 自己失败会盖过原来的异常。** 核实：`pidfd_send_signal` 对自己这个用户、不改身份的子进程的 pidfd 不会有 `EPERM`、`EINVAL`、`EBADF`，`ESRCH` 已处理；`waitid(P_PIDFD)` 只有 `ECHILD`（已处理）与 `EINTR`（PEP 475 自动重试，除非信号处理函数抛出）。审核用内存模拟注入的 `PermissionError` 与回收的 `OSError` 在真实环境里碰不到；剩下的是回收时又被打断：这个打断照 Python 的规矩抛出，原异常是它的上下文，已被杀的子进程之后由 `Popen` 按进程号回收（回收以前这个号不会给别的进程）。这些写进了 `_end` 的说明与 ADR-055 第 4 条，代码不改。
+- **R1-F03（中）成立：首读探针没有核对全部资源上限，加载时还能自己补出首读记录。** 修改：探针在第一次读输入时与加载时都记下地址空间、CPU、写入、核心转储四项的软、硬上限；加载时先记下“已经读过输入”，再从原来的输入读剩下的，不经过包装。
+- **R1-F04（低）成立：** ADR-055 的验收把方括号里的合法 IPv6 与端口的正例也写进了 `WARC_INVALID` 那一句。已改成两句。
+- **R1-F05（低）成立：** 本节第 6 项把 docs 档的既有失败归到 `.ai/state.json`，实际是分支还没有同步 main 上 M1 的 `.ai/checkpoints.json` 与 `.ai/approvers`。已改正。
+- 后续待办（不计入本轮）：收口复核另列的既有测试缺口（别的协议、`ESRCH` 以后按号等待、启动失败与正常返回的描述符检查、放行前子进程已结束）；`fetch.request_uri` 省略默认端口，而 `page._target` 仍收显式的 `:443` 与 `:80`，要不要完全一致留给 ADR-055 以后明确。
+
+**第 1 轮的修复 `15dbb317`**，证明见 `reports/runtime/t007s2-fix/r1/`（`tests.patch` SHA-256 `d8f621170da112c829b4d6c18f9b0fa8e9ce14f2ff470c2920f759c05f0921b1`，`code.patch` SHA-256 `19e85a78e2cd36bd29cf0579faa98ae4ec487cc3ee3601fba87b3f1bdcc43def`，`mutants.py` SHA-256 `4822159f13bbb18683b77583bbf0308ad002cf9b3281dca59ecae7394cb71c4b`，`run-r1.sh` SHA-256 `d368832b8366459ce28b22416b4c65451939bac5f56dc80a80632da541f79c19`）：
+1. 在 `d8ff3f0e` 上，4 个缺口变异体都存活（`gap-before.log`，SHA-256 `6471a6bc895a716fc7f98f6f5d3cd9979730d2a780cf321fbb8e7af25f21864b`）：
+   - CPU 上限读完输入以后才设；
+   - 写入上限读完输入以后才设；
+   - 地址空间的硬上限读完输入以后才设；
+   - 输入绕过探针读，CPU 上限在那以后才设。
+   这 4 个变异体都让 `guard()` 仍然设好全部上限，只有 `child.main` 的那条路晚设，所以“设好上限的子进程”那个用例看不出来。
+2. 加上本轮的代码与用例以后，这 4 个与另外 4 个共 8 个都被杀（`mutants-r1.log`，SHA-256 `8379436dbdd3672cc195ec124b459beb61facdbb29bcacbe44d7326c038370d9`）。另外 4 个是：放行在 `spawn` 的清理范围以外（R1-F01）；放行写失败不报 `PARSER_CRASHED`；放行的描述符不关；等待被打断时不杀已叫继续的子进程。
+3. 新的 R1-F01 用例单独就能杀掉“放行在清理范围以外”的变异体（`spot.py` SHA-256 `cafc47245a1d152f6a6c74ab905e6eb80ad62e3590d786989b229b5a9b912aba`，输出 `spot.out` SHA-256 `7eb0b387e11c3f5d998ac20baf82a925ad4dc47fda0e99a03d1d75635cd70e45`：不变异 1 个通过，变异 1 个失败）。这个用例在 `d8ff3f0e` 上跑不了（那时还没有 `_go`），所以修复前的证明就是这个变异体。
+4. `tests/unit tests/contract` 1219 个通过，`tests/security/test_content_sandbox.py` 155 个通过；ruff、格式、mypy 通过（`run-r1.out`，SHA-256 `30834b975925200fc9aabea8e457994914a94417996f8113a06cab7e0ff44824`）。
+
+**第 2 轮**（`59561fa0..6946447e`，xhigh，gpt-6.3-astra）：要修改，0 高 4 中 0 低（上一轮 3 条，增加）。`reports/runtime/t007-review/t007s2fix-r2.json` 是审核目录 `codex-review-20261215T030053Z-r2.rXfhPq` 里 `review.json` 的副本，SHA-256 `6cdab7cbbdd28c4298301673e5b0ac65da821f53fbb0928abbe0da4535a5b113`。C-F02 的修复、用例数与两个补丁的哈希核对无误。逐条核实：
+- **R2-F01（中）清理被打断时仍可能留下在跑或没回收的子进程；同一用户也不足以证明环境允许经 pidfd 发信号。** 审核在超时返回以后、发 `SIGKILL` 以前，以及回收的 `waitid` 前后注入中断，都能留下子进程。核实：这些注入的都是异步的异常（信号处理函数抛出的）。`spawn` 只在 worker 的任务线程里跑：任务在 `threading.Thread` 里执行（`worker.py` 第 446 行），Python 只在主线程运行信号处理函数，worker 还在启动任何线程以前就屏蔽了它的停止信号（第 496 行），停止信号由主线程的 `sigtimedwait` 收（第 529 行）。所以 worker 里没有异步的异常落到 `spawn` 的两步之间。处理：照“写明边界”收窄，不再追逐每个窗口。模块说明与 ADR-055 第 4 条写明：保证针对 `spawn` 调用的函数抛出的异常；异步的异常在 worker 里到不了；在信号处理函数会抛出的主线程里（交互运行、测试）可能留下一个没读输入的子进程（随父进程结束）、一个被杀了还没回收的子进程（`Popen` 在下一次启动子进程时回收）或没关的描述符。部署环境必须允许进程经 pidfd 向自己的子进程发信号、等它（没有禁止它的 seccomp、LSM 策略），否则不受支持。代码不改。
+- **R2-F02（中）取到 pidfd 以后、`_go` 接管写端以前仍有泄漏窗口。** 核实：这两处之间没有会抛出的调用，能落进去的只有异步的异常，同上处理，写进同一段边界。
+- **R2-F03（中）成立：首读探针会把先读一部分、再设限、再经包装读剩下的当成首次读。** 修改：包装第一次被读时，再记下原来的输入已经读到哪里（`tell()`），应是 0。
+- **R2-F04（中）成立：放行异常的用例没有核对发的是 `SIGKILL`。** 修改：用例记录信号的夹具只把 `SIGKILL` 记成 `pidfd`，别的信号写出名字；所有期望 `pidfd` 的用例因此都要求是 `SIGKILL`（worker 屏蔽了 `SIGTERM`，子进程会继承，换成它就杀不掉）。
+- 后续待办（不计入本轮）：显式的默认端口；收口复核列的其余既有测试缺口；分支与 main 的 `.ai/checkpoints.json`、`.ai/approvers` 差异，同步以后再核对 docs 档。
+
+**第 2 轮的修复 `5c725cda`**，证明见 `reports/runtime/t007s2-fix/r2/`（`tests.patch` SHA-256 `5dbf079cc3f2f3d658147d0eab0483a369efcf9ad30a4c638810537e4ffc0d74`，`code.patch` SHA-256 `b4a3ea0e00b4c734ee29a23457fcf8a2c019ec3dd0b540084ff78474fc915828`，`mutants.py` SHA-256 `d8430bdd9f24700ec5dcb5e1ec5a14a3b261ff34b2845041b133c44d5b9aa98d`，`run-r2.sh` SHA-256 `36ca2956d451f4eabec879adb9d924eb734fad3d63cc0056383ec21133cdaa69`；提交的差异与两个补丁逐字节一致）：
+1. 在 `6946447e` 上，2 个缺口变异体都存活（`gap-before.log`，SHA-256 `b97ef869335cd960370c66331ae5fcd25b4c87806b6ab242525ef169d4a4b58d`）：用 `SIGTERM` 结束子进程；被叫继续以后先绕过探针读 3 个字节、再设限、再读剩下的。
+2. 加上本轮的用例以后，这 2 个与第 1 轮的 8 个共 10 个都被杀（`mutants-r2.log`，SHA-256 `daac0f89980a84d6d5dcc5bb2dd45e8a2c002b498779a347f4b88937ff921da3`）。
+3. `tests/unit tests/contract` 1219 个通过，`tests/security/test_content_sandbox.py` 155 个通过；ruff、格式、mypy 通过（`run-r2.out`，SHA-256 `17a31e049d2b3f90b8bcf755db90e7fc980db0e284996157a1d44d17bd56fa13`）。
+4. 收敛：第 1、2 轮依次 3、4 条中级。第 3 轮还有不少于 4 条时，按“连续两轮不减少”停审，做收口复核。
+
+**第 3 轮**（`59561fa0..5cc8505f`，xhigh，gpt-6.3-astra）：要修改，0 高 4 中 0 低（上一轮 4 条，没有减少）。`reports/runtime/t007-review/t007s2fix-r3.json` 是审核目录 `codex-review-20261215T031530Z-r3.sj06tG` 里 `review.json` 的副本，SHA-256 `746fd45890fcd3251c338ead801f1afa8c53f4591948e64eae61d6a5bceae91d`。审核核对了 worker 的信号处理、两轮补丁的哈希与 1219、155 的用例数，都与记录相符。逐条核实：
+- **R3-F01（中）成立：启动子进程以后关掉父进程那份放行读端（`os.close(reading)`）在保护范围以外。** 它在 `Popen` 那个 `try` 的 `finally` 里、进 `_held` 以前；它抛出时 `going` 不关，子进程没人等。审核也说没证实 Linux 上关管道会自然出这个错，问题在说明的保证比实现宽。修改：启动失败时两端都关（关读端出错也照样关写端）；启动成功以后，关读端移进 `_held` 的 `try`，它出错或被打断时同取不到 pidfd 一样处理：关掉写端，子进程读到文件结尾自己结束，等它回收，`PARSER_CRASHED` 或中断照样抛出。
+- **R3-F02（中）成立：已知边界漏了已被叫继续、还在运行的子进程。** 超时返回以后、发 `SIGKILL` 以前来的异步中断会留下它，它不再受墙钟限制。处理：同 R2-F01，写明边界，不追逐窗口。模块说明、`_end` 的说明与 ADR-055 第 4 条都补上：这时 CPU 时间与内存的上限照旧，它随父进程结束；`Popen` 下一次启动子进程时回收的，是已经结束的那些。
+- **R3-F03（中）成立：首读探针看不出不移动文件位置的提前读取。** 例如设限以前 `os.pread(0, 3, 0)`，`tell()` 仍是 0。修改：探针先把输入复制到一个自己的描述符，只经 `child.main` 读的那个包装读得到；标准输入换成只写打开的 `/dev/null`，所以在包装以外读它（按位置读或不按位置读）都出错，子进程失败，用例不通过。
+- **R3-F04（中）成立：放行出错的用例没核对回收也经 pidfd。** 修改：新夹具 `reaped` 记录回收的方式（经 pidfd 的 `waitid`，或按进程号的 `waitpid`、`waitid`）；放行出错、放行以后被打断、超时被杀的三个用例都要求只经 pidfd 回收一次。
+- 后续待办（不计入本轮）：`cli.py` 与 `pipeline.HANDLERS` 还没接上 `sandbox.run`，接入时再核对调用位置；显式的默认端口等 `page._target` 的写法；收口复核列出的其余既有用例缺口。
+
+**第 3 轮的修复 `c2bf7c0f`**，证明见 `reports/runtime/t007s2-fix/r3/`（`tests.patch` SHA-256 `989c80e76974905764aa2949cb4dd6e78951ae7919235729b311aa77add7f40c`，`code.patch` SHA-256 `01ccfd4475ac84f737461d2707e45a19fd07eb4804c0e95e7d3048ae4a0aace0`，`mutants.py` SHA-256 `53d87b1281f42227cbf4ce99f5840eff97e11a30259644911b6d05d5749c1e7a`，`run-r3.sh` SHA-256 `c6cff6122e5ce83433b5be4564b83d66abb9664f174bbc9d0d781d55da31d0b8`；提交的差异与两个补丁逐字节一致）：
+1. 在 `5cc8505f` 的代码与用例上，4 个缺口变异体都存活（`gap-before.log`，SHA-256 `9871ae1032cd888b134c2d64efc58608c8ad3766f9bbfbfff891a7a934ae1de0`）：设限以前按位置读 3 个字节；设限以前读 3 个字节、再把位置移回去；放行出错时经 pidfd 杀掉、再按进程号等它；被杀的子进程按进程号回收。
+2. 本轮的用例在 `5cc8505f` 的代码上：只有新的 R3-F01 用例失败（出错、被打断两种），其余 155 个通过。
+3. 加上本轮的代码与用例，这 4 个、本轮的 R3-F01（关读端放回保护范围以外）、第 2 轮的 2 个、第 1 轮的 8 个，共 15 个都被杀（`mutants-r3.log`，SHA-256 `9c56db0dc934c315b5b61d835a6813391bbc037f1b9412c4ce5f402015ccb88e`）。用例与 `spawn` 都改了，所以前两轮的变异体重跑。
+4. `tests/unit tests/contract` 1219 个通过，`tests/security/test_content_sandbox.py` 157 个通过；ruff、格式、mypy 通过；manifest、`gen_docs.py --check`、`check_contract_adr.py --base origin/main` 通过（`run-r3.out`，SHA-256 `239e91f59a7481e1037c8d77803988858939035e994d146f9139d215494e049a`）。
+5. 排队的脚本第一次误把 S3 批次输出里 `mutants.log` 的 `ends` 行当成那一批结束，本批的守卫看到 pytest 还在跑就拒绝了，什么都没执行（`run-r3-refused.out`）；改成等那一批自己的 `took` 行以后重跑。
+
+收敛：第 1、2、3 轮依次 3、4、4 条中级，连续两轮没有减少，按 codex-review 停审。修完本轮以后，只对本轮的修复差异做一次收口复核（不算一轮）：没有高、中级问题就算通过，有就记 BLOCKED。
+
+## 修复分支的收口复核（不算一轮）：没有通过，仍是 BLOCKED
+
+审核 `5cc8505f..ff0786f4`，只审第 3 轮的修复差异（xhigh，gpt-6.3-astra：审核目录 `codex-review-20261215T033630Z-rclosing.qZbklF` 里 `codex.log` 的 `model:` 行；启动脚本 `reports/runtime/t007s2-fix/review-closing.sh`）。`reports/runtime/t007-review/t007s2fix-closing.json`（`review.json` 的副本，SHA-256 `1ab9f1d0434086cc71c3ece07b5da2f756a3a27353318fe44b3ac36c5ee1aa2e`）：要修改，0 高 1 中 0 低。结论里写明 R3-F01 至 R3-F03 的修复没有新的高、中级问题，补丁哈希、清单与用例数与记录一致。
+
+- **C-F01（中，只涉及用例）成立：回收夹具在调用 `waitid` 以前就记下 `pidfd`，没取到退出状态的调用也算回收。** 核实：`by_waitid` 先记再调用；`WNOHANG` 的 `waitid` 在子进程还没结束或已是僵尸但没被取走时可能返回 `None`，照样记成 `pidfd`。超时用例的 `wait_gone` 又把僵尸（`Z`）当成已结束。所以“超时以后只发 `SIGKILL`、只做一次非阻塞的 `waitid` 就放弃回收”这种退化，超时用例的断言照样全部通过。产品代码用的是阻塞的 `waitid`，没有实际泄漏。
+
+按 codex-review 第 6 条：收口复核仍有中级问题，修复分支不合并，第 2 片照旧是 BLOCKED，不再加轮。修改建议（留给人决定，按向人提议的 D4 另开小修补）：`by_waitid` 只在调用返回了结果（不是 `None`）时记下回收；超时用例改用 `stat` 断言子进程已不在（僵尸也不算结束），另加一个“只发信号、非阻塞等一次就放弃”的变异体，修复前存活、修复后被杀。
+
+后续（不计入，交给人）：模块说明里“`Popen` 下一次启动子进程时回收已结束的那些”要加条件：中断的回溯还引用着那个 `Popen` 对象时，它不进 `Popen` 的待回收表，下一次启动以后它仍可被等待。
+
+修复分支三轮依次 3、4、4 条中级，都成立、都已处理（修复或写明边界）；收口复核 1 条中级，只涉及用例。
+
+## 第二个修复单元 `agent/T007-sandbox-fix2`（修复分支收口复核的 C-F01，2026-12-14）
+
+按向人提议的 D4（还在等人回复）：第 2 片在堆栈最底下、在关键路径上，修复分支收口复核的这一条只涉及用例，于是从 `140b58ee` 再开一个修复单元，单独审核，轮数上限照旧。
+
+**修复 `4327a631`**：
+- C-F01：`reaped` 夹具只在等待取到了子进程的退出状态时才记一次回收（`WNOHANG` 没取到的不算）；超时用例用 `stat` 核对子进程已不在（或那个进程号已是别的、启动时刻不同的进程），不再接受僵尸进程。
+- 收口复核的跟进：已知边界里“`Popen` 下一次启动子进程时回收”加上前提：没有谁还引用着它的 `Popen` 对象（中断的回溯可能引用着）。模块说明与 ADR-055 第 4 条同改；ADR-055 验收补上“只算取到了退出状态的等待，`spawn` 返回时不留僵尸进程”。产品代码只改说明。
+
+证明（`reports/runtime/t007s2-fix/fix2/`；`tests.patch` SHA-256 `a4b489a65f459dca6195ca73e4d0681674299d9b4ba8ba9e983c4a338b246613`，`code.patch` SHA-256 `b20fa420a546489734b14c7e7749f54f8389dc1e8593365fdc016c26ad78cfe7`，`mutants.py` SHA-256 `b9c442abc1a1d6ea3986ee302f5a7845bc6c9aa092e324f0870c64af39a52195`，`run.sh` SHA-256 `494e6300433cf6acfb6de41b5773a79169598f85fd0bb15a68d20682da0e6ea5`；输出 `run.out` SHA-256 `6baf170e8aa371f0bd492a5c9b426dfc03fd093734437c97d9d7da869623509c`；提交里代码、ADR 与用例的改动与两个补丁逐字节相同，`MANIFEST.json` 是重新生成的）：
+1. 在 `140b58ee` 的代码与用例上，收口复核说的退化存活（`gap-before.log`，SHA-256 `59d59e70cef99dd629cf61611ed61b6cefa147fb170fa44b060468884ec68489`）：超时以后先用一次非阻塞的 `waitid`，见它还在运行就经 pidfd 发 `SIGKILL`、不再等它（只在超时这一条路上，别的路照旧）。
+2. 加上新用例，它与修复分支三轮的 15 个共 16 个都被杀（`mutants.log`，SHA-256 `40a15295267c1d879a8187412345bef0bb898a0527ada01e78adaa7b63ac6fba`）。用例改了，所以三轮的变异体重跑。
+3. `tests/unit tests/contract` 1219 个通过，`tests/security/test_content_sandbox.py` 157 个通过；ruff、格式、mypy 通过；manifest 通过。
+
+### 第二个修复单元第 1 轮：1 中，已修复
+
+审核 `140b58ee..c97fe9e2`（xhigh，gpt-6.3-astra：审核目录 `codex-review-20261215T043036Z-r1.frxqYz` 里 `codex.log` 的 `model:` 行）。`reports/runtime/t007-review/t007s2fix2-r1.json`（`review.json` 的副本，SHA-256 `62101690efd69dd88ff7c96fd118413b4b9e006ab3f8917b0eb41a0a35082e39`）：要修改，0 高 1 中 0 低，1 条跟进。核实成立：
+
+- **R1-F01（中，只涉及用例）按进程号的等待没取到状态就不记了。** 上一单元的夹具把按进程号的等待与经 pidfd 的等待一样只在取到状态时记，ADR-055 第 4 条要的是持有 pidfd 以后一次也不按进程号等：超时以后先按进程号试等一次（`WNOHANG`），子进程恰好在那之前结束就会被它回收。核实：超时这条路上加一次 `os.waitpid(child.pid, os.WNOHANG)` 或 `os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG)`，`c97fe9e2` 的用例全部通过。修复：按进程号的等待一调用就记，不论取到了什么；经 pidfd 的等待仍只在取到状态时记。ADR-055 验收写明“按进程号的等待一次也不许，没取到状态的也算”。
+- 跟进（不是本轮引入的）：超时用例 2 秒的墙钟包括子进程启动、写进程号文件的时间，机器极忙时可能还没写完就被杀，读文件失败。已有的偶发风险，记在这里，没有改。
+
+**修复 `cdad949e`**。证明（`reports/runtime/t007s2-fix/fix2/r1/`；各文件的 SHA-256 在 `run.out` 开头；`run.out` SHA-256 `babecdcdd49e7d7ff2e57950de1dba3855d79b7864afe6a4cc3f223e8214d3c0`；提交里 ADR 与用例的改动与两个补丁逐字节相同，`MANIFEST.json` 是重新生成的）：
+1. 缺口：上面两个变异体在 `c97fe9e2` 的代码与用例上都存活（`gap-before.log`，SHA-256 `1dd9f2915dd16ae99c4411d630e09d0dcfce5e664dd6c74215ed2e5d6a7648e0`）。
+2. 加上新用例，它们与以前的 16 个共 18 个都被杀（`mutants.log`，SHA-256 `2fad5b78e29cde567d73d83df7497c408fd7455e542d12307c6623228f50167d`）。几个用例共用的夹具改了，所以以前的变异体重跑。
+3. `tests/security/test_content_sandbox.py` 157 个通过；ruff、格式、mypy、manifest 通过。产品代码没改，没跑 `tests/unit tests/contract`。整批 113 秒。
+
+### 第二个修复单元第 2 轮：1 中 1 低，已修复
+
+审核 `140b58ee..47d80b7d`（xhigh，gpt-6.3-astra：审核目录 `codex-review-20261215T044024Z-r2.tOyl8A` 里 `codex.log` 的 `model:` 行）。`reports/runtime/t007-review/t007s2fix2-r2.json`（`review.json` 的副本，SHA-256 `fc017030a030931aceca543bfeec028a60b23c16b86b7b3931202d6cd1c9e272`）：要修改，0 高 1 中 1 低，2 条跟进。第 1、2 轮都是 1 条中级（没有减少；第 3 轮不少于 1 条就停审）。都核实成立：
+
+- **R2-F01（中，只涉及用例）`Popen.poll()`、`os.wait4` 按进程号试等，夹具不记。** 夹具只换了 `os.waitpid` 与 `os.waitid`；`Popen` 的 `poll` 用的是 `subprocess` 加载时绑定的 `os.waitpid`，换不到。核实：超时这条路上加 `child.poll()`、`os.wait4(child.pid, os.WNOHANG)` 或 `os.wait3(os.WNOHANG)`（等任何子进程），`47d80b7d` 的用例全部通过。修复：`os.waitpid`、`os.wait`、`os.wait3`、`os.wait4` 一调用就记；测试期间启动的 `Popen` 换成一个子类，它的 `_internal_poll` 在还不知道子进程怎么结束时（那时才按进程号问系统）记一次 `Popen.poll`；用这个夹具的用例不等别的子进程。ADR-055 验收把这几种等待写明。
+- **R2-F02（低，只涉及用例）经 pidfd 取到停止状态也记成回收。** 修复：经 pidfd 的等待只在取到结束状态（`CLD_EXITED`、`CLD_KILLED`、`CLD_DUMPED`）时记；产品代码只等 `WEXITED`，影响只在夹具的判定上，没有写变异体。
+- 跟进（不是本轮引入的）：夹具换的是全局函数，分不出等的是哪个子进程；用它的三个用例没有别的等待，取 pidfd 失败、允许按进程号等的用例不用它。超时用例 2 秒的窗口见上一轮。都记在这里，没有改。
+
+**修复 `0bb8d3d4`**。证明（`reports/runtime/t007s2-fix/fix2/r2/`；各文件的 SHA-256 在 `run.out` 开头；`run.out` SHA-256 `93da28fda9e2fd7a1603046e3d61f9a9113a68a0e560d928427c26d9e57d3c1e`；提交里 ADR 与用例的改动与两个补丁逐字节相同，`MANIFEST.json` 是重新生成的）：
+1. 缺口：上面三个变异体在 `47d80b7d` 的代码与用例上都存活（`gap-before.log`，SHA-256 `4eed7ebb37ff6927d74d30dc5077467b7990c388171387bd211448347e459778`）。
+2. 加上新用例，它们与以前的 18 个共 21 个都被杀（`mutants.log`，SHA-256 `a5a6ade4e3ca8925cbf6f9c2d607b5cee1ba090663bb6865e1c3f33ca039e5fa`）；夹具改了，以前的都重跑。
+3. `tests/security/test_content_sandbox.py` 157 个通过；ruff、格式、mypy、manifest 通过。产品代码没改。整批 126 秒。
+
+### 第二个修复单元第 3 轮：1 中，已修复；停审
+
+审核 `140b58ee..c4a0aa64`（xhigh，gpt-6.3-astra：审核目录 `codex-review-20261215T045024Z-r3.e9Gy7y` 里 `codex.log` 的 `model:` 行）。`reports/runtime/t007-review/t007s2fix2-r3.json`（`review.json` 的副本，SHA-256 `09479b79345e7e4acd7f1dccc4874f55353ffcd31138af877abb6891cefe86e4`）：要修改，0 高 1 中 0 低，1 条跟进。第 1 到 3 轮都是 1 条中级，连续两轮没有减少：按停审规则（`.claude/skills/codex-review/SKILL.md` 第 6 条）本轮修完以后停审，对修复差异做一次收口复核。核实成立：
+
+- **R3-F01（中，只涉及用例）`Popen` 析构时按进程号的等待来得太晚，夹具记不到。** `pytest.raises` 留着异常的回溯，回溯引用着 `Popen`，它在用例的断言以后才被回收；`spawn` 若没把子进程怎么结束告诉 `Popen`（`returncode`），析构时它按进程号去问。核实（`reports/runtime/t007s2-fix/fix2/r3/own-test.out`，SHA-256 `27a8963c81a298c180fcd2f547099d3cb5bb95b2221d4a1e8e48b3d0446f9871`）：`spawn` 因异常结束时不回填 `returncode` 的变异体下，`c4a0aa64` 的放行失败用例（4 组参数，都用 `pytest.raises`）全部通过；换上本轮的夹具，4 组都失败（`Popen left to wait`）。整个文件跑时，这个变异体与第一次写的那个（被 `SIGKILL` 结束时不回填）在 `c4a0aa64` 上也都被杀：`-W error` 下 `Popen` 析构发出的 ResourceWarning（子进程“仍在运行”）让回收它时正在跑的那个用例失败（`which.out`，SHA-256 `e7e84b0c5ce0457aeb47ebf66df9fddab704ff8fcbd9a17ff0f09869c343a5f5`：失败的是两个别的用例），不在出问题的用例上，也不一定发生。修复：夹具包住 `sandbox.spawn`，`spawn` 返回或抛出时，其间启动的 `Popen` 有 `returncode` 还没设的，记一次 `Popen left to wait`。ADR-055 验收补一句。
+- 跟进（不是本轮引入的）：正常结束、等待期间被外面打断的用例只核对进程已不在，没核对回收方式，以后可以也用这个夹具。记在这里，没有改。
+
+**修复 `963dee5c`**。证明（`reports/runtime/t007s2-fix/fix2/r3/`；各文件的 SHA-256 在 `run.out` 开头；`run.out` SHA-256 `e5b178fa9b95be9a0cb2abd2d06b4c7f97800bb6889fc3f4ebe470a0e2842ed6`；提交里 ADR 与用例的改动与两个补丁逐字节相同，`MANIFEST.json` 是重新生成的）：
+1. 缺口：见上（按用例）。整个文件的变异批次里，本轮的变异体在 `c4a0aa64` 上也被杀（`gap-before.log`，SHA-256 `24a30e5441775ec3b27659d811091ccbbd321cc9a9e638f67876653179a3827a`；第一次跑的在 `first/`，`run.out` SHA-256 `07e92bd2374a5036d928ac8795bd8255384b92a4b80eabc60d4f29b7629073df`），原因同上。
+2. 换上本轮的夹具（用例没有增加，仍是 157 个），本轮的 2 个与以前的 21 个共 23 个都被杀（`mutants.log`，SHA-256 `f1165a38003bc59d9f17bc42c6795b41f5a2a3da31936105410e9680f23b1e68`）；夹具改了，以前的都重跑。
+3. `tests/security/test_content_sandbox.py` 157 个通过；ruff、格式、mypy、manifest 通过。产品代码没改。整批 116 秒。
+4. 收敛：第 1 到 3 轮都是 1 条中级，停审；下一步对 `c4a0aa64..` 本轮修复的差异做收口复核（不算一轮）。
+
+### 第二个修复单元的收口复核（不算一轮）：通过
+
+审核 `c4a0aa64..7abe6733`，只审第 3 轮的修复差异（xhigh，gpt-6.3-astra：审核目录 `codex-review-20261215T050757Z-rclosing.S7qc2j` 里 `codex.log` 的 `model:` 行；启动脚本 `reports/runtime/t007s2-fix/fix2/review-closing.sh`，SHA-256 `8242c0cfd369a23e9d9260e304c05b2a7abaac220959079351a0a23bd99d9c08`）。`reports/runtime/t007-review/t007s2fix2-closing.json`（`review.json` 的副本，SHA-256 `16e2a0af0ca1eaec65130224bd7bf3f528a759755ce17f76adc8537f1d4e74a9`）：通过，0 高 0 中 0 低，1 条跟进。结论：R3-F01 的修复符合 ADR-055 第 4 条及验收，能在断言以前识别没回填的 `returncode`，受影响的六个用例没有误报或相互干扰；没有新的高、中级问题。
+
+- 结论里指出第 3 轮记录把增强的夹具说成“新用例”（用例数仍是 157）：已在上面第 3 轮那一条更正（只改记录）。
+- 跟进：同第 3 轮的跟进（正常结束、等待期间被打断的用例没核对回收方式），已记，没有改。
+
+**结论：第二个修复单元通过。** 修复了修复分支收口复核的 C-F01 与本单元 3 轮的 3 条中级、1 条低级，改的是用例、ADR-055 第 4 条与验收、`sandbox.py` 的模块说明（产品代码的逻辑没改）。按 D4，合并顺序照旧：T006 的堆栈与下面各片合入以后，这一片连同修复单元开 PR。

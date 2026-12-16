@@ -16,6 +16,7 @@ become U+FFFD.
 """
 
 import codecs
+import ipaddress
 import re
 from datetime import datetime
 from typing import NamedTuple, cast
@@ -30,7 +31,10 @@ _CHARSET = r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+"  # a token, as warc_record writes a c
 _LONE_PERCENT = re.compile(r"%(?![0-9A-Fa-f]{2})")
 # The URI fetch.request_uri writes: http or https, a host (a name or address, an IPv6 address in brackets) with a port
 # or none and no user information, a path, a query or none, no fragment.
-TARGET = re.compile(r"(?P<origin>https?://(?:\[[^/?#@\]]+\]|[^/?#@:\[\]]+)(?::[0-9]+)?)(?P<rest>/[^?#]*(?:\?[^#]*)?)")
+TARGET = re.compile(
+    r"(?P<origin>https?://(?:\[(?P<address>[^/?#@\]]+)\]|[^/?#@:\[\]]+)(?::(?P<port>[0-9]+))?)"
+    r"(?P<rest>/[^?#]*(?:\?[^#]*)?)"
+)
 # The head warc_record writes, line by line (ASCII; the body's length is checked against the body).
 HEAD = re.compile(
     r"WARC/1\.1\r\n"
@@ -138,8 +142,14 @@ def read_record(record: bytes) -> Captured:
 def _target(uri: str) -> bool:
     """Whether `uri` is one fetch.request_uri writes (TARGET): an absolute URI by RFC 3986 once each % in its path or
     query that starts no escape is taken as "%25" (source_uri: fetch.PATH_SAFE keeps such a % as the address had it,
-    the server took it, and warc_record wrote it so; ADR-050 point 3). Its host is checked as it is."""
-    return TARGET.fullmatch(uri) is not None and absolute_uri(source_uri(uri))
+    the server took it, and warc_record wrote it so; ADR-050 point 3). Its host is checked as it is; in brackets only an
+    IPv6 address (no IPvFuture, which request_uri never writes; absolute_uri takes no zone), and a port only as
+    request_uri writes one, 1 to 65535 with no leading 0 (C-F02)."""
+    found = TARGET.fullmatch(uri)
+    if found is None or not absolute_uri(source_uri(uri)):
+        return False
+    port = found["port"]
+    return _ipv6(found["address"]) and (port is None or (port[0] != "0" and len(port) <= 5 and int(port) <= 65_535))
 
 
 def source_uri(uri: str) -> str:
@@ -148,6 +158,17 @@ def source_uri(uri: str) -> str:
     are (ADR-058 point 4)."""
     found = TARGET.fullmatch(uri)
     return uri if found is None else found["origin"] + _LONE_PERCENT.sub("%25", found["rest"])
+
+
+def _ipv6(address: str | None) -> bool:
+    """Whether a host in brackets is an IPv6 address (None: the host is not in brackets)."""
+    if address is None:
+        return True
+    try:
+        ipaddress.IPv6Address(address)
+    except ValueError:
+        return False
+    return True
 
 
 def _moment(value: str) -> bool:

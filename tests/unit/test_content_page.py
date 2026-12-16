@@ -88,6 +88,13 @@ def _broken() -> list[tuple[str, bytes]]:
         ("a target with no host", good.replace(b"https://e.org/a?b=1", b"https://:443/a", 1)),
         ("a target with no path", good.replace(b"https://e.org/a?b=1", b"https://e.org", 1)),
         ("a target with a port not a number", good.replace(b"https://e.org/a?b=1", b"https://e.org:x/a", 1)),
+        # in brackets only an IPv6 address, a port only as request_uri writes one (closing check C-F02)
+        ("a target with an IPvFuture host", good.replace(b"https://e.org/a?b=1", b"https://[v1.example]/a", 1)),
+        ("a target with a zone", good.replace(b"https://e.org/a?b=1", b"https://[fe80::1%25eth0]/a", 1)),
+        ("a target with a port past 65535", good.replace(b"https://e.org/a?b=1", b"https://e.org:65536/a", 1)),
+        ("a target with port 0", good.replace(b"https://e.org/a?b=1", b"https://e.org:0/a", 1)),
+        ("a target with a port with a leading 0", good.replace(b"https://e.org/a?b=1", b"https://e.org:0443/a", 1)),
+        ("a target with a port past what int reads", good.replace(b"e.org/a?b=1", b"e.org:" + b"9" * 5000 + b"/a", 1)),
         ("an end of other bytes", good[:-4] + b"\r\n\r\r"),
     ]
 
@@ -109,6 +116,15 @@ def test_a_page_fetched_from_an_address_with_a_lone_percent_is_read_back(offline
     assert page.read_record(fetching.warc_record(fetched, uri, STARTED)) == Captured(
         uri, "text/html", None, b"<p>x</p>", WHEN
     )
+
+
+@pytest.mark.parametrize(
+    "uri", ["https://[2001:db8::1]/a", "http://[::1]:8080/a?b", "https://e.org:65535/a", "http://e.org:1/"]
+)
+def test_a_target_with_an_ipv6_address_or_a_port_is_read_back(uri: str) -> None:
+    # as fetch.request_uri writes them: the controls of closing check C-F02
+    fetched = fetch.Page(url=uri, status=200, media_type="text/html", charset=None, body=b"<p>x</p>")
+    assert page.read_record(fetching.warc_record(fetched, uri, STARTED)).url == uri
 
 
 @pytest.mark.parametrize(("name", "broken"), _broken(), ids=[name for name, _ in _broken()])
