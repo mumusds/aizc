@@ -137,12 +137,15 @@ let begun = 0;
 type Kind = 'save' | 'job';
 /**
  * A read a receipt is to make: by when (Date.now()); `inHour`, a job asked again, made only in the receipt's hour;
- * `title`, a save's asked only for a title to settle (settleTitles), by nothing else since.
+ * `title`, a save's asked only for a title to settle (settleTitles), by nothing else since; `kept`, a save's read a
+ * job's 404 held in this session: its recheck keeps it each time the home page shows again till it is made (ADR-085
+ * point 4).
  */
 interface Want {
   due: number;
   inHour: boolean;
   title: boolean;
+  kept: boolean;
 }
 /**
  * How one receipt is followed (ADR-059 point 2, ADR-040, ADR-053, ADR-085): the reads it is to make, its save's
@@ -269,10 +272,15 @@ function resume() {
     if (receipt.phase !== 'saved' || !ingestion) continue;
     if (receipt.recheck) {
       // after a retry, what was read of it before may be old by now: its job, then its save, read afresh first. A read
-      // of its save its job's 404 held in this session, or one a refresh's answer still owes (a later visit of the home
-      // page included), is still made (ADR-085 point 4): after the job's read, and before it if that one fails
+      // of its save its job's 404 held in this session (kept so each time the home page shows again till it is made),
+      // or one a refresh's answer still owes (a later visit of the home page included), is still made (ADR-085 point
+      // 4): after the job's read, and before it if that one fails
       const owes = receipt.refreshing.some((x) => x.after !== null);
-      const kept = owes ? { due: Date.now(), inHour: false, title: false } : f && held && !saveHeld ? f.save : null;
+      const kept = owes
+        ? { due: Date.now(), inHour: false, title: false, kept: false }
+        : f?.save && ((held && !saveHeld) || f.save.kept)
+          ? { ...f.save, kept: true }
+          : null;
       stop(id);
       if (redo) follower(id, session).fresh = true;
       update(id, () => ({ recheck: 'job', deadline: Math.max(receipt.deadline, Date.now() + POLL_FOR_MS) }));
@@ -293,7 +301,10 @@ function resume() {
     // its job, if read now and queued again, is followed
     if (Date.now() >= receipt.deadline) update(id, () => ({ deadline: Date.now() + POLL_FOR_MS }));
     const now = store.followers.get(id);
-    if (now && (now.read !== null || now.save !== null || now.job !== null)) continue;
+    // a read under way or asked makes the next; but a refresh's owed read is asked unless a read of its save is (a
+    // session's change dropped what was asked, and a read of its job asks none after it: ADR-085 point 4)
+    const unasked = owed && (now?.save ?? null) === null && now?.read?.kind !== 'save';
+    if (!unasked && now && (now.read !== null || now.save !== null || now.job !== null)) continue;
     want(id, session, goingOn ? 'save' : 'job', Date.now());
   }
   settleTitles(session);
@@ -357,7 +368,7 @@ function want(id: number, session: number, kind: Kind, due: number, inHour = fal
   const f = follower(id, session);
   const was = f[kind];
   const title = forTitle && (was?.title ?? true); // only for a title while nothing else asks for it
-  if (!was || due < was.due) f[kind] = { due, inHour, title };
+  if (!was || due < was.due) f[kind] = { due, inHour, title, kept: was?.kept ?? false };
   else if (was.title !== title) f[kind] = { ...was, title };
   pump(id);
 }
@@ -466,22 +477,26 @@ function readSave(id: number, f: Follower): void {
           checkGone(id, f, 'save');
           return;
         }
-        // the session ended (401): following stops until the same user signs in again (resume)
-        if (!(failure instanceof ApiFailure && failure.status === 401)) again(id, session);
+        // the session ended (401): following stops until the same user signs in again (resume); a read asked only for a
+        // title is asked again only for it (not made once the title is settled)
+        if (!(failure instanceof ApiFailure && failure.status === 401)) again(id, session, asked?.title ?? false);
         pump(id);
       },
     )
     .finally(() => clearTimeout(limit));
 }
 
-/** The save's next read in its hour, by how long it has been followed; a title it was to settle looked at again. */
-function again(id: number, session: number) {
+/**
+ * The save's next read in its hour, by how long it has been followed (`forTitle`: asked only for a title, as the read
+ * before it); a title it was to settle looked at again.
+ */
+function again(id: number, session: number, forTitle = false) {
   const now = find(id);
   if (!now) return; // cleared, or pushed out
   if (Date.now() < now.deadline) {
     const since = Date.now() - (now.deadline - POLL_FOR_MS);
     const wait = since < 10 * POLL_FIRST_MS ? POLL_FIRST_MS : since < POLL_FAST_FOR_MS ? POLL_LATER_MS : POLL_SLOW_MS;
-    want(id, session, 'save', Date.now() + wait);
+    want(id, session, 'save', Date.now() + wait, false, forTitle);
   }
   // past its hour, or its next read due past it (a title waits only for a read due in its hour): a title it was to
   // settle is read through another save
@@ -649,10 +664,12 @@ function settleTitles(session = store.current?.() ?? -1) {
     const inHour = showing.filter((r) => r.ingestion !== null && Date.now() < r.deadline);
     // one waiting for its own next read, due past its hour (after one that failed, a backoff), is not read sooner; nor
     // one whose 404 waits for the session to be checked; nor one rechecked after a retry (its job read first, its own
-    // read of its save after it settles the title then)
+    // read of its save after it settles the title then); nor one this session may not read yet: only its own, or one
+    // the server has said these receipts belong to (ADR-085 point 3: an earlier session's waits for the home page)
     const next = inHour.find((r) => {
       const f = store.followers.get(r.id);
-      return r.recheck === null && (!f || (f.save === null && f.check === null));
+      const readable = r.session === session || store.verified === session;
+      return readable && r.recheck === null && (!f || (f.save === null && f.check === null));
     });
     if (next) want(next.id, session, 'save', Date.now(), false, true);
     else if (inHour.length === 0) store.titles.set(resource, { ...titled, pending: null });
