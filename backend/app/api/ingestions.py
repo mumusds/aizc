@@ -494,15 +494,15 @@ def cancel_ingestion(
     """Stops a save still in progress (ADR-040, J04, ADR-050 point 5).
 
     In progress is what getIngestion shows as accepted or processing: the save is accepted or processing, or it failed
-    and its first job is queued again (retried), or an item's fetch job is (fetching_now). The save's row first, then
-    its jobs' (the order the worker's write-backs take them in): the save, and each job not yet ended, become cancelled
-    (a running job's lease cleared, so its write-back is rolled back whole); so do its items with work left
-    (CANCEL_ITEMS). The first job's writes and its end are one transaction, so a cancel comes either before them
-    (nothing is made) or after; after, the save is in progress only while its articles' pages are fetched (ADR-050),
-    and what it made goes to the trash when the caller may delete and no one else has a hand in it (TRASH); a caller
-    that may only save leaves it. A save done is 409. One already shown cancelled is answered 200 (a repeat whose
-    answer was lost; or its first job was cancelled by an administrator, and the rest of it is cancelled now); another
-    workspace's, or none, 404.
+    and its first job is queued again (retried), or an item's fetch or extract job is (fetching_now). The save's row
+    first, then its jobs' (the order the worker's write-backs take them in): the save, and each job not yet ended,
+    become cancelled (a running job's lease cleared, so its write-back is rolled back whole); so do its items with work
+    left (CANCEL_ITEMS). The first job's writes and its end are one transaction, so a cancel comes either before them
+    (nothing is made) or after; after, the save is in progress only while its articles' pages are fetched and read
+    (ADR-050, ADR-058: its extract jobs are its jobs too), and what it made goes to the trash when the caller may delete
+    and no one else has a hand in it (TRASH); a caller that may only save leaves it. A save done is 409. One already
+    shown cancelled is answered 200 (a repeat whose answer was lost; or its first job was cancelled by an administrator,
+    and the rest of it is cancelled now); another workspace's, or none, 404.
     """
     conn, p = ctx.conn, ctx.principal
     params = {"ws": p.workspace_id, "id": ingestion_id}
