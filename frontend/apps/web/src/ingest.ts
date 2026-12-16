@@ -88,6 +88,9 @@ export interface Receipt {
   status: IngestionStatus | null; // getIngestion's latest answer, once saved
   job: string | null; // its job (the 202's job_id), once saved
   jobState: JobState | null; // getJob's latest answer, read once the save ended failed
+  // How many times jobState has been written (update): an answer of its job, an answer of its save in progress, the
+  // job found gone, a retry. A job's 404 checked says something only while it has not been written since (readJob).
+  jobWord: number;
   retrying: boolean; // its job's retry asked, not answered yet
   // After a retry, read before any remedy (ADR-040): 'job', its job and then its save (the retry refused or not
   // answered); 'save', its save (queued again). A save read begun at 'save' ends it.
@@ -148,7 +151,7 @@ interface Want {
  * and a session's end: what was to be read in it is not the next one's). Each timer, read and check acts only while it
  * is still its follower's own: a follower stopped, or replaced in a later session, leaves them doing nothing. One thing
  * outlives that: a job's 404 checked in the session it was met in says the job is gone (jobGone), for whichever
- * follower comes after too.
+ * follower comes after too, unless something has been learned of the job since the 404 (Receipt.jobWord).
  */
 interface Follower {
   session: number; // the session it follows in: its reads, its timer and its check are that session's
@@ -165,9 +168,6 @@ interface Follower {
   // the read made again; made when its turn comes, past its hour too, and followed an hour from then. Only that read
   // takes it (readSave: the recheck's, which ends it), not one made meanwhile for a title or a refresh.
   fresh: boolean;
-  // The session checks (store.confirm) of the 404s its job's reads met, while out. Each acts for this follower only
-  // (no answer: its job asked again); the job found gone ends them all and its job's reads with them (jobGone).
-  jobChecks: Set<object>;
 }
 
 /** The receipts of this page, for the user and workspace they belong to; a change of either empties it. */
@@ -201,7 +201,13 @@ function change(next: Receipt[]) {
 }
 const find = (id: number) => store.receipts.find((r) => r.id === id);
 function update(id: number, edit: (r: Receipt) => Partial<Receipt>) {
-  change(store.receipts.map((r) => (r.id === id ? { ...r, ...edit(r) } : r)));
+  change(
+    store.receipts.map((r) => {
+      if (r.id !== id) return r;
+      const edited = edit(r);
+      return 'jobState' in edited ? { ...r, ...edited, jobWord: r.jobWord + 1 } : { ...r, ...edited };
+    }),
+  );
 }
 /** Stops following a receipt: its timer, its read and its 404's check dropped, and what it was to read. */
 function stop(id: number) {
@@ -321,7 +327,6 @@ function follower(id: number, session: number): Follower {
     read: null,
     check: f?.check ? { out: false, redo: false } : null,
     fresh: f?.fresh ?? false,
-    jobChecks: new Set(), // the earlier one's checks are its own: no answer asks this one nothing
   };
   store.followers.set(id, next);
   return next;
@@ -667,20 +672,17 @@ function readJob(id: number, f: Follower): void {
           // another account's now (signed in in another tab). Taken as cleared only once the server says the browser
           // is still this session's: then it is, whichever follower asked (jobGone); another account's, the page
           // catches up and this account's receipts go; no answer, the job is read again in its hour (by this follower
-          // only, while the check is still its own).
-          const check = {};
-          f.jobChecks.add(check);
+          // only). Either only while nothing has been learned of its job since this 404 (jobWord): not after a later
+          // answer of its job or of its save in progress, the job found gone by another check, or a retry.
+          const word = find(id)?.jobWord;
           pump(id);
-          const ours = () => store.followers.get(id) === f && f.jobChecks.has(check);
+          const still = () => find(id)?.jobWord === word;
           store.confirm(
             () => {
-              f.jobChecks.delete(check);
-              jobGone(id, store.current?.() ?? -1);
+              if (still()) jobGone(id, store.current?.() ?? -1);
             },
             (unanswered) => {
-              if (!ours()) return;
-              f.jobChecks.delete(check);
-              if (unanswered) askAgain();
+              if (unanswered && still()) askAgain();
             },
           );
           return;
@@ -693,10 +695,11 @@ function readJob(id: number, f: Follower): void {
 }
 
 /**
- * Its job is no longer there for this session (a 404, the session checked), whichever follower's check found it: its
- * follower now gives up a read of it under way, drops one asked for, and ends its other checks, whose answers then ask
- * nothing; nothing else asks for its job (readSave: jobRead), and a recheck goes on to its save's read. A recheck the
- * home page begins again later still reads it afresh first (resume).
+ * Its job is no longer there for this session (a 404 the session was checked for, whichever follower's read met it, or
+ * its retry's 404): its follower now gives up a read of it under way and drops one asked for; what it writes is a new
+ * word of its job, so the checks of 404s met before say nothing after it (readJob); nothing else asks for its job
+ * (readSave: jobRead), and a recheck goes on to its save's read. A recheck the home page begins again later still
+ * reads it afresh first (resume).
  */
 function jobGone(id: number, session: number) {
   const kept = find(id);
@@ -709,7 +712,6 @@ function jobGone(id: number, session: number) {
       f.read = null;
     }
     f.job = null;
-    f.jobChecks.clear();
   }
   if (kept.recheck) want(id, session, 'save', Date.now());
   else pump(id); // its next read, its job's dropped
@@ -948,6 +950,7 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
         status: null,
         job: null,
         jobState: null,
+        jobWord: 0,
         retrying: false,
         recheck: null,
         refreshing: [],
@@ -1137,7 +1140,8 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
                   update(id, () => ({ retrying: false }));
                   if (status === 403) void recheck(from);
                 } else if (status === 404) {
-                  update(id, () => ({ retrying: false, jobState: { state: GONE, attempt: 0 } })); // its row cleared
+                  update(id, () => ({ retrying: false })); // its row cleared
+                  jobGone(id, store.current?.() ?? -1);
                 } else again(false);
               },
             )
