@@ -439,3 +439,44 @@
 高、中级条数：各轮 9、8、6、6、6；收口复核及之后的复核 4、3、3、1、1、0。
 
 **结论：第 2 片在收口复核之后的第 5 次复核通过（受审提交 `a14f4bd`）。** 之后只有本记录、T019 的证据摘要与任务状态的提交。
+
+## CI 偶发失败的修复：数据库停止应答的用例（2026-12-16）
+
+**现象。** PR #121 的 CI 运行 49806516594 第 1 次尝试，G3 门禁里 `tests/integration/test_worker.py::test_a_database_that_stops_answering_an_open_connection_ends_the_worker` 失败，用时 35.7 s：等 worker 被杀的 20 s 超时，再加夹具停 worker 的 15 s 也超时。同一提交重跑通过（G3 389 个、G6 2357 个）。#121 没有改 worker 与这个用例。
+
+**根因。** 用例在服务端读到任务 `succeeded` 时就冻结中继。那一刻任务写回的 COMMIT 应答、连接归还连接池时的重置语句可能还没经过中继，worker 还在任务阶段，看门狗的界限是任务的（步长 60 s 加 10 s），不是循环的 `db_bound(2 s)`（12 s），20 s 内不会被杀。夹具 `leave_no_test_jobs` 在每个用例之后取消剩下的任务，别的用例留下的任务不是原因。
+
+**复现。** 在用例文件里临时加一个把写回的 COMMIT 应答推迟 1.5 s 的中继（`reports/runtime/t019f/repro.py`，SHA-256 `37b49c4559044cab3987c03fb4f000e64d72deedb30d15868b08ffb7cdf33aef`；加进去以后的整份文件 `test_worker.with-repro.py` `a89be365fef47b06ba9da1d660ed6ce09a14a3f2388a4378f9e3df5004c7ce01`）：原来的做法 20 s 超时、停 worker 又 15 s 超时，与 CI 相同；新的做法通过，记录的是“listing workspaces took too long”；修好的用例本身也通过。输出 `reports/runtime/t019f/repro.out`（`5ad8d14411fd73d2c5a95c95d138beaeaa4f4ab7fb8ebbaeaab5274704bed6a1`）：1 失败（原来的做法，预期如此）、2 通过。复现代码没有提交。
+
+**修复（只改用例）。** 中继在客户端第 2 次发出循环列出工作区的查询（`SELECT id FROM workspaces ORDER BY id`，每个循环的第一个数据库调用）时冻结：第一个循环做完任务以后才有第二次，那时 worker 在循环阶段。界限从冻结算起：先等冻结（最长 120 s，第一个循环还要走完以前的用例留下的工作区），再断言 `db_bound + 8` 秒内被 SIGKILL，并要求看门狗的记录正是“列出工作区超时”那一条（原来只看前缀）。psycopg 同一连接执行同一查询 5 次以后才改用预备语句（`prepare_threshold=5`），第 2 次的请求里还带着查询文本。中继任何一端断开时两端都先 `shutdown` 再 `close`，唤醒另一方向的线程。
+
+**验证**（`agent/T019-freeze-flake`，基于 `b8a9ee1d`）：
+
+- 整份 `test_worker.py`：`uv run --frozen python -m pytest tests/integration/test_worker.py -W error` → 59 个通过，101 s（`reports/runtime/t019f/worker-full.out`，`a5e1a4504c6560f4ec9086c0da6c1db205394ad25bedbad695b664e0fa02e2ee`）。
+- 修好的用例单独连跑 5 次，都通过，每次 12.45 s（`worker-repeat.out`，`085fdfb9c0f8bbff08b51ceb535a424c6a955f69aafcc073c528b129acb7efc7`）。
+- `ruff check`、`ruff format --check`、按项目配置的 `mypy`（123 个源文件）都通过（`lint.out`，`53f90cd47be8f7aa5451db5ab15dd22e8a460518c2d960350c80cb9d7be99a97`）。
+
+### 第 1 轮：3 中，全部成立，全部修复
+
+审核 `b8a9ee1d..f1e3793a`（xhigh，gpt-6.3-astra：审核目录 `codex-review-20261216T154416Z-r1.6ZW0AM` 里 `codex.log` 的 `model:` 行，副本 `reports/runtime/t019f/review/r1-codex.log`，SHA-256 `699018387d8d376c9265e8f9eba9565a975c6fc31fff3830bb9a082bc706540e`；启动脚本 `reports/runtime/t019f/review/review-r1.sh` `720f1bf579adf3fe4270dffb1482a9c4224f0c62f6fd37ff93667c00064c521c`，输出 `review-r1.out` `1d509b2b4c9fd0385d11cba46fde4dfc8941b0766823dc631fa523f978220e05`）。`review.json` 的副本 `reports/runtime/t019f/review/r1.json`（`f0781410cade7d1dc9d8eba7bb6b16e06cf2ac7f0610d7a45bd159910f094c71`）：要修改，0 高 3 中 0 低，1 条跟进。审核确认原来的竞态解释成立、列出工作区的查询确受 `db_bound` 约束。
+
+- **F01（中）冻结靠中继在一次 `recv` 里看到完整的明文 SQL。** 成立：查询被拆在两块里就漏计；测试库用 TLS（`tests/conftest.py` 保留 `sslmode`）时中继只看到密文，冻结永远不发生，用例 120 秒后失败。原来的中继不读内容。
+- **F02（中）第二次列出工作区时，第一轮的任务不一定已经成功。** 成立：中继从一开始就计数；领取的应答迟到超过租期时，第一次续租被拒、任务交还，第二轮本该回收并重新领取，却被冻结在列出工作区上，主线程等不到 `succeeded`。原来的用例允许这种恢复。
+- **F03（中）20 秒的期限不是从实际冻结的时刻算起。** 成立：冻结发生在中继线程里，主线程先等 `succeeded` 的查询返回，再给 `db_bound + 8` 秒。
+
+**修复（`f1e3793a` 之后的提交）。** 改用 worker 进程自己报告列出工作区：`worker_launch.py` 在设了 `TECHVAULT_TEST_WORKER_LISTINGS` 时包一层 `worker._workspaces`，每次列出（在它的数据库调用之前）往那个文件写一行。用例先等任务 `succeeded`（与原来一样，第一轮任务交还、重领的恢复不受影响），记下当时的行数，再等出现新的一行（最长 120 秒：第一轮还要走完以前的用例留下的工作区）。任务握在主线程手里时不会开始新的一轮，所以新的一行说明任务、写回与最后一次续租都已结束，此后的数据库调用都是循环的（列出、回收、领取），都受 `db_bound` 约束。然后主线程冻结中继并立即开始计时（`db_bound + 8` 秒内被 SIGKILL），看门狗的记录必须是“listing workspaces”“reaping”“claiming”三者之一超时。中继恢复为原来的样子，不读内容，TLS 与否都一样；`f1e3793a` 里按内容计数与两端 `shutdown` 的改动都撤回。
+
+**验证**（受测：工作区里的这次改动，基于 `f1e3793a`）：
+
+- 复现 2（`reports/runtime/t019f/repro2.py` `a6698c0c2535952afe3247c3bf8a82be5fbe71a9feff1ae2ed1fe23a5262c388`，由 `repro2.sh` `c5b18f64bc19b7d9bc8015fdf5e4f8f23f1a6e96e69e7026869af7c4f9e39f0b` 临时接到用例文件末尾，跑完还原，哈希一致）：同样把写回的 COMMIT 应答推迟 1.5 秒，原来的做法 20 秒与 15 秒两次超时（与 CI 相同），新的做法通过，记录为“listing workspaces took too long”；修好的用例也通过。输出 `repro2.out`（`90fe27307aba8f653f491755d5fc3db381ebb775594b6a95b8953457791c5b53`）：1 失败（原来的做法，预期如此）、2 通过。
+- 变异：把循环的界限放大十倍（`db_bound(lease) * 10`），修好的用例失败（20 秒与 15 秒超时），还原后哈希一致（`mutant-r1.out` `d1f9e7da77868229a50a0ee14f6a5202573662a4ed5ca9571530a72b35e9f5af`）。
+- 整份 `test_worker.py`（`-W error`）：59 个通过，98 秒（`worker-full-r1.out` `020e042eff10a4ffc6dd957ba7afb7d91fc75c70be642f339ac7f45c7b314e68`）；修好的用例单独连跑 5 次都通过，每次 12.48–12.49 秒（`worker-repeat-r1.out` `87fa9618170ca14f4fc0b0e7187647f51b39a7cc46b345f3e8145d14d055db3a`）。
+- `ruff check`、`ruff format --check`（`tests/integration/`）、按项目配置的 `mypy`（123 个源文件）都通过（`lint-r1.out` `824cd03476d220a7afac1b134d2f99955e3be9275fe785aa0a1c5dfe753681b9`）。
+
+跟进（不改）：`Freezer.close()` 只关监听套接字，不唤醒、不等待阻塞在 `accept()` 上的守护线程；基线就是这样，进程结束时随之结束。
+
+### 第 2 轮：通过
+
+审核 `b8a9ee1d..37456ea8`，重点 `f1e3793a..37456ea8`（xhigh，gpt-6.3-astra：审核目录 `codex-review-20261216T160551Z-r2.Eczr9K` 里 `codex.log` 的 `model:` 行，副本 `reports/runtime/t019f/review/r2-codex.log`，SHA-256 `25253000467613cf118118615e2bbdcedb124b237d342894a459cc646bb753a2`；启动脚本 `review-r2.sh` `dd4291621012fd58b639049743cb1abc8e9e0e6a5eb33945c68510e29e096734`，输出 `review-r2.out` `164db55b3fe76341d91e83ef72e685f25a8aa0acc3b8efba3f1c2e5d522f96f0`）。`review.json` 的副本 `reports/runtime/t019f/review/r2.json`（`786c8c47645c63f4e79ae659e1bb76f16fe85892f363a96f8f625b75af073a71`）：通过，0 高 0 中 0 低，1 条跟进（同第 1 轮：`Freezer.close()` 的线程回收，基线已有，不改）。审核确认 F01–F03 已修好：列出工作区的标记在看门狗的界限之内、数据库调用之前写下，冻结的时机保留了任务交还重领的恢复，20 秒从冻结时立即计算，记录的断言比原来严。
+
+高、中级条数：3、0。**结论：第 2 轮通过（受审提交 `37456ea8`）。** 之后只有本记录的提交。
