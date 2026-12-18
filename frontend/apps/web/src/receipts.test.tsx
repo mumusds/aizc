@@ -4960,7 +4960,8 @@ test('a retry is offered a day from the first try: then the save can be put back
   await page.later(DAY_MS - 1000);
   assert.ok(page.button(zh['error.retry']), 'still in its day');
   await page.wait(2000); // the page redraws when the day is over, nothing else asked of it
-  assert.equal(page.button(zh['error.retry']), null);
+  // a boolean: failing, the message would otherwise format a whole jsdom element (out of memory, ADR-086)
+  assert.equal(page.button(zh['error.retry']) === null, true, 'no retry once its day is over');
   assert.ok(page.button(zh['receipt.restore']));
 });
 
