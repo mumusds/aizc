@@ -1791,7 +1791,7 @@ c2f3bf69ec22fb4f065f3a281cfdfe2e3cc56822e539e270aa74490224b871c7  review/closing
 
 - 草稿 `t007s6-p1/closing/draft-patch.diff` 的基线 blob 是 `cd303ec0`，就是 `cb18228c` 和 `5ddec216` 里的 `receipts.test.tsx`；`5ddec216` 只多了记录与状态文件。
 - 在 `5ddec216` 上 `git apply --check` 通过。
-- 套在改写之后的文件上：8 段里 3 段只有行号偏移（最多 16 行），没有模糊匹配。
+- 套在改写之后的文件上：8 段里 5 段只有行号偏移（第 4–8 段各 16 行），没有模糊匹配。（最终差异复核 F04 更正：原写“3 段”“最多 16 行”。）
 - `358b7fe4` 相对 `f0f2b7c9` 改动的行，与草稿逐行相同：39 行，加 37 行、改 2 行（`final-unit/g1/fix-commit-lines.txt` 与 `final-unit/draft-lines.txt` 用 `cmp` 比对一致）。
 - 断言数从 1341 增加到 1347：C03、C04、C05 各 2 条。C01、C02 的检查写进交错用例的违例列表 `broken`，由交错用例末尾那条 `assert.deepEqual(broken, [])` 以断言失败报告。
 
@@ -1809,7 +1809,7 @@ c2f3bf69ec22fb4f065f3a281cfdfe2e3cc56822e539e270aa74490224b871c7  review/closing
 *改写*：`final-unit/asserts.mjs rewrite`。
 
 - 由解析树找到目标调用，把第一个参数到 `null` 的那一段换成 `X === null, true`，第三个参数（说明）原样保留。
-- prettier 3.10.1 把其中 6 处过长的行折成了多行（加上尾随逗号），只是排版。
+- prettier 3.10.1 把其中 4 处过长的行折成了多行（加上尾随逗号），只是排版。（最终差异复核 F04 更正：原写“6 处”。）
 
 *等价的理由*：
 
@@ -1974,7 +1974,7 @@ c2f3bf69ec22fb4f065f3a281cfdfe2e3cc56822e539e270aa74490224b871c7  review/closing
 - **前端** `npm test`：1003 个通过（`web.out`）。
 - **typecheck** `tsc --noEmit -p .`：通过（`typecheck.out` 为空）。
 - **lint**：prettier 与 eslint 检查 `receipts.test.tsx` 和 `ingest.ts`，通过（`lint.out`）。
-- **交错用例的种子**：都通过，含 6 个固定种子。
+- **交错用例的种子**：都通过，含 8 个固定种子（其中 244、316 各 1000 步）。（最终差异复核 F04 更正：原写“6 个”。）
   - 1–1000 号 40 步：1008 个（`seeds-1-1000.out`）；
   - 1–1000 号 80 步：1008 个（`seeds-1-1000x80.out`）；
   - 1001–3000 号 40 步：2008 个（`seeds-1001-3000.out`）。
