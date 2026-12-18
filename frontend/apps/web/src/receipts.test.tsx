@@ -8416,3 +8416,90 @@ for (let seed = range[0] ?? 1; seed <= (range[1] ?? 30); seed += 1) {
     assert.deepEqual(await interleaved(t, seed, Number(process.env.RECEIPTS_STEPS ?? 40)), []);
   });
 }
+
+test('ADR-086 point 1: a read owed only for a title that another read settles first is owed no more; the title pending again later is read once more through the latest receipt', async (t) => {
+  // the save between's title read fails (503) and is asked again a second on; a later save settles the title first, so
+  // that read is not owed when its second comes. Two later reads that overlap leave the title pending again: none of the
+  // receipts that show it is read now or due to be, and the latest is read once more (ADR-059 point 2)
+  let releaseThird = () => {};
+  const thirdOut = new Promise<void>((resolve) => (releaseThird = resolve));
+  let releaseFirst = () => {};
+  const firstOut = new Promise<void>((resolve) => (releaseFirst = resolve));
+  const ingestions = [ID, OTHER, save(3), save(4), save(5)];
+  const done = (of: string, title: string) => ({ ...status('completed', [titledItem('succeeded', title)]), id: of });
+  const page = await home(t, {
+    post: (_, n) => {
+      const ingestion = ingestions[n - 1] ?? ID;
+      return json(202, { ...RECEIPT, ingestion_id: ingestion, status_url: `/api/v1/ingestions/${ingestion}` });
+    },
+    held: (n) => (n === 3 ? thirdOut : n === 7 ? firstOut : undefined),
+    statuses: [
+      { ...status('processing', [item({ id: 'x', status: 'processing', title: 'https://e.org/x' })]), id: ID },
+      { ...status('processing', [item({ id: 'y', status: 'processing', title: 'https://e.org/y' })]), id: OTHER },
+      done(save(3), PAGE_LINK), // held: begun before the next, answered after it
+      done(save(4), '页的标题'),
+      'fail', // the title read through the latest: 503, asked again a second on
+      done(save(5), '页的标题'), // a later save, begun after both: settled
+      done(ID, '页的标题'), // held: begun before the next, answered after it
+      done(OTHER, PAGE_LINK),
+      done(save(5), PAGE_LINK),
+    ],
+  });
+  for (const link of ['https://e.org/x', 'https://e.org/y', PAGE_LINK, PAGE_LINK]) {
+    await page.type(link);
+    await page.enter();
+    await page.wait(0);
+  }
+  await act(async () => releaseThird()); // the two titles differ: pending; read through the latest, 503
+  await settle();
+  await page.wait(0);
+  assert.deepEqual(page.gets.slice(4), [path(save(4))]);
+  await page.type(PAGE_LINK);
+  await page.enter();
+  await page.wait(0); // a later save's read settles the title
+  assert.deepEqual(page.gets.slice(5), [path(save(5))]);
+  await page.wait(POLL_FIRST_MS); // the first two read again, the first's held; the title read not owed: not made
+  assert.deepEqual(page.gets.slice(6), [path(ID), path(OTHER)]);
+  await act(async () => releaseFirst()); // their titles differ: pending again
+  await settle();
+  await page.wait(0);
+  assert.deepEqual(page.gets.slice(8), [path(save(5))], 'read once more through the latest receipt that shows it');
+  await page.wait(POLL_SLOW_MS);
+  assert.equal(page.gets.length, 9, 'once');
+});
+
+test('ADR-086 point 2: a read held by a job 404 asked again sooner (the recheck’s, once its job is read) stays held: the home page showing again before it is made, it is made after the next job read fails', async (t) => {
+  // its next read in a second is owed when its retry's 409 has its job read: 404 off the home page, held; back home the
+  // hold is let go (that read marked held) and its job read; its answer asks the recheck's read of its save at once,
+  // sooner: the same read, still held. Before it is made the home page shows again: the recheck begun again keeps it,
+  // and makes it once its job's read fails (ADR-085 point 4)
+  let answerNext = () => {};
+  const nextOut = new Promise<void>((resolve) => (answerNext = resolve));
+  const { page, answerRetry, other, flags, checks } = await retryOut(t, {
+    later: [otherInProgress],
+    jobs: [job({ attempt: 1 }), 'gone', job({ attempt: 2 }), 'fail', job({ attempt: 2 })],
+    jobHeld: (n) => (n === 3 ? nextOut : undefined),
+  });
+  assert.deepEqual([page.gets.length, page.jobGets.length], [3, 1]); // its next read in a second
+  await act(async () => navigate('/settings'));
+  await settle();
+  await act(async () => answerRetry(json(409, { error: { code: 'invalid_state' } }))); // its job read: 404, held
+  await settle();
+  assert.deepEqual([page.jobGets.length, other()?.recheck], [2, 'job']);
+  await act(async () => navigate('/')); // the hold let go: its job read, the answer held
+  await settle();
+  assert.deepEqual([page.gets.length, page.jobGets.length], [3, 3]);
+  await act(async () => answerNext()); // read: the recheck's read of its save asked at once (a timer)
+  await settle();
+  assert.equal(other()?.recheck, 'save');
+  await act(async () => navigate('/settings'));
+  await settle();
+  flags.hold = true;
+  await act(async () => navigate('/')); // the home page's check held
+  await settle();
+  await act(async () => checks[0]?.resolve()); // answered before that timer runs: the recheck begun again
+  await settle();
+  assert.deepEqual([page.gets.length, page.jobGets.length, other()?.recheck], [3, 4, 'job']); // its job: 503
+  await page.wait(0);
+  assert.deepEqual(page.gets.slice(3), [path(OTHER)], 'the read held, made after its job read failed');
+});
