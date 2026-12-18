@@ -2323,3 +2323,26 @@ c7f64cb3a59fc0d4d0bf7ae3e7fc5925a7e80fc6b0313453ab75e1f9d2c31011  final-review/i
 83b987e9c4fe8ff29c9db767c3c6d0be0964bda145cc9522605170b75aa64f7b  final-unit/final-gates.sh
 888eeed544ee12604d573affcbd46aa0736b9f5d7f279491fea83c5e0d8329fa  final-unit/gates-inner.sh
 ```
+
+**补充：F03 的全部范围（只核实，不改）。** 用 `0e74ae7f`（代码与 `33fea010` 相同）的 ADR-086 原文，把 P、T 两组每一条列出的变异体（等价的除外，共 68 对），都只配这一条的用例单独判定（`final-review/iso-all.py`，判定脚本 `iso-judged.py` 只改了按编号挑变异体，规则与限额不变）：
+
+- 66 对 KILLED，由这一条自己的用例以断言失败杀死；
+- T2/#51 判为 INCONCLUSIVE；
+- T8/#85 存活。
+
+不成立的正是审核点到的两对，追踪表其余的归因经隔离复核都成立。F03 的最小办法因此只需要：
+
+- #85 从 T8 移到 T4；
+- 给 T8 另写一个由它自己的用例杀死的变异体；
+- T2 不再列 #51（T2 另有 7 个变异体单独判定都被杀死）；
+- 追踪脚本改用单独跑的判定。
+
+```
+adbaec687aba8b310b4849eff0428e42f3e8b8ba5657863ad9a47c987ca8418c  final-review/iso-judged.py
+53fe780482426c0eb2c73e8e830e82b546b04ef6c925a4a851dbda603779ea98  final-review/iso-all.py
+fef005871b54ff7e76f8b22db51c1bf7adfe7a015109f55f0db809bbff50e9b1  final-review/iso-all.out
+e2433c642b4c07721eb4749ffbeff213db3e451148f833d711aedf540d63f59a  final-review/iso-all/summary.tsv
+e50a0ad68666257fdd643af8fb52a86dd91c2c87d8f615ed96c264db19285049  final-review/head3.txt
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  final-review/status-after3.txt
+5e1c4bb8fc6a3dab90f648ee4848c232835edadb743488a8c33ed2eaa6adced4  final-review/iso-all-runs-sha256.txt
+```
