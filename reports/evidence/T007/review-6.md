@@ -1365,3 +1365,185 @@ cfed0ec734bf8b40989367bd5fe66f4b17d76491c34f11b315b131a5d196dee5  review/review-
 99340eb4a2c76f9d7f083bded50221d1ba766a5d5420a3894973d3ed401eda81  review/r1-meta.txt
 b87709ec2ef2710a490e3e17e4d8acd4af6347cff69e679dbe02cdf90b938625  ../t007-review/t007s6p1-r1.json
 ```
+
+
+### 方案一单元第 2 轮：6 中；全部成立，全部修复（2026-12-18）
+
+**审核。** Codex（`gpt-6.3-astra`，xhigh，只读），本单元第 2 轮，审 `9af6a72f..0d1f015d`。脚本 `reports/runtime/t007s6-p1/review/review-r2.sh`，输出 `review-r2.out`，日志 `review/r2-codex.log`，结果 `reports/runtime/t007-review/t007s6p1-r2.json`。0 高 6 中 0 低，没有后续；k = 6（第 1 轮 7）。审核静态核对了第 1 轮变异表的数字（适用 50/60，确定性 48/57，交错 10/15，并集 48/58），说自洽；没有运行前端用例，反例按代码推演，所以每条先在真实环境复现。
+
+**复现（在审到的提交 `0d1f015d` 的独立工作树上，真实 React/jsdom 用例）。** `r2/mutants-r2.py` 只跑本轮的变异体：
+
+- 整套（`r2/repro/mutants-r2-all-on-0d1f015d.log`）：R2-F01（另一张在重查时由定时器再发一次重试）、R2-F02（点重试时已有读在路上，答复不排读）、R2-F04（尚无状态的回执续两小时）、R2-F05 的两个（三秒、一小时各短一毫秒）都存活，成立。
+- R2-F03 的两个（重查的任务读用存入编号；回首页的重查沿用在路上的旧任务读）被已有的确定性用例杀死（128、7 个失败），只跑交错用例都存活（`r2/repro/mutants-r2-interleaved-on-0d1f015d.log`），交错用例的缺口成立。
+- R2-F06：一天限制的变异体在整套里仍然崩溃：测试进程只跑了 143 个用例就死了，`node --test` 以 1 退出、把整个文件记为失败，旧脚本因此记成“KILLED”（`r2/repro/mutants-r2-all-on-0d1f015d.log`）；单独跑那个用例时进程以 137 结束。四次探查查明了原因（`r2/repro/README.txt`、`dayprobe5`–`8`）：已有用例 `a retry is offered a day from the first try …` 的两秒等待都走完了，进程死在下一行 `assert.equal(page.button(…), null)`。断言失败时，要把整个 jsdom 元素与 null 对照着格式化进消息，这一步耗尽内存。同一行写成 `=== null, true` 时立即以断言失败（退出码 1）。所以变异体其实被断言抓住了，只是证据没有给出判定；第 1 轮只查到进程以 137 结束，没有查到原因（那时为隔开到期重画加的过滤与此无关）。成立。
+
+| 编号 | 级别 | 问题 | 核实 | 修复 |
+|---|---|---|---|---|
+| R2-F01 | 中 | 每次点击的请求数在推进零毫秒以前就数了，答复以后由定时器再发的重试看不到；C04 也是 | 成立 | 每次点击、答复生效以后推进零毫秒再数，恰好一个、路径对；收尾全部结束时再核对重试请求的总数与逐次路径（与点击的顺序一致）。C04 在推进零毫秒以后再核对一次请求 |
+| R2-F02 | 中 | 点重试时这张回执已有读在路上的，答复要的读不查；随后回首页由 `resume` 重排，掩盖了答复丢掉读 | 成立 | 豁免保留（那次读还没结束，答复要的读本该等它）。新的确定性用例两个：只为标题的读在路上时点重试，回 202 或 409，那次读结束（503）以后不离开首页，立即读存入或任务 |
+| R2-F03 | 中 | 读的记录只有种类与回执序号：`saves` 同时按存入与任务编号索引，用存入编号读任务也算；回首页以前开始的旧读也算作这次重查的读 | 成立 | 交错用例每次读开始时核对路径与种类：任务读的编号必须是这张回执的任务，存入读必须是它的存入。在路上的读记下开始的先后；重查只算回首页以后开始的任务读及其后的存入读。普通跟随仍可以沿用在路上的读 |
+| R2-F04 | 中 | 续期只查下界，续成两小时也能通过 | 成立 | 已过一小时而该读的，期限必须正好是回首页那一刻加一小时（用例自己的 `HOUR`；回首页到检查之间时钟不动，存入 404 的重做也在这一刻发出） |
+| R2-F05 | 中 | 确定性用例的三秒、一小时、三十秒取自实现的常量，常量本身偏了看不出 | 成立 | 方案一的确定性用例与重建的 R2-F01 用例改用文件里按 ADR-053 写出的 `SECOND`、`HOUR`（三秒写成 `3 * SECOND`，三十秒写成 `30 * SECOND`）；两个常量各短一毫秒的变异体都被杀死 |
+| R2-F06 | 中 | ADR-086 写“重试不看一天”有测试失败，记录却说那个变异体崩溃、没有判定 | 成立（原因见上） | 新的确定性用例：任务重试在首次存入一天的最后一毫秒仍提供，过了就不提供、可以放回；断言比对各行的文字，失败时消息很小。证据批次因此停下以后，所有者同意把已有用例里那一处断言写成等价的布尔断言（`f05884ab` ADR-086，`0b0f9d3d` 用例，见下节）；两个一天用例都以断言失败杀死它 |
+
+**证据批次因内存停下，以及之后的改动（2026-12-18，所有者同日同意续跑并给出要求）。** 按 `r2/run.sh` 跑到确定性跑法的最后一个变异体（R2-F06）时，已有的一天用例在变异代码上格式化 jsdom 元素，整台机器内存不足，系统终止了这个后台任务；`ingest.ts` 留在变异状态，核对差异正是这个变异体以后用 `git checkout` 复原（`r2/exits.txt` 末行）。在此以前的检查都已通过，但这些结果没有再用：判定规则改了，代码也改了一行。之后做了四件事：
+
+- **那一处断言。** `0b0f9d3d` 把 `a retry is offered a day from the first try …` 的 `assert.equal(page.button(zh['error.retry']), null)` 写成 `assert.equal(page.button(zh['error.retry']) === null, true, 'no retry once its day is over')`：同一个条件、同一个情形与时间，只改失败时的报错。ADR-086 的验收写明这一处例外（`f05884ab`；`gen_docs`、`--write-manifest`、`gen_docs --check` 通过，docs 档 551 通过、0 失败，`r2/adr-b/`）。
+- **资源保护。** 变异体一个接一个跑，每次运行放进自己的 systemd 用户作用域：内存上限 2 GiB、不用交换区、OOMPolicy=continue（被内核杀掉的只是测试进程，作用域照样写下结果），node 堆上限 1 GiB，600 秒超时、再过 15 秒强杀，跑完停掉作用域。未变异的回执用例峰值约 0.4 GiB。回归检查同样放进作用域（前端全部用例 8 GiB，其余 4 GiB）。
+- **判定。** 旧的变异脚本把退出码不是 0 的都记为杀死。新脚本 `r2/mutants-judged.py` 用自写的 node:test 报告器 `r2/verdict-reporter.mjs`，为每个跑完的用例写一行 JSON（失败类型、错误名与代码、消息）。判定如下：
+  - 杀死：退出码 1，没有 OOM，未变异时跑的用例全部再跑完，至少一个以 node:assert 的断言失败（`ERR_ASSERTION`、`testCodeFailure`）。
+  - 存活：退出码 0，同样的用例全部通过。
+  - 无效（INCONCLUSIVE）：有用例没跑完或缺失（进程中途死掉，整个文件记为失败）、超时、被取消，或失败的都不是断言。
+  - 错误（ERROR）：被杀或超时（退出码 124、128 以上、信号）、作用域里发生 OOM、没有结果或报告。
+  - 无效与错误都不算杀死，也不算存活。每次运行的规格输出、JSON 报告、作用域的退出码、内存峰值与 OOM 次数都留在 `runs/` 下。
+- **旧证据的审查。** 本单元全部变异日志里，记为杀死的都是退出码 1；但有 4 行其实是崩溃：`r1/repro/mutants-r1-all-on-1df90faa.log`、`…-b.log` 的 R1-F05，`r2/repro/mutants-r2-all-on-0d1f015d.log`、`r2/draft1-mutants-r2-all.log` 的 R2-F06，都是一天的变异体，都只跑了 143 个用例（未变异 354 至 363 个），唯一的失败是整个文件。这几行在旧规则下记为“KILLED”，在新规则下是无效。已提交的记录没有采用它们：第 1 轮记录把这个变异体写成崩溃、不进变异表；本节的复现也写成崩溃。其余记为杀死的行，跑过的用例数都等于未变异时的数，但旧日志不能证明失败的是断言，所以本轮的变异表全部在最终代码上按新规则重跑，不沿用旧判定。
+
+**R2-F06 单独核对（`0b0f9d3d`）。** 只跑两个一天用例（`r2/judged-day-alone-b/`）：未变异 2 个都通过，峰值 166 MiB；变异以后 2 个都以断言失败（`no retry once its day is over`；`its day over: no retry, its draft put back`），峰值 160 MiB，判为杀死。保护的验证在 `0d1f015d` 的独立工作树上（旧断言，`r2/judged-guard-on-0d1f015d-b/`）：只跑旧的一天用例，变异以后作用域在 2048 MiB 触顶，内核在作用域里杀了一次测试进程，`node --test` 仍以 1 退出，并把整个文件记为 `test failed`——这正是旧脚本记成“杀死”的样子。新脚本判为 ERROR（`OOM kill in the scope (1)`），整机空闲内存前后不变（约 32 GiB）。第一次验证没有设 OOMPolicy，systemd 停掉了整个作用域、结果文件没写成，同样判为 ERROR（`r2/judged-guard-on-0d1f015d/`，日志摘录 `journal.txt`）；这以后加了 OOMPolicy=continue。`r2/judged-day-alone/` 是脚本的第一次试跑：输出目录给成相对路径，报告器打不开文件，未变异运行失败、没有判定（`NOTE.txt`）。
+
+**变异测试（`0b0f9d3d`）。** `r2/mutants-judged.py`：方案一的 63 个、第 1 轮的 10 个、本轮的 8 个，共 81 个，两种跑法（跳过交错用例、只跑交错用例），按上面的规则判定；日志 `r2/final/mutants-deterministic/verdicts.log`、`r2/final/mutants-interleaved/verdicts.log`，每次运行的原始输出在各自的 `runs/` 下，表由 `r2/final/table.py` 生成：
+
+| # | 来源 | 变异体 | 只跑确定性用例 | 只跑交错用例 | 合并 |
+|---|---|---|---|---|---|
+| 3 | 方案一 | pt2 the recheck keeps every read owed, held or not (C02) | 杀死（2 个断言失败） | 存活 | 杀死 |
+| 4 | 方案一 | pt2 the recheck keeps no held read of its steps | 杀死（1 个断言失败） | 存活 | 杀死 |
+| 5 | 方案一 | pt2 the recheck keeps no held title read | 杀死（8 个断言失败） | 存活 | 杀死 |
+| 6 | 方案一 | pt2 a sooner ask drops the held mark | 杀死（1 个断言失败） | 存活 | 杀死 |
+| 7 | 方案一 | pt1 a title-only read that fails is asked again as a step | 杀死（11 个断言失败） | 存活 | 杀死 |
+| 8 | 方案一 | pt1 a title read settled since is still made | 杀死（12 个断言失败） | 存活 | 杀死 |
+| 9 | 方案一 | pt1 a title-only read and a step merged into one ask | 杀死（13 个断言失败） | 存活 | 杀死 |
+| 10 | 方案一 | pt3 a save read due before the job read when both are due | 杀死（15 个断言失败） | 存活 | 杀死 |
+| 11 | 方案一 | pt3 a read made while a 404 of it is checked | 杀死（310 个断言失败） | 存活 | 杀死 |
+| 12 | 方案一 | pt3 the job read made before the save read made again | 杀死（1 个断言失败） | 存活 | 杀死 |
+| 13 | 方案一 | pt4 a save 404 check unanswered | 存活 | 存活 | 存活 |
+| 14 | 方案一 | settleTitles | 杀死（7 个断言失败） | 存活 | 杀死 |
+| 15 | 方案一 | settleTitles | 杀死（5 个断言失败） | 存活 | 杀死 |
+| 16 | 方案一 | R1 pt4 resume | 杀死（2 个断言失败） | 存活 | 杀死 |
+| 18 | 方案一 | R1 pt4 a save read made for a title marked as not (forTitle always false) | 杀死（2 个断言失败） | 存活 | 杀死 |
+| 23 | 方案一 | R1-F01 letGo marks the step only | 杀死（8 个断言失败） | 存活 | 杀死 |
+| 24 | 方案一 | R1-F01 letGo marks the title only | 杀死（1 个断言失败） | 存活 | 杀死 |
+| 25 | 方案一 | R2-F01 settleTitles drops no settled or given-up title's read | 杀死（6 个断言失败） | 存活 | 杀死 |
+| 26 | 方案一 | R2-F01 settleTitles drops every title read, settled or not | 杀死（62 个断言失败） | 存活 | 杀死 |
+| 27 | 方案一 | R2-F01 the sweep before the titles are looked at, not after (a title given up keeps its read) | 杀死（3 个断言失败） | 存活 | 杀死 |
+| 28 | 方案一 | R2-F02 resume | 杀死（9 个断言失败） | 杀死（8 个断言失败） | 杀死 |
+| 29 | 方案一 | R2-F02 resume | 杀死（1 个断言失败） | 杀死（5 个断言失败） | 杀死 |
+| 30 | 方案一 | R2-F03 readJob | 杀死（64 个断言失败） | 杀死（8 个断言失败） | 杀死 |
+| 31 | 方案一 | R2-F03 readJob | 杀死（6 个断言失败） | 存活 | 杀死 |
+| 32 | 方案一 | R2-F03 resume | 杀死（3 个断言失败） | 杀死（9 个断言失败） | 杀死 |
+| 38 | 方案一 | R3-F02 a retry answered 202 left retrying | 杀死（85 个断言失败） | 杀死（9 个断言失败） | 杀死 |
+| 39 | 方案一 | R3-F03 a job queued again | 杀死（3 个断言失败） | 存活 | 杀死 |
+| 40 | 方案一 | R3-F04 a save read due less than half a second before its hour ends dropped | 杀死（1 个断言失败） | 存活 | 杀死 |
+| 42 | 方案一 | L pt4 resume | 杀死（3 个断言失败） | 存活 | 杀死 |
+| 43 | 方案一 | L pt4 resume | 存活 | 存活 | 存活 |
+| 44 | 方案一 | L R1 pt4 resume | 杀死（1 个断言失败） | 存活 | 杀死 |
+| 45 | 方案一 | L R1-F01 resume lets a job hold go unmarked | 杀死（5 个断言失败） | 存活 | 杀死 |
+| 46 | 方案一 | L R1-F01 a job check not answered lets go unmarked | 杀死（1 个断言失败） | 存活 | 杀死 |
+| 47 | 方案一 | L R1-F01 a retry's answer voids the check unmarked | 杀死（1 个断言失败） | 存活 | 杀死 |
+| 48 | 方案一 | L R1-F01 the job gone lets go unmarked | 杀死（2 个断言失败） | 存活 | 杀死 |
+| 49 | 方案一 | L R2-F05 the job gone lets go only with a recheck | 杀死（1 个断言失败） | 存活 | 杀死 |
+| 50 | 方案一 | L R2-F04 resume | 杀死（12 个断言失败） | 存活 | 杀死 |
+| 51 | 方案一 | L R2-F04 a job read not answered asked again at once (no backoff) | 杀死（310 个断言失败） | 存活 | 杀死 |
+| 52 | 方案一 | L R2-F04 a job read not answered asked again thirty seconds on, from the start | 杀死（17 个断言失败） | 存活 | 杀死 |
+| 53 | 方案一 | L ADR-053 pt 6 a job read not answered asked again three seconds on, past ten minutes too | 杀死（4 个断言失败） | 存活 | 杀死 |
+| 54 | 方案一 | L R3-F01 resume reads a job at once, its backoff pending | 杀死（1 个断言失败） | 存活 | 杀死 |
+| 55 | 方案一 | L R3-F05 a job backoff past its hour read at once | 杀死（9 个断言失败） | 存活 | 杀死 |
+| 56 | 方案一 | C01 resume | 杀死（3 个断言失败） | 存活 | 杀死 |
+| 57 | 方案一 | C02 readJob | 杀死（1 个断言失败） | 存活 | 杀死 |
+| 58 | 方案一 | C03 readSave | 杀死（4 个断言失败） | 存活 | 杀死 |
+| 59 | 方案一 | C04 a receipt rechecking hides every other receipt's retry | 杀死（2 个断言失败） | 杀死（2 个断言失败） | 杀死 |
+| 60 | 方案一 | C04 a retry posts to the job of a receipt already rechecking | 杀死（2 个断言失败） | 杀死（2 个断言失败） | 杀死 |
+| 61 | 方案一 | INV nextRead | 杀死（25 个断言失败） | 杀死（1 个断言失败） | 杀死 |
+| 62 | 方案一 | INV resume | 杀死（12 个断言失败） | 杀死（9 个断言失败） | 杀死 |
+| 63 | 方案一 | INV resume | 杀死（18 个断言失败） | 杀死（20 个断言失败） | 杀死 |
+| 64 | 方案一第 1 轮 | R1-F01 retryJob | 杀死（2 个断言失败） | 杀死（4 个断言失败） | 杀死 |
+| 65 | 方案一第 1 轮 | R1-F01 retryJob | 杀死（2 个断言失败） | 杀死（2 个断言失败） | 杀死 |
+| 66 | 方案一第 1 轮 | R1-F01 retryJob | 杀死（287 个断言失败） | 杀死（8 个断言失败） | 杀死 |
+| 67 | 方案一第 1 轮 | R1-F02 retryJob | 杀死（2 个断言失败） | 杀死（1 个断言失败） | 杀死 |
+| 68 | 方案一第 1 轮 | R1-F03 resume | 存活 | 杀死（15 个断言失败） | 杀死 |
+| 69 | 方案一第 1 轮 | R1-F04 readJob | 杀死（1 个断言失败） | 存活 | 杀死 |
+| 70 | 方案一第 1 轮 | R1-F04 askJobAgain | 杀死（4 个断言失败） | 存活 | 杀死 |
+| 71 | 方案一第 1 轮 | R1-F04 again | 杀死（11 个断言失败） | 存活 | 杀死 |
+| 72 | 方案一第 1 轮 | R1-F06 settleTitles | 杀死（2 个断言失败） | 存活 | 杀死 |
+| 73 | 方案一第 1 轮 | R1-F07 readJob | 杀死（1 个断言失败） | 存活 | 杀死 |
+| 74 | 方案一第 2 轮 | R2-F01 retryJob | 杀死（1 个断言失败） | 杀死（1 个断言失败） | 杀死 |
+| 75 | 方案一第 2 轮 | R2-F02 retryJob | 杀死（2 个断言失败） | 存活 | 杀死 |
+| 76 | 方案一第 2 轮 | R2-F03 readJob | 杀死（93 个断言失败） | 杀死（9 个断言失败） | 杀死 |
+| 77 | 方案一第 2 轮 | R2-F03 resume | 杀死（7 个断言失败） | 杀死（1 个断言失败） | 杀死 |
+| 78 | 方案一第 2 轮 | R2-F04 resume | 存活 | 杀死（13 个断言失败） | 杀死 |
+| 79 | 方案一第 2 轮 | R2-F05 the three seconds a millisecond short | 杀死（3 个断言失败） | 存活 | 杀死 |
+| 80 | 方案一第 2 轮 | R2-F05 the hour a millisecond short | 杀死（3 个断言失败） | 杀死（29 个断言失败） | 杀死 |
+| 81 | 方案一第 2 轮 | R2-F06 jobRetryable | 杀死（3 个断言失败） | 杀死（2 个断言失败） | 杀死 |
+
+81 个：13 个是修复分支的写法，落地分支上没有（由 “L” 版代替，不跑）；68 个适用（第 1 轮的 60 个加本轮 8 个），两种跑法合起来杀死 66 个，存活 2 个，就是判为等价的两个。没有一个无效或错误；杀死的都只有断言失败，没有非断言的失败。变异运行的内存峰值最高 248 MiB。跳过交错用例时杀死 64 个：存活的除了等价的两个，是 R1-F03 与本轮的 R2-F04，两者都是续一小时的不变量，由交错用例杀死。只跑交错用例时杀死 21 个：第 1 轮的 15 个，加上本轮的 R2-F01、R2-F03 两个、R2-F04、R2-F05 的一小时、R2-F06；R2-F02 与 R2-F05 的三秒只由确定性用例杀死（它们是时序规则）。前 73 个在两种跑法下的结论与第 1 轮（`r1/mutants-*.log`）逐条相同。表里变异体名在第一个冒号处截断，同名的按 # 区分（完整的名字在日志里）。
+
+**其余检查（`0b0f9d3d`，`t007s6-p1/r2/final/`，按 `r2/final/run.sh` 一个接一个跑，每项在限内存的作用域里，起止 `git status` 干净）。** 回执用例 363 个通过（`r2/final/receipts.out`）；前端 `npm test` 999 个通过（`r2/final/web.out`，峰值约 1.9 GiB）；typecheck、prettier、eslint 通过（`r2/final/typecheck.out`、`lint.out`）；各项作用域的退出码、内存峰值与 OOM 次数在 `r2/final/*.result`，都没有 OOM。交错用例的种子没有在 `0b0f9d3d` 上重跑：自 `344b7590` 只改了 ADR 文字与一个确定性用例的一行断言（`r2/final/diff-since-344b7590.txt`），交错用例与产品代码未变，沿用 `344b7590` 上按 `r2/run.sh` 跑的结果：1–1000 号种子 40 步与 80 步各 1008 个，1001–3000 号 40 步 2008 个，都通过（`r2/seeds-*.out`，各含 8 个固定种子）。同一批在 `344b7590` 上的回执用例 363 个、前端 999 个、typecheck、lint 也都通过（`r2/receipts.out` 等），已由最终代码上的重跑取代；`r2/mutants-deterministic.log` 是停下以前按旧规则的 80 行，不再采用。合同：`d7c376ab`（`r2/adr/`）与 `f05884ab`（`r2/adr-b/`）各自 `gen_docs` 与 `gen_docs --check` 通过，MANIFEST 重写，docs 档 551 通过、0 失败。起止的 `git status` 都是干净的（`r2/final/head.txt`、`r2/final/status-after.txt`，两次变异运行的日志末尾 `clean after=True`）。草稿（未提交的工作树上）：`draft1` 是本轮 8 个变异体跑整套（旧规则，R2-F06 一行是崩溃，见上），`draft2` 是改完交错用例后的 1–1000 号种子，都通过。`r2/mutants-r2.py` 在停下以后加了一个跳过指定用例的模式，只给没有运行的 `r2/run-rest.sh` 用。每次变异运行的原始文件（432 个）的 SHA-256 在 `r2/runs-sha256.txt`。
+
+**证据文件 SHA-256**（`reports/runtime/t007s6-p1/`）：
+
+```
+2be9ea76c7fda1d93f176eb74aa473e12332355c892557b89cac440bf32f1145  ../t007-review/t007s6p1-r2.json
+0aa261690da33fdfb63735e4d384b5641f4e3140d80122e36409003676c07f38  r2/adr-b/docs.out
+bdd7c7a46410618e0ec5a2626dfb3f5b6ac03f1f87f6bd5dbf76f57ccc8bbea4  r2/adr-b/exits.txt
+0e5b7e4bf090d3151a1bf32abbf57a99214d0ae47241567021cd7b293440a877  r2/adr-b/gen-docs-check.out
+0e5b7e4bf090d3151a1bf32abbf57a99214d0ae47241567021cd7b293440a877  r2/adr-b/gen-docs.out
+2a8864694aa0b133d863fcf36e313f625f0ab431913fee40a4769a080c268640  r2/adr-b/manifest.out
+1e1ea9f9228ba58ce0f87016b97b687f5da8d865052634c52e5436a4c35cfd7c  r2/adr-r2.py
+e9d1f68ed892e2cedc0d3b270ad94f48d9dbcbff11b6c1567c360dc5f7095f18  r2/adr-r2b.py
+0aa261690da33fdfb63735e4d384b5641f4e3140d80122e36409003676c07f38  r2/adr/docs.out
+bdd7c7a46410618e0ec5a2626dfb3f5b6ac03f1f87f6bd5dbf76f57ccc8bbea4  r2/adr/exits.txt
+0e5b7e4bf090d3151a1bf32abbf57a99214d0ae47241567021cd7b293440a877  r2/adr/gen-docs-check.out
+0e5b7e4bf090d3151a1bf32abbf57a99214d0ae47241567021cd7b293440a877  r2/adr/gen-docs.out
+2a8864694aa0b133d863fcf36e313f625f0ab431913fee40a4769a080c268640  r2/adr/manifest.out
+f3e1b92d1da15ad46518422b1d1c9daf05af99234c130590663337ffda62d191  r2/draft1-mutants-r2-all.log
+e68ed69908da893c499d693ce1e54b4287a92d51c1ac0ffd49a09424bade59c2  r2/draft2-seeds-1-1000.log
+0a54ecb30f0b9ededb53657f707f04a12c2c9d27c0047b10068997d002f43a06  r2/exits.txt
+078c0e6d07ac3fa432eb5f658590bc8fa8a83613b95b0f39fb48ae5f5c9a6243  r2/final/diff-since-344b7590.txt
+536bbf1b7147dcc723ecc3166cea335696834fd005c7b34b70ddb714f6d13f0e  r2/final/exits.txt
+c7cd46ed5facc38fc4574f45cf5aa814a05886ea63a5c1d72e5482f177de2fe2  r2/final/head.txt
+17aa973d3f004560237d9a95171210b0671deff23d61628eecf7322ff5938f20  r2/final/lint.out
+59b799fd4440bffdc3a3874ed4c98526028f18e1a1185a0cef0d705759ccd9a9  r2/final/lint.result
+83b02018444ae1067ff8eb64d2e21d6532878ba94c95ee9b8f0d961f47af9c75  r2/final/mutants-deterministic/verdicts.log
+82cf0c3e41b43326380115f69eb1450d07ab098e82fbb9f86ca161358b8a211b  r2/final/mutants-interleaved/verdicts.log
+6609ec167eec07b4ed15499f1ed8e11268b51536c4980e61266d413993267092  r2/final/receipts.out
+870ef3157b67a69aab739f75c21bbe8245221836c430a98f21d2f556e4cb01db  r2/final/receipts.result
+0e6ae58b606a0ca592542adb6b6e53febfdd45243c62555a007107826a2a3f47  r2/final/run.sh
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  r2/final/status-after.txt
+587006df61c98e590378f3968c4b8c2258842b59a5ba3ed350414e4b2c6b6704  r2/final/table.md
+da16c9f184283055b604935c80cd999f5b78897c61e9a85fc4f72dbe7f411234  r2/final/table.py
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  r2/final/typecheck.out
+c71f916f5b550ab83eac3142e20d668c591547e0fd46827209681ba7ad31616b  r2/final/typecheck.result
+8747375b98d787dbc89142966515eebfdc0ad20407add0698b1ed7bb15175b75  r2/final/web.out
+6c7d7ab561270faa33084865058494c0cb3cc89a20d538311dba8d396a3d7da2  r2/final/web.result
+5f820c0452c98fa493b9d124fe2eaedac37e60733e32877f40e501edd43adc4f  r2/head.txt
+c57d6c67542f493fd1083297d0ded9ec9befa751b5b9f1916a05adb2950e6752  r2/judged-day-alone-b/verdicts.log
+0421aef72f22ce601fef54def6a71d93d5dd1a10a803a0c340888837e53723e8  r2/judged-day-alone/NOTE.txt
+0fa873fcf074074e4ec617937d0d1757b018c12b79b4f55e1603e7ec6e992634  r2/judged-day-alone/verdicts.log
+9d4bf025e1a415e4ad7c022da3932a8d47cea27cb3da9e1228473e0e15c387a8  r2/judged-guard-on-0d1f015d-b/verdicts.log
+949451d0efe61766efea394627a50194a7a4f755e0199f16db94447d8a1d9902  r2/judged-guard-on-0d1f015d/journal.txt
+93f9aaebb894e448250a9410f6b1fe432a3e5b603547812b56d31afdc63ac48f  r2/judged-guard-on-0d1f015d/verdicts.log
+17aa973d3f004560237d9a95171210b0671deff23d61628eecf7322ff5938f20  r2/lint.out
+3991e47dc959bca03b88e290621792529cad18b3ddf36c84d41e2126a32b8a0c  r2/mutants-deterministic.log
+11815a3779ba62478f6766cb5e785ed81380ae4b5bb54464c7e1bc8a0b0e1d30  r2/mutants-judged.py
+c5cf8b06ee3e1844dbf88c75cbca408ecf72be72cc6251832b3ef6cdcebc65ee  r2/mutants-r2.py
+79d9f7a50f6bb69b7e7f715295ebe19043c5e9b2d887c30d3bbf7a1203bd82d5  r2/receipts.out
+215d212a99c3f259a5a61099e1393123431aa5c9a08eeb022a9057dec0d2956d  r2/repro/README.txt
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  r2/repro/dayprobe5.out
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  r2/repro/dayprobe6.out
+334da810f33926e3ffd0cfcba66f631b70d4c198229e4b53f5ec7e8f7dc7ae8b  r2/repro/dayprobe7.out
+dd1e3e36e524c81b9726c511894e17918713a83263bc7ddf26b69677dc7eb1b8  r2/repro/dayprobe8.out
+7f7d29595bec009e7f99323a54cff6c4f51652f2908c28d5ee28b4dcd8e9a7d1  r2/repro/mutants-r2-all-on-0d1f015d.log
+11ef7fddcc0f17e72704d8fa02f9a6e88166ce40e0043bfab721eb442184d566  r2/repro/mutants-r2-interleaved-on-0d1f015d.log
+e07390faaf99539286c818455212b74ed23c3827d3a2b52827d7e5ffabd5219c  r2/run-rest.sh
+cc00cc5dfa564c7c1f96105e09eb975477b02cf0dd857aee9eca35e3238f2a4b  r2/run.sh
+46b42f113a2602277de89cf8dc23779508818de3452d338f337ddda9b60d92a1  r2/runs-sha256.txt
+ca57d8eac5d34f22546ac1cb2f31f6405b8f25381cbd2ff28ad9bede9c347cab  r2/seeds-1-1000.out
+914cd7814d93e4fefc4a9ba2e8e6a426b33d4447cf3e45ff65a5c69056693038  r2/seeds-1-1000x80.out
+e5d5d8955a0cc4ee4007f21765116816f202dd17e17454d938c29087f1a76197  r2/seeds-1001-3000.out
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  r2/typecheck.out
+d39ff070b9704b75631af47c9f370ee5363ae03467538c82ff213282f64182ef  r2/verdict-reporter.mjs
+d151c7a385c1caa8232ce1033269083fbfb540d73484fa22f6ca05ce4015c712  r2/web.out
+ed18d6afd74ca75fd1b4b9ce0472b7777a1f5b2a0365c2e3bf1c5b115111718d  review/r2-codex.log
+6555d73471b21c82b357665f6db19dea25f8e0375850a322ec0a6c1b9bf5d234  review/r2-meta.txt
+76acfe679be7c232d95f754dd8511a263d484ae15d9a3a78891ef9880feb6d39  review/r2-prompt.md
+01a100a303314667ab73fcafa981e112a7cc36d165eedc8df4917e93fc6b40ce  review/review-r2.out
+02282f0029052c860e9c807e468b97644d327e7581ba32807467e718a6641af5  review/review-r2.sh
+```
