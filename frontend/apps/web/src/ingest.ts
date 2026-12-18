@@ -169,7 +169,8 @@ interface Follower {
   title: Ask | null;
   job: JobAsk | null; // its job's read, if it owes one
   timer: ReturnType<typeof setTimeout> | null; // for the earliest read it is to make
-  read: { kind: Kind; abort: AbortController } | null; // the read under way
+  // the read under way; `forTitle`: a save's made only for a title, which stands in for no other read (ADR-086 point 4)
+  read: { kind: Kind; abort: AbortController; forTitle: boolean } | null;
   // A 404 a read of its save or of its job met (`kind`), the browser's session not checked yet: nothing of it is read
   // till the check says it is read on (ADR-085), and it has no other check meanwhile (no read is under way, none is
   // made). `out` while the check is asked (store.confirm); else it waits for the home page to show (resume). A save's
@@ -270,6 +271,7 @@ function resume() {
     // (ADR-085 point 4): what it held in this session is made now, and its job read as below.
     if (f && held) {
       f.check = null;
+      if (!saveHeld) letGo(f);
       if (!saveHeld && !receipt.recheck) {
         // a failed save's job not known (ADR-040): asked too, whatever comes of the read held (its job's first)
         if (receipt.phase === 'saved' && receipt.status?.status === 'failed' && !jobRead(receipt))
@@ -283,11 +285,10 @@ function resume() {
       // of its save its job's 404 held in this session (kept so each time the home page shows again till it is made),
       // or one a refresh's answer still owes (a later visit of the home page included), is still made (ADR-085 point
       // 4): after the job's read, and before it if that one fails
-      // (ADR-086 point 2: the reads owed when the hold is let go are marked so, each for its own reason; one asked
-      // only for a title, kept while the title waits)
+      // (ADR-086 point 2: the reads owed when a hold was let go are marked so, each for its own reason: letGo; one
+      // asked only for a title, kept while the title waits)
       const owes = receipt.refreshing.some((x) => x.after !== null);
-      const letGo = held !== null && !saveHeld;
-      const keep = (ask: Ask | null | undefined) => (ask && (letGo || ask.held) ? { ...ask, held: true } : null);
+      const keep = (ask: Ask | null | undefined) => (ask?.held ? ask : null);
       const step = owes ? { due: Date.now(), held: false } : keep(f?.step);
       const title = keep(f?.title); // owed only while the title waits (pump)
       stop(id);
@@ -312,9 +313,11 @@ function resume() {
     const now = store.followers.get(id);
     // a read under way or asked makes the next; but a refresh's owed read is asked unless a read of its save is (a
     // session's change dropped what was asked, and a read of its job asks none after it: ADR-085 point 4). A read
-    // asked only for a title stands in for none (ADR-086 point 4: it may not be made)
-    const unasked = owed && (now?.step ?? null) === null && now?.read?.kind !== 'save';
-    if (!unasked && now && (now.read !== null || now.step !== null || now.job !== null)) continue;
+    // asked only for a title, or made only for one, stands in for none (ADR-086 point 4: it may not be made, and one
+    // that fails is asked again only for the title)
+    const going = now?.read && !now.read.forTitle ? now.read : null;
+    const unasked = owed && (now?.step ?? null) === null && going?.kind !== 'save';
+    if (!unasked && now && (going !== null || now.step !== null || now.job !== null)) continue;
     want(id, session, goingOn ? 'save' : 'job', Date.now());
   }
   settleTitles(session);
@@ -480,7 +483,7 @@ function readSave(id: number, f: Follower): void {
   }
   if (deadline !== receipt.deadline) update(id, () => ({ deadline }));
   const { session } = f;
-  const read = { kind: 'save' as const, abort: new AbortController() };
+  const read = { kind: 'save' as const, abort: new AbortController(), forTitle };
   f.read = read;
   const mine = () => store.followers.get(id) === f && f.read === read; // not stopped, nor of an earlier session
   const limit = setTimeout(() => read.abort.abort(), Math.min(READ_WAIT_MS, deadline - Date.now()));
@@ -587,7 +590,8 @@ function checkGone(id: number, f: Follower, kind: Kind) {
       }
       f.check = null;
       if (kind === 'job') {
-        // a read asked for meanwhile, at once; its job asked again in three seconds, in its hour
+        // a read asked for meanwhile, at once (held: letGo); its job asked again in three seconds, in its hour
+        letGo(f);
         askJobAgain(id, session);
         pump(id);
         settleTitles(session);
@@ -617,7 +621,18 @@ function voidJobCheck(id: number): boolean {
   const f = store.followers.get(id);
   if (f?.check?.kind !== 'job' || !f.check.out) return false;
   f.check = null;
+  letGo(f);
   return true;
+}
+
+/**
+ * A 404 of its job holds the receipt no more (the home page showing again, its check not answered, voided by a retry's
+ * answer, or the job gone): the reads it owes of its save, held till now, are marked so, each for its own reason; a
+ * recheck begun from its job's read later keeps them till they are made (ADR-085 point 4, ADR-086 point 2).
+ */
+function letGo(f: Follower) {
+  if (f.step) f.step = { ...f.step, held: true };
+  if (f.title) f.title = { ...f.title, held: true };
 }
 
 /**
@@ -684,6 +699,9 @@ function share(status: IngestionStatus, number: number) {
  * none to read now, it waits (looked at again when one's hour ends, or the following resumes).
  */
 function settleTitles(session = store.current?.() ?? -1) {
+  // a read asked only for a title that has settled since is owed no more, before a title pending again counts it
+  // (ADR-086 point 1; a timer set for it finds nothing due when it runs)
+  for (const [id, f] of store.followers) if (f.title && !titleOwed(f, find(id))) f.title = null;
   for (const [resource, titled] of store.titles) {
     if (titled.pending === null) continue;
     const showing = store.receipts.filter(
@@ -751,7 +769,7 @@ function readJob(id: number, f: Follower): void {
   // asked again, its hour over by its turn (a page held asleep meanwhile reads nothing): when the home page shows
   if (asked?.inHour && Date.now() >= (find(id)?.deadline ?? 0)) return pump(id);
   const { session } = f;
-  const read = { kind: 'job' as const, abort: new AbortController() };
+  const read = { kind: 'job' as const, abort: new AbortController(), forTitle: false };
   f.read = read;
   const mine = () => store.followers.get(id) === f && f.read === read; // not stopped, nor of an earlier session
   const limit = setTimeout(() => read.abort.abort(), READ_WAIT_MS);
@@ -805,7 +823,10 @@ function jobGone(id: number, session: number) {
   update(id, (r) => ({ jobState: { state: GONE, attempt: 0 }, recheck: r.recheck ? 'save' : null }));
   const f = store.followers.get(id);
   if (f) {
-    if (f.check?.kind === 'job' && f.check.out) f.check = null;
+    if (f.check?.kind === 'job' && f.check.out) {
+      f.check = null;
+      letGo(f);
+    }
     if (f.read?.kind === 'job') {
       f.read.abort.abort();
       f.read = null;
