@@ -15,7 +15,7 @@ its de-duplication on the same function.
 import ipaddress
 import re
 import string
-from typing import Literal
+from typing import Literal, cast
 from urllib.parse import SplitResult, quote, unquote, urlsplit, urlunsplit
 
 import idna
@@ -23,6 +23,8 @@ import idna
 from app.commands import SPACE
 
 Kind = Literal["project", "video", "article", "website"]
+# RFC 3986 appendix B: a reference's scheme, authority, path, query and fragment, each None when absent
+REFERENCE = re.compile(r"^(?:([^:/?#]+):)?(?://([^/?#]*))?([^?#]*)(?:\?([^#]*))?(?:#(.*))?$", re.S)
 
 TRACKING = frozenset({"utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content", "fbclid", "gclid"})
 SIGNED = frozenset({"sig", "signature", "x-amz-signature", "x-goog-signature", "sn"})
@@ -511,6 +513,71 @@ _REG_NAME = re.compile(rf"(?:{_UNRES}|{_PCT}|{_SUB})*")
 _PATH = re.compile(rf"(?:{_PCHAR}|/)*")
 _QUERY = re.compile(rf"(?:{_PCHAR}|[/?])*")
 _IPVFUTURE = re.compile(rf"v[0-9A-Fa-f]+\.(?:{_UNRES}|{_SUB}|:)+")
+
+
+def without_dots(path: str) -> str:
+    """RFC 3986 section 5.2.4: remove_dot_segments, which keeps empty segments (urljoin drops them). The input buffer
+    is path[i:n], read with a cursor rather than copied at each step, so a long path takes linear time."""
+    out: list[str] = []
+    i, n = 0, len(path)
+    while i < n:
+        if path.startswith("../", i, n):  # A
+            i += 3
+        elif path.startswith(("./", "/./"), i, n):  # A drops "./"; B makes the buffer "/" and the rest
+            i += 2
+        elif n - i == 2 and path.startswith("/.", i, n):  # B: the buffer becomes "/"
+            n = i + 1
+        elif path.startswith("/../", i, n):  # C
+            i += 3
+            if out:
+                out.pop()
+        elif n - i == 3 and path.startswith("/..", i, n):
+            n = i + 1
+            if out:
+                out.pop()
+        elif n - i <= 2 and path[i:n] in (".", ".."):  # D; the length first, so no long slice is ever made
+            i = n
+        else:  # E: the first segment, its leading "/" included, moves to the output
+            cut = path.find("/", i + 1, n)
+            cut = n if cut < 0 else cut
+            out.append(path[i:cut])
+            i = cut
+    return "".join(out)
+
+
+def resolve(base: str, reference: str) -> str:
+    """`reference` resolved against `base` as RFC 3986 section 5.2.2 says, strictly: one with a scheme is no relative
+    reference (`https:///x` is not completed from the base); empty path segments are kept (urljoin drops them:
+    images//cover.png); the fragment is the reference's. Shared by fetch (a redirect's Location, which also takes the
+    base's fragment) and the extract entry (a page's links and images)."""
+    b = cast(re.Match[str], REFERENCE.match(base))  # every string matches: each part may be absent
+    r = cast(re.Match[str], REFERENCE.match(reference))
+    scheme, authority, path, query, fragment = r.groups()
+    if scheme is None:
+        scheme = b.group(1)
+        if authority is None:
+            authority = b.group(2)
+            if path == "":  # the base's path as it is, dot segments and all
+                path = b.group(3)
+                query = b.group(4) if query is None else query
+            else:
+                if not path.startswith("/"):
+                    base_path = b.group(3)
+                    path = (
+                        "/" if b.group(2) is not None and base_path == "" else base_path[: base_path.rfind("/") + 1]
+                    ) + path
+                path = without_dots(path)
+        else:
+            path = without_dots(path)
+    else:
+        path = without_dots(path)
+    return (
+        f"{scheme}:"
+        + ("" if authority is None else f"//{authority}")
+        + path
+        + ("" if query is None else f"?{query}")
+        + ("" if fragment is None else f"#{fragment}")
+    )
 
 
 def absolute_uri(value: str) -> bool:

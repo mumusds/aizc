@@ -167,17 +167,25 @@ def test_current_version_must_belong_to_same_resource(db):
 
 
 def test_a_version_s_author_is_the_parser_a_user_or_ai(db):
-    """ADR-065：ai 是正文由生成模型写成的版本（生成的文章，ADR-039）；别的值仍被拒。"""
+    """ADR-065：ai 是正文由生成模型写成的版本（生成的文章，ADR-039）；别的值仍被拒。
+    每个作者写入的结果（写入了，或拒绝它的错误类型）作为一个值来断言：哪个不对，都是这条断言失败。"""
     a = db['ids']['a']
     c = db['conn']
     r = new_resource(c, a['ws'], title='生成的文章')
     insert = """INSERT INTO content_versions(workspace_id,resource_id,canonical_ast,content_hash,source_hash,parser_version,pipeline_version,status,author_kind)
         VALUES (%s,%s,'{}',%s,%s,%s,'l1','validated',%s)"""
-    for author in ('parser', 'user', 'ai'):
-        c.execute(insert, (a['ws'], r, 'a' * 64, 'b' * 64, f'p-{author}', author))
-    for author in ('model', 'AI', ''):
-        with pytest.raises(psycopg.errors.CheckViolation):
-            c.execute(insert, (a['ws'], r, 'a' * 64, 'b' * 64, f'q-{author}', author))
+
+    def written(author):
+        try:
+            c.execute(insert, (a['ws'], r, 'a' * 64, 'b' * 64, f'p-{author}', author))
+        except psycopg.Error as refused:
+            return type(refused).__name__
+        return 'written'
+
+    authors = ('parser', 'user', 'ai', 'model', 'AI', '')
+    assert {author: written(author) for author in authors} == {
+        'parser': 'written', 'user': 'written', 'ai': 'written',
+        'model': 'CheckViolation', 'AI': 'CheckViolation', '': 'CheckViolation'}
 
 
 def test_type_subtype_and_secret_constraints(db):

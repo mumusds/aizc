@@ -4,6 +4,8 @@ The transitions, each one short transaction timed by the database clock:
 
 - enqueue: inserts a queued job in the caller's transaction, so a job exists exactly when the data change that
   asked for it commits (docs/16 section 3). The same dedupe key returns the job already there.
+  enqueue_unless_taken queues it only when no job has its dedupe key, read first with no lock: it neither locks nor
+  waits for the job that has it.
 - claim: docs/16 section 2's statement for one workspace, limited to the job types the worker handles, locking
   with FOR NO KEY UPDATE SKIP LOCKED (the update changes no key column), so two workers never take the same job.
   It starts a lease: a fresh lease_token, and lease_expires_at = the database's current time + the lease.
@@ -48,7 +50,7 @@ job stays running until its lease passes; reaping then queues it again if it has
 failed, needing an explicit retry. Either way the early commit stays, so the consequence rests on docs/16 section 3,
 which asks every stage to be repeatable: a next-stage job keeps one row through its dedupe key.
 A write-back returns None. Anything else (a coroutine, a generator, a context manager) means its body may not have
-run, and the transition refuses it.
+run, and the transition refuses it; so does fail, for a failure's write and for a type's `when_failed` record alike.
 """
 
 import json
@@ -279,17 +281,7 @@ def enqueue(
     after it is gone (a receipt replayed after the retention cleanup removed the job) derives it from its own record.
     """
     stored = check_payload(job_type, payload)
-    params = {
-        "ws": workspace_id,
-        "ingestion": ingestion_id,
-        "item": item_id,
-        "type": job_type,
-        "payload": json.dumps(stored),
-        "key": dedupe_key,
-        "priority": priority,
-        "max": max_attempts,
-        "id": job_id,
-    }
+    params = _job(workspace_id, job_type, stored, dedupe_key, priority, max_attempts, ingestion_id, item_id, job_id)
     for _ in range(ENQUEUE_TRIES):
         new = conn.execute(INSERT_JOB, params).scalar_one_or_none()
         if new is not None:
@@ -306,6 +298,59 @@ def enqueue(
             raise DuplicateJob("the dedupe key names another job")
         return UUID(str(there.id))
     raise DuplicateJob("the dedupe key kept changing hands")
+
+
+def enqueue_unless_taken(
+    conn: Connection | Writes,
+    workspace_id: UUID,
+    job_type: str,
+    payload: Mapping[str, Any],
+    *,
+    dedupe_key: str,
+    priority: int = 0,
+    max_attempts: int = 3,
+    ingestion_id: UUID | None = None,
+    item_id: UUID | None = None,
+) -> UUID | None:
+    """Queue a job, as enqueue does, unless a job has its dedupe key already, whichever job that is: None then. The key
+    is read first with no lock (TAKEN), and the job inserted only when no committed job has it (ON CONFLICT DO NOTHING
+    still for one queued after that read). The job there is neither locked nor waited for, even when another
+    transaction has changed it and not committed yet (an insert that meets its key would wait for that commit), so a
+    caller that holds rows the job's owners take after the job (a cancel takes its save's jobs and sets them
+    cancelled, then takes the resources the save made) never waits for them: one job for one input, whoever queued it
+    (ADR-062 point 1). A job queued after the read and not committed yet is still waited for by the insert: the caller
+    keeps those out (the structure job's extraction holds the resource every queuing of its version holds first)."""
+    stored = check_payload(job_type, payload)
+    params = _job(workspace_id, job_type, stored, dedupe_key, priority, max_attempts, ingestion_id, item_id, None)
+    if conn.execute(TAKEN, {"ws": workspace_id, "key": dedupe_key}).scalar_one_or_none() is not None:
+        return None  # a committed job has the key, read as it was committed: neither locked nor waited for
+    new = conn.execute(INSERT_JOB, params).scalar_one_or_none()  # one queued since the read: nothing inserted
+    return None if new is None else UUID(str(new))
+
+
+def _job(
+    workspace_id: UUID,
+    job_type: str,
+    stored: Mapping[str, Any],
+    dedupe_key: str,
+    priority: int,
+    max_attempts: int,
+    ingestion_id: UUID | None,
+    item_id: UUID | None,
+    job_id: UUID | None,
+) -> dict[str, Any]:
+    """INSERT_JOB's parameters."""
+    return {
+        "ws": workspace_id,
+        "ingestion": ingestion_id,
+        "item": item_id,
+        "type": job_type,
+        "payload": json.dumps(stored),
+        "key": dedupe_key,
+        "priority": priority,
+        "max": max_attempts,
+        "id": job_id,
+    }
 
 
 def _uuid(value: object) -> UUID | None:
@@ -326,6 +371,9 @@ EXISTING_JOB = text("""
 SELECT id, type, payload, ingestion_id, item_id FROM jobs WHERE workspace_id = :ws AND dedupe_key = :key
 FOR KEY SHARE
 """)
+# Whether a committed job has the key (enqueue_unless_taken): a plain read, which neither locks the row nor waits for a
+# transaction that changed it and has not committed yet.
+TAKEN = text("SELECT 1 FROM jobs WHERE workspace_id = :ws AND dedupe_key = :key")
 
 
 CLAIM = text("""
@@ -566,10 +614,14 @@ def _scoped(engine: Engine, job: Claimed) -> Iterator[Connection]:
 
 
 @contextmanager
-def _holding(engine: Engine, job: Claimed) -> Iterator[Connection]:
-    """A transaction scoped to the job's workspace that holds the job's row lock."""
+def _holding(engine: Engine, job: Claimed, write: WriteBack | None = None) -> Iterator[Connection]:
+    """A transaction scoped to the job's workspace that holds the job's row lock; `write`, when given, run first, the
+    lease checked before it and the row taken after it (_write_then)."""
     with _scoped(engine, job) as conn:
-        conn.execute(LOCK, _held(job))
+        if write is None:
+            conn.execute(LOCK, _held(job))
+        else:
+            _write_then(conn, job, write)
         yield conn
 
 
@@ -581,14 +633,18 @@ def _write_then(conn: Connection, job: Claimed, write: WriteBack | None) -> None
     _transition(conn, STILL_HELD, _held(job))
     if write is not None:
         before = conn.execute(TRANSACTION_ID).scalar_one()
-        written = write(Writes(conn))
-        if written is not None:  # a coroutine, generator or context manager: its body may not have run
-            if isinstance(written, Coroutine | Generator):
-                written.close()
-            raise TypeError("a write-back must be a plain function returning None")
+        _plain(write(Writes(conn)))
         if conn.execute(TRANSACTION_ID).scalar_one() != before:
             raise TypeError("a write-back ended the job's transaction; the new state is not recorded")
     conn.execute(LOCK, _held(job))
+
+
+def _plain(written: object) -> None:
+    """What a write-back (or a type's record of a failure) returned: None, or it is refused (TypeError)."""
+    if written is not None:  # a coroutine, generator or context manager: its body may not have run
+        if isinstance(written, Coroutine | Generator):
+            written.close()
+        raise TypeError("a write-back must be a plain function returning None")
 
 
 def _transition(conn: Connection, statement: TextClause, params: dict[str, Any]) -> Any:
@@ -634,13 +690,16 @@ def fail(
     retryable: bool,
     before_commit: BeforeCommit | None = None,
     not_before: timedelta | None = None,
+    write: WriteBack | None = None,
 ) -> str:
     """Record a failed attempt; returns the new state: retry_wait or failed, or, as a type's `ends` says, succeeded.
     Raises LeaseLost.
 
     The backoff counts from the database's current time when the failure is recorded; `not_before`, a wait the
     failure itself asks for (a server's Retry-After), makes it at least that long, at most BACKOFF_CAP.
-    `before_commit` as in complete.
+    `write`, what the failure decided (worker.Fail's), is written in the transaction that records it, as complete's
+    write-back: the lease checked before it, the job's row taken after it; so a type's `ends` reads it, and its
+    `when_failed` record comes after it. `before_commit` as in complete.
     """
     again = retryable and job.attempt < job.max_attempts
     params = {
@@ -654,7 +713,7 @@ def fail(
     if declared is not None and declared.ends is not None:
         ends = declared.ends
         after = None
-        with _holding(engine, job) as conn:
+        with _holding(engine, job, write) as conn:
             verdict = ends(Writes(conn), job.workspace_id, job.id, job.payload)
             ended = "succeeded"
             if verdict is not None and verdict.state == "succeeded":
@@ -675,13 +734,19 @@ def fail(
         # The type's record of the end first, then the job row's lock and the lease checked on the database's time,
         # as complete and block write back: a lease lost while the record waited rolls it all back (R3-03).
         when_failed = declared.when_failed
+
+        def recorded(w: Writes) -> None:  # the failure's write, then the type's record of it: each returns None
+            if write is not None:
+                _plain(write(w))
+            _plain(when_failed(w, job.workspace_id, job.payload, params["code"]))
+
         with _scoped(engine, job) as conn:
-            _write_then(conn, job, lambda w: when_failed(w, job.workspace_id, job.payload, params["code"]))
+            _write_then(conn, job, recorded)
             state: str = _transition(conn, FAIL, params)
             if before_commit is not None:
                 before_commit()
         return state
-    with _holding(engine, job) as conn:
+    with _holding(engine, job, write) as conn:
         state = _transition(conn, FAIL, params)
         if before_commit is not None:
             before_commit()
