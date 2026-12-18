@@ -43,3 +43,36 @@
 | G6 | PASS（2119） |
 
 结果在 `reports/runtime/20261209T110843-gates/gates.json`（SHA-256 `1b0f6fe6282fd61399359a34b681067c69f502ee718e2c2dab99042ca80f0907`），副本在 `reports/runtime/t007s12-gates-42b13ea/`（不入库）。
+
+## 恢复以后：合入第 11 片第 1 轮以后的版本，变异体按所有者的规则重判（2026-12-18）
+
+所有者 2026-12-14 的“先交付”指示让本片暂停在审核以前。2026-12-18 恢复时，本地分支上还有 2026-12-10 没有推送的合并：`15aecbec` 合入当时的第 11 片（`a0deaa97`，第 5 片用例不再撤掉 DNS 替身）。
+
+**合入（`743958b6`）。** 第 11 片在 `af5d6d2f`：合入了第 10 片终版，做完第 1 轮修复，拒绝的检查也改成了断言。合入时只有 `MANIFEST.json` 冲突，重新生成。ADR-065 排在 ADR-064 之后，docs/29 第四十七批排在第四十六批之前，都没有冲突。合入以后在工作树里跑了这些检查（`reports/runtime/t007s12-r1/merge-check-743958b6/`），每项都有内存上限：
+- 规格校验 manifest（288 个文件）、reference（413）、design（50）、db（32）四档 PASS；
+- docs 档 550 个通过，只有已知的 1 个失败（`test_checkpoints_and_agent_state`）；
+- `gen_docs.py --check` 一致，`check_contract_adr.py --base origin/main` 通过。
+
+**变异体重判。** 所有者 2026-12-18 规定：选中的用例全部跑完、至少一个以断言失败，才算杀死；崩溃、别的异常、超时都记为无效。审核以前的 3 个变异体只看了退出码，所以用新的判定脚本 `t007s12-r1/mutants-judged.py` 重跑。变异体照旧取自 `mutants-t007s12.py`；用例照 db 档的跑法（`-W ignore`），加上 `-rf`；每次在有内存上限的作用域里，在分离的检出中跑。
+
+- **在 `743958b6` 上（`judged-before-743958b6.log`）：3 个都无效。** 用例失败了，但不是以断言失败：
+  - “没有 `ai`”：写入 `ai` 时 `CheckViolation` 直接穿过用例；
+  - “不查作者”“多收一个 `model`”：`pytest.raises` 报 `DID NOT RAISE`，这是 pytest 的 `Failed`，不是 `AssertionError`。
+- **只改用例（`4bb6f8f1`）：** 每个作者的写入结果（`written`，或拒绝它的错误类型）作为一个值，由一条断言比较。哪个作者不对，都是这条断言失败。`MANIFEST.json` 重新生成；manifest、db 两档 PASS；`check_contract_adr.py` 通过。
+- **在 `4bb6f8f1` 上（`judged-4bb6f8f1.log`）：3 个都以断言失败被杀死。** 未变异的一轮 32 个通过，每次 32 个都跑完。
+
+各文件的 SHA-256（`reports/runtime/t007s12-r1/` 下）：
+
+```
+c2820f75a0d9903efb5457252dbee1831439d5bf023ab82266df59a8fadf72b6  mutants-judged.py
+994caec619b468cf9aaf57380b38c86208310fa427fe965d17476682976f2d35  judged-before-743958b6.log
+88c7f3177d497134a21b3c463b0e003e228284185666ce61fff0da1324bf1450  judged-4bb6f8f1.log
+155d79234dc0eb5d28c1cdac8c587ef50fbc73f77a325859dcf610e0c7e63c36  merge-check-743958b6/exits.txt
+8604b60860d08f72ecd591c79c2f5a6ec7c041be9a77f196bfbf9148cc13598c  merge-check-743958b6/verify-manifest.out
+28947232748649d4b0814982dba815dac83acf340379fdda0e2d2aa50bf029b8  merge-check-743958b6/verify-docs.out
+2ddc7694a6696e2f2ca25956dde77a1c4c2df8751218190aaef5ebe321087730  merge-check-743958b6/verify-reference.out
+ef78be03ad47931711d228f42884c5bf64c94c5327f8a24256067b133b3aa2c7  merge-check-743958b6/verify-design.out
+dba3389b63372bdea9134b06daa01c13a4c8077d0121fee6374390d8ef502cee  merge-check-743958b6/verify-db.out
+0e5b7e4bf090d3151a1bf32abbf57a99214d0ae47241567021cd7b293440a877  merge-check-743958b6/gen-docs.out
+6cf895d7f125d15103445a016996b4a6fb0b2fc4bb1ab01ca2e47978f413135b  merge-check-743958b6/contract-adr.out
+```
