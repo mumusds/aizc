@@ -781,4 +781,98 @@ ADR-059 第 1 条与验收随之修改；新用例：重定向到有孤立 `%`�
 
 **证据文件与 SHA-256**（`reports/runtime/t007s6-s/hashes.txt`）：`run.sh` `d945fa82…`，`run.out` `f1cc5d07…`，`mutants.py` `723a1594…`，`mutants.log` `f2c218ec…`，`old-search.sh` `e58747b0…`，`old-search-1.out` `c20dcb54…`，`old-c0x.tap` `2a9a6cad…`，`r2/mutants.py` `b250b9aa…`，`r2/mutants.log` `136f927c…`，`web.out` `e537f587…`。
 
-**审核。** 接下来第 1 轮，审 `c872993a..` 本节所在的提交。
+**审核。** 接下来第 1 轮，审 `c872993a..` 本节所在的提交（`a9696a71`）。
+
+### 结构性方案单元第 1 轮：4 中 1 低；全部成立，全部修复（2026-12-18）
+
+**审核。** Codex（`gpt-6.3-astra`，xhigh，只读），基线 `c872993a`，审到 `a9696a71`。脚本 `reports/runtime/t007s6-s/review/review-r1.sh`，输出 `review-r1.out`，日志 `r1-codex.log`，结果 `reports/runtime/t007-review/t007s6s-r1.json`。0 高 4 中 1 低，k = 4。
+
+| 编号 | 级别 | 问题 | 核实 | 修复 |
+|---|---|---|---|---|
+| R1-F01 | 中 | 暂停解除时还没有重查，欠着的标题读没有标为记下的；之后重试的回答开始重查，首页再显示时 `stop` 丢掉它 | 成立：照它的序列（R3-F03 的 409 推迟到第一次回首页以后）写成用例，在 `a9696a71` 上失败（存入读 `[]`，应为 `[OTHER]`） | `letGo(f)`：暂停不论怎样解除（首页再显示、查会话没有答复、重试的回答让查作废、查到任务已不在），都把当时欠的 `step`、`title` 标为 `held`；重查只保留标了的。ADR-086 第 2 条写明四种解除 |
+| R1-F02 | 中 | 标题定下以后、旧的退避到期以前标题又待定，旧的只为标题的读重新算数，最新的回执不读 | 成立：用例在 `a9696a71` 上失败（没有立即读最新的回执） | `settleTitles` 先撤掉已不再欠的只为标题的读，再看待定标题。ADR-086 第 1 条写明 |
+| R1-F03 | 中 | 交错用例的 `answer` 替身不理会中止，被放弃的读留在待答队列里，收尾把它算成读到 | 成立 | 替身在中止时立即失败（与浏览器的 `fetch` 一样，迟到的答复没人接），收尾只算没有放弃的读 |
+| R1-F04 | 中 | 交错用例跳过最后三十秒；照合同字面检查又不成立（一小时边界上允许作罢的读） | 成立 | 时钟每次推进半秒；分三类检查（见下），ADR-086 验收写明边界 |
+| R1-F05 | 低 | 记录没有分清两批验证各对应哪个提交，哈希只列前缀 | 成立 | 本节列全 SHA-256，并更正上一节：`web.out` 的 921 个是 `fb2e736c` 的；`23bfcac4` 只跑了回执用例（`r2/`，287 个），没有整体跑前端（应为 923 个） |
+
+**R1-F03、R1-F04 改正以后暴露的事。** 只改了替身的计数以后，500 个种子里有 12 个失败。逐个追踪（`reports/runtime/t007s6-s/r1/diag/`，追踪脚本 `instrument.py` 只临时加日志，跑完还原）：
+
+- 种子 23：任务读在首页再显示以后被放弃，替身的 `answer` 不理会中止，那次读在页面上一直不结束（`seed23-trace.out`）。替身问题：改成中止即失败以后，500 个种子只剩 119、197 失败（`seeds-1-500-after-double-fix.out`）。
+- 种子 119：Node 的模拟时钟 `tick(ms)` 先把时钟推到末尾，再跑到期的定时器，所以三十秒后到期的读在 33 秒时才发出，已过了一小时（`seed119-trace.out`）。用例问题：改成每次推进半秒（事件用到的时间都是半秒的整数倍）。
+- 种子 197：首页再显示时，任务读在路上、一小时只剩两秒，读被放弃以后三秒的退避落在一小时以外，照 ADR-053 作罢；过了一小时回首页时读到（`seed197-trace.out`）。用例的期望错了：改成按边界检查。
+
+交错用例现在的检查（ADR-086 验收）：失败而任务未知的回执，立即读到任务；首页再显示时它在路上的读被放弃的，在退避以后读到（任务读三秒，存入读的下一步至多半分钟），退避落在一小时以外的不要求。仍在进行、一小时还剩半分钟以上的读到存入；剩得更少的不要求（它的下一步可能落在一小时以外而作罢，审核举的种子 570 就是这样）。再离开到所有回执过了一小时、回首页，每张都读到。
+
+**另一处，自己找到的。** 首页再显示时，失败而任务未知的回执有一次只为标题的读在路上，代码把它算作“已经有读要来”。那次读失败只再欠只为标题的读，标题由别的存入定下以后不再欠，任务就不读了。ADR-086 第 4 条本来就说两处都不算只为标题的读，代码只排除了欠着的，没排除在路上的。改法：读记下是不是只为标题而发（`read.forTitle`），首页恢复时它不算。用例在 `a9696a71` 上失败。
+
+**提交。** `9f9774bb` ADR-086 第 1、2、4 条与验收（变更记录、MANIFEST）；`2b3c8003` 实现与用例：`ingest.ts` +33/−12，`receipts.test.tsx` +383/−22（七个新用例、交错用例的收尾改写、替身一处）。
+
+**用例。**
+
+| 用例 | 护住的 | 在 `a9696a71` 上 |
+|---|---|---|
+| round 1 R1-F01：暂停在首页外，首页再显示解除，之后重试回 409 | 首页再显示时的标记 | 失败 |
+| round 1 R1-F01：首页上查会话，查被重试的回答作废 / 查没有答复（两个） | 另两种解除时的标记 | 都失败 |
+| round 1 R1-F01：重查的任务读 404，查到会话没变（任务已不在） | 第四种解除时的标记 | 失败 |
+| round 1 R1-F02：旧的退避到期以前标题又待定 | 标题定下即撤掉 | 失败 |
+| round 1 follow-up：只为标题的读在路上时首页再显示 | 在路上的只为标题的读不算 | 失败 |
+| round 1：标题在首页再显示以后才定下 | 欠着、仍待定的只为标题的读也不算 | 通过（有了撤销以后，closing C01 不再能区分变异“首页恢复时只为标题的读顶替”，由它来杀） |
+
+证据 `r1/new-tests-on-old.out`：把 `ingest.ts` 换成 `a9696a71` 的，七个用例六个失败、一个通过，与上表一致。
+
+**变更测试。** `r1/mutants.py`：第一批 16 个按现在的代码改写后全部重跑（它们碰到的代码与用例都变了），加上本轮改动的 11 个，共 27 个；杀死 22 个（`r1/mutants.log`）。存活 5 个，都判为等价：
+
+- 首页恢复时只为标题的读顶替重新抓取欠的读、在路上只为标题的读顶替重新抓取欠的读（两个）：同一会话里，欠着重新抓取要的读时，一定欠着跟进的读或有一次在那以后发出的存入读在路上（它不是只为标题的：发出时 `step` 不为空）。换了会话，跟随者换新，读与要读都丢下；新会话在首页核对以前不为这张回执发只为标题的读（`settleTitles` 只选这个会话或服务器已确认的回执），核对以后立即恢复。所以这两处的 `title` 与 `forTitle` 不影响结果。
+- `saveDue` 不看 `titleOwed`、`pump` 不撤掉不再欠的（两个）：标题只在 `share` 里定下（存入读答上时），之后同步调用 `settleTitles`，它先撤掉不再欠的；这中间只 `pump` 正在读的那张回执，它的只为标题的读在读发出时已清掉，读在路上时也不会再要（它算作“读到期”）。`settleTitles` 自己放弃一个标题时，显示它的回执都已过了一小时，它们的读到时作罢。所以两处是多余的保险，留着。
+- 存入 404 的查没有答复时只为标题的读顶替：等价，理由同上一节。
+
+**其余检查（`2b3c8003` 的内容，提交前在工作树上跑，提交后 `git status` 干净）。** 回执用例 294 个通过（`mutants.log` 的未变异一行）；前端 `npm test` 930 个通过（`r1/web.out`）；typecheck、prettier、eslint 通过（`r1/typecheck.out`、`r1/lint.out`）。交错用例 1000 个种子、40 步与 80 步都通过（`r1/seeds-1-1000.out`、`r1/seeds-1-1000x80.out`）；同样的 1000 个种子在 `a9696a71` 的 `ingest.ts` 上也都通过（`r1/diag/seeds-1-1000-on-a9696a71-ingest.out`）：本轮三处改动都要特定的先后，随机组合没有碰上，由上面的确定用例证明。合同：`gen_docs --check` 通过，MANIFEST 重写；docs 档 550 通过、1 失败，是已知的 `test_checkpoints_and_agent_state`（分支基于 `origin/main` 以前，合入 main 以后消失）。
+
+**证据文件 SHA-256。**
+
+本轮（`reports/runtime/t007s6-s/r1/hashes.txt`）：
+
+```
+fec1524f2c567940883336a5c5246f700dcad4d89f2f87424a7f335aaede2001  r1/diag/instrument.py
+94904b515fe71765802a9a40dadbdf829819c184329a3b2261f8c90efc167aba  r1/diag/seed119-trace.out
+bf035a37dbbb4e340202b926b84f653ce8b54caed0ead2c2be3fc1e2e0a72b32  r1/diag/seed197-trace.out
+4562988676a7c4808101f61279866a5dde54fb351d85ba89dd29417b36af36fc  r1/diag/seed23-trace.out
+a6a017c3464c790b4e0757c7c9a1bbcb2881359634483495379e38ee872f5151  r1/diag/seeds-1-1000-on-a9696a71-ingest.out
+dbf0b5d61109624e4ff7244a29302b7a0d7ebe894a3aa3c58bbf8e610c670958  r1/diag/seeds-1-500-after-double-fix.out
+c9a5c8b05f92820cf121ed5c499728edcab665c8856751aed576b3a5d2da9268  r1/docs.out
+b3eb08edf8b2ae8aff76de4a2911256922ab2409c01b04da776fa9b0914f7d36  r1/lint.out
+1fe8d2287bfb5e40a9372a9ade930d7e96299c8d1f4702d9f6a0f5d764f033a6  r1/manifest.out
+1f234fb5b9fb8414a904087303c2adc3bc5abd099d1752c173bb624506a689ed  r1/mutants.log
+081df19b7cb8aad59a2ad493848fb0675ef01ef34aed98780eab2c833f406d41  r1/mutants.py
+282755d1267872136e321d9374c4bc4d1d75a4bec429196fc8dd0fc4c26dadca  r1/new-tests-on-old.out
+15c22a7c2498147bcfba5ade0749e957a580e8c512705b857a48ada6b83a0851  r1/seeds-1-1000.out
+7f23475ba2777069a67d2586fe080f2a35edd37cf91afc65dbb920bf3a3e4bf4  r1/seeds-1-1000x80.out
+cbf7de6a7ab22aa8f3b63eed31368677222a5389d4a0bcaa112a952910051cec  r1/typecheck.out
+6a12427d52e68472efb86b363c5f4810b5d9053d9e4b1f370508f6fa884cb27d  r1/web.out
+```
+
+上一节引用的（`reports/runtime/t007s6-s/hashes.txt` 与 `r2/`）：
+
+```
+d945fa8259ad80ec965ebbff7365d89f3371cff63b999e8a3330693caedb2c36  run.sh
+f1cc5d0792d980d58a76c152b0aa1d835efe4865532669415fd79b510f4be9f7  run.out
+723a15943f69a583d12c2cffcdcb3dfdc7788e0d8f94b00128b0e0d4d4f305b4  mutants.py
+f2c218ec62026171496f38011ca4200553868681f21f7127584ad0b0b1573a43  mutants.log
+e58747b026237718f01714d713b576debe76dca5f0369483c67203280d569d98  old-search.sh
+c20dcb548639f2a4f90fc7812a2e9aaca0e47cf2c5dfec03d9bbbcbf096b2085  old-search-1.out
+2a9a6cad02146c1c5469e449f8100327ead25a809759811869fe1a7fa9d95d56  old-c0x.tap
+e537f5874f6ac02eaf43e533833ea16c0a9caad31079b6801cabc80aa96095e7  web.out
+b250b9aa2a1c3c63e14e8fc19b2dbf5c1619b8413af7e8e7d4dd34e1079c54f6  r2/mutants.py
+136f927cd43058866613361d3c24296cdca38be1b338c1929722a23695863581  r2/mutants.log
+```
+
+审核本轮的文件：
+
+```
+33f893fdd477e780cbab5064acf4ceac3a5fc8e6eca4fe675ba6f5cf0eae1af9  review/review-r1.sh
+77391b805273f6c96fdb458cbc6184546b2476ec4a9d4a30f0abde9b89d3c7c1  review/review-r1.out
+39c655d0186b73bb499bcd0d2da99e9a84761b463bd9238b7239c53add46e91b  review/r1-codex.log
+7e7b41656f7a55cb4f84239f5c7772eba1c262e4649f641ee93d18da8ced3f38  ../t007-review/t007s6s-r1.json
+```
+
+**审核。** 接下来第 2 轮（本单元最多 3 轮加 1 次收口复核），审 `c872993a..` 本节所在的提交。
