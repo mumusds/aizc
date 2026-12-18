@@ -131,6 +131,8 @@ interface Read {
 // The page keeps receipts per user and workspace for as long as it is open (ingest.ts): each test signs in as a user of
 // its own, so no test meets another's receipts.
 let users_ = 0;
+// More requests than this in one millisecond: the page asks again at once without end (ADR-086 G2, home: runaway)
+const RUNAWAY = 1000;
 const LIN = { id: 'u-0', workspace_id: 'w-1', username: 'lin', csrf_token: 't' };
 const lin = () => ({ ...LIN, id: `u-${(users_ += 1)}` });
 
@@ -170,8 +172,9 @@ async function home(
     // each status read, answered as this settles, in place of `statuses`, `held`, `jobs` and `jobHeld`; with it, a read
     // or retry of any save's job is answered (its job id is the post's), not only of JOB's
     answer?: (read: Read) => Promise<IngestionStatus | Job | 'fail' | 'gone'>;
-    // each request once the page is up, its method and whole path, before it is routed (an unknown one included)
-    seen?: (method: string, path: string) => void;
+    // each request once the page is up, its method and its url as the page asked it (the /api/v1 prefix included),
+    // before it is routed (an unknown one included)
+    seen?: (method: string, url: string) => void;
   } = {},
 ) {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.UTC(2026, 11, 3) });
@@ -179,6 +182,8 @@ async function home(
   let checksOut = 0; // GET /auth/me requests the page has not had answered nor given up
   let checks = 0; // GET /auth/me requests once the page is up
   let requests = 0; // every request once the page is up
+  let inMs = { at: Number.NaN, n: 0 }; // the requests asked in the latest millisecond any was (the test's clock)
+  let runaway = false; // more than RUNAWAY of them
   let hangReads = false; // status reads that never answer (until given up)
   const posts: Sent[] = [];
   const gets: string[] = [];
@@ -216,7 +221,16 @@ async function home(
     const path = url.replace('/api/v1', '');
     const method = init?.method ?? 'GET';
     if (started) requests += 1;
-    if (started) seen?.(method, path);
+    if (started) {
+      inMs = Date.now() === inMs.at ? { at: inMs.at, n: inMs.n + 1 } : { at: Date.now(), n: 1 };
+      // asked again at once without end (each read made again as it fails), the case would never go on and the process
+      // would run out of memory: past RUNAWAY none is answered, and the case fails at its next wait, by an assertion
+      if (inMs.n > RUNAWAY) {
+        runaway = true;
+        return new Promise<Response>(() => {});
+      }
+    }
+    if (started) seen?.(method, url);
     if (path === '/auth/me') {
       if (started) {
         const given = new Promise<never>((_, reject) =>
@@ -378,6 +392,7 @@ async function home(
   const wait = async (ms: number) => {
     await act(async () => t.mock.timers.tick(ms));
     await settle();
+    assert.equal(runaway, false, `over ${RUNAWAY} requests in one millisecond: asked again at once without end`);
   };
   /** The clock moved on, no timer run. */
   const later = (ms: number) => act(async () => t.mock.timers.setTime(Date.now() + ms));
@@ -9503,17 +9518,25 @@ async function interleaved(t: TestContext, seed: number, steps = 40): Promise<st
         begun.push({ kind: read.kind, n: n ?? 0 });
       }),
     meWait: () => (me === 'same' ? Promise.resolve() : Promise.reject(new Error('no answer'))),
-    // a request of a save or a job is one of the four the page makes, of a save made, its path whole (closing C01)
-    seen: (method, path) => {
-      if (!/^\/(ingestions|jobs)\b/.test(path)) return;
-      const n = saves.get(/^\/(?:ingestions|jobs)\/([^/]+)/.exec(path)?.[1] ?? '') ?? 0;
+    // each request asked under /api/v1, once; one of a save or a job, wherever it names one, is one of the four the
+    // page makes, of a save made, its url whole (closing C01; final diff review F01: the url as asked, an id of no
+    // save made not taken for save 0's)
+    seen: (method, url) => {
+      const n = saves.get(/^\/api\/v1\/(?:ingestions|jobs)\/([^/]+)/.exec(url)?.[1] ?? '');
       const known = [
-        `POST /ingestions`,
-        `GET /ingestions/${save(n)}`,
-        `GET /jobs/${jobOf(n)}`,
-        `POST /jobs/${jobOf(n)}/retry`,
+        `POST /api/v1/ingestions`,
+        ...(n === undefined
+          ? []
+          : [
+              `GET /api/v1/ingestions/${save(n)}`,
+              `GET /api/v1/jobs/${jobOf(n)}`,
+              `POST /api/v1/jobs/${jobOf(n)}/retry`,
+            ]),
       ];
-      if (!known.includes(`${method} ${path}`)) broken.push(`a request ${method} ${path} (${log.join(' ')})`);
+      const fits = /\/(ingestions|jobs)\b/.test(url)
+        ? known.includes(`${method} ${url}`)
+        : url.startsWith('/api/v1/') && !url.slice('/api/v1'.length).includes('/api/');
+      if (!fits) broken.push(`a request ${method} ${url} (${log.join(' ')})`);
     },
     retried: (_, path) => {
       const status = pick([202, 202, 409, 404] as const);
@@ -10141,10 +10164,12 @@ for (const second of [202, 409] as const) {
     await act(async () => retry()?.click()); // the latest save's, shown first: queued, its recheck to read its save
     await settle();
     assert.equal(keptReceipts()[0]?.recheck, 'save');
+    assert.equal(keptReceipts()[0]?.retrying, false, 'answered 202: not left retrying (structure round 3 R3-F02)');
     const other = retry();
     assert.ok(other, 'the first save’s retry still offered');
     await act(async () => other.click());
     await settle();
+    if (second === 202) assert.equal(keptReceipts()[1]?.retrying, false, 'the second answered 202: nor that one');
     assert.deepEqual(paths, [`/jobs/${jobOf(2)}/retry`, `/jobs/${jobOf(1)}/retry`], 'each asks its own job');
     assert.equal(retry() === null, true, 'none offered again while rechecked');
     await page.wait(0); // no clock moved, the home page not shown again
