@@ -1,11 +1,11 @@
 {
   "format_version": "2.0",
   "spec_version": "2.1",
-  "created_at": "2026-12-18T10:45:37Z",
+  "created_at": "2026-12-18T11:17:30Z",
   "root": "techvault-devkit",
   "self_hash_excluded": true,
   "file_count": 288,
-  "total_bytes": 14954876,
+  "total_bytes": 14957602,
   "files": [
     {
       "path": ".gitignore",
@@ -744,8 +744,8 @@
     },
     {
       "path": "docs/26_ADR.md",
-      "bytes": 521160,
-      "sha256": "d0c6ea1142248781bba26071459981bc4538c0969c7dc3949882bc64d65b81da"
+      "bytes": 523392,
+      "sha256": "c8398e6bbb6447927e19f74b41b3fecc2b9237c87fb12a7f1bb215a0183f95d4"
     },
     {
       "path": "docs/27_RELEASE_CHECKLIST.md",
@@ -759,8 +759,8 @@
     },
     {
       "path": "docs/29_REVIEW_CHANGELOG.md",
-      "bytes": 42358,
-      "sha256": "e0ba0e887453d25b2c7e61b43f7cf0d71c954eac7568ed7d3119e3865e9c34b0"
+      "bytes": 42852,
+      "sha256": "4ec218da8813714e7dc2fd446678cc0db158861606e6eaaf314af2542f8d3f06"
     },
     {
       "path": "docs/30_SOURCES.md",
