@@ -129,3 +129,40 @@ ADR-058 第 2、3、4、6 条与验收随之修改。
 2. C-F02：持锁的事务提交以前取一个严格更晚的数据库时刻（例如 `clock_timestamp()` 再取一次），断言写回以后的 `updated_at` 不早于它；建版本与失败到底两种写回都这样断言。
 
 本片的结论：BLOCKED（第 1–3 轮的 24 条高、中级意见都成立、都已修复，没有误报；收口复核的 2 条都是用例缺口，产品代码没有新的意见）。
+
+## 修复分支 `agent/T007-extract-job-fix`（C-F01、C-F02，2026-12-14）
+
+按 BLOCKED 的标准处理办法（向人提议的 D4，还在等人回复）：修复分支从 `2aeaa25a` 开出，单独审核修复的差异，轮数上限照旧。收口复核的两条都只涉及用例，产品代码不改。
+
+**修复 `34ea4e27`**（只改 `tests/security/test_extract_job.py` 与 ADR-058 的验收，另重新生成 `MANIFEST.json`）：
+- C-F01：`attrs.folded` 是 1、字符串、`false` 的三个反例照收口复核的建议，同时把那一段记进清洗记录的 `folded`，只剩值不对；新加对照用例：同一段以 `true` 折叠、记进 `folded` 的回答照样收下，版本里这一段是折叠的段落、记在 `folded` 里。关注推广折叠的正例另断言存下的 `attrs.folded` 是 `true`（布尔值，不是 1）。
+- C-F02：持锁的事务给资源写下时刻以后，在放开资源以前再取一个严格更晚的数据库时刻（`clock_timestamp()`），断言建版本与失败到底两种写回以后，资源的 `updated_at` 不早于它。写回不写时刻时，留下的是持锁事务写的更早的时刻，断言不通过。
+
+证明（`reports/runtime/t007s5-fix/`；`tests.patch` SHA-256 `a2df7b66c9c8f94fa0c732ea0a6a5f82326f3f54dc693af37c7c097443f1396b`，`code.patch`（ADR）SHA-256 `7c9e7263e1835915929a4398a7cb43abf26cccbd9c4a7dc6bf1b988dee2592b8`，`mutants.py` SHA-256 `b634024114b2b7ee8c81a1a499e51c8373dd9af2c0c442e4ff82bec546d0fcf3`，`run.sh` SHA-256 `cfcba6c3ffaab64aede472b595497d901ef51bf339c85112efa7ad102e453436`；输出 `run.out` SHA-256 `ec62890c3ae5ffb5b252a87657f1f55921248cc6f41ecb2f363f198df9103ac7`；提交里用例与 ADR 的改动与两个补丁逐字节相同，`MANIFEST.json` 是重新生成的）：
+1. 修复以前的缺口不重跑：`2aeaa25a` 的代码与用例同 `01b0d7bf`（`run.sh` 核对两者在 `backend`、`tests` 下没有差异），那里“折叠可以是任何值”与两个“不写时刻”的变异体存活，日志见上面“收口复核”一节。
+2. 加上新用例，6 个变异体都被 `tests/security/test_extract_job.py` 一个文件杀掉（`mutants.log`，SHA-256 `7b919ff764c940f5ecffe1c43e51931d4227b0e6b7d20db30c8990532a9bdd53`）：收口复核的 3 个（折叠可以是任何值；建版本、失败到底不写时刻），第 3 轮同一规则的 3 个（任何块都能折叠；建版本、失败到底用事务开始的时刻）。
+3. `tests/security/test_extract_job.py` 111 个通过（多了对照用例）；ruff、格式、mypy 通过；manifest、`gen_docs.py --check` 通过。只改了一个用例文件与 ADR，没有跑别的测试集。
+
+### 修复分支第 1 轮：1 中 1 低，都已修复
+
+审核 `2aeaa25a..b9b0aaa0`（xhigh，gpt-6.3-astra：审核目录 `codex-review-20261215T034820Z-r1.9Nz82H` 里 `codex.log` 的 `model:` 行）。`reports/runtime/t007-review/t007s5fix-r1.json`（`review.json` 的副本，SHA-256 `af2dae8ad3b896940c3ddbb28e603171f5937e5572bc83b9690c8a23c2290d3f`）：要修改，0 高 1 中 1 低。结论里写明 C-F02 的两条写回路径都能识别不写时刻与用事务开始的时刻。都核实成立：
+
+- **F01（中）换掉旧反例以后，没记在清单里的非法值没人守了。** 核实：三个反例都改成记在 `folded` 里以后，把检查改成只看值是 `true` 的块（`block["attrs"].get("folded") is True`），新反例仍因清单对不上而被拒，对照与正例也通过，但“非法值、没记在清单里”的回答会被收下，正是第 3 轮 R3-F05 的原始场景。修复：两种反例都留：第 3 轮的三个（没记在清单里）与收口复核的三个（记在清单里、只有值不对）。
+- **F02（低）记录漏写了修复提交里重新生成的 `MANIFEST.json`。** 修复：上一节的说法改成“另重新生成 `MANIFEST.json`”“提交里用例与 ADR 的改动与两个补丁逐字节相同”。
+
+**修复 `1ac0e5d4`**。证明（`reports/runtime/t007s5-fix/r1/`；`tests.patch` SHA-256 `7aceb63576791e67a38d7b12f82727c07987d4079a26b093d9ea0212cbd34e6f`，`code.patch`（ADR）SHA-256 `378ff9a6d51919ffb46120adef8e05750a9fcea0c46a9c68c636fda0f907c758`，`mutants.py` SHA-256 `a14f2a5a83778270276c8cb256f5b5b29911508b10c419d59b1106d1289d5a2f`，`run-r1.sh` SHA-256 `fa8335895b52af228b029b3f42d803186c561f3ae94789ad3297044f4c2429a0`；输出 `run-r1.out` SHA-256 `8bd2f30ed1076881f9bd13d2a9aadbb8f4af6b565d831854d9c7d993bc9b872a`；提交里用例与 ADR 的改动与两个补丁逐字节相同，`MANIFEST.json` 是重新生成的）：
+1. 在 `b9b0aaa0` 的用例上，“只看值是 `true` 的块”的变异体存活（`gap-before.log`，SHA-256 `d152332422ba004499fb29a95a886077131c3237d646797277827034eeed956a`）。
+2. 加上本轮的用例，它与修复时的 6 个共 7 个都被 `tests/security/test_extract_job.py` 杀掉（`mutants.log`，SHA-256 `be7b4e1d3397d46d92ac4c737d7dd9b02d80ac371f94f6dec72fea96428edc07`）。
+3. `tests/security/test_extract_job.py` 114 个通过；ruff、格式、mypy 通过；manifest 通过。
+
+### 修复分支第 2 轮：通过（0 高 0 中 1 低）
+
+审核 `2aeaa25a..9af7dae1`（xhigh，gpt-6.3-astra：审核目录 `codex-review-20261215T041522Z-r2.PzqLum` 里 `codex.log` 的 `model:` 行）。`reports/runtime/t007-review/t007s5fix-r2.json`（`review.json` 的副本，SHA-256 `9984f51d0a369e42cce127d728316146826451951fb118611e7c4149c331fbd9`）：可以合并，0 高 0 中 1 低。结论里写明两组折叠反例拦得住互补的校验错误，两条写回路径都识别得出漏写时刻与用事务开始的时刻；111、114 个用例数、四份补丁的 SHA-256 与 `MANIFEST.json` 都与提交相符。
+
+- **F01（低）成立：对照用例用字典相等核对折叠标记，`{"folded": 1} == {"folded": True}` 也成立。** 修复 `142ebe43`：另断言存下的值是布尔值（关注推广的正例已有同样的断言）。`tests/security/test_extract_job.py` 114 个通过，mypy 通过（`reports/runtime/t007s5-fix/r2-low.out`，SHA-256 `a7c5e87cbe51485bda30322788e9681d571e103cd73c478a389f6826c5011eaa`；改动 `r2-low.patch`，SHA-256 `354c7040208e44b6d87e96212a476bd3b9dea90dd3db3945cc0f6e963de1f6f2`，与提交逐字节相同）。
+
+按 codex-review：这一轮没有高、中级问题，修复分支通过。两条跟进（不在本分支改，交给人）：
+1. 清单一致性在 `2aeaa25a` 以前就有的覆盖缺口：把 `_reported` 里清单的比较改成只比长度、忽略空清单或只比集合，现有的折叠用例都看不出。建议补：合法的 `true` 折叠却漏记、等长但 ID 不对、ID 重复、多段逆序的反例。
+2. 时刻用例只证明写回在锁住以后取时刻，分不出锁住以后调用的是 `clock_timestamp()` 还是 `statement_timestamp()`；两条写回的 SQL 都明写着 ADR-058 指定的 `statement_timestamp()`。
+
+修复分支两轮依次 1、0 条中级。第 5 片连同本分支，按向人提议的 D4，等第 1 至 4 片落地以后一起开 PR。

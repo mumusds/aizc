@@ -5,7 +5,8 @@
 value as it writes them, the body exactly Content-Length long and then the record's end. It gives the URI the page came
 from (as fetch.request_uri writes it: a % that starts no escape in its path or query taken as the fetch sent it), when
 it was fetched (WARC-Date, as the fetch job writes it: ADR-058 point 5), its media type and charset as the reply named
-them, and the body; anything else is NotAPage, with a fixed code.
+them (a charset that is no token is written as a quoted string, its " and \\ escaped: read unescaped), and the body;
+anything else is NotAPage, with a fixed code.
 
 `encoding` takes the steps of the WHATWG encoding sniffing algorithm a server can take: a byte order mark, then the
 reply's charset, then the HTML standard's prescan of the first 1024 bytes (a <meta>, failing that an XML declaration),
@@ -16,6 +17,7 @@ become U+FFFD.
 """
 
 import codecs
+import ipaddress
 import re
 from datetime import datetime
 from typing import NamedTuple, cast
@@ -26,11 +28,16 @@ HTML = frozenset({"text/html", "application/xhtml+xml"})
 BOMS = ((codecs.BOM_UTF8, "UTF-8"), (codecs.BOM_UTF16_BE, "UTF-16BE"), (codecs.BOM_UTF16_LE, "UTF-16LE"))
 PRESCAN = 1024
 _LOWER = r"[!#$%&'*+\-.^_`|~0-9a-z]+"  # an RFC 9110 token as fetch.MEDIA_TYPE has it, lowercased
-_CHARSET = r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+"  # a token, as warc_record writes a charset
+_CHARSET = r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+"  # a token, as warc_record writes a charset that is one
+_QUOTED = r'(?:[ !#-\[\]-~]|\\[\\"])+'  # else a quoted string: visible ASCII and spaces, " and \ escaped
+_ESCAPED = re.compile(r'\\([\\"])')  # a quoted-pair in it
 _LONE_PERCENT = re.compile(r"%(?![0-9A-Fa-f]{2})")
 # The URI fetch.request_uri writes: http or https, a host (a name or address, an IPv6 address in brackets) with a port
 # or none and no user information, a path, a query or none, no fragment.
-TARGET = re.compile(r"(?P<origin>https?://(?:\[[^/?#@\]]+\]|[^/?#@:\[\]]+)(?::[0-9]+)?)(?P<rest>/[^?#]*(?:\?[^#]*)?)")
+TARGET = re.compile(
+    r"(?P<origin>https?://(?:\[(?P<address>[^/?#@\]]+)\]|[^/?#@:\[\]]+)(?::(?P<port>[0-9]+))?)"
+    r"(?P<rest>/[^?#]*(?:\?[^#]*)?)"
+)
 # The head warc_record writes, line by line (ASCII; the body's length is checked against the body).
 HEAD = re.compile(
     r"WARC/1\.1\r\n"
@@ -38,7 +45,7 @@ HEAD = re.compile(
     r"WARC-Record-ID: <urn:uuid:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}>\r\n"
     r"WARC-Date: (?P<date>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z)\r\n"
     r"WARC-Target-URI: (?P<uri>[!-~]+)\r\n"
-    rf"Content-Type: (?P<media>{_LOWER}/{_LOWER})(?:; charset=(?P<charset>{_CHARSET}))?\r\n"
+    rf'Content-Type: (?P<media>{_LOWER}/{_LOWER})(?:; charset=(?:(?P<charset>{_CHARSET})|"(?P<quoted>{_QUOTED})"))?\r\n'
     r"Content-Length: (?P<length>0|[1-9][0-9]*)"
 )
 # The WHATWG Encoding standard's encodings (https://encoding.spec.whatwg.org/encodings.json): each one's Python codec
@@ -132,14 +139,25 @@ def read_record(record: bytes) -> Captured:
     uri = found["uri"]
     if not _moment(found["date"]) or not _target(uri):
         raise NotAPage("WARC_INVALID")
-    return Captured(uri, found["media"], found["charset"], rest[:-4], found["date"])
+    charset = found["charset"]
+    if found["quoted"] is not None:
+        charset = _ESCAPED.sub(r"\1", found["quoted"])
+        if re.fullmatch(_CHARSET, charset):  # warc_record quotes a name only when it is no token
+            raise NotAPage("WARC_INVALID")
+    return Captured(uri, found["media"], charset, rest[:-4], found["date"])
 
 
 def _target(uri: str) -> bool:
     """Whether `uri` is one fetch.request_uri writes (TARGET): an absolute URI by RFC 3986 once each % in its path or
     query that starts no escape is taken as "%25" (source_uri: fetch.PATH_SAFE keeps such a % as the address had it,
-    the server took it, and warc_record wrote it so; ADR-050 point 3). Its host is checked as it is."""
-    return TARGET.fullmatch(uri) is not None and absolute_uri(source_uri(uri))
+    the server took it, and warc_record wrote it so; ADR-050 point 3). Its host is checked as it is; in brackets only an
+    IPv6 address (no IPvFuture, which request_uri never writes; absolute_uri takes no zone), and a port only as
+    request_uri writes one, 1 to 65535 with no leading 0 (C-F02)."""
+    found = TARGET.fullmatch(uri)
+    if found is None or not absolute_uri(source_uri(uri)):
+        return False
+    port = found["port"]
+    return _ipv6(found["address"]) and (port is None or (port[0] != "0" and len(port) <= 5 and int(port) <= 65_535))
 
 
 def source_uri(uri: str) -> str:
@@ -148,6 +166,17 @@ def source_uri(uri: str) -> str:
     are (ADR-058 point 4)."""
     found = TARGET.fullmatch(uri)
     return uri if found is None else found["origin"] + _LONE_PERCENT.sub("%25", found["rest"])
+
+
+def _ipv6(address: str | None) -> bool:
+    """Whether a host in brackets is an IPv6 address (None: the host is not in brackets)."""
+    if address is None:
+        return True
+    try:
+        ipaddress.IPv6Address(address)
+    except ValueError:
+        return False
+    return True
 
 
 def _moment(value: str) -> bool:

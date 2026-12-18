@@ -496,7 +496,7 @@ def test_the_walk_reads_no_block_past_the_limit() -> None:
 
 def _lines_walked(doc: dict[str, Any]) -> int:
     """How many lines of canonical.walk ran while `checked` refused the document (sys.settrace: a count, not a time)."""
-    walk_code, count = canonical.walk.__code__, 0
+    walk_code, count, found = canonical.walk.__code__, 0, sys.gettrace()
 
     def tracer(frame: FrameType, event: str, arg: Any) -> Any:
         nonlocal count
@@ -510,9 +510,34 @@ def _lines_walked(doc: dict[str, Any]) -> int:
         with pytest.raises(Invalid) as caught:
             canonical.checked(doc)
     finally:
-        sys.settrace(None)
+        sys.settrace(found)  # the tracer the thread had (a debugger, coverage) back, not none (CLOSE-02)
     assert caught.value.code == "AST_LIMIT_EXCEEDED"
     return count
+
+
+def test_the_line_count_puts_back_the_tracer_it_found() -> None:
+    # closing check CLOSE-02: a tracer installed before the probe still gets the events after it
+    seen: list[str] = []
+
+    def outer(frame: FrameType, event: str, arg: Any) -> Any:
+        seen.append(frame.f_code.co_name)
+        return None
+
+    def after_the_probe() -> None:
+        pass
+
+    doc = copy.deepcopy(FIXTURE)
+    doc["blocks"] = [block("paragraph", "叶")] * 20_001
+    previous = sys.gettrace()
+    sys.settrace(outer)
+    try:
+        _lines_walked(doc)
+        left = sys.gettrace()
+        after_the_probe()
+    finally:
+        sys.settrace(previous)
+    assert left is outer
+    assert "after_the_probe" in seen
 
 
 @pytest.mark.parametrize("where", ["top", "nested"])
@@ -528,6 +553,112 @@ def test_the_walk_stops_at_the_same_place_whatever_lies_past_the_limit(where: st
         return doc
 
     assert _lines_walked(wide(30_000)) == _lines_walked(wide(60_000))
+
+
+class Uncomparable:
+    """Past the limit, where nothing is read: compared with anything (`{} in children`), it fails the test."""
+
+    def __eq__(self, other: object) -> bool:
+        raise AssertionError("compared past the limit")
+
+    __ne__ = __eq__
+
+
+BAD = ["None", "a block that fails a comparison", "a block with no list of children", "a block with no children"]
+
+
+def bad_block(bad: str, parent: Any = None) -> Any:
+    """What lies past a limit: no block at all, a block that fails any comparison, a block whose children are no list
+    (review R3-01), a block with no children at all (review R4-02), or its own parent."""
+    if bad == "None":
+        return None
+    if bad == "a block that fails a comparison":
+        return Uncomparable()
+    if bad == "a block with no list of children":
+        return block("paragraph", "坏", children=None)
+    if bad == "a block with no children":
+        return {key: value for key, value in block("paragraph", "坏").items() if key != "children"}
+    return parent
+
+
+@pytest.mark.parametrize("bad", BAD)
+@pytest.mark.parametrize("where", ["top", "nested"])
+def test_a_bad_block_past_the_limit_is_never_looked_at(where: str, bad: str) -> None:
+    # closing check CLOSE-01: past the limit nothing is read, not by a scan of a whole level either (`None in
+    # children`, `{} in children` run in C: a line count does not see them, and a None no scan for something else,
+    # review R1-01); the refusal is the limit's, not the bad block's
+    siblings: list[Any] = [block("paragraph", "叶")] * 30_000 + [bad_block(bad)]
+    doc = copy.deepcopy(FIXTURE)
+    doc["blocks"] = siblings if where == "top" else [block("list", "", id="b_wide", children=siblings)]
+    assert code(lambda: canonical.checked(doc)) == canonical.LIMIT
+
+
+@pytest.mark.parametrize("bad", ["None", "a block with no list of children", "a block with no children"])
+@pytest.mark.parametrize("where", ["top", "nested"])
+def test_a_bad_first_block_of_a_level_past_the_limit_is_refused_for_what_it_is(where: str, bad: str) -> None:
+    # the walk reads block by block (ADR-054 point 3): a bad block before the limit is refused for what it is, though
+    # its level holds more blocks than the limit; no count of a whole level comes first (review R3, a follow-up)
+    siblings: list[Any] = [bad_block(bad)] + [block("paragraph", "叶")] * 30_000
+    doc = copy.deepcopy(FIXTURE)
+    doc["blocks"] = siblings if where == "top" else [block("list", "", id="b_wide", children=siblings)]
+    assert code(lambda: canonical.checked(doc)) == canonical.INVALID
+
+
+PAST = ["a block past the 20,000th", "a child past the 20,000th", "a block 33 levels down"]
+
+
+@pytest.mark.parametrize(
+    ("where", "bad"),
+    [(where, bad) for where in PAST for bad in BAD] + [(where, "its own parent") for where in PAST[1:]],
+)
+def test_the_first_block_past_a_limit_is_refused_by_it_whatever_it_is(where: str, bad: str) -> None:
+    # review R1-02, R2-01, R3-01: the block that first goes past a limit is past it, so nothing is done with it, not
+    # even a comparison, a look at its children or among its ancestors: the limit refuses it even when it is no block
+    # at all, has no list of children, or is its own parent
+    leaf = block("paragraph", "叶")
+    doc = copy.deepcopy(FIXTURE)
+    parent: Any = None
+    if where == "a block past the 20,000th":
+        level = doc["blocks"] = [leaf] * canonical.MAX_BLOCKS
+    elif where == "a child past the 20,000th":
+        parent = block("list", "", id="b_wide", children=[leaf] * (canonical.MAX_BLOCKS - 1))
+        level, doc["blocks"] = parent["children"], [parent]
+    else:
+        top = parent = nested(canonical.MAX_DEPTH)
+        while parent["children"]:
+            parent = parent["children"][0]
+        level, doc["blocks"] = parent["children"], [top]
+    level.append(bad_block(bad, parent))
+    assert code(lambda: canonical.checked(doc)) == canonical.LIMIT
+
+
+AFTER = ["subtrees that fill the count, at the top", "subtrees that fill the count, in a block",
+         "a subtree past the depth, at the top", "a subtree past the depth, in a block"]  # fmt: skip
+
+
+@pytest.mark.parametrize("bad", BAD)
+@pytest.mark.parametrize("where", AFTER)
+def test_a_bad_block_after_a_subtree_that_goes_past_a_limit_is_never_looked_at(where: str, bad: str) -> None:
+    # review R4-01: the bounds are on the walk in document order, across subtrees: once the blocks before it fill the
+    # count, or one of them is past the depth, a sibling after them is past the limit too, though its own level holds
+    # few blocks; nothing reads it first (no scan of a level up to the count, or up to what is left of it)
+    leaf = block("paragraph", "叶")
+
+    def wide(name: str, count: int) -> dict[str, Any]:
+        return block("list", "", id=name, children=[leaf] * count)
+
+    if where == "subtrees that fill the count, at the top":  # two lists of 1 + 9,999: 20,000 blocks before it
+        level: list[Any] = [wide("b_a", 9_999), wide("b_b", 9_999)]
+    elif where == "subtrees that fill the count, in a block":  # 1 + 10,000 + 9,999 = 20,000 blocks before it
+        level = [wide("b_a", 9_999), wide("b_b", 9_998)]
+    elif where == "a subtree past the depth, at the top":
+        level = [nested(canonical.MAX_DEPTH + 1)]
+    else:  # under the block at the top, its deepest block is 33 levels down
+        level = [nested(canonical.MAX_DEPTH)]
+    level.append(bad_block(bad))
+    doc = copy.deepcopy(FIXTURE)
+    doc["blocks"] = level if where.endswith("at the top") else [block("list", "", id="b_wide", children=level)]
+    assert code(lambda: canonical.checked(doc)) == canonical.LIMIT
 
 
 class Unreadable(list[Any]):

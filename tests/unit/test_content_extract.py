@@ -2,6 +2,7 @@
 recorded, which part is the body, the blocks its content becomes, their marks, ids and bounds. Every page cleaned here
 is checked as a Canonical AST (canonical.checked)."""
 
+import copy
 import json
 from pathlib import Path
 from typing import Any
@@ -109,10 +110,12 @@ BLOG = """<html lang="en-GB"><head><title>Vectors in Postgres</title><meta name=
 <img src="/pixel.gif" width="1" height="1"></article></main>
 <aside><h3>Related</h3><a href="/x">Other post</a></aside></div>
 <footer>Subscribe to the newsletter</footer></body></html>"""
-BLOG_GOLDEN = ["Vectors in Postgres", "pgvector stores embeddings next to rows.",
-               "It is not a separate database; queries stay in SQL.",
-               "SELECT id FROM items ORDER BY embedding <=> $1 LIMIT 5;", "HNSW trades memory for speed.",
-               "IVFFlat builds 102 times faster.", "Measure recall before tuning."]  # fmt: skip
+BLOG_BLOCKS = [("heading", "Vectors in Postgres"), ("paragraph", "pgvector stores embeddings next to rows."),
+               ("paragraph", "It is not a separate database; queries stay in SQL."),
+               ("code", "SELECT id FROM items ORDER BY embedding <=> $1 LIMIT 5;"), ("list", ""),
+               ("list_item", "HNSW trades memory for speed."), ("list_item", "IVFFlat builds 102 times faster."),
+               ("quote", ""), ("paragraph", "Measure recall before tuning.")]  # fmt: skip
+BLOG_GOLDEN = [text for _, text in BLOG_BLOCKS if text]
 BLOG_NOISE = [
     "Home",
     "About",
@@ -129,60 +132,173 @@ WECHAT = """<html><head><title>向量检索入门</title></head><body><div id="p
 <section><p><img data-src="https://mmbiz.example/x/640" src="data:image/gif;base64,R0lGOD"></p></section>
 <p>召回率不是<strong>越高越好</strong>，还要看延迟。</p><p><span>长按识别二维码关注我们</span></p></div>
 <div id="js_pc_qr_code"><p>微信扫一扫关注该公众号</p></div></div></body></html>"""
-WECHAT_GOLDEN = ["检索之前先把文本切块，每块不超过 512 个字。", "召回率不是越高越好，还要看延迟。"]
+WECHAT_BLOCKS = [("paragraph", "检索之前先把文本切块，每块不超过 512 个字。"), ("image", ""),
+                 ("src", "https://mmbiz.example/x/640"), ("paragraph", "召回率不是越高越好，还要看延迟。")]  # fmt: skip
+WECHAT_GOLDEN = [text for kind, text in WECHAT_BLOCKS if kind != "src" and text]
 WECHAT_NOISE = ["长按识别二维码关注我们", "微信扫一扫关注该公众号"]
 
 
+def visible(found: dict[str, Any] | list[dict[str, Any]]) -> list[tuple[str, str]]:
+    """What a reader sees unfolded, block by block in document order: every block's type and its own text, empty too
+    (a list, a divider, an image); after an image, its address, alt and caption, those it has (review R1 F03)."""
+    out: list[tuple[str, str]] = []
+    for block in canonical.walk(found["blocks"] if isinstance(found, dict) else found):
+        if block["attrs"].get("folded"):
+            continue
+        out.append((block["type"], block["text"]))
+        if block["type"] == "image":
+            out += [(key, block["attrs"][key]) for key in ("src", "alt", "caption") if block["attrs"].get(key)]
+    return out
+
+
+def texts(seen: list[tuple[str, str]]) -> list[str]:
+    """What of it is read as text: every block's own text (an image's too), an image's alt and caption."""
+    return [text for kind, text in seen if kind != "src" and text]
+
+
 @pytest.mark.parametrize(
-    ("html", "golden", "noise", "images"),
-    [(BLOG, BLOG_GOLDEN, BLOG_NOISE, []), (WECHAT, WECHAT_GOLDEN, WECHAT_NOISE, ["https://mmbiz.example/x/640"])],
+    ("html", "expected"),
+    [(BLOG, BLOG_BLOCKS), (WECHAT, WECHAT_BLOCKS)],
     ids=["a blog", "a WeChat article, its body hidden by a style"],
 )  # fmt: skip
-def test_body_retention_is_whole_and_no_noise_is_shown(
-    html: str, golden: list[str], noise: list[str], images: list[str]
-) -> None:
+def test_body_retention_is_whole_and_no_noise_is_shown(html: str, expected: list[tuple[str, str]]) -> None:
     """docs/10 section 5: retention = golden characters kept / golden characters; residue = noise characters shown /
     characters shown (docs/19: retention at least 99 %, residue at most 1 %; on these samples, all and none). Block by
-    block, what is shown is the golden text in its order and nothing else, and the images are the body's (R8-F03)."""
-    found = cleaned(html)
-    seen = shown(found)
-    lines = set(seen.split("\n"))
-    assert sum(len(g) for g in golden if g in lines) / sum(len(g) for g in golden) == 1.0
-    assert residue(noise, golden, seen) == 0.0
-    assert seen.split("\n") == golden
-    assert [b["attrs"]["src"] for b in canonical.walk(found["blocks"]) if b["type"] == "image"] == images
+    block in document order, what is shown is the golden blocks and nothing else: each one's type and text, each image
+    where it is (R8-F03; block boundaries and images in place, closing check C-F05)."""
+    seen = visible(cleaned(html))
+    golden, shown_texts = texts(expected), texts(seen)
+    assert sum(len(g) for g in golden if g in shown_texts) / sum(len(g) for g in golden) == 1.0
+    assert residue(golden, shown_texts) == 0.0
+    assert seen == expected
 
 
-def residue(noise: list[str], golden: list[str], seen: str) -> float:
-    """Noise characters shown / characters shown (docs/10 section 5): a noise character is shown when a run of 4 of
-    the noise's characters it is in is shown outside the golden text, whitespace collapsed to one space (a noise split
-    over blocks or lines, or shown in part, is still found; a run the golden text holds, " to " say, is not noise)."""
-    rest = " ".join(seen.split())
-    for each in golden:
-        rest = rest.replace(" ".join(each.split()), "\0")
-    count = 0
-    for each in noise:
-        text = " ".join(each.split())
-        covered = {n for i in range(len(text) - 3) if text[i : i + 4] in rest for n in range(i, i + 4)}
-        count += len(covered) if len(text) >= 4 else len(text) * (text in rest)
-    return count / len(seen)
+def _squeezed(text: str) -> str:
+    return "".join(text.split())  # whitespace of any kind (U+00A0, U+3000 too) left out
+
+
+def residue(golden: list[str], seen: list[str]) -> float:
+    """Noise characters shown / characters shown (docs/10 section 5), whitespace not counted: the blocks `seen` read
+    on one after another, a character shown is noise when the golden text, matched to them in order, does not account
+    for it, whatever noise it is: the characters shown less the most the golden text accounts for (_accounted). Golden
+    text split over blocks, or with something shown between its parts, is the golden text's; a noise split, shown in
+    part or twice counts each character shown; with all the golden text shown (retention, checked with it) the count
+    is what is shown besides it (R8-F03, closing check C-F05; review R1 F04, R2 F03, R3 F02, R4 F01)."""
+    joined = "".join(map(_squeezed, seen))
+    if not joined:  # nothing shown but whitespace (a code block of spaces, an image with no text): no noise (R5 F01)
+        return 0.0
+    return (len(joined) - _accounted("".join(map(_squeezed, golden)), joined)) / len(joined)
+
+
+def _accounted(golden: str, shown: str) -> int:
+    """The most characters of `shown` the golden text accounts for, matched in order: the length of their longest
+    common subsequence (review R4 F01: difflib matches greedily, not the most, and took golden text for noise)."""
+    best = [0] * (len(shown) + 1)  # best[j]: for the golden text read so far and shown[:j]
+    for char in golden:
+        diagonal = 0  # best[j - 1] before this character of the golden text
+        for j, seen in enumerate(shown, 1):
+            above = best[j]
+            best[j] = diagonal + 1 if char == seen else max(above, best[j - 1])
+            diagonal = above
+    return best[-1]
 
 
 @pytest.mark.parametrize(
-    ("html", "golden", "noise", "added", "count"),
-    [(BLOG, BLOG_GOLDEN, BLOG_NOISE, "Buy our\ncourse", 14), (BLOG, BLOG_GOLDEN, BLOG_NOISE, "Buy our", 7),
-     (WECHAT, WECHAT_GOLDEN, WECHAT_NOISE, "长按识别二维码\n关注我们", 11),
-     (WECHAT, WECHAT_GOLDEN, WECHAT_NOISE, "长按识别", 4)],
-    ids=["a blog's, split", "a blog's, in part", "a WeChat article's, split", "a WeChat article's, in part"],
+    ("html", "golden", "added", "count"),
+    [(BLOG, BLOG_GOLDEN, ["Buy our\ncourse"], 12), (BLOG, BLOG_GOLDEN, ["Buy our"], 6),
+     (BLOG, BLOG_GOLDEN, ["Buy", "our course"], 12), (BLOG, BLOG_GOLDEN, ["Ho\nme"], 4),
+     (WECHAT, WECHAT_GOLDEN, ["长按识别二维码\n关注我们"], 11),
+     (WECHAT, WECHAT_GOLDEN, ["长按识别"], 4), (WECHAT, WECHAT_GOLDEN, ["长按\n识别"], 4),
+     (WECHAT, WECHAT_GOLDEN, ["长按", "识别"], 4), (BLOG, BLOG_GOLDEN, ["Home", "Home"], 8)],
+    ids=["a blog's, split", "a blog's, in part", "a blog's, over two blocks", "a blog's, 4 split in a block",
+         "a WeChat article's, split", "a WeChat article's, in part", "a WeChat article's, 4 split in a block",
+         "a WeChat article's, 4 over two blocks", "a blog's, shown twice"],
 )  # fmt: skip
-def test_the_residue_counts_noise_split_over_lines_or_cut_short(
-    html: str, golden: list[str], noise: list[str], added: str, count: int
+def test_the_residue_counts_noise_split_over_lines_or_blocks_or_cut_short(
+    html: str, golden: list[str], added: list[str], count: int
 ) -> None:
-    """The residue the test above checks finds noise shown split over blocks, or only in part (R8-F03): with none
-    shown on the page, what is added is all of it."""
-    seen = shown(cleaned(html))
-    assert residue(noise, golden, seen) == 0.0
-    assert residue(noise, golden, f"{seen}\n{added}") == count / len(f"{seen}\n{added}")
+    """The residue the test above checks finds noise shown split over lines or blocks, or only in part (R8-F03,
+    closing check C-F05): with none shown on the page, what is added is all of it."""
+    seen = texts(visible(cleaned(html)))
+    assert residue(golden, seen) == 0.0
+    assert residue(golden, [*seen, *added]) == count / sum(len(_squeezed(text)) for text in [*seen, *added])
+
+
+@pytest.mark.parametrize(
+    ("html", "golden", "noise"),
+    [(BLOG, BLOG_GOLDEN, BLOG_NOISE), (WECHAT, WECHAT_GOLDEN, WECHAT_NOISE)],
+    ids=["a blog", "a WeChat article"],
+)  # fmt: skip
+def test_the_residue_counts_each_noise_wherever_it_is_shown(html: str, golden: list[str], noise: list[str]) -> None:
+    """Review R3 F02: each of the sample's noises shown as a block of its own at each place among the blocks (before
+    the first and after the last too) counts all its characters, none of them taken for the golden text's."""
+    seen = texts(visible(cleaned(html)))
+    for each in noise:
+        for at in range(len(seen) + 1):
+            shown = [*seen[:at], each, *seen[at:]]
+            assert residue(golden, shown) == len(_squeezed(each)) / sum(map(len, map(_squeezed, shown))), (each, at)
+
+
+def test_the_check_by_blocks_sees_blocks_made_wrong() -> None:
+    """Blocks made wrong from the WeChat sample's, read through the same visible() (closing check C-F05, review R1
+    F03): the image moved to the end, the two paragraphs merged into one with a line break, a divider added, noise in
+    the image's own text. The block-by-block check sees each; the lines shown and the images alone see none of the
+    first three; the residue sees the noise."""
+    blocks = cleaned(WECHAT)["blocks"]
+    assert [(b["type"], b["attrs"].get("folded")) for b in blocks] == [
+        ("paragraph", None), ("image", None), ("paragraph", None), ("paragraph", True)
+    ]  # fmt: skip
+    assert visible(blocks) == WECHAT_BLOCKS
+    first, image, second, promotion = copy.deepcopy(blocks)
+    merged = {**copy.deepcopy(first), "text": f"{first['text']}\n{second['text']}"}
+    divider = {**copy.deepcopy(second), "type": "divider", "text": "", "attrs": {}}
+    noisy = {**copy.deepcopy(image), "text": "长按识别二维码关注我们"}
+    unseen = [[first, second, image, promotion], [merged, image, promotion], [first, image, divider, second, promotion]]
+    for wrong in [*unseen, [first, noisy, second, promotion]]:
+        assert visible(wrong) != WECHAT_BLOCKS
+    for wrong in unseen:
+        walked = [b for b in canonical.walk(wrong) if not b["attrs"].get("folded")]
+        lines = [line for b in walked if b["type"] != "image" for line in b["text"].split("\n") if line]
+        images = [b["attrs"]["src"] for b in walked if b["type"] == "image"]
+        assert (lines, images) == (WECHAT_GOLDEN, [image["attrs"]["src"]])
+    assert residue(WECHAT_GOLDEN, texts(visible([first, noisy, second, promotion]))) > 0
+
+
+def test_the_residue_does_not_count_the_golden_text_split_over_blocks() -> None:
+    # review R1 F04: the blog's third paragraph shown as two blocks, split between "separate" and "database": nothing
+    # is noise, though "separatedatabase" holds "ated" of "Related"; review R2 F03: split with a noise shown between
+    # its parts, only the noise is
+    seen = texts(visible(cleaned(BLOG)))
+    at = seen.index("It is not a separate database; queries stay in SQL.")
+    split = [*seen[:at], "It is not a separate", "database; queries stay in SQL.", *seen[at + 1 :]]
+    assert residue(BLOG_GOLDEN, split) == 0.0
+    noisy = [*seen[:at], "It is", "Home", "not a separate database; queries stay in SQL.", *seen[at + 1 :]]
+    assert residue(BLOG_GOLDEN, noisy) == 4 / sum(len(_squeezed(text)) for text in noisy)
+    # review R4 F01: noise shown at three places in a paragraph, parts of it the paragraph's letters ("Rela", "t",
+    # "ed" in "querie[Rela]s [t]st[ed]ay"): only the noise is, 7 of 225; and as small, 4 of 9
+    parted = ["It is not a separate database; querie", "Rela", "s ", "t", "st", "ed", "ay in SQL."]
+    assert residue(BLOG_GOLDEN, [*seen[:at], *parted, *seen[at + 1 :]]) == 7 / 225
+    assert residue(["10000"], ["10", "Home", "000"]) == 4 / 9
+    # the golden text shown only in part: a character shown accounts for one of the golden text, once, 4 of 6
+    assert residue(["10000"], ["10", "Home"]) == 4 / 6
+    # review R5 F02: in order: "a" shown after "bc" is not the golden text's (it comes before them there), 1 of 3; and
+    # nothing shown but whitespace is no noise (R5 F01)
+    assert residue(["abcde"], ["bc", "a"]) == 1 / 3
+    assert residue(["正文"], ["\u3000", " \n"]) == residue(["正文"], []) == 0.0
+
+
+@pytest.mark.parametrize("gap", [1, 2], ids=["each character after the next", "every other"])
+def test_the_residue_counts_a_noise_spread_inside_the_golden_text(gap: int) -> None:
+    # review R4 F01: each of the blog's noises shown a character at a time inside its golden text (shown as one
+    # block), a character after every `gap` of it, from every 11th place where it fits: only the noise is, though its
+    # letters are the golden text's too
+    whole = "".join(map(_squeezed, BLOG_GOLDEN))
+    for each in map(_squeezed, BLOG_NOISE):
+        for start in range(0, len(whole) - gap * (len(each) - 1) + 1, 11):  # the last character still in it (R5 F04)
+            at = [start + gap * k for k in range(len(each))]
+            parts = [whole[i:j] + char for i, j, char in zip([0, *at[:-1]], at, each, strict=True)]
+            shown = ["".join(parts) + whole[at[-1] :]]
+            assert residue(BLOG_GOLDEN, shown) == len(each) / (len(whole) + len(each)), (each, start)
 
 
 def test_the_blog_s_marks_code_and_metadata() -> None:
@@ -312,6 +428,30 @@ def test_the_blog_s_marks_code_and_metadata() -> None:
           ("paragraph", "后")]),
         ("<h1>如何<my-x>使用<img src='/i.png'>新的</my-x>接口</h1>",
          [("heading", "如何使用"), ("image", ""), ("heading", "新的接口")]),
+        ("<h1>如何<my-x>使用</my-x>接口</h1>", [("heading", "如何使用接口")]),
+        # one the page names its main inside a paragraph, in an inline element or not: still the body, alone
+        # (closing check C-F02)
+        ("<div>旁注<del><p><span role=main>正文内容很长</span></p></del>尾注</div>", [("paragraph", "正文内容很长")]),
+        ("<div>旁注<span><p><span role=main>正文内容很长</span></p></span>尾注</div>", [("paragraph", "正文内容很长")]),
+        ("<div>旁注<p><b role=main>正文内容很长</b></p>尾注</div>", [("paragraph", "正文内容很长")]),
+        # in a heading, the heading's text; in code, not: the code is read whole, as written (D11)
+        ("<div>旁注<h2><span role=main>正文内容很长</span></h2>尾注</div>", [("heading", "正文内容很长")]),
+        ("<div>旁注<pre><span role=main>正文  内容很长</span></pre>尾注</div>",
+         [("paragraph", "旁注"), ("code", "正文  内容很长"), ("paragraph", "尾注")]),
+        # in a quote, a list or a figure in a heading: not the heading's (a block that is no container in a heading is
+        # read outside it), a custom element in it a container (review R1 F01)
+        ("<h2>题<blockquote><p><span role=main>正文<follow-card>长按识别二维码关注我们</follow-card>结论内容</span></p>"
+         "</blockquote></h2>",
+         [("paragraph", "正文"), ("paragraph", "长按识别二维码关注我们"), ("paragraph", "结论内容")]),
+        ("<h2>题<ul><li><span role=main>正文内容很长</span></li></ul></h2>", [("paragraph", "正文内容很长")]),
+        ("<h2>题<figure><figcaption><span role=main>正文内容很长</span></figcaption></figure></h2>",
+         [("paragraph", "正文内容很长")]),
+        # a table in a heading as slice 4 reads one: one that holds data is a block of its own, outside the heading;
+        # one that lays out the page is containers, the heading's text (the S3 fix carried onto slice 4)
+        ("<div>旁注<h2><table><tr><td>甲</td><td><span role=main>正文内容很长很长很长</span></td></tr><tr><td>1</td>"
+         "<td>2</td></tr></table></h2>尾注</div>", [("paragraph", "正文内容很长很长很长")]),
+        ("<div>旁注<h2><table role=presentation><tr><td><span role=main>正文内容很长</span></td></tr></table></h2>尾注"
+         "</div>", [("heading", "正文内容很长")]),
         # text between two links is the part's, as text before and after them is
         ("<article><p><a href='/a'>甲</a>这里是正文的文字<a href='/b'>乙</a></p></article><main><p>短</p></main>",
          [("paragraph", "甲这里是正文的文字乙")]),
@@ -327,6 +467,91 @@ def test_the_blog_s_marks_code_and_metadata() -> None:
 )  # fmt: skip
 def test_the_body_is_the_part_of_the_page_that_holds_its_text(html: str, expected: list[Any]) -> None:
     assert blocks(html) == expected
+
+
+def test_a_main_the_page_names_inside_a_paragraph_keeps_the_marks_around_it() -> None:
+    # closing check C-F02: the body is the inline element; the deletion around it is still on its text
+    found = cleaned("<div>旁注<del><p><span role=main>正文内容很长</span></p></del>尾注</div>")["blocks"]
+    assert [(b["type"], b["text"], b["attrs"].get("marks")) for b in found] == [
+        ("paragraph", "正文内容很长", [{"type": "del", "start": 0, "end": 6}])
+    ]
+
+
+@pytest.mark.parametrize("level", [2, 3])
+def test_a_main_the_page_names_in_a_heading_is_a_heading_of_its_level(level: int) -> None:
+    # review R1 F01: the heading's level, not any
+    found = cleaned(f"<div>旁注<h{level}><span role=main>正文内容很长</span></h{level}>尾注</div>")["blocks"]
+    assert [(b["type"], b["text"], b["attrs"]) for b in found] == [("heading", "正文内容很长", {"level": level})]
+
+
+def test_a_main_the_page_names_around_a_list_s_items_is_read_as_the_list_s_own() -> None:
+    # review R1 F02: an inline element around items is the list's own, the page's main or not: the list it is in
+    # (ordered, its start), its items, what is not in one the item's before it, its mark on each
+    found = cleaned("<ol start=7><del role=main><li>甲</li>注<li>乙</li></del></ol>")["blocks"]
+    assert shape(found) == [("list", "", [("list_item", "甲", [("paragraph", "注")]), ("list_item", "乙")])]
+    assert found[0]["attrs"] == {"ordered": True, "start": 7}
+    deleted = [{"type": "del", "start": 0, "end": 1}]
+    assert [b["attrs"].get("marks") for b in canonical.walk(found)] == [None, deleted, deleted, deleted]
+    plain = cleaned("<ul><span role=main><li>甲</li>注<li>乙</li></span></ul>")["blocks"]
+    assert shape(plain) == [("list", "", [("list_item", "甲", [("paragraph", "注")]), ("list_item", "乙")])]
+    assert plain[0]["attrs"] == {"ordered": False}
+    # the list's items outside it are not the body's
+    among = cleaned("<ul><li>前</li><del role=main><li>甲</li>注<li>乙</li></del><li>后</li></ul>")["blocks"]
+    assert shape(among) == [("list", "", [("list_item", "甲", [("paragraph", "注")]), ("list_item", "乙")])]
+    # review R2 F04: loose in the list, holding no item, it is the list's too: an item of its own, its mark on it
+    loose = cleaned("<ol start=7><li>前</li><del role=main>独立正文</del><li>后</li></ol>")["blocks"]
+    assert shape(loose) == [("list", "", [("list_item", "", [("paragraph", "独立正文")])])]
+    assert loose[0]["attrs"] == {"ordered": True, "start": 7}
+    whole = [{"type": "del", "start": 0, "end": 4}]
+    assert [b["attrs"].get("marks") for b in canonical.walk(loose)] == [None, None, whole]
+    # review R3 F01: located at the main, the marked element it is in, as what is loose among items in it is
+    assert [b["origin"]["locator"] for b in canonical.walk(loose)][2] == "ol > del"
+
+
+def test_a_main_the_page_names_in_a_container_in_a_list_is_read_alone() -> None:
+    # review R2 F01: a block, container or custom element between the list and the main: the main is not the list's
+    # (as in an item), read alone, no list around it
+    for html in ["<ol start=7><li>前</li><my-card><span role=main>正文内容</span></my-card><li>后</li></ol>",
+                 "<ol start=7><li>前</li><div><span role=main>正文内容</span></div><li>后</li></ol>",
+                 "<ol start=7><li>前</li><li><span role=main>正文内容</span></li><li>后</li></ol>"]:  # fmt: skip
+        assert blocks(html) == [("paragraph", "正文内容")], html
+
+
+def test_a_main_in_a_marked_element_in_a_list_keeps_where_what_is_loose_is() -> None:
+    # review R2 F02: the main an unmarked element in a marked one in the list: what is not in an item is located at
+    # the marked element, as when the page names that element its main
+    def where(html: str) -> list[tuple[str, str, list[str]]]:
+        return [(b["text"], b["origin"]["locator"], [m["type"] for m in b["attrs"].get("marks", [])])
+                for b in canonical.walk(cleaned(html)["blocks"]) if b["type"] == "paragraph"]  # fmt: skip
+
+    inner = where("<ol start=7><del><span role=main><li>甲</li>注<li>乙</li></span></del></ol>")
+    assert inner == [("注", "ol > del", ["del"])]
+    assert inner == where("<ol start=7><del role=main><span><li>甲</li>注<li>乙</li></span></del></ol>")
+    # review R4 F02: two marked elements, the outer first: located at both, in the page's order, both marks on it
+    assert where("<ol start=7><del><sub role=main><li>甲</li>注<li>乙</li></sub></del></ol>") == [
+        ("注", "ol > del > sub", ["del", "sub"])
+    ]
+    assert where("<ol start=7><li>前</li><del><sub role=main>独立正文</sub></del><li>后</li></ol>") == [
+        ("独立正文", "ol > del > sub", ["del", "sub"])
+    ]
+    # review R5 F03: the main unmarked, two marked elements outside it: located at the nearest, both marks on it
+    assert where("<ol start=7><li>前</li><del><sub><span role=main>独立正文</span></sub></del><li>后</li></ol>") == [
+        ("独立正文", "ol > del > sub", ["del", "sub"])
+    ]
+
+
+@pytest.mark.parametrize(
+    "around", ["{}", "<span>{}</span>", "<span><b>{}</b></span>"], ids=["alone", "in a span", "in a span and a b"]
+)
+def test_a_custom_element_with_text_alone_is_a_container_and_a_promotion_in_it_is_folded(around: str) -> None:
+    # closing check C-F01: outside a heading a custom element parts the text around it, though it holds no block, in
+    # inline elements with no mark or not; only the promotion in it is folded, the body around it is shown
+    card = "<follow-card>长按识别二维码关注我们</follow-card>"
+    found = cleaned("<article>正文内容" + around.format(card) + "结论内容</article>")
+    assert shape(found["blocks"]) == [
+        ("paragraph", "正文内容"), ("paragraph", "长按识别二维码关注我们"), ("paragraph", "结论内容")
+    ]  # fmt: skip
+    assert shown(found) == "正文内容\n结论内容"
 
 
 @pytest.mark.parametrize(
@@ -777,6 +1002,19 @@ def test_an_item_in_a_marked_element_is_the_list_s_own_with_its_mark() -> None:
     assert marks == [None, None, None, deleted, deleted, deleted, None, linked]
 
 
+def test_what_is_not_in_an_item_in_a_marked_element_keeps_where_it_was() -> None:
+    """Read as a container's, it is where the page has it: in the marked element, each of several its own, one in
+    another too; what follows them is the list's (closing check C-F04)."""
+    found = cleaned("<ul><li>甲</li><del>删<li>乙</li>尾</del>后<del>二<sub>下<li>丙</li>标</sub>完</del></ul>")
+    where = [(b["text"], b["origin"]["locator"], [m["type"] for m in b["attrs"].get("marks", [])])
+             for b in canonical.walk(found["blocks"]) if b["type"] == "paragraph"]  # fmt: skip
+    assert where == [
+        ("删", "ul > del:nth-of-type(1)", ["del"]), ("尾", "ul > del:nth-of-type(1)", ["del"]), ("后", "ul", []),
+        ("二", "ul > del:nth-of-type(2)", ["del"]), ("下", "ul > del:nth-of-type(2) > sub", ["del", "sub"]),
+        ("标", "ul > del:nth-of-type(2) > sub", ["del", "sub"]), ("完", "ul > del:nth-of-type(2)", ["del"]),
+    ]  # fmt: skip
+
+
 @pytest.mark.parametrize(
     ("html", "raw", "language"),
     [
@@ -911,6 +1149,11 @@ def test_a_caption_that_holds_code_is_read_where_it_is_not_as_a_caption() -> Non
     plain = cleaned("<figure><img src='/a'><figcaption><p>图 <b>3</b></p></figcaption></figure>")
     assert [(b["type"], b["text"], b["attrs"].get("caption")) for b in plain["blocks"]] == [
         ("image", "", None), ("paragraph", "图 3", None),
+    ]  # fmt: skip
+    # a custom element is a container outside a heading, with text alone too (closing check C-F01)
+    custom = cleaned("<figure><img src='/a'><figcaption>图 3<my-note>见附录</my-note></figcaption></figure>")
+    assert [(b["type"], b["text"], b["attrs"].get("caption")) for b in custom["blocks"]] == [
+        ("image", "", None), ("paragraph", "图 3", None), ("paragraph", "见附录", None),
     ]  # fmt: skip
 
 
@@ -1158,6 +1401,14 @@ def test_the_nesting_bound_is_on_the_page_as_a_browser_builds_it(html: str, kind
     after that, not on html.parser's tree (R2-F10)."""
     found = [block for block in canonical.walk(cleaned(html)["blocks"]) if block["type"] == kind]
     assert len(found) == DOM_DEPTH + 1
+
+
+def test_lists_nested_straight_in_lists_to_the_page_s_bound_are_read_not_crashed() -> None:
+    # closing check C-F03: a list straight in a list costs the call stack no more than an element does: empty, there
+    # is nothing; with text at the bottom, the AST's depth refuses it
+    assert extracting.extract("<ul>" * DOM_DEPTH, URL)["blocks"] == []
+    limited("<ul>" * DOM_DEPTH + "x")
+    limited("<ul><li>a</li>" * (DOM_DEPTH - 1) + "<ul>x")  # the page's bound exactly, an item on each level (R1 F05)
 
 
 def test_blocks_nested_past_the_ast_s_depth_are_refused_not_cut_short() -> None:

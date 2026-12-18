@@ -5,14 +5,20 @@ processing. An attempt:
 
 1. reads the resource and its item: one gone, deleted, no longer an article, with an original already, or whose save
    was cancelled, is not fetched; its item ends succeeded (the link is there, as the save made it);
-2. counts the request (usage_counters fetch_requests, this month) in a transaction of its own, before anything is sent,
-   so attempts that fail count too; after the count (which may wait for another's), with the save's row locked, it
-   checks the job still holds its lease, so a cancel committed meanwhile sends nothing and counts nothing; a job an
-   administrator queued again after it failed for good takes its item back there (pipeline.reopen_fetch);
+2. counts the request (usage_counters fetch_requests, this month in UTC: MONTH) in a transaction of its own, before
+   anything is sent, so attempts that fail count too; after the count (which may wait for another's), with the save's
+   row locked, it checks the job still holds its lease, so a cancel committed meanwhile sends nothing and counts
+   nothing; a job an administrator queued again after it failed for good takes its item back there
+   (pipeline.reopen_fetch);
 3. fetches the item's link as written (ingestion_items.input_url, not the resource's original_url, which is rewritten
    for browsers: the fetcher judges an address as it was given, ADR-047 point 2) through app.fetch (and the egress
    proxy when one is set), within TIMEOUT; a final reply that is a video is not read (D09) and the item ends as when
-   nothing was fetched;
+   nothing was fetched. Before each request is written, the first and every redirect's, the job's row is taken and
+   its lease checked again, and held until the request is out (_leased): a cancel committed before sends nothing
+   more, and one that comes meanwhile waits for the request it could not stop. A lease the worker has found lost
+   sends nothing more either; the wait for the row is part of TIMEOUT, and one that outlasts it is a timeout. A
+   redirect to a video site's page (url_kind.json) is not followed: the item ends as for a video (D09). Whatever the
+   fetch ends with, nothing is written once the worker has found the lease lost;
 4. ends. A page is kept as one WARC 1.1 resource record (warc_record) and the resource points at it, its extract job
    queued (app.extracting, ADR-058), which ends the item, in the transaction that ends the job. A transient failure
    (TRANSIENT, TRANSIENT_STATUSES) waits for another attempt while attempts are left, at least as long as a 429 or
@@ -25,18 +31,21 @@ Every write first locks the save's row (pipeline.lock_save), the order cancelIng
 job's lease, so a write that comes after it is rolled back whole.
 """
 
+import contextlib
 import random
 import threading
+import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from uuid import UUID
 
 from sqlalchemy import Connection, Engine, text
+from sqlalchemy.exc import OperationalError
 
-from app import extracting, fetch, jobs, pipeline, storage, worker
+from app import extracting, fetch, jobs, links, pipeline, storage, worker
 from app.config import AppConfig
 from app.db import WORKSPACE_SETTING
 
@@ -46,6 +55,7 @@ WARC = "application/warc"
 TRANSIENT = frozenset({"connection_failed", "timed_out", "incomplete_reply", "unresolvable"})
 TRANSIENT_STATUSES = frozenset({408, 425, 429, 500, 502, 503, 504})
 TOKEN = frozenset("!#$%&'*+-.^_`|~0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")  # RFC 9110 5.6.2
+QUOTABLE = frozenset(map(chr, range(0x20, 0x7F)))  # in a quoted string: qdtext, and quoted-pair for " and \
 SPREAD = 0.5  # a retry's wait is its backoff times 1 to 1 + SPREAD
 spread: Callable[[], float] = random.random  # in [0, 1): where in that range (a test sets it)
 
@@ -68,10 +78,15 @@ ATTACH = text(
 # waits for it. The lease is checked after it, in a statement of its own (jobs.STILL_HELD), so the time a wait for
 # the row took is counted: as the worker's write-back does it (jobs.LOCK, then the check).
 LOCK_JOB = text("SELECT 1 FROM jobs WHERE workspace_id = :ws AND id = :id FOR SHARE")
+# How long a request's wait for the job's row may take (_leased): what is left of the fetch's time, in milliseconds.
+LOCK_WAIT = text("SELECT set_config('lock_timeout', :left, true)")
 UNWANTED = ("video/",)  # D09: a video's link is kept, its body not downloaded
+# The month an instant is counted in (MONTH, as COUNT writes it for now()): UTC's, whatever the session's time zone, as
+# a model call's tokens are (app.ai.egress.COUNT_TOKENS), so the metrics of one month are of the same instants.
+MONTH = "date_trunc('month', {} AT TIME ZONE 'UTC')::date"
 COUNT = text(
     """INSERT INTO usage_counters(workspace_id, period, metric, value)
-       VALUES (:ws, date_trunc('month', now())::date, 'fetch_requests', 1)
+       VALUES (:ws, date_trunc('month', now() AT TIME ZONE 'UTC')::date, 'fetch_requests', 1)
        ON CONFLICT (workspace_id, period, metric)
        DO UPDATE SET value = usage_counters.value + 1, updated_at = now()"""
 )
@@ -90,11 +105,15 @@ def fetchable(row: Any) -> bool:
 
 def warc_record(page: fetch.Page, uri: str, started: datetime) -> bytes:
     """The page as one WARC 1.1 resource record (ADR-050 point 3): the URI the final request was for
-    (fetch.request_uri), the time the fetch began, the reply's media type with its charset, then the body as fetched
-    (its codings undone)."""
+    (fetch.request_uri), the time the fetch began, the reply's media type with its charset (a token as it is, else a
+    quoted string: a name only visible ASCII and spaces spell; RFC 9110 section 5.6.6), then the body as fetched (its
+    codings undone)."""
     media = page.media_type or "application/octet-stream"
     if page.media_type and page.charset and set(page.charset) <= TOKEN:
         media += f"; charset={page.charset}"
+    elif page.media_type and page.charset and set(page.charset) <= QUOTABLE:
+        quoted = page.charset.replace("\\", "\\\\").replace('"', '\\"')
+        media += f'; charset="{quoted}"'
     fields = [
         "WARC/1.1",
         "WARC-Type: resource",
@@ -147,6 +166,44 @@ def _counted(engine: Engine, job: jobs.Claimed, item: UUID, resource: UUID) -> b
     return True
 
 
+def _a_video_page(url: str) -> bool:
+    """A video site's page (url_kind.json; links.video_page, whatever its query or fragment holds): not asked for, nor
+    its name looked up, when a redirect leads there; the fetch ends as for a reply that is a video (D09: a video keeps
+    its link only)."""
+    return links.video_page(url)
+
+
+@contextlib.contextmanager
+def _leased(engine: Engine, job: jobs.Claimed, lost: threading.Event, url: str, end: float) -> Iterator[None]:
+    """Around the writing of one request, to `url`: the job's row taken (LOCK_JOB, as a cancel's FOR UPDATE waits for
+    it) and its lease checked after it, the row held until the request is out. LeaseLost, nothing written, when the
+    lease is gone, or the worker has found it lost (`lost`: on its own clock, which may be before the database's). The
+    wait for the row counts against the fetch's deadline (`end`, time.monotonic's): one that outlasts it (a cancel
+    holding the row while it waits for the save's resources) is the fetch timing out; so is one with no time left
+    before it would connect. Taking a connection is outside the deadline: a new one waits up to the worker's
+    CONNECT_TIMEOUT; the pool's is pinged first, which has no bound of its own when the database stops answering, so
+    the worker's watchdog ends the process then, as for any of the worker's database calls (app.worker). A database
+    not reached is the worker's failure, not the site's (handler_error, ADR-050 point 2)."""
+    row = {"ws": job.workspace_id, "id": job.id}
+    if end - time.monotonic() <= 0:
+        raise fetch.Failed("timed_out")
+    with engine.begin() as conn:
+        _scope(conn, job.workspace_id)
+        left = end - time.monotonic()
+        if left <= 0:
+            raise fetch.Failed("timed_out")
+        conn.execute(LOCK_WAIT, {"left": f"{max(1, int(left * 1000))}ms"})
+        try:
+            conn.execute(LOCK_JOB, row)
+        except OperationalError as error:
+            if getattr(error.orig, "sqlstate", None) != jobs.LOCK_NOT_AVAILABLE:
+                raise
+            raise fetch.Failed("timed_out") from None
+        if conn.execute(jobs.STILL_HELD, row | {"token": job.lease_token}).one_or_none() is None or lost.is_set():
+            raise jobs.LeaseLost
+        yield
+
+
 def _wait(job: jobs.Claimed, retry_after: float | None) -> timedelta:
     """The wait before the next attempt: the job's backoff, spread (SPREAD), at least what Retry-After asks."""
     waited = jobs.backoff(job.attempt) * (1 + SPREAD * spread())
@@ -169,7 +226,7 @@ def _kept(config: AppConfig, ws: UUID, item: UUID, resource: UUID, record: bytes
     return write
 
 
-Get = Callable[..., fetch.Page]  # fetch.fetch's signature: (config, url, *, accept, timeout, trust, unwanted)
+Get = Callable[..., fetch.Page]  # fetch.fetch's signature: (config, url, *, accept, timeout, trust, unwanted, sending)
 
 
 def run(
@@ -192,23 +249,45 @@ def run(
         return worker.Drop("lease lost before the request")
     started = datetime.now(UTC)
     try:  # the link as written: the fetcher judges an address as it was given (ADR-047 point 2)
-        page = get(config, row.input_url, accept=ACCEPT, timeout=TIMEOUT, trust=trust, unwanted=UNWANTED)
-    except fetch.Refused as refused:
-        return _blocked(ws, item, resource, refused.reason)
-    except fetch.Failed as failed:
-        if failed.reason == "unwanted_media":
-            return worker.Done(write=_ended(ws, item, resource))  # a video: its link only (D09)
-        code = f"http_{failed.status}" if failed.reason == "http_status" else failed.reason
-        transient = failed.reason in TRANSIENT or (
-            failed.reason == "http_status" and failed.status in TRANSIENT_STATUSES
+        page = get(
+            config,
+            row.input_url,
+            accept=ACCEPT,
+            timeout=TIMEOUT,
+            trust=trust,
+            unwanted=UNWANTED,
+            sending=lambda url, end: _leased(engine, job, lost, url, end),
+            unwanted_url=_a_video_page,
         )
-        if transient and job.attempt < job.max_attempts:
-            return worker.Retry(code, _wait(job, failed.retry_after))
-        return _blocked(ws, item, resource, code)
-    if lost.is_set():
+    except jobs.LeaseLost:
+        return worker.Drop("lease lost before a request was written")
+    except (fetch.Refused, fetch.Failed) as error:
+        failure: fetch.Refused | fetch.Failed | None = error
+    else:
+        failure = None
+    if lost.is_set():  # the worker gave the lease up meanwhile, on its own clock: nothing is written, whatever came
         return worker.Drop("lease lost while fetching")
+    if failure is not None:
+        return _unfetched(job, item, resource, failure)
     record = warc_record(page, fetch.request_uri(config, page.url), started)
     return worker.Done(write=_kept(config, ws, item, resource, record))
+
+
+def _unfetched(job: jobs.Claimed, item: UUID, resource: UUID, failure: fetch.Refused | fetch.Failed) -> worker.Outcome:
+    """What a fetch that gave no page ends in: a video, its link only (D09); a transient failure with attempts left,
+    another attempt; anything else, blocked with the fetch's reason."""
+    ws = job.workspace_id
+    if isinstance(failure, fetch.Refused):
+        return _blocked(ws, item, resource, failure.reason)
+    if failure.reason == "unwanted_media":
+        return worker.Done(write=_ended(ws, item, resource))
+    code = f"http_{failure.status}" if failure.reason == "http_status" else failure.reason
+    transient = failure.reason in TRANSIENT or (
+        failure.reason == "http_status" and failure.status in TRANSIENT_STATUSES
+    )
+    if transient and job.attempt < job.max_attempts:
+        return worker.Retry(code, _wait(job, failure.retry_after))
+    return _blocked(ws, item, resource, code)
 
 
 def handler(

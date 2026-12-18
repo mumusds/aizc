@@ -20,6 +20,7 @@ import tracemalloc
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 
@@ -101,18 +102,20 @@ def recording(where: Path, then: str) -> list[str]:
 
 @pytest.fixture
 def sent(monkeypatch: pytest.MonkeyPatch) -> list[str]:
-    """The signals spawn sends: through a pidfd, and whether it reached a process; any to a process id (kill, killpg)
-    too, which it must never send."""
+    """The signals spawn sends: through a pidfd ("pidfd" for SIGKILL, which nothing blocks or catches; any other is
+    named, R2-F04), and whether it reached a process; any to a process id (kill, killpg) too, which it must never
+    send."""
     signals: list[str] = []
     through = signal.pidfd_send_signal
 
     def by_pidfd(handle: int, number: int, *rest: object) -> None:
+        kind = "pidfd" if number == signal.SIGKILL else f"pidfd {signal.Signals(number).name}"
         try:
             through(handle, number, *rest)  # type: ignore[arg-type]
         except ProcessLookupError:
-            signals.append("pidfd: no process")
+            signals.append(f"{kind}: no process")
             raise
-        signals.append("pidfd")
+        signals.append(kind)
 
     monkeypatch.setattr(signal, "pidfd_send_signal", by_pidfd)
     monkeypatch.setattr(os, "kill", lambda pid, number: signals.append(f"kill {pid}"))
@@ -120,10 +123,79 @@ def sent(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     return signals
 
 
-def test_a_child_given_up_on_is_killed(left: Path, sent: list[str]) -> None:
+EXITS = (os.CLD_EXITED, os.CLD_KILLED, os.CLD_DUMPED)  # a waitid that took these took the child's end
+
+
+@pytest.fixture
+def reaped(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """How a child is reaped: through a pidfd ("pidfd": waitid on one, not WNOWAIT), or by its id or as any child
+    ("waitpid", "waitid by id", "wait", "wait3", "wait4", "Popen.poll"), which spawn must not do once it holds a pidfd
+    (ADR-055, R3-F04). A wait through the pidfd counts only once it took the child's end: one that found none (WNOHANG)
+    or a stop reaped nothing (closing check C-F01, fix 2 R2-F02). Any other wait counts whatever it found, none too:
+    had the child ended just before, it would have reaped it (fix 2 R1-F01). Popen's own poll waits by the child's id
+    through os.waitpid as subprocess bound it when it loaded, so the Popen started while the test runs is watched
+    itself (fix 2 R2-F01); the tests that use this wait for no other child. A Popen whose end spawn has not told it
+    when spawn returns or raises ("Popen left to wait") polls by the child's id once it is collected, which may be
+    after the test's asserts (a traceback pytest.raises keeps holds it): it counts as soon as spawn ends (fix 2
+    R3-F01)."""
+    started: list[subprocess.Popen[bytes]] = []
+    reaps: list[str] = []
+    waitid = os.waitid
+
+    def by_waitid(kind: int, ident: int, options: int) -> os.waitid_result | None:
+        if kind != os.P_PIDFD:
+            reaps.append("waitid by id")
+        result = waitid(kind, ident, options)
+        if kind == os.P_PIDFD and result is not None and not options & os.WNOWAIT and result.si_code in EXITS:
+            reaps.append("pidfd")
+        return result
+
+    def by_id(name: str) -> Any:
+        wait = getattr(os, name)
+
+        def waiting(*arguments: int) -> Any:
+            reaps.append(name)
+            return wait(*arguments)
+
+        return waiting
+
+    class Watched(subprocess.Popen[bytes]):
+        def __init__(self, *arguments: Any, **options: Any) -> None:
+            super().__init__(*arguments, **options)
+            started.append(self)
+
+        def _internal_poll(self, *arguments: Any, **options: Any) -> int | None:
+            if self.returncode is None:  # its end not known yet: it asks the system, by the child's id
+                reaps.append("Popen.poll")
+            return cast(int | None, super()._internal_poll(*arguments, **options))  # type: ignore[misc]
+
+    monkeypatch.setattr(os, "waitid", by_waitid)
+    for name in ("waitpid", "wait", "wait3", "wait4"):
+        monkeypatch.setattr(os, name, by_id(name))
+    spawn = sandbox.spawn
+
+    def spawned(*arguments: Any, **options: Any) -> bytes:
+        try:
+            return spawn(*arguments, **options)
+        finally:
+            if any(child.returncode is None for child in started):
+                reaps.append("Popen left to wait")
+            started.clear()
+
+    monkeypatch.setattr(subprocess, "Popen", Watched)
+    monkeypatch.setattr(sandbox, "spawn", spawned)
+    return reaps
+
+
+def test_a_child_given_up_on_is_killed(left: Path, sent: list[str], reaped: list[str]) -> None:
+    """Its time over, the child is killed and reaped through its pidfd before spawn returns: no zombie is left (a
+    process with its number that started at another time is another one) (closing check C-F01)."""
     assert failure(recording(left, "time.sleep(60)"), wall_s=2.0) == "PARSER_TIMEOUT"
-    assert wait_gone(*map(int, left.read_text().split())), "the child is killed once its time is over"
+    pid, started = map(int, left.read_text().split())
+    found = stat(pid)
+    assert found is None or found[1] != started, "the child is killed and reaped once its time is over"
     assert sent == ["pidfd"]
+    assert reaped == ["pidfd"]
 
 
 def test_a_child_that_ended_is_reaped(left: Path) -> None:
@@ -219,6 +291,109 @@ def test_a_child_it_cannot_hold_is_told_nothing_sent_nothing_and_waited_for(
     assert told == "b''"
     assert stat(int(pid)) is None, "reaped"
     assert sent == []
+    assert sorted(os.listdir("/proc/self/fd")) == opened
+
+
+@pytest.mark.parametrize("error", [OSError(errno.EIO, "no close"), KeyboardInterrupt()], ids=["EIO", "interrupt"])
+def test_a_child_whose_go_ahead_end_is_not_closed_cleanly_is_told_nothing_sent_nothing_and_waited_for(
+    error: BaseException, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sent: list[str]
+) -> None:
+    """The child started, closing this process's copy of the end it reads the go-ahead from fails or is interrupted
+    (the descriptor closed all the same, as Linux does): the child is told nothing, ends by itself, is reaped, and no
+    descriptor is left open; PARSER_CRASHED, or the interrupt (R3-F01)."""
+    where = tmp_path / "told"
+    opened = sorted(os.listdir("/proc/self/fd"))
+    pipe, close = os.pipe, os.close
+    ends: list[int] = []
+    cut: list[int] = []
+
+    def piped() -> tuple[int, int]:
+        made = pipe()
+        if not ends:  # spawn's own, the first made: the child reads the go-ahead from its first end
+            ends.append(made[0])
+        return made
+
+    def closing(fd: int) -> None:
+        close(fd)
+        if ends and fd == ends[0] and not cut:
+            cut.append(fd)
+            raise error
+
+    monkeypatch.setattr(os, "pipe", piped)
+    monkeypatch.setattr(os, "close", closing)
+    with pytest.raises(type(error) if isinstance(error, KeyboardInterrupt) else Failed) as caught:
+        sandbox.spawn(waiting(where), b"")
+    if isinstance(caught.value, Failed):
+        assert caught.value.code == "PARSER_CRASHED"
+    assert cut == ends, "its close failed once the child was started"
+    pid, told = where.read_text().split()
+    assert told == "b''"
+    assert stat(int(pid)) is None, "reaped"
+    assert sent == []
+    assert sorted(os.listdir("/proc/self/fd")) == opened
+
+
+@pytest.mark.parametrize("when", ["before it is written", "once it is written"])
+@pytest.mark.parametrize("error", [OSError(errno.EIO, "no write"), KeyboardInterrupt()], ids=["EIO", "interrupt"])
+def test_a_go_ahead_cut_short_kills_and_reaps_the_child(
+    when: str,
+    error: BaseException,
+    left: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sent: list[str],
+    reaped: list[str],
+) -> None:
+    """The go-ahead fails or is interrupted once the child is held, before its byte is written or after: the child, told
+    or not, is killed and reaped through its pidfd (not waited for by its id, R3-F04), and no descriptor is left open;
+    PARSER_CRASHED, or the interrupt (closing check C-F01)."""
+    opened = sorted(os.listdir("/proc/self/fd"))
+    write = os.write
+
+    def cut_short(fd: int, data: bytes) -> int:
+        if data != child.GO:
+            return write(fd, data)
+        deadline = time.monotonic() + 30
+        while not (left.exists() and left.read_text().count(" ") == 1):  # it runs: it wrote where it is
+            assert time.monotonic() < deadline, "the child never wrote where it is"
+            time.sleep(0.02)
+        if when == "once it is written":
+            write(fd, data)
+        raise error
+
+    monkeypatch.setattr(os, "write", cut_short)
+    with pytest.raises(type(error) if isinstance(error, KeyboardInterrupt) else Failed) as caught:
+        sandbox.spawn(recording(left, "import sys\nos.read(int(sys.argv[-1]), 1)\ntime.sleep(60)"), b"")
+    if isinstance(caught.value, Failed):
+        assert caught.value.code == "PARSER_CRASHED"
+    assert stat(int(left.read_text().split()[0])) is None, "killed and reaped"
+    assert sent == ["pidfd"]
+    assert reaped == ["pidfd"]
+    assert sorted(os.listdir("/proc/self/fd")) == opened
+
+
+def test_an_interrupt_once_the_child_is_told_to_go_on_kills_and_reaps_it(
+    left: Path, monkeypatch: pytest.MonkeyPatch, sent: list[str], reaped: list[str]
+) -> None:
+    """Told to go on, the child is spawn's to kill and reap: an interrupt then, before the wait for it begins, kills and
+    reaps it through its pidfd (not by its id, R3-F04), and no descriptor is left open; the interrupt is raised
+    (R1-F01)."""
+    opened = sorted(os.listdir("/proc/self/fd"))
+    go = sandbox._go
+
+    def then_interrupted(going: int) -> None:
+        go(going)
+        deadline = time.monotonic() + 30
+        while not (left.exists() and left.read_text().count(" ") == 1):  # it runs: it wrote where it is
+            assert time.monotonic() < deadline, "the child never wrote where it is"
+            time.sleep(0.02)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(sandbox, "_go", then_interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        sandbox.spawn(recording(left, "import sys\nos.read(int(sys.argv[-1]), 1)\ntime.sleep(60)"), b"")
+    assert stat(int(left.read_text().split()[0])) is None, "killed and reaped"
+    assert sent == ["pidfd"]
+    assert reaped == ["pidfd"]
     assert sorted(os.listdir("/proc/self/fd")) == opened
 
 
@@ -587,10 +762,16 @@ def test_a_guarded_child_has_the_bounds_it_says() -> None:
 
 
 def test_the_entry_is_loaded_bound_and_parses_sealed() -> None:
-    """child.main as the worker runs it, with an entry of this test's: when the entry loads, the child is bound (its
-    resources, no core file, the death signal, not dumpable) and has read its input, but is not sealed; when it parses,
-    it is sealed (a call the filter refuses fails) (R3-F04, R3-F05, R3-F08)."""
+    """child.main as the worker runs it, with an entry of this test's: when it first reads its input and when the entry
+    loads, the child is bound (its resources, no core file, the death signal, not dumpable), but is not sealed; by the
+    load it has read its input; when it parses, it is sealed (a call the filter refuses fails) (R3-F04, R3-F05, R3-F08;
+    the first read, closing check C-F03). Each bound on its resources, soft and hard, is looked at; whether the input
+    was first read through what child.main reads is noted before the load looks at what is left, read from the input
+    itself (R1-F03); at the first read, nothing of the input has been read yet (R2-F03): it is to be had only through
+    what child.main reads, stdin itself /dev/null opened to write, so that a read of it, positioned or not, fails
+    (R3-F03)."""
     probe = LOADED + textwrap.dedent(f"""
+        import types
         from app.content import child
         libc = ctypes.CDLL(None, use_errno=True)
 
@@ -601,28 +782,42 @@ def test_the_entry_is_loaded_bound_and_parses_sealed() -> None:
                 return True
             return False
 
-        def load():
+        def bounds():
             death = ctypes.c_int()
             libc.prctl(2, ctypes.byref(death), 0, 0, 0)  # PR_GET_PDEATHSIG
-            loading = {{
-                "memory": resource.getrlimit(resource.RLIMIT_AS)[0], "core": resource.getrlimit(resource.RLIMIT_CORE),
-                "death": death.value, "dumpable": libc.prctl(3, 0, 0, 0, 0), "left": sys.stdin.buffer.read().decode(),
-                "sealed": sealed(),
+            kinds = (resource.RLIMIT_AS, resource.RLIMIT_CPU, resource.RLIMIT_FSIZE, resource.RLIMIT_CORE)
+            return {{
+                "limits": [resource.getrlimit(kind) for kind in kinds],
+                "death": death.value, "dumpable": libc.prctl(3, 0, 0, 0, 0), "sealed": sealed(),
             }}
+
+        given, reading = os.fdopen(os.dup(0), "rb"), []  # the input, had only through Watched: stdin is from
+        null = os.open(os.devnull, os.O_WRONLY)  # here on a file not to be read (EBADF, R3-F03)
+        os.dup2(null, 0)
+        os.close(null)
+
+        class Watched:  # its input, as child.main reads it: the bounds, and how much was read, at the first read
+            def read(self, *size):
+                if not reading:
+                    reading.append(bounds() | {{"at": given.tell()}})
+                return given.read(*size)
+
+        sys.stdin = types.SimpleNamespace(buffer=Watched())
+
+        def load():
+            read = bool(reading)  # before anything here reads
+            loading = bounds() | {{"read": read, "left": given.read().decode()}}
             parsing = lambda data: {{"sealed": sealed(), "input": data.decode()}}
-            return lambda data: {{"ok": {{"loading": loading, "parsing": parsing(data)}}}}
+            return lambda data: {{"ok": {{"reading": reading[0], "loading": loading, "parsing": parsing(data)}}}}
 
         child.ENTRIES["probe"] = load
         sys.exit(child.main(["child", "probe", "{os.getpid()}", sys.argv[-1]]))
     """)
     shown = json.loads(sandbox.spawn([*PYTHON, probe], "原件".encode()))
-    assert shown == {
-        "ok": {
-            "loading": {"memory": child.MEMORY, "core": [0, 0], "death": signal.SIGKILL, "dumpable": 0, "left": "",
-                        "sealed": False},
-            "parsing": {"sealed": True, "input": "原件"},
-        }
-    }  # fmt: skip
+    limits = [[child.MEMORY] * 2, [child.CPU_S] * 2, [child.OUTPUT_MAX] * 2, [0, 0]]
+    bound = {"limits": limits, "death": signal.SIGKILL, "dumpable": 0, "sealed": False}
+    reading, loading = bound | {"at": 0}, bound | {"read": True, "left": ""}
+    assert shown == {"ok": {"reading": reading, "loading": loading, "parsing": {"sealed": True, "input": "原件"}}}
 
 
 def test_a_child_reads_its_input_then_bounded_answers() -> None:
@@ -780,9 +975,10 @@ def test_a_bounded_child_reads_a_page_in_every_encoding() -> None:
 
 @pytest.mark.parametrize(
     ("data", "code"),
-    [(b"junk", "WARC_INVALID"), (stored(b"<div>" * 1100), "AST_LIMIT_EXCEEDED")],
-    ids=["no record", "a page past its bounds"],
-)
+    [(b"junk", "WARC_INVALID"), (stored(b"<div>" * 1100), "AST_LIMIT_EXCEEDED"),
+     (stored(b"<ul>" * 1024 + b"x"), "AST_LIMIT_EXCEEDED")],
+    ids=["no record", "a page past its bounds", "lists straight in lists to the page's bound (closing check C-F03)"],
+)  # fmt: skip
 def test_an_original_the_child_cannot_take_is_its_own_code(data: bytes, code: str) -> None:
     with pytest.raises(Failed) as caught:
         sandbox.run("extract", data)

@@ -167,6 +167,28 @@ def test_links_are_found_where_written_and_the_rest_is_kept_as_it_is(text: str, 
 
 def test_an_address_urlsplit_cannot_read_is_an_article() -> None:
     assert links.classify_url("http://[2001:db8::1/x") == "article"
+    assert not links.video_page("http://[2001:db8::1/x")
+
+
+@pytest.mark.parametrize(
+    ("url", "video", "kind"),
+    [
+        ("https://www.youtube.com/watch?v=abc", True, "video"),
+        ("https://www.youtube.com/watch?v=abc#git@example.org:notes/tutorial", True, "project"),
+        ("https://www.youtube.com/watch?v=abc&from=git@example.org:notes/tutorial", True, "project"),
+        ("https://WWW.YOUTUBE\uff0eCOM./watch?v=abc", True, "video"),  # the host as saved, as classify_url reads it
+        ("https://www.bilibili.com/video/BV1x", True, "video"),
+        ("https://www.youtube.com/", False, "website"),
+        ("https://e.org/watch?v=abc", False, "article"),
+        ("git@github.com:owner/repo.git", False, "project"),
+    ],
+)
+def test_a_video_site_s_page_is_known_by_its_host_and_path_whatever_else_the_link_holds(
+    url: str, video: bool, kind: str
+) -> None:
+    """classify_url reads a git@ address anywhere in a link as a project first; the page a fetch would ask for is the
+    video's all the same, and keeps its link only (D09)."""
+    assert (links.video_page(url), links.classify_url(url)) == (video, kind)
 
 
 @pytest.mark.parametrize(

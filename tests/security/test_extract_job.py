@@ -475,10 +475,11 @@ def _attrs(block: dict[str, Any], attrs: dict[str, Any]) -> None:
     block["content_hash"] = canonical.block_hash(block)
 
 
-def _fold(found: dict[str, Any], index: int) -> None:
-    """The block folded (attrs.folded true, its hash made again), and listed in the report as folded."""
+def _fold(found: dict[str, Any], index: int, value: object = True) -> None:
+    """The block folded (attrs.folded `value`, true as extract writes it; its hash made again), and listed in the
+    report as folded."""
     block = found["blocks"][index]
-    _attrs(block, block["attrs"] | {"folded": True})
+    _attrs(block, block["attrs"] | {"folded": value})
     found["report"]["folded"] = [block["id"]]
 
 
@@ -535,10 +536,15 @@ def _fold(found: dict[str, Any], index: int) -> None:
         (lambda found: found.update(title="页\ud800"), "PARSER_OUTPUT"),
         (lambda found: found.update(author="\udfff"), "PARSER_OUTPUT"),
         (lambda found: found["blocks"][1]["attrs"].update(x=["\ud800"]), "PARSER_OUTPUT"),  # no hash takes it
-        # R3-F05: only a paragraph folds, attrs.folded true, and it is in the report's list
+        # R3-F05: only a paragraph folds, attrs.folded true, and it is in the report's list: a value not true, the
+        # paragraph not listed; then listed, only its value wrong (closing check C-F01; listed with true, it is
+        # trusted: the test after this one)
         (lambda found: _attrs(found["blocks"][1], {"folded": 1}), "PARSER_OUTPUT"),
         (lambda found: _attrs(found["blocks"][1], {"folded": "yes"}), "PARSER_OUTPUT"),
         (lambda found: _attrs(found["blocks"][1], {"folded": False}), "PARSER_OUTPUT"),
+        (lambda found: _fold(found, 1, 1), "PARSER_OUTPUT"),
+        (lambda found: _fold(found, 1, "yes"), "PARSER_OUTPUT"),
+        (lambda found: _fold(found, 1, False), "PARSER_OUTPUT"),
         (lambda found: _fold(found, 2), "PARSER_OUTPUT"),  # the code block, listed as folded
     ],
     ids=[
@@ -587,6 +593,9 @@ def _fold(found: dict[str, Any], index: int) -> None:
         "folded 1",
         "folded a string",
         "folded false",
+        "folded 1, listed",
+        "folded a string, listed",
+        "folded false, listed",
         "a code block folded",
     ],
 )
@@ -609,6 +618,29 @@ def test_an_answer_that_is_not_a_document_is_not_trusted(
     monkeypatch.setattr(sandbox, "run", spoiled)
     run(extracts_run=1)
     failed_for_good(saver, url, code)
+
+
+def test_a_paragraph_folded_as_extract_folds_one_is_trusted(
+    saver: Saver, site: Site, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The control of the folded values refused above (closing check C-F01): the same paragraph folded with true and
+    listed in the report is a document; its version keeps it folded, listed."""
+    url = fetched(saver, site, run)
+    real = sandbox.run
+
+    def folding(entry: str, data: bytes, wall_s: float) -> Any:
+        found = real(entry, data, wall_s)
+        _fold(found, 1)
+        return found
+
+    monkeypatch.setattr(sandbox, "run", folding)
+    run(extracts_run=1)
+    ((made_id, _, _, ast, *_, report, _, _),) = versions(saver)
+    paragraph = ast["blocks"][1]
+    assert (paragraph["type"], paragraph["attrs"]) == ("paragraph", {"folded": True})
+    assert type(paragraph["attrs"]["folded"]) is bool  # stored true, not 1 (review R2 F01)
+    assert report["folded"] == [paragraph["id"]]
+    assert resource(saver, url)[1:3] == ("ready", made_id)
 
 
 def test_a_cancel_of_the_save_cancels_its_extract_jobs(saver: Saver, site: Site, run: Callable[..., None]) -> None:
@@ -1298,11 +1330,15 @@ def test_an_attempt_that_raised_once_the_lease_was_lost_writes_nothing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """R3-F02: the heartbeat finds the lease lost, and the attempt then raises (here the child cannot be started): the
-    worker writes nothing, not even at the job's last attempt (no handler_error, the resource not failed)."""
+    handler drops the attempt itself (worker.Drop, not the error: ADR-058 point 4), and the worker writes nothing, not
+    even at the job's last attempt (no handler_error, the resource not failed). The worker's own check before it
+    writes back (ADR-050 point 2) would drop the error too, so what the handler returns is checked as well (landing
+    review R1 F04)."""
     url = fetched(saver, site, run)
     ((job, *_),) = jobs_of(saver)
     admin(saver, "UPDATE jobs SET attempt = max_attempts - 1 WHERE id = %s", job)
     events: list[threading.Event] = []
+    returned: list[worker.Outcome] = []
 
     def unstartable(entry: str, data: bytes, wall_s: float) -> Any:
         events[0].set()  # the worker's own event: its heartbeat finds the lease lost
@@ -1310,10 +1346,13 @@ def test_an_attempt_that_raised_once_the_lease_was_lost_writes_nothing(
 
     def handled(claimed: jobs.Claimed, lost: threading.Event) -> worker.Outcome:
         events.append(lost)
-        return extracting.run(engine, config, claimed, lost)
+        outcome = extracting.run(engine, config, claimed, lost)
+        returned.append(outcome)
+        return outcome
 
     monkeypatch.setattr(sandbox, "run", unstartable)
     assert worker.cycle(engine, {extracting.EXTRACT: worker.Handler(handled)}, timedelta(seconds=30))
+    assert [type(outcome) for outcome in returned] == [worker.Drop]
     assert [row[1:4] for row in jobs_of(saver)] == [("running", 3, None)]
     assert resource(saver, url)[1:3] == ("partial", None)
 
@@ -1348,7 +1387,8 @@ def test_the_resource_is_never_dated_before_what_its_write_back_waited_for(
 ) -> None:
     """R3-F06: the write-back waits for the resource's row, which another transaction holds and dates (a save merging
     into it does so); the resource's updated_at is never before that date: it is taken once the row is locked, with
-    its version and when the extraction fails for good."""
+    its version and when the extraction fails for good. It is not before a moment taken later in that transaction
+    either, which a write-back that does not date the resource would leave it before (closing check C-F02)."""
     if ends == "with its version":
         url = fetched(saver, site, run)
     else:
@@ -1360,14 +1400,15 @@ def test_the_resource_is_never_dated_before_what_its_write_back_waited_for(
         dated = holder.execute(
             "UPDATE resources SET updated_at = clock_timestamp() WHERE id = %s RETURNING updated_at", (made,)
         ).fetchone()
-    assert dated is not None
+        later = holder.execute("SELECT clock_timestamp()").fetchone()  # the row still held
+    assert dated is not None and later is not None and later[0] > dated[0]
     extraction.finish()
     ((state, changed),) = saver.rows(
         "SELECT processing_state, updated_at FROM resources WHERE workspace_id = %s AND id = %s",
         saver.account.workspace_id,
         made,
     )
-    assert (state, changed >= dated[0]) == ("ready" if ends == "with its version" else "failed", True)
+    assert (state, changed >= later[0]) == ("ready" if ends == "with its version" else "failed", True)
 
 
 @pytest.mark.parametrize("titled", [False, True], ids=["no title", "its own title"])
@@ -1419,5 +1460,55 @@ def test_a_folded_promotion_is_kept_in_the_version(saver: Saver, site: Site, run
     folded = [(block["type"], block["text"], block["id"]) for block in canonical.walk(ast["blocks"])
               if "folded" in block["attrs"]]  # fmt: skip
     assert [kind_text for *kind_text, _ in folded] == [["paragraph", "欢迎关注我们"]]
+    marks = [block["attrs"]["folded"] for block in canonical.walk(ast["blocks"]) if "folded" in block["attrs"]]
+    assert marks == [True] and type(marks[0]) is bool  # stored true, not 1 (closing check C-F01)
     assert report["folded"] == [folded[0][2]]
     assert resource(saver, url)[1:3] == ("ready", made_id)
+
+
+def test_a_page_whose_charset_was_written_quoted_is_read_in_it(
+    saver: Saver, site: Site, run: Callable[..., None]
+) -> None:
+    """The fetch job writes a charset that is no token as a quoted string (ADR-050 point 3): the extract job reads the
+    original back and decodes the page in it (landing review R1 F01)."""
+    text = "Zażółć gęślą jaźń: zdanie dość długie, aby było treścią strony."
+    body = f"<article><p>{text}</p></article>".encode("iso-8859-2")
+    url = fetched(saver, site, run, body, ("Content-Type", 'text/html; charset="ISO_8859-2:1987"'))
+    run()
+    assert [row[1:4] for row in jobs_of(saver)] == [("succeeded", 1, None)]
+    ((made_id, _, _, ast, *_),) = versions(saver)
+    assert [block["text"] for block in canonical.walk(ast["blocks"])] == [text]
+    assert resource(saver, url)[1:3] == ("ready", made_id)
+
+
+def test_a_failure_written_back_once_the_lease_was_lost_while_it_waited_writes_nothing(
+    saver: Saver, site: Site, run: Callable[..., None], engine: Engine, config: AppConfig
+) -> None:
+    """The attempt fails for good (the original is no page: NOT_HTML) and the handler returns that; its write-back (the
+    job failed, and with it the resource and the item: when_failed) waits for the resource's row another transaction
+    holds, and the heartbeat finds the lease lost meanwhile. Though the database still holds the lease, the worker's
+    check under the locks (worker._before_commit, ADR-050 point 2) sees it and rolls the write-back back whole: the job,
+    the resource and the save as they were (ADR-058; landing review R2-F01)."""
+    url = fetched(saver, site, run, b"plain text", ("Content-Type", "text/plain"))
+    made, *_ = resource(saver, url)
+    ((*_, ingestion, _, _, _),) = jobs_of(saver)
+    events: list[threading.Event] = []
+    returned: list[worker.Outcome] = []
+
+    def handled(claimed: jobs.Claimed, lost: threading.Event) -> worker.Outcome:
+        events.append(lost)
+        outcome = extracting.run(engine, config, claimed, lost)
+        returned.append(outcome)
+        return outcome
+
+    handlers = {extracting.EXTRACT: worker.Handler(handled)}
+    with saver.db.admin() as holder, holder.transaction():
+        holder.execute("SELECT 1 FROM resources WHERE id = %s FOR UPDATE", (made,))
+        cycled = behind(saver, holder, lambda: worker.cycle(engine, handlers, timedelta(seconds=30)))
+        # the handler has returned: what waits for the lock is the write-back of its failure
+        assert [(type(outcome), getattr(outcome, "code", None)) for outcome in returned] == [(worker.Fail, "NOT_HTML")]
+        events[0].set()  # the worker's own event: its heartbeat finds the lease lost
+    assert cycled.finish()
+    assert [row[1:4] for row in jobs_of(saver)] == [("running", 1, None)]
+    assert resource(saver, url)[1:3] == ("partial", None)
+    assert saver.status(str(ingestion))["status"] == "processing"
