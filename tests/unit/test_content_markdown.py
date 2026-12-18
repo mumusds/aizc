@@ -36,10 +36,20 @@ def tree(blocks: list[dict[str, Any]]) -> list[tuple[Any, ...]]:
     return [(b["type"], b["text"], b["origin"]["locator"], tree(b.get("children", []))) for b in blocks]
 
 
+def answer(data: bytes) -> Any:
+    """What the conversion gives for `data`: its result, `refused: <code>` for an `Invalid`, or any other exception by
+    its type and message. Nothing is swallowed: each is a value an assertion compares, so whatever went wrong fails
+    that assertion (a mutant counts as killed only by a failed assertion)."""
+    try:
+        return converting.blocks(data)
+    except Invalid as refusal:
+        return f"refused: {refusal.code}"
+    except Exception as other:  # named in the value asserted, never passed over
+        return f"{type(other).__name__}: {other}"
+
+
 def refused(data: bytes, code: str) -> None:
-    with pytest.raises(Invalid) as caught:
-        converting.blocks(data)
-    assert caught.value.code == code
+    assert answer(data) == f"refused: {code}"
 
 
 ARTICLE = """# 向量检索入门
@@ -142,7 +152,8 @@ def test_nesting_is_kept_as_written_each_block_where_the_article_had_it() -> Non
 def test_text_not_in_ascii_is_read_as_utf_8() -> None:
     """R1-F04: the input as UTF-8, not escaped to ASCII: a title and text outside the BMP, a mark's offsets after it."""
     data = '{"title": " 𝄞 标题 ", "markdown": "𝄞 `代码` 😀 [链](https://e.org/)"}'.encode()
-    found = converting.blocks(data)
+    found = answer(data)
+    assert isinstance(found, dict), found
     assert found["title"] == "𝄞 标题"
     assert [(b["type"], b["text"], b["attrs"]) for b in found["blocks"]] == [
         ("paragraph", "𝄞 代码 😀 链",

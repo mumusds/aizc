@@ -18,7 +18,7 @@ import sys
 import textwrap
 import time
 import tracemalloc
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -929,6 +929,19 @@ def test_markdown_with_a_host_not_in_ascii_is_made_blocks_in_the_child() -> None
     ]
 
 
+def refusal(call: Callable[[], object]) -> str:
+    """The code `call` refuses with as `Invalid`, `answered` when it answers, or any other exception by its type and
+    message. Nothing is swallowed: each is a value an assertion compares, so whatever went wrong fails that assertion
+    (a mutant counts as killed only by a failed assertion)."""
+    try:
+        call()
+    except Invalid as refused:
+        return refused.code
+    except Exception as other:  # named in the value asserted, never passed over
+        return f"{type(other).__name__}: {other}"
+    return "answered"
+
+
 def test_the_markdown_entry_checks_its_whole_answer_against_what_the_child_may_write(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -943,9 +956,7 @@ def test_the_markdown_entry_checks_its_whole_answer_against_what_the_child_may_w
     found["title"] = "x" * (child.OUTPUT_MAX - len(json.dumps(parse(data))))
     assert len(json.dumps(parse(data))) == child.OUTPUT_MAX
     found["title"] = str(found["title"]) + "x"
-    with pytest.raises(Invalid) as caught:
-        parse(data)
-    assert caught.value.code == "AST_LIMIT_EXCEEDED"
+    assert refusal(lambda: parse(data)) == "AST_LIMIT_EXCEEDED"
 
 
 def test_the_markdown_entry_checks_what_its_answer_holds_outside_its_strings(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -962,9 +973,7 @@ def test_the_markdown_entry_checks_what_its_answer_holds_outside_its_strings(mon
     monkeypatch.setattr(child, "SKELETON_MAX", held)
     assert parse(data) == {"ok": found}
     monkeypatch.setattr(child, "SKELETON_MAX", held - 1)
-    with pytest.raises(Invalid) as caught:
-        parse(data)
-    assert caught.value.code == "AST_LIMIT_EXCEEDED"
+    assert refusal(lambda: parse(data)) == "AST_LIMIT_EXCEEDED"
 
 
 def test_markdown_input_the_child_cannot_take_is_its_own_code() -> None:
