@@ -168,7 +168,8 @@ def test_current_version_must_belong_to_same_resource(db):
 
 def test_a_version_s_author_is_the_parser_a_user_or_ai(db):
     """ADR-065：ai 是正文由生成模型写成的版本（生成的文章，ADR-039）；别的值仍被拒。
-    每个作者写入的结果（写入了，或拒绝它的错误类型）作为一个值来断言：哪个不对，都是这条断言失败。"""
+    每个作者写入的结果（写入了，或被 CHECK 拒绝）作为一个值来断言：哪个不对，都是这条断言失败。
+    只接住 CHECK 的拒绝；别的数据库错误（超时、锁、连接）照样抛出，不变成断言（第 1 轮 R1-F01）。"""
     a = db['ids']['a']
     c = db['conn']
     r = new_resource(c, a['ws'], title='生成的文章')
@@ -178,8 +179,8 @@ def test_a_version_s_author_is_the_parser_a_user_or_ai(db):
     def written(author):
         try:
             c.execute(insert, (a['ws'], r, 'a' * 64, 'b' * 64, f'p-{author}', author))
-        except psycopg.Error as refused:
-            return type(refused).__name__
+        except psycopg.errors.CheckViolation:
+            return 'CheckViolation'
         return 'written'
 
     authors = ('parser', 'user', 'ai', 'model', 'AI', '')
