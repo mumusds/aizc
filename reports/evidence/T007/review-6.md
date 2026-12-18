@@ -2346,3 +2346,137 @@ e50a0ad68666257fdd643af8fb52a86dd91c2c87d8f615ed96c264db19285049  final-review/h
 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  final-review/status-after3.txt
 5e1c4bb8fc6a3dab90f648ee4848c232835edadb743488a8c33ed2eaa6adced4  final-review/iso-all-runs-sha256.txt
 ```
+
+### F01–F04 修复单元（所有者 2026-12-18 授权，第 1 轮以前）
+
+所有者 2026-12-18 批准处理最终差异复核的 F01–F04，开一个有界的修复单元：最多三轮审核加一次收口复核，达到条件就提前结束；不重构产品代码，不扩大范围，不改验收标准与审核规则。开始前核对过基线：`agent/T007-title-land` 在 `f21f12a1`，与 origin 一致，工作树干净；main 仍是 `429d7e3e`，已在分支里。
+
+**提交（`f21f12a1` 之后）。**
+
+- `b96c5acc` ADR-086：
+  - I2 写明核对页面发出的原始地址；
+  - P 组的预期（T 组同 P 组）改为只选这一条的用例来跑，初始化的断言不算；
+  - G2 写明替身遇到“立即再读、没有尽头”时怎样处理；
+  - T8 去掉 #85、补上 #99；T10 补上 #98；I9 补上种子 244、316；
+  - 另改了反例的前缀说明、变更测试一段与变更记录，重写了 MANIFEST。
+- `6734f241` 回执用例：只改测试文件，产品代码没改。
+- `b80de900` 更正最终修复单元一节里三个写错的数字（F04）。
+- `087843e7` ADR-086 G2 补一句：替身停止答复以后，不再推进时钟的用例在结束时失败。这是钩子的失败，不算杀死；这样，页面不停地读时，没有一个用例会通过。
+- `e55b37fe` 回执用例：`home()` 注册一个结束时的钩子，做上面这项检查。
+- `800b1fbd` 回执用例：钩子的闭包原先留住了整个 `home()` 作用域（node:test 会把各用例的钩子留到运行结束），种子 1–1000 的内存峰值因此从约 0.5 GB 涨到 1.1 GB（`fix-f/final-e55b37fe-stopped/`）。现在钩子在 `home()` 以外生成，只留住一个 `{at, n, runaway}` 小对象，峰值回到 516 MB（`fix-f/diag/memcheck/`）。在 `b80de900`、`e55b37fe` 上开始的证据运行都中途停下了（各目录下的 `STOPPED.txt` 写明了原因），全部证据改在 `800b1fbd` 上重跑。
+
+变异体的编号：前 94 个不变；`final-review/mutants-review.py` 的四个照原顺序记为 #95–#98；本单元补的一个是 #99（`fix-f/mutants-fix.py`）。判定脚本 `fix-f/mutants-judged.py` 只是在 `final-review/iso-judged.py` 的名单后面加上这五个，判定规则与限额都没改。
+
+**F01｜请求核对放过前缀重复、缺失与不认得的编号（中）。**
+
+- **已复现：**
+  - 地址里写两遍 `/api/v1`（#95）：在 `f21f12a1` 的测试上，只跑交错用例时存活（`final-review/review-interleaved/`）；
+  - 任务的 GET 不带前缀（#96，改的是 `api.ts`）：回执用例两种跑法都存活，前端整套以 44 个断言失败抓到（`final-review/web-api-mutant.out`）。
+- **没有复现：** 编号不属于任何存入、被当成 0 号存入（#97）。修复前两种跑法都已经杀死它（确定性 216 个断言失败，交错 16 个），所以它不是一个会存活的漏洞，只是推测。按所有者“编号不合法也要检出”的要求，这次一并改成直接报违反。
+- **原因：** 替身先把地址里的 `/api/v1` 去掉一次，再交给检查。检查只看以 `/ingestions` 或 `/jobs` 开头的路径，所以：
+  - 前缀重复的地址，去掉一次以后仍以 `/api/v1` 开头，整个被跳过；
+  - 没有前缀的地址，和正常地址看上去一样；
+  - 不认得的编号按 0 号存入去比对。
+- **修复：** `seen` 收到页面发出的原始地址，规则是：
+  - 每个请求必须以 `/api/v1/` 开头，前缀只能出现一次；
+  - 地址里出现 ingestions 或 jobs 的请求，必须正好是 `/api/v1` 加上四种形式之一，编号属于用例做过的存入；
+  - 不认得的编号不再按 0 号处理，直接报违反。
+- **修复后：** 只跑交错用例时，#95、#96、#97 都由 I2 的检查 `a request` 以断言失败杀死。报错里的地址分别是：
+  - `/api/v1/api/v1/jobs/…`；
+  - `/jobs/…`；
+  - `/api/v1/jobs/…-000000000000`。
+
+  没有误报，见下面的验证。
+
+**F02｜T10 的用例没有检查 202 以后的重试标记（中）。**
+
+- **已复现：** 把 `retrying` 写成 `queued` 的变异体（#98），只跑 T10 的用例时存活（`final-review/iso-T10-38-FRF02/`）。
+- **修复：** T10 的用例在第一次重试回 202 以后，断言这张回执的 `retrying` 为 false；两次都回 202 的那一种，第二次以后也断言。
+- **修复后：** 只跑 T10 的用例时，#98 由新断言 `answered 202: not left retrying` 杀死，#38 也照样杀死。
+
+**F03｜追踪表把连带的初始化失败算作证据（中）。**
+
+- **已复现：** P、T 两组共 68 对，每对只跑这一条的用例时，T2/#51 无效，T8/#85 存活（`final-review/iso-all/`）。
+- **#51 的原因：** 这个变异体让失败的任务读立即再读。任务读是同步发出的，答复走微任务，React 的 `act` 一直有更新要处理，`wait(0)` 就一直不返回，进程最后耗尽内存。只跑出问题的那一个用例也是这样（`fix-f/diag/m51-t7160/`），可见不是前一个用例连带的。
+- **#85 的原因：** 在 T8 的序列里看不出它。重试回 202 时欠下的存入读早已到期，所以任务答复以后，不管等不等三秒，都会立即读存入。T4 的序列没有这次欠着的读，只跑 T4 的用例就能杀死它，所以它属于 T4。
+- **修复：**
+  1. **替身遇到不停地再读时：** 同一毫秒收到超过 1000 个请求，就不再答复，用例在下一次 `wait` 时以断言失败；之后不再推进时钟的用例，在结束时由钩子判为失败（`087843e7`、`e55b37fe`、`800b1fbd`）。
+     - 实测（`fix-f/diag/measure/`）：现有回执用例同一毫秒最多 33 个请求，种子 1–1000（80 步）与 1001–3000 最多 15 个，余量约三十倍。
+     - 正常的产品碰不到这个上限。
+     - 这样 #51 保留在 T2，并得到有效的判定，没有为了通过而删掉这一对。最终差异复核一节的补充里写过的最小办法是“T2 不再列 #51”，所有者要求不用删映射的办法，所以改用这个办法。
+  2. **T8 与 T4：** #85 只留在 T4。T8 补 #99：重查期间，重试以前发出的那次读答复失败以后，不去读任务。这正对着 T8 的规则“任务这时未知，照第 3 条先读任务”。
+  3. **判定方法：**
+     - P 组（T 组同 P 组）的预期改为：只选这一条的用例来跑，照 G2 判定为杀死，而且至少一个断言失败发生在初始化以后；
+     - `fix-f/trace.py` 按这个规则，用单独运行的结果判定 P、T 两组；
+     - `fix-f/iso-all.py` 是 `final-review/iso-all.py` 换用本单元的判定脚本，规则不变。
+- **修复后：**
+  - 先在一个临时检出上试过（`fix-f/diag/targeted/`，改动与 `b80de900` 相同）：
+    - 只跑 T2 的用例时，#51 的 5 个用例全部跑完，都以断言失败；
+    - 只跑 T8 的用例时，#99 由 `its job, not known now, read first` 杀死，#85 存活（它已不列在 T8）。
+  - `800b1fbd` 上全部 P、T 对单独判定的结果见下。
+
+**F04｜记录里的数字（低）。** 三处原地更正，每处都注明原来写的是什么：
+
+- 草稿 8 段里有 5 段偏移，每段 16 行；
+- prettier 折了 4 行；
+- 固定种子是 8 个，其中 244、316 各跑 1000 步。
+
+ADR-086 I9 也补上了 244 与 316（`b96c5acc`）。
+
+**验证（`800b1fbd`，`t007s6-p1/fix-f/final-800b1fbd/`）。** 按 `fix-f/final-800b1fbd/run.sh` 一项一项地跑，每项都在限内存的作用域里，前后两次 `git status` 都干净。
+
+- **用例：** 回执 367 个（`receipts.out`）、前端 `npm test` 1003 个（`web.out`），全部通过；typecheck、prettier、eslint 通过。
+- **交错用例的种子：** 都通过，各含 8 个固定种子。
+  - 1–1000 号 40 步与 80 步，各 1008 个；
+  - 1001–3000 号 40 步，2008 个。
+
+  内存峰值依次是 468、501、532 MiB。每个作用域的退出码、峰值与 OOM 次数在 `*.result`，没有一次 OOM。
+- **ADR：** `verify.py` 的 docs 档与 manifest 档都通过。
+- **变异体：** 99 个，其中 13 个不适用，86 个适用。
+  - 两种跑法合起来杀死 84 个；存活 2 个，就是判为等价的 #13、#43；没有一个无效或错误。
+  - 确定性跑法：杀死 80 个。存活的除了等价的两个，还有 #68、#78、#82（交错用例的不变量）与 #96（不带前缀，只在交错用例里核对）。
+  - 交错跑法：杀死 30 个。
+  - 变异运行的内存峰值最高 268 MiB。
+- **按条单独判定（`iso/`）：** P、T 两组共 69 对（等价的除外），每对只跑这一条的用例，69 对全部判为杀死，峰值最高 175 MiB。其中：
+  - T2/#51：5/5 跑完，5 个以断言失败；
+  - T4/#85：8/8，2 个；
+  - T8/#99：3/3，1 个；
+  - T10/#38、#98：各 3/3，2 个。
+- **追踪表（`trace.py`，`trace.md`）：** TRACE OK，28 条、103 对。
+  - P、T 两组按单独运行的结果判定，至少一个断言失败发生在初始化以后；
+  - I 组按交错跑法的报错里有这一条的检查文字判定；
+  - 等价的两个两种跑法都存活。
+- **工作树：** 起止都干净（`head.txt`、`status-after.txt`）。
+
+**后续待办（不在本单元范围，不阻塞）。**
+
+- 写明 I6 与 T8 对 `!out` 的分工；
+- 每个回执用例结束时重置模块里共享的状态，这是连带初始化失败的根源。
+
+原始结果的 SHA-256：
+
+```
+ac020f1e24a0f82c49c01828b2f852c3ce94ca146586fc83a3b90ef5f2a3547f  fix-f/mutants-fix.py
+d47076bf1cc2e62c17c03fb4ef08b5bd9a3aa1f0c0be01ec1ea86ff75fe3d1cd  fix-f/mutants-judged.py
+91001c2d1d841e5c505dbc04d2130b0cbb79f7b34bb111779004ecda0d9b4d3d  fix-f/list-mutants.py
+a799141fb0a158cb6b022b6ffb187af8f95ffede73591140f29d061adca889e5  fix-f/iso-all.py
+dd78489fb12b98538ccab017acfd2caec675541fcf447ab20a074f826fbff0cc  fix-f/trace.py
+3213334fc447fc078cdf24a9f507f8b4f30869b56aead984ed4b7ffcf1398a95  fix-f/capped.sh
+ea15bbb7c0ab926f9f978537d4a92700b6243a443b3e7023e43695f3ac928a06  fix-f/final-800b1fbd/run.sh
+00e887fc0827ed87886c8a28e63c5542e2ee1af9cd858a67098b069238c6c54c  fix-f/final-800b1fbd/head.txt
+add17fa28a7d1f4864afb502b18b62914a67efb5a4e0e7b8cc10d76709896d9f  fix-f/final-800b1fbd/exits.txt
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  fix-f/final-800b1fbd/status-after.txt
+10b2adf3abcfccd3e35f2ca6713021a1e147d111aed151fc085a269760ac3081  fix-f/final-800b1fbd/mutants-deterministic/verdicts.log
+55883e8213639fac87e24c4fdb8b07dcfce336c3573f7ea964fbe6b2e698a957  fix-f/final-800b1fbd/mutants-interleaved/verdicts.log
+de18909ce59842fb9508a1581759e66a8c398c0198743b1f5f2768f70906a77f  fix-f/final-800b1fbd/iso/summary.tsv
+6a728550e8cca4e29aeaa7ff11a38fa973c9c50d9850eafd5dad27c2e721e12c  fix-f/final-800b1fbd/trace.out
+efae461077f98b84a3ce249a50cab565f5e7f7b0966ef745f13c3e8cbde831fe  fix-f/final-800b1fbd/trace.md
+f0f94045cc67fb447e32a338a06f5df64b683a53bc41a08ea0d0964addd5d8d7  fix-f/final-800b1fbd/runs-sha256.txt
+d735e618fed59be78a80e58e54ad99dca0d3b0a21253c1701c201a2f14b35c93  fix-f/diag/measure/exits.txt
+81f0cf9d8bc41a467d5e2f4f07f9db272333e3efb4c563b0b82a462d9d165555  fix-f/diag/m51-t7160/verdicts.log
+0a9f0ae3fe76dc44cefac1acec1fda518b77fee56f8ebb391dbe99efae730953  fix-f/diag/targeted/exits.txt
+174d1fc666198e3a76a84cdf588ad21c7b2d944a38e4f5c58d0a669f2bfb567d  fix-f/diag/memcheck/exits.txt
+f73c81a9c8ed2343b49c935f45219bb79b596e5ef77658192fd3ed5863bfb907  fix-f/final-e55b37fe-stopped/STOPPED.txt
+e35a0a5ab7491f56cca1c466d178ab03852285578a34addd5456ffd25a1183f6  fix-f/final-b80de900-stopped/STOPPED.txt
+88ff075066a834c2a6ffb494435cfcad6ecfe6b57b89be910ae5fa2eff3edbd3  review/review-fu-r1.sh
+```
