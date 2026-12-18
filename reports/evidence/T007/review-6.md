@@ -1050,3 +1050,167 @@ e4c2755796d9f0d7c89457ad58484457806bd6f450470743348b8d74119d0aae  review/r3-code
 729054bbe2398d12d4558e6e306504b105627746dcf3e585784ea82c4b1d7a69  review/closing-codex.log
 c794983fcc724d2c2ccf56b9f9476c78a243c4f4f7d68a17f040a38b7be0d177  ../t007-review/t007s6s-closing.json
 ```
+
+### 方案一单元：交错用例只查不变量，时序规则逐条改成确定性用例（2026-12-18，审核前）
+
+**所有者决定（2026-12-18）。** 同意方案一，边界：随机交错用例只验证通用不变量（并发读取限制、不停滞、重试结果生效、重查结束、期限续期等）；提前读取、退避、期限边界与例外判断迁到确定性用例，不是删掉覆盖，逐条建立原有断言、审核反例、确定性用例与变异体的对应，第 3 轮与收口复核的反例全部覆盖；C01–C04 先在真实 React/jsdom 环境复现，再修复并证明对应变异体被杀死；C05 改 ADR 文字，同时解决 ADR-086 与 ADR-053 第 6 条的轮询间隔不一致；原则上不改产品代码，只有真实测试证明有产品缺陷才做最小修复；最多三轮审核加一次收口复核，不自动开下一个修复单元；两条基线问题单独记录评估，不混入本次修复、不视为已解决或豁免；在包含最新 main 的交付分支上做最终验证。
+
+**分支。** 在 `agent/T007-title-land` 上做（含 main `429d7e3e` 与第 1–3 轮、收口复核记录的合并，`9af6a72f`，已推送），基线 `9af6a72f`。提交：`b66da323` ADR-086（验收、代价、变更记录、MANIFEST），`b31e09f2` 用例与去掉只给用例看的导出，本记录。产品代码只去掉 `ingest.ts` 里的 `saveReadDue`（第 3 轮为交错用例加的只读导出），行为不变。
+
+**C01–C04 复现（边界 3）。** 在 `9f590870`（收口复核审到的提交）上把审核的五个变异体逐个放进 `ingest.ts`，用审核给的种子只跑交错用例（`t007s6-p1/repro-closing.py`，日志 `repro-closing-on-9f590870.log`）：C01（种子 10）、C02（142）、C03（1963、270）、C04 两个（1067）都通过，反例成立。整个回执文件再跑一次（`repro-closing-full.py`，`repro-closing-full-on-9f590870.log`）：C01、C03 已被现有确定性用例杀死（各 2、4 个），C02 与 C04 的两个存活，是要补的缺口。
+
+**基线（`9af6a72f`）只跑确定性用例的变异测试**（`mutants.py deterministic`，`baseline-deterministic-9af6a72f.log`）：60 个（第 3 轮的 41 个、按 main 改写的 13 个、ADR-053 第 6 条 1 个、C01–C04 的 5 个），13 个修复分支的写法在落地分支上不存在（由改写的 “L” 版代替），47 个里 38 个杀死、9 个存活：两个历来判为等价的（见下），另外七个只有交错用例护着：R3-F01、R3-F03、R3-F04、C02、C04 两个、第 4 条“只为标题的读在路上，仍在进行的回执”的改写版。这七个就是要写确定性用例的规则。
+
+**改动。**
+
+- **交错用例**（`interleaved`）去掉用例自己的时序模型（读的开始、失败与被放弃的记录，`moment`/`failed`/`givenUp`，回首页时的 plan 分类，三秒上下界 `running`，`roomy`/`runs`/`order`），只断言不论之前发生什么都成立的事：
+  1. 每一步之后每张回执至多一次读在路上（原样保留）。
+  2. 收尾：先离开再回首页一次，会话核对有答复（随机过程最后一次回首页的核对没有答复时，回执不显示，直到页面再问；原用例不点数，所以没有碰到）；提供重试的回执（失败的存入，任务失败而还有次数）与页面上的“重试”按钮一样多；每张恰好点一次，请求发往它自己的任务（按请求路径对照，多点、少点、点错都报）；答复都生效（202 等读存入、409 等读任务、404 任务已不在）；没有停在重试中的，也没有再提供重试的。
+  3. 离开再回首页：读都立即答复，存入照回执现在的状态，任务答复重新排上（重查的答复失败，让重查自己的存入读走到），时钟每次推进半秒、共半分钟。已过一小时而该读的续一小时（回首页的那一刻看）；重试过的先读任务、后读存入，重查结束；一小时还剩一分钟以上的不停住：失败而任务未知的读到任务，仍在进行、失败而任务重新排上或已完成的读到存入。“剩一分钟以上”是最长的等待（三十秒）的两倍，离期限边界远；任务一律答复重新排上，原来“先读到任务、以它为准”的例外不再需要。
+  4. 再离开到每张都过了一小时，回首页：续一小时，半分钟以内读到任务与存入，重查结束（原样保留）。
+  固定种子：默认 1–30，另跑审核的 311（80 步）、2577、119、197，与新加的 1067、779：扫描 1–3000 号种子（40 步）只有 779、1067、1284、2172 四个在收尾时有两张回执提供重试，1067 是 C04 的反例种子，779 的第二张已在重查中；随机用例的重试不变量要碰到 C04 的情形只能靠这两个固定种子，C04 另有确定性用例。
+- **确定性用例**（八个，`ADR-086 timing …`、`ADR-086 point 4 (a save under way) …`、`ADR-086 (closing C04) …`，在交错用例之后），时钟需要时按半秒推进（假时钟一次推进会先跳到末尾再跑到期的定时器，提前的读会被当成越过期限而作罢，C02 的第一稿因此没杀死变异体，已改）：见下表。
+
+**对应表（边界 2）。** 左起：原来交错用例的断言或规则、审核反例、现在由谁护、变异体、只跑确定性用例的结果、只跑交错用例的结果（`r0/mutants-deterministic.log`、`r0/mutants-interleaved.log`）。
+
+| 原来交错用例的断言或规则 | 审核反例 | 现在由谁护 | 变异体 | 只跑确定性用例 | 只跑交错用例 |
+|---|---|---|---|---|---|
+| 每一步每张回执至多一次读在路上 | — | 交错用例不变量 1（原样）；确定性用例 | INV 一次多个读 | 杀死（22） | 杀死（1） |
+| 收尾点重试：每张一次，答复生效，不停在重试中 | R3-F02 | 交错用例不变量 2；重试回 202 的确定性用例 | R3-F02 | 杀死（78） | 杀死（5） |
+| 重试不被别的回执的重查藏起，请求不发错任务 | C04 | 交错用例不变量 2（新加：按钮数等于该提供的数，请求的任务等于提供重试的集合；固定种子 1067、779）；`ADR-086 (closing C04)` | C04 两个 | 各杀死（1） | 各杀死（2） |
+| 回首页时过期的续一小时 | （第 2 轮 R2-F02） | 交错用例不变量 3、4（原样）；`a save still in progress after its hour is read again, an hour more …` 等 | R2-F02 两个 | 杀死（7、1） | 杀死（7、6） |
+| 重试过的：立即读任务，再读存入，重查结束 | （第 2 轮 R2-F03） | 交错用例只查先任务后存入、重查结束；“立即”由 `after a 409, back on the home page the job is read before the save …` 等护 | R2-F03 重查读到任务以后不读存入 | 杀死（57） | 杀死（6） |
+| 失败而任务未知、没有别的读：回首页立即读任务（once） | （第 2 轮 R2-F04） | 确定性用例（`a failed save whose job read fails as its hour ends … back home, its job read at once` 等）；交错用例只查半分钟以内读到 | L R2-F04 恢复时推迟三秒；INV 恢复不读未知任务 | 杀死（10、10） | 存活；杀死（7） |
+| 回首页时任务读在路上（out）：那次读就是回首页要的读，不另排存入读，重新排上以后三秒读存入 | C01 | `ADR-086 timing (closing C01)` | C01 | 杀死（3） | 存活 |
+| 退避未到（next）：到期时读，不提前 | R3-F01 | `ADR-086 timing (round 3 R3-F01)`；固定种子 311、2577 照跑 | L R3-F01 | 杀死（1） | 存活 |
+| 退避落在一小时以外（lapses）：不读任务；回首页以前已作罢的立即读 | R3-F05、C05 | `ADR-086 timing (round 3 R3-F05, closing C05)`、`a failed save whose job read fails as its hour ends …`；ADR-086 验收改写 | L R3-F05 | 杀死（7） | 存活 |
+| 任务读的退避照 ADR-053 第 6 条（头十分钟三秒，之后三十秒） | 合并时发现 | `a failed save whose job cannot be read: asked every three seconds, every thirty past ten minutes …`、R3-F05 的用例 | L ADR-053 第 6 条；L R2-F04 退避改成立即、改成三十秒 | 杀死（2；303、17） | 存活 |
+| 存入读最近失败的（steps）：半分钟以内读任务 | — | 交错用例不变量 3（剩一分钟以上的半分钟以内读到任务） | INV 恢复不读未知任务 | 杀死（10） | 杀死（7） |
+| 只为标题的读答复失败而任务未知：读任务（save 要的任务读） | C03 | `R3-F04: a read asked only for a title that fails (503) is asked again for the title only` 等 4 个 | C03 | 杀死（4） | 存活 |
+| 仍在进行的回执半分钟以内读到存入（roomy） | — | 交错用例不变量 3（剩一分钟以上） | INV 恢复不读进行中的存入 | 杀死（18） | 杀死（17） |
+| 一小时边界：还剩半分钟以上的才要求读到 | R3-F04 | `ADR-086 timing (round 3 R3-F04)`：离结束 0.4 秒的读照常发出，下一次越过期限不发 | R3-F04 | 杀死（1） | 存活 |
+| 先读到任务、以它为准（byJob） | — | 收尾的任务读一律答复重新排上，这条例外不再需要；R2-F03 的确定性用例 | R2-F03 重新排上不读存入、恢复时不读重新排上的 | 杀死（6、3） | 存活、杀死（6） |
+| 任务重新排上：三秒时读到存入（上界） | — | `ADR-086 timing (round 3 R3-F03)`、`a failed save whose job is queued again … followed to its end` | R2-F03 重新排上不读存入 | 杀死（6） | 存活 |
+| 任务重新排上：不早于三秒（下界） | R3-F03、C01 | `ADR-086 timing (round 3 R3-F03)`、`ADR-086 timing (closing C01)` | R3-F03；C01 | 杀死（3；3） | 存活 |
+| 三秒落在一小时以外：不读，也不提前 | C02 | `ADR-086 timing (closing C02)` | C02 | 杀死（1） | 存活 |
+| 回首页时只为标题的读在路上，失败而任务重新排上的回执照样欠存入读（第 4 条） | 基线变异测试发现只有交错用例护着 | `ADR-086 point 4 (a save under way)` | L R1 pt4 | 杀死（1） | 存活 |
+| 过了每张的一小时回首页：续一小时，读到任务与存入，重查结束 | — | 交错用例不变量 4（原样） | R2-F02、INV 两个 | 见上 | 见上 |
+
+**变异测试（审核前，`b31e09f2`）。** `t007s6-p1/mutants-p1.py`：`mutants.py` 的 60 个加三个不变量的变异体（一次多个读、首页恢复不读未知任务、首页恢复不读进行中的存入），两种跑法：跳过交错用例、只跑交错用例；整套的结果是两者之并（整套就是这两组用例）。
+
+| 变异体 | 只跑确定性用例 | 只跑交错用例 | 整套 |
+|---|---|---|---|
+| pt2 the recheck keeps every read owed, held or not (C02) | 杀死（2 个失败） | 存活 | 杀死 |
+| pt2 the recheck keeps no held read of its steps | 杀死（1 个失败） | 存活 | 杀死 |
+| pt2 the recheck keeps no held title read | 杀死（8 个失败） | 存活 | 杀死 |
+| pt2 a sooner ask drops the held mark | 杀死（1 个失败） | 存活 | 杀死 |
+| pt1 a title-only read that fails is asked again as a step | 杀死（9 个失败） | 存活 | 杀死 |
+| pt1 a title read settled since is still made | 杀死（10 个失败） | 存活 | 杀死 |
+| pt1 a title-only read and a step merged into one ask | 杀死（11 个失败） | 存活 | 杀死 |
+| pt3 a save read due before the job read when both are due | 杀死（15 个失败） | 存活 | 杀死 |
+| pt3 a read made while a 404 of it is checked | 杀死（303 个失败） | 存活 | 杀死 |
+| pt3 the job read made before the save read made again | 杀死（1 个失败） | 存活 | 杀死 |
+| pt4 a save 404 check unanswered: a title-only read stands in (expected equivalent: none is asked while it is out) | 存活 | 存活 | 存活 |
+| settleTitles: a title asked of a receipt that owes one already (its backoff past its hour) | 杀死（5 个失败） | 存活 | 杀死 |
+| settleTitles: a title read due past its hour counted as due | 杀死（3 个失败） | 存活 | 杀死 |
+| R1 pt4 resume: a read made only for a title, under way, stands in (follow-up) | 杀死（2 个失败） | 存活 | 杀死 |
+| R1 pt4 a save read made for a title marked as not (forTitle always false) | 杀死（2 个失败） | 存活 | 杀死 |
+| R1-F01 letGo marks the step only | 杀死（8 个失败） | 存活 | 杀死 |
+| R1-F01 letGo marks the title only | 杀死（1 个失败） | 存活 | 杀死 |
+| R2-F01 settleTitles drops no settled or given-up title's read | 杀死（4 个失败） | 存活 | 杀死 |
+| R2-F01 settleTitles drops every title read, settled or not | 杀死（57 个失败） | 存活 | 杀死 |
+| R2-F01 the sweep before the titles are looked at, not after (a title given up keeps its read) | 杀死（1 个失败） | 存活 | 杀死 |
+| R2-F02 resume: one past its hour skipped (not followed an hour more, not read) | 杀死（7 个失败） | 杀死（7 个失败） | 杀死 |
+| R2-F02 resume: one past its hour asked a read but not followed an hour more | 杀死（1 个失败） | 杀死（6 个失败） | 杀死 |
+| R2-F03 readJob: a recheck's save not asked after its job | 杀死（57 个失败） | 杀死（6 个失败） | 杀死 |
+| R2-F03 readJob: a job queued again asks no read of its save | 杀死（6 个失败） | 存活 | 杀死 |
+| R2-F03 resume: failed with its job queued again not read | 杀死（3 个失败） | 杀死（6 个失败） | 杀死 |
+| R3-F02 a retry answered 202 left retrying | 杀死（78 个失败） | 杀死（5 个失败） | 杀死 |
+| R3-F03 a job queued again: its save read half a second on | 杀死（3 个失败） | 存活 | 杀死 |
+| R3-F04 a save read due less than half a second before its hour ends dropped | 杀死（1 个失败） | 存活 | 杀死 |
+| L pt4 resume: a title-only read stands in for the next read (C01) | 杀死（1 个失败） | 存活 | 杀死 |
+| L pt4 resume: a title-only ask stands in for a refresh's owed read (expected equivalent: one going on is read at once) | 存活 | 存活 | 存活 |
+| L R1 pt4 resume: a read made only for a title, under way, stands in for one going on | 杀死（1 个失败） | 存活 | 杀死 |
+| L R1-F01 resume lets a job hold go unmarked | 杀死（5 个失败） | 存活 | 杀死 |
+| L R1-F01 a job check not answered lets go unmarked | 杀死（1 个失败） | 存活 | 杀死 |
+| L R1-F01 a retry's answer voids the check unmarked | 杀死（1 个失败） | 存活 | 杀死 |
+| L R1-F01 the job gone lets go unmarked | 杀死（2 个失败） | 存活 | 杀死 |
+| L R2-F05 the job gone lets go only with a recheck | 杀死（1 个失败） | 存活 | 杀死 |
+| L R2-F04 resume: the job asked three seconds on | 杀死（10 个失败） | 存活 | 杀死 |
+| L R2-F04 a job read not answered asked again at once (no backoff) | 杀死（303 个失败） | 存活 | 杀死 |
+| L R2-F04 a job read not answered asked again thirty seconds on, from the start | 杀死（17 个失败） | 存活 | 杀死 |
+| L ADR-053 pt 6 a job read not answered asked again three seconds on, past ten minutes too | 杀死（2 个失败） | 存活 | 杀死 |
+| L R3-F01 resume reads a job at once, its backoff pending | 杀死（1 个失败） | 存活 | 杀死 |
+| L R3-F05 a job backoff past its hour read at once | 杀死（7 个失败） | 存活 | 杀死 |
+| C01 resume: a failed save whose job read is out also asked a save read half a second on | 杀死（3 个失败） | 存活 | 杀死 |
+| C02 readJob: queued again with three seconds past its hour, its save read half a second on | 杀死（1 个失败） | 存活 | 杀死 |
+| C03 readSave: a read made only for a title, answered failed with its job not known, asks no job read | 杀死（4 个失败） | 存活 | 杀死 |
+| C04 a receipt rechecking hides every other receipt's retry | 杀死（1 个失败） | 杀死（2 个失败） | 杀死 |
+| C04 a retry posts to the job of a receipt already rechecking | 杀死（1 个失败） | 杀死（2 个失败） | 杀死 |
+| INV nextRead: a read made while another is out | 杀死（22 个失败） | 杀死（1 个失败） | 杀死 |
+| INV resume: a failed save whose job is not known asks no read of its job | 杀死（10 个失败） | 杀死（7 个失败） | 杀死 |
+| INV resume: one under way asks no read of its save | 杀死（18 个失败） | 杀死（17 个失败） | 杀死 |
+
+63 个：13 个是修复分支的写法，落地分支上没有（由 “L” 版代替，不跑）；50 个里整套杀死 48 个，存活 2 个（等价，见下）。跳过交错用例时同样杀死 48 个：每条规则都有确定性用例护着。只跑交错用例杀死 12 个：一次多个读、重试（R3-F02、C04 两个）、续一小时（R2-F02 两个）、重查结束与恢复时读重新排上的（R2-F03 两个）、不停住（INV 两个）。
+
+过程中的草稿（`draft1`–`draft6`，都在 `b31e09f2` 以前的工作树上，只跑部分变异体）：`draft1` C02 的确定性用例第一稿没杀死变异体（假时钟一次推进先跳到末尾再跑到期的定时器，提前的读被当成越过期限），改成按半秒推进以后杀死（`draft2`）；`draft3` 只跑交错用例时重查读到任务以后不读存入的变异体存活（收尾的任务读一律答复重新排上，重新排上的路径也会读存入，盖住了重查自己的路径），改成重查的任务读答复失败；`draft4` 1–400 号种子未变异的代码有 6 个失败：随机过程最后一次回首页的会话核对没有答复时回执不显示，收尾点数的“重试”按钮是 0，改成收尾先离开再回首页（答复）；`draft5` 改后 400 个种子通过，重查的变异体杀死，C04 两个仍存活：扫描（`scan/`）1–3000 号种子 40 步只有 4 个在收尾时有两张回执提供重试，1–1000 号 80 步 13 个；`draft6` 加上固定种子 1067、779 以后两个 C04 变异体被交错用例杀死。
+
+等价的两个，理由同前几轮：
+
+- “存入 404 的查没有答复时只为标题的读顶替”（`pt4 a save 404 check unanswered …`）：查在路上时这张回执什么都不读，查没有答复以后才排下一次读，那时只为标题的读不在路上。
+- “首页恢复时排着的只为标题的读顶替重新抓取欠的读”（`L pt4 … refresh's owed read`，第 1 轮的同类两个在 main 的 `resume` 上的写法）：同一会话里欠着重新抓取要的读时，一定欠着跟进的读（答复时立即排），或有一次在那以后发出的存入读在路上。只为标题的读只排给不欠跟进的读、也没有读在路上的回执（有读在路上的回执算作“读到期”，不排）；排下以后再欠的跟进的读立即到期，下一次读把两种一起清掉。所以恢复时“欠重新抓取的读、没有读在路上、排着只为标题的读”同时成立时，跟进的读已经到期，原代码再排一次立即读与不排结果相同。换了会话，跟随者换新，只为标题的读丢下。
+
+**其余检查（`b31e09f2`，`t007s6-p1/r0/`）。** 回执用例 354 个通过（`r0/receipts.out`）；前端 `npm test` 990 个通过（`r0/web.out`）；typecheck、prettier、eslint 通过（`r0/typecheck.out`、`r0/lint.out`）；交错用例 1–1000 号种子 40 步与 80 步各 1006 个（含 6 个固定种子）、1001–3000 号 40 步 2006 个，都通过（`r0/seeds-*.out`）。合同（`adr/`）：`gen_docs` 与 `gen_docs --check` 通过，MANIFEST 重写；docs 档 551 通过、0 失败（前几轮那个签名核对的失败在含最新 main 的分支上没有了）。这些都按 `r0/run.sh` 一个接一个跑，起止 `git status` 干净（`r0/head.txt`、`r0/status-after.txt`）。
+
+**基线已有的两条后续（边界 6：单独记录、单独评估，不混入本单元的修复，不当作已解决或豁免）。** 在 `b31e09f2` 的副本上（不在分支上）各写一个刻画现状的用例（`t007s6-p1/baseline/baseline-repro.snippet.tsx`，追加在 `receipts.test.tsx` 末尾跑，日志 `baseline/baseline-repro.log`），两个都按下面的现状通过：
+
+| 后续 | 现状（刻画用例） | 归类 | 影响 | 建议（交所有者决定） |
+|---|---|---|---|---|
+| A 多资源标题与待定轮次 | 一张回执显示 X、Y 两个资源，为 X 排的只为标题的读失败、退避一秒；一次新答复定下 X、让 Y 待定：Y 不立即补读，那次为 X 的退避读算作 Y 的读，一秒后经这张回执读到（`baseline follow-up A`） | 规格缺口：ADR-086 第 1 条的只为标题的读只看“这张回执显示的标题仍待定”，没有说是为哪个资源、哪一轮待定欠的；代码照字面做 | Y 的标题晚一个退避（头十秒一秒，十分钟以内三秒，之后三十秒）才定下，期间显示的是较晚开始的那次读的标题；不停住：退避读照样发出并定下 Y | 低优先级。两个做法：在 ADR-086 第 1 条写明“只为标题的读不分资源，已排的退避读替新待定的资源读”，代码不动；或者给只为标题的读记下资源与待定轮次，新待定的资源立即补读（新规则，改 `settleTitles` 与 `titleOwed`，一个修复单元）。我建议前者：差别只是标题晚定下至多三十秒 |
+| B 存入 404 的查没有答复以后 | 为标题而发的读遇到 404，查会话没有答复：照 ADR-086 第 4 条“没有欠跟进的存入读，就在一小时以内再读”排成跟进的读；标题随后由别的存入定下，这张回执仍再读一次，只一次（`baseline follow-up B`） | 规格争议：第 1 条（只为标题的读失败只再欠只为标题的读）与第 4 条（存入 404 的查没有答复时再读）在这里都能适用，文字没有说哪条优先；代码照第 4 条 | 多一次存入读（GET），结果不变 | 我建议写明第 4 条优先：404 的再读是为了这次存入本身（会话可能已换、记录可能不在），与当初为什么读无关，所以是跟进的读；代码不动，只改 ADR 文字（合同改动，由所有者合并） |
+
+两条都不在本单元修，也没有当作已解决或豁免：都要改 ADR 文字（A 若选后一个做法还要改代码），按“改合同”的流程另开，由所有者定。
+
+**证据文件 SHA-256**（`reports/runtime/t007s6-p1/`）：
+
+```
+cdffe96fe3e015418217fd45e30f3c76a91f2924acc609e6165c3c179916b3b6  repro-closing.py
+45d7fa668a9a007f4ae211aaf6acd2639b518ce2724704fbbc13793f82fd0a9a  repro-closing-on-9f590870.log
+c1c8cf505bf14a5f1811eb53b01d7a3744ba5b5188ea1fe002a83dd922158573  repro-closing-full.py
+6b9fa41f573aebc55f05539c463fbcf12634740f0e2174c01e3d82aaeeb86a62  repro-closing-full-on-9f590870.log
+a6ab46261e6aafa5543eb873c2b9376c670afbce28e42941b1693885b1022fa2  mutants.py
+c232ab85f2825fbb8467fc5b839e67ff0db0b9528bbe4ed15f1bc64f11fa0b33  baseline-deterministic-9af6a72f.log
+e8bf4e29e3cdfc07b08de2c29933d71d5aa5ec89812dad955940fcb64f00201e  mutants-p1.py
+e280dcde4905610ab146f0a60b880dacd36d41c7da85ea0408460f1dcdbf8e03  adr-p1.py
+75e6dae3d6c43f59ed546d92b7fb979add0388e371ac5cde033e326909e938b8  draft1-gaps-deterministic.log
+1bfa86ae23685b8cb4af6aa2274ed59396b71f0692837dc57b9b674a1d37af52  draft2-c02-deterministic.log
+bafec81d5ed3df0aa98a887f58bdca1b02e46eb125665ec485f32c50838e0908  draft3-inv-interleaved.log
+90273084270f3c0c1f16b8f9ccd8cb180eddf2a450ea55d487537fe74cf5e587  draft4-seeds400-interleaved.log
+83893b901e73b9facdc5b3c1353c4b51c9b8aa1d1277c2cc1d85fc28cf576911  draft5-seeds400-interleaved.log
+11543fa1b3801bc6dc9450810b273fdc811f6db7fe7076e4628c2f7448902d2d  draft6-c04-interleaved.log
+0aa261690da33fdfb63735e4d384b5641f4e3140d80122e36409003676c07f38  adr/docs.out
+0e5b7e4bf090d3151a1bf32abbf57a99214d0ae47241567021cd7b293440a877  adr/gen-docs-check.out
+0e5b7e4bf090d3151a1bf32abbf57a99214d0ae47241567021cd7b293440a877  adr/gen-docs.out
+2a8864694aa0b133d863fcf36e313f625f0ab431913fee40a4769a080c268640  adr/manifest.out
+775eaab7cbed17152e864f065cc522b9b3b855d8805da9162f1b971391a46c25  r0/exits.txt
+b71d61ca80fc085409293490b8faca36f14640f4dc2bddc500e06f91679443dd  r0/head.txt
+17aa973d3f004560237d9a95171210b0671deff23d61628eecf7322ff5938f20  r0/lint.out
+5d8879e36d8cc8749e77b5d7b003414f1ead7c9e4592638fb8443d3e0d2c6a6d  r0/mutants-deterministic.log
+2463e6d15b8abd8837d48dd8f002689ab46134f375979b5d92ad2e3799b061fa  r0/mutants-interleaved.log
+4cc656d4958aeadf4bafad4a97ac1bce6e87d4af78d1cdfb2521aab7d151ff9a  r0/receipts.out
+4c4187f609604c203f6692b4252e50a59ed1364677207af41ae5a80676e615b8  r0/run.sh
+25424fc1660d9c1e0de580ae1d605abbe076dd07da0b3b91c1b3eec486d5e5c8  r0/seeds-1-1000.out
+fa7cf0a17c2e50b15c9d90d62a5dd09cbfc4f7952e4f495c1237424c5a9eeb4a  r0/seeds-1-1000x80.out
+69f5e5eaecf6d8fbaea7e7de77b709a2e80016c9e5da478ec8f40a8878b19481  r0/seeds-1001-3000.out
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  r0/status-after.txt
+d88e22636c6b382c378ccb7825015951afd5a810edeae98a5ffa710cf2ae7514  r0/table.py
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  r0/typecheck.out
+73581465b2a71c938592372a2c46c598e4df5b15a4331197c37794742f8f73fc  r0/web.out
+71dcaed162d61460e29f1d9209f46fabcd4922828a596cdaa73ad9ea7e9b1722  baseline/baseline-repro.log
+340d36c967e908f8e8687c78be33bfd59d94fb727695d7581acd3f54793adb95  baseline/baseline-repro.snippet.tsx
+3ae5fb7cf4ada92f8c67a5b05af8f64854200df8cad520579b84c47f409f867a  scan/README.txt
+b34d36b90266731ff8f83cdcd771e36a8f4f003f9a287513cfeecff9db42ab8e  scan/offers-1-1000x80.txt
+3ddfe9cdb33dd2bcb4ae17182ccf922719e43c92c051630d2dd672e03c6fcf02  scan/offers-1-400.txt
+1c882dd1e9f9b432cbf3abf590616afd522d3827ce1de554956b36b01c4dd4c0  scan/offers-401-3000.txt
+efbd9903ad1418ef206e48cec78aa0d07ec7dce987333daf874d4416d2d38644  review/review-r1.sh
+```
