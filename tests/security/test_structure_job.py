@@ -659,8 +659,8 @@ def test_an_attempt_whose_lease_the_heartbeat_gave_up_asks_and_marks_nothing_mor
     """Landing review R1 F01 (ADR-050 point 2): the heartbeat gives the lease up as the model answers, the database
     still holding it: a reply off the contract is not marked (the mark not begun), the model not asked again, the
     attempt dropped, its job left running; given up before it began, or while it read the version (landing review R2
-    F01), the attempt asks nothing (the worker's handler passes its event on). The next holder reads the reply as never
-    checked, a reply not taken, and asks once more."""
+    F01), the attempt asks nothing. Each through the worker's handler, which passes its event on (landing review R4
+    F01). The next holder reads the reply as never checked, a reply not taken, and asks once more."""
     url = saved(saver, site, run)
     before = current_of(saver, url)
     ws = uuid.UUID(str(saver.account.workspace_id))
@@ -678,13 +678,13 @@ def test_an_attempt_whose_lease_the_heartbeat_gave_up_asks_and_marks_nothing_mor
         return got
 
     monkeypatch.setattr(structuring, "_read", read_then_lost)
-    assert isinstance(structuring.run(engine, config, claimed, reading, fake=fake), worker.Drop)
+    assert isinstance(structuring.handler(config, engine, fake=fake).run(claimed, reading), worker.Drop)
     assert (fake.calls, runs(saver)) == ([], [])
     monkeypatch.setattr(structuring, "_read", real_read)
     lost = threading.Event()
     fake.after = lost.set
     fake.reply_for("structure", answer({"op": "rewrite", "block_ids": ["b_2"]}, version=before[0]))  # off the contract
-    assert isinstance(structuring.run(engine, config, claimed, lost, fake=fake), worker.Drop)
+    assert isinstance(structuring.handler(config, engine, fake=fake).run(claimed, lost), worker.Drop)
     assert (len(fake.calls), runs(saver)) == (1, [("structure", "structure-v2", "succeeded", None)])
     assert [row[1] for row in structure_jobs(saver)] == ["running"]
     fake.after = None

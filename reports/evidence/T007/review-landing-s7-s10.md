@@ -145,7 +145,7 @@ T007 第 7 片（短正文存为链接，ADR-060）、第 8 片（结构操作�
 
 **F01｜失租用例没有覆盖“结果不保真”从处理器到标记的整条路（中）。**
 
-- **核实：成立。** 修复以前，失租用例只经处理器走过不合合同的回复；不保真的用例则是靠改数据库里的租约来造失租。把不保真那次标记（`structuring.py` 第 464 行）收到的 `lost` 换成一个新的事件，在 `0ff12dd1` 上整个 `test_structure_job.py` 都选中跑，93 个用例全部通过，变异体存活（`mutants-r3before.py`，日志 `mutants-r3before-0ff12dd1.log`）。产品代码传参是对的，缺的是护住它的用例。
+- **核实：成立。** 修复以前，失租用例只经处理器走过不合合同的回复；不保真的用例则是靠改数据库里的租约来造失租。（第 4 轮 F01 更正：当时经处理器的只有“尝试开始以前已经放弃”那一种；不合合同的回复与读版本时放弃的两种直接调用 `structuring.run`。第 4 轮已把这两种也改成经处理器。）把不保真那次标记（`structuring.py` 第 464 行）收到的 `lost` 换成一个新的事件，在 `0ff12dd1` 上整个 `test_structure_job.py` 都选中跑，93 个用例全部通过，变异体存活（`mutants-r3before.py`，日志 `mutants-r3before-0ff12dd1.log`）。产品代码传参是对的，缺的是护住它的用例。
 - **修复（`752e627a`，只改用例）：** 新用例 `test_a_result_not_faithful_seen_once_the_heartbeat_gave_the_lease_up_is_not_marked`。
   - 复用已有的“应用以后改了正文”的替身，经 `structuring.handler(...).run` 走；模型答复时心跳放弃租约，数据库里的租约还在。
   - 断言：尝试放下（`Drop`）；调用记录既没有 `output_valid` 也没有 `faithful`；任务仍在运行。
