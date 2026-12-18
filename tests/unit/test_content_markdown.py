@@ -1,6 +1,7 @@
 """Markdown as blocks (T007 slice 11, ADR-064; docs/10 section 6): what each Markdown structure becomes, code fences
 kept as written, HTML written in the Markdown kept as text, relative addresses not kept, nothing dropped, the bounds,
-and the input's shape. Every result here is checked as a Canonical AST (canonical.checked)."""
+and the input's shape. Every result here is checked as a Canonical AST (canonical.checked). The input is fed as UTF-8,
+as written (R1-F04)."""
 
 import json
 from typing import Any
@@ -13,7 +14,7 @@ from app.content.canonical import Invalid
 
 
 def given(markdown: str, title: str = "T") -> bytes:
-    return json.dumps({"title": title, "markdown": markdown}).encode("utf-8")
+    return json.dumps({"title": title, "markdown": markdown}, ensure_ascii=False).encode("utf-8")
 
 
 def converted(markdown: str, title: str = "T") -> dict[str, Any]:
@@ -30,10 +31,25 @@ def every(markdown: str) -> list[tuple[str, str, dict[str, Any]]]:
     return [(b["type"], b["text"], b["attrs"]) for b in canonical.walk(converted(markdown)["blocks"])]
 
 
+def tree(blocks: list[dict[str, Any]]) -> list[tuple[Any, ...]]:
+    """Each block with its children, nested as in the result: its type, text and where the page had it (R1-F05)."""
+    return [(b["type"], b["text"], b["origin"]["locator"], tree(b.get("children", []))) for b in blocks]
+
+
+def answer(data: bytes) -> Any:
+    """What the conversion gives for `data`: its result, `refused: <code>` for an `Invalid`, or any other exception by
+    its type and message. Nothing is swallowed: each is a value an assertion compares, so whatever went wrong fails
+    that assertion (a mutant counts as killed only by a failed assertion)."""
+    try:
+        return converting.blocks(data)
+    except Invalid as refusal:
+        return f"refused: {refusal.code}"
+    except Exception as other:  # named in the value asserted, never passed over
+        return f"{type(other).__name__}: {other}"
+
+
 def refused(data: bytes, code: str) -> None:
-    with pytest.raises(Invalid) as caught:
-        converting.blocks(data)
-    assert caught.value.code == code
+    assert answer(data) == f"refused: {code}"
 
 
 ARTICLE = """# 向量检索入门
@@ -108,6 +124,75 @@ def test_text_is_kept_as_written_no_typography_no_bare_address_linked() -> None:
     assert every(written) == [("paragraph", written, {})]
 
 
+def test_nesting_is_kept_as_written_each_block_where_the_article_had_it() -> None:
+    """R1-F05: a quote in a quote, beside a quote of its own; a list in an item: nested as written, not side by side.
+    Each block's origin is where the page's one <article> had it (ADR-064 point 3)."""
+    a = "html > body > article"
+    assert tree(converted("> 外\n>\n> > 内\n\n> 并列\n\n1. 一\n   - 甲\n2. 二\n")["blocks"]) == [
+        ("quote", "", f"{a} > blockquote:nth-of-type(1)", [
+            ("paragraph", "外", f"{a} > blockquote:nth-of-type(1) > p", []),
+            ("quote", "", f"{a} > blockquote:nth-of-type(1) > blockquote", [
+                ("paragraph", "内", f"{a} > blockquote:nth-of-type(1) > blockquote > p", []),
+            ]),
+        ]),
+        ("quote", "", f"{a} > blockquote:nth-of-type(2)", [
+            ("paragraph", "并列", f"{a} > blockquote:nth-of-type(2) > p", []),
+        ]),
+        ("list", "", f"{a} > ol", [
+            ("list_item", "一", f"{a} > ol > li:nth-of-type(1)", [
+                ("list", "", f"{a} > ol > li:nth-of-type(1) > ul", [
+                    ("list_item", "甲", f"{a} > ol > li:nth-of-type(1) > ul > li", []),
+                ]),
+            ]),
+            ("list_item", "二", f"{a} > ol > li:nth-of-type(2)", []),
+        ]),
+    ]  # fmt: skip
+
+
+def test_text_not_in_ascii_is_read_as_utf_8() -> None:
+    """R1-F04: the input as UTF-8, not escaped to ASCII: a title and text outside the BMP, a mark's offsets after it."""
+    data = '{"title": " 𝄞 标题 ", "markdown": "𝄞 `代码` 😀 [链](https://e.org/)"}'.encode()
+    found = answer(data)
+    assert isinstance(found, dict), found
+    assert found["title"] == "𝄞 标题"
+    assert [(b["type"], b["text"], b["attrs"]) for b in found["blocks"]] == [
+        ("paragraph", "𝄞 代码 😀 链",
+         {"marks": [{"type": "code", "start": 2, "end": 4},
+                    {"type": "link", "href": "https://e.org/", "start": 7, "end": 8}]}),
+    ]  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    ("markdown", "expected"),
+    [
+        ("正文[^1]。\n\n[^1]: 只支持本地。",
+         [("paragraph", "正文[^1]。", {}), ("paragraph", "[^1]: 只支持本地。", {})]),
+        ("正文[^1]。\n\n[^1]: 只 支持 本地。",
+         [("paragraph", "正文[^1]。", {}), ("paragraph", "[^1]: 只 支持 本地。", {})]),
+        ("- [^n]: 列表里的脚注", [("list", "", {"ordered": False}), ("list_item", "[^n]: 列表里的脚注", {})]),
+        (
+            "看[这里][a]与[^1]。\n\n[a]: https://e.org/x\n[^1]: 注一\n\n[b]: https://e.org/y\n\n[b]",
+            [
+                ("paragraph", "看这里与[^1]。",
+                 {"marks": [{"type": "link", "href": "https://e.org/x", "start": 1, "end": 3}]}),
+                ("paragraph", "[^1]: 注一", {}),
+                ("paragraph", "b", {"marks": [{"type": "link", "href": "https://e.org/y", "start": 0, "end": 1}]}),
+            ],
+        ),
+        ("[^注] 开头的标题\n---", [("heading", "[^注] 开头的标题", {"level": 2})]),
+    ],
+    ids=["no spaces", "spaces", "in a list item", "beside link references", "no definition"],
+)  # fmt: skip
+def test_a_footnote_s_definition_is_its_text_a_link_reference_still_a_link(
+    markdown: str, expected: list[tuple[str, str, dict[str, Any]]]
+) -> None:
+    """R1-F01: `[^label]: text` (a footnote, not CommonMark; ADR-064's cost) is a paragraph of text, not the link
+    reference CommonMark reads it as (its text the relative address of the links to it, so dropped). A link reference is
+    still read, before a footnote's definition and on its own; a line starting with [^ that defines nothing is read as
+    before."""
+    assert every(markdown) == expected
+
+
 @pytest.mark.parametrize(
     ("markdown", "raw", "language"),
     [
@@ -134,13 +219,37 @@ def test_code_is_kept_exactly_as_written(markdown: str, raw: str, language: str 
             '文字 <span style="display:none">内联</span> <!-- 注释 -->',
         ),
         ("<img src=https://e.org/t.png width=1>", "<img src=https://e.org/t.png width=1>"),
+        ("前 <!-- ![示意图](https://e.org/p.png) --> 后", "前 <!-- ![示意图](https://e.org/p.png) --> 后"),
+        ('<span title="![x](https://e.org/p.png)">字</span>', '<span title="![x](https://e.org/p.png)">字</span>'),
+        ('a &amp; <a title="&amp;">b</a>', 'a & <a title="&amp;">b</a>'),
     ],
-    ids=["a script", "an HTML block", "inline HTML and a comment", "an image tag"],
+    ids=[
+        "a script",
+        "an HTML block",
+        "inline HTML and a comment",
+        "an image tag",
+        "an image in a comment",
+        "an image in an attribute",
+        "an entity in a tag",
+    ],
 )
 def test_html_written_in_markdown_is_its_text(markdown: str, text: str) -> None:
+    """A tag or comment is text as written, whole: no Markdown in it is read (R1-F02), no entity in it decoded."""
     found = converted(markdown)
     assert every(markdown) == [("paragraph", text, {})]
     assert found["report"]["removed"] == []
+
+
+def test_an_html_block_is_text_to_where_commonmark_ends_it() -> None:
+    """R1-F02: a comment over a blank line is one block of text, no image or emphasis made of what it holds; a div's
+    block ends at its blank line (CommonMark), so what follows is Markdown."""
+    written = "<!--\n![示意图](https://e.org/p.png)\n\n**更多**\n-->\n\n<div>\n\n**粗** 字\n\n</div>"
+    assert every(written) == [
+        ("paragraph", "<!-- ![示意图](https://e.org/p.png) **更多** -->", {}),
+        ("paragraph", "<div>", {}),
+        ("paragraph", "粗 字", {}),
+        ("paragraph", "</div>", {}),
+    ]
 
 
 @pytest.mark.parametrize(
@@ -233,6 +342,7 @@ def test_markdown_past_the_ast_s_bounds_is_refused(markdown: str) -> None:
     "data",
     [
         b"\xff{}",
+        b'{"title": "T", "markdown": "\xff"}',
         json.dumps({"title": "T", "markdown": "x"}).encode("utf-16"),
         b'{"title": "T", "markdown": "x"',
         b"[]",
@@ -245,10 +355,14 @@ def test_markdown_past_the_ast_s_bounds_is_refused(markdown: str) -> None:
         b'{"title": "T", "markdown": ["x"]}',
         b'{"title": "T", "markdown": "a\\ud800b"}',
         b'{"title": "\\udfff", "markdown": "x"}',
+        b'{"title": "T", "markdown": NaN, "markdown": "x"}',
+        b'{"title": "\\ud800", "title": "T", "markdown": "x"}',
+        b'{"title": "T", "markdown": "x", "markdown": "x"}',
         b'{"title": "T", "markdown": ' + b"[" * 100_000 + b"]" * 100_000 + b"}",
     ],
     ids=[
         "not UTF-8",
+        "not UTF-8 in a string",
         "UTF-16",
         "not JSON",
         "a list",
@@ -261,6 +375,9 @@ def test_markdown_past_the_ast_s_bounds_is_refused(markdown: str) -> None:
         "Markdown not a string",
         "a lone surrogate",
         "a lone surrogate in the title",
+        "a field twice hiding NaN",
+        "a field twice hiding a lone surrogate",
+        "a field twice the same",
         "nested past Python's bound",
     ],
 )

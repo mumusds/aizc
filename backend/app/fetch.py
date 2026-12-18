@@ -44,7 +44,7 @@ from urllib.parse import quote, urlsplit
 
 from app.ai import outbound
 from app.config import AppConfig, ProxyEndpoint
-from app.links import reached_host
+from app.links import REFERENCE, reached_host, resolve
 
 MAX_BODY = 10 * 1024 * 1024  # a page once decoded, or an image (docs/09 section 5)
 MAX_REDIRECTS = 5
@@ -65,8 +65,6 @@ MAX_TRAILER_LINES = 100  # as many as http.client allows header lines
 QUOTED = rb'"(?:[\t \x21\x23-\x5b\x5d-\x7e\x80-\xff]|\\[\t \x21-\x7e\x80-\xff])*+"'
 EXTENSION = rb"[ \t]*+;[ \t]*+" + TOKEN + rb"(?:[ \t]*+=[ \t]*+(?:" + TOKEN + rb"|" + QUOTED + rb"))?+"
 CHUNK_SIZE = re.compile(rb"([0-9A-Fa-f]++)(?:" + EXTENSION + rb")*+\r\n")
-# RFC 3986 appendix B: the five parts of a reference, each None when absent (not only when empty)
-REFERENCE = re.compile(r"^(?:([^:/?#]+):)?(?://([^/?#]*))?([^?#]*)(?:\?([^#]*))?(?:#(.*))?$", re.S)
 DIGITS = re.compile(rb"[0-9]++")
 # RFC 9112 section 4: the version, a three-digit status code, then a reason phrase after a space (a bare CRLF after
 # the code is taken too, as browsers do)
@@ -572,69 +570,14 @@ def _body(response: http.client.HTTPResponse) -> bytes:
     return bytes(gunzip.out)
 
 
-def _without_dots(path: str) -> str:
-    """RFC 3986 section 5.2.4: remove_dot_segments, which keeps empty segments (urljoin drops them). The input buffer
-    is path[i:n], read with a cursor rather than copied at each step, so a long path takes linear time."""
-    out: list[str] = []
-    i, n = 0, len(path)
-    while i < n:
-        if path.startswith("../", i, n):  # A
-            i += 3
-        elif path.startswith(("./", "/./"), i, n):  # A drops "./"; B makes the buffer "/" and the rest
-            i += 2
-        elif n - i == 2 and path.startswith("/.", i, n):  # B: the buffer becomes "/"
-            n = i + 1
-        elif path.startswith("/../", i, n):  # C
-            i += 3
-            if out:
-                out.pop()
-        elif n - i == 3 and path.startswith("/..", i, n):
-            n = i + 1
-            if out:
-                out.pop()
-        elif n - i <= 2 and path[i:n] in (".", ".."):  # D; the length first, so no long slice is ever made
-            i = n
-        else:  # E: the first segment, its leading "/" included, moves to the output
-            cut = path.find("/", i + 1, n)
-            cut = n if cut < 0 else cut
-            out.append(path[i:cut])
-            i = cut
-    return "".join(out)
-
-
 def _resolve(base: str, reference: str) -> str:
-    """RFC 3986 section 5.2.2, strictly, and a reference without a fragment inherits the base's (RFC 9110 section
-    10.2.2). urljoin would drop empty path segments (images//cover.png) and the fragment."""
-    b = cast(re.Match[str], REFERENCE.match(base))  # every string matches: each part may be absent
-    r = cast(re.Match[str], REFERENCE.match(reference))
-    scheme, authority, path, query, fragment = r.groups()
-    if scheme is None:
-        scheme = b.group(1)
-        if authority is None:
-            authority = b.group(2)
-            if path == "":  # the base's path as it is, dot segments and all
-                path = b.group(3)
-                query = b.group(4) if query is None else query
-            else:
-                if not path.startswith("/"):
-                    base_path = b.group(3)
-                    path = (
-                        "/" if b.group(2) is not None and base_path == "" else base_path[: base_path.rfind("/") + 1]
-                    ) + path
-                path = _without_dots(path)
-        else:
-            path = _without_dots(path)
-    else:
-        path = _without_dots(path)
-    if fragment is None:
-        fragment = b.group(5)
-    return (
-        f"{scheme}:"
-        + ("" if authority is None else f"//{authority}")
-        + path
-        + ("" if query is None else f"?{query}")
-        + ("" if fragment is None else f"#{fragment}")
-    )
+    """RFC 3986 section 5.2.2 (links.resolve), and a reference without a fragment inherits the base's (RFC 9110
+    section 10.2.2). urljoin would drop empty path segments (images//cover.png) and the fragment."""
+    found = resolve(base, reference)
+    fragment = cast(re.Match[str], REFERENCE.match(base)).group(5)
+    if cast(re.Match[str], REFERENCE.match(reference)).group(5) is None and fragment is not None:
+        found += f"#{fragment}"
+    return found
 
 
 def _redirect(url: str, response: http.client.HTTPResponse) -> str:
