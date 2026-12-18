@@ -2088,6 +2088,8 @@ c2f3bf69ec22fb4f065f3a281cfdfe2e3cc56822e539e270aa74490224b871c7  review/closing
 
 **追踪表**（`final-unit/trace.py`，`final/trace.md`；输出 `final/trace.out`：`TRACE OK`，退出码 0）：
 
+（修复单元第 1 轮 R1-F05 注：这张表是 `358b7fe4`（最终修复单元的代码）上的结果，已被取代。T8/#85 已改归 T4，T2/#51、T10/#38 原先的证据是初始化失败。以“F01–F04 修复单元第 1 轮”一节的追踪表为准。）
+
 - 从 `b1d99b90` 的 ADR 原文读出 28 条、99 对（条目，变异体）。
 - 59 个用例名开头都找得到用例。
 - 81 个适用的变异体都归入了条目。
@@ -2479,4 +2481,242 @@ d735e618fed59be78a80e58e54ad99dca0d3b0a21253c1701c201a2f14b35c93  fix-f/diag/mea
 f73c81a9c8ed2343b49c935f45219bb79b596e5ef77658192fd3ed5863bfb907  fix-f/final-e55b37fe-stopped/STOPPED.txt
 e35a0a5ab7491f56cca1c466d178ab03852285578a34addd5456ffd25a1183f6  fix-f/final-b80de900-stopped/STOPPED.txt
 88ff075066a834c2a6ffb494435cfcad6ecfe6b57b89be910ae5fa2eff3edbd3  review/review-fu-r1.sh
+```
+
+### F01–F04 修复单元第 1 轮：0 高 4 中 1 低；全部成立，全部修复（2026-12-18）
+
+审核范围 `f21f12a1..12c67fe1`，模型 gpt-6.3-astra，推理强度 xhigh（`codex-review-20261218T185246Z-r1.jfGCA2/review.json`，启动脚本 `review/review-fu-r1.sh`）。审核的结论是暂缓合并，没有发现新的产品缺陷，四条中级都是测试缺陷。我逐条对照代码核实，全部成立。
+
+**R1-F01｜I2 仍会放过拼错的任务路径和初始化阶段的请求（中）。**
+
+- **核实：**
+  - 旧检查用 `/\/(ingestions|jobs)\b/` 判断要不要按四种形式核对。`/api/v1/jobs<编号>` 的 jobs 后面紧跟编号的第一个字符，两边都是单词字符，`\b` 不成立，于是只按“以 /api/v1/ 开头、前缀一次”放行。
+  - `seen` 只在 `started` 以后调用，开页时会话自己的查会话（session.tsx 的第一个 `/auth/me`）不经过检查。I2 的规则写的是“每个请求”。
+- **复现（`fix-r1/before-12c67fe1/`，在 `12c67fe1` 的测试上，只跑交错用例或只跑 T10 的用例）：**
+  - #101（session.tsx 用四个参数调用 `api()` 的查会话不带 `/api/v1`，开页的那一次也在内）：存活。替身两种地址都答，旧检查又看不到开页的请求。
+  - #100（任务读的路径与编号之间少一个斜杠）：修复前已被杀死，16 个交错用例以断言失败（`one read at a time` 等别的不变量）。失败的原因不是 I2 的 `a request`：替身不认得这个地址，抛出 unexpected，页面把它当成读失败，读的节奏于是乱了。正则的漏洞是真的，但这个变异体本来就存活不了。
+- **修复（`275a4585`）：**
+  - `seen` 从页面的第一个请求起都调用。
+  - 交错用例逐一列出页面会发的请求：`GET /api/v1/auth/me`、`GET /api/v1/settings/preferences`、`POST /api/v1/ingestions`，以及做过的存入的三种（`GET /api/v1/ingestions/{存入}`、`GET /api/v1/jobs/{任务}`、`POST /api/v1/jobs/{任务}/retry`）。不在其中的都报违反。
+  - 名单不比需要的宽：去掉 auth/me 或 preferences 任何一项，交错用例都会失败（替身变异体 #204、#205）。
+  - ADR-086 I2 写明这一点，变异体加上 #100、#101（`702f1124`）。
+- **修复后：** 见下面的验证。
+
+**R1-F02｜超限时永久挂起的请求会阻塞后续用例（中）。**
+
+- **核实：**
+  - 超过 RUNAWAY 的请求得到一个永不结算的 Promise，也不理会 AbortSignal。如果落在查会话上，session.tsx 模块级的 `inPage` 会一直等，下一个用例的开页也进不去。
+  - 结束时的检查是在 `home()` 里注册的 `t.after` 钩子。我在 Node 26.8.1 上实测过钩子的顺序（`fix-r1/hookorder/`）：
+    - 模块级的 `afterEach` 先于用例自己的 `t.after` 执行；
+    - 一个 `t.after` 抛错以后，在它之后注册的 `t.after` 不再执行；
+    - `afterEach` 抛错时，用例的 `t.after` 照常执行。两种失败的 failureType 都是 hookFailed。
+  - 所以旧写法下，超限的用例抛错，用例自己的 `release`、`held.all` 等清理钩子就不会执行，正是审核说的连带失败。
+- **修复（`275a4585`）：**
+  - 被截住的请求在页面放弃它时（它的 AbortSignal，查会话那一轮的时限也算）以放弃失败；用例结束时，在 `afterEach` 里全部放弃。
+  - 截住时信号已经放弃的请求留到用例结束才放弃，免得页面立即再问，再次空转。
+  - 结束时的检查放到 `afterEach` 的最后，在它自己的清理以后。它抛错也不影响用例的 `t.after`。
+  - 每个页面的状态是一个小对象 `{at, n, runaway, stalled}`，放在模块级数组里，用例结束时清空，不留住页面的作用域。
+- **替身自己的检查：** 两个先后相连的用例 `ADR-086 G2 (fix unit round 1 R1-F02, R1-F03)`。
+  - 前一个：同一毫秒发满 RUNAWAY 个请求，都得到答复；接着回到页面，查会话超过上限，被截住。`later` 与 `wait` 都以断言失败；再过一毫秒发出的请求仍然没有答复。最后把 `runaway` 复位，让这个检查替身的用例能通过，它截住的请求留给 `afterEach` 放弃。
+  - 后一个：照常开页，回到页面时的查会话照常得到答复。
+- **修复后：** 见下面的验证（替身变异体 #201）。
+
+**R1-F03｜通过 later 推进时钟时没有按 G2 报告超限（中）。**
+
+- **核实：** 只有 `wait` 检查超限。`later` 也用 `setTime` 推进模拟时钟，却不检查。超限以后再推进一毫秒，计数从头算起，请求又会得到答复，用例最后只剩钩子的失败。
+- **修复（`275a4585`）：** `wait` 与 `later` 共用一个检查；超限以后，这一页的请求都不再答复。ADR-086 G2 相应改写（`702f1124`）。
+- **修复后：** 见下面的验证（替身变异体 #202、#203）。
+
+**R1-F04｜T10 的新断言只覆盖缺少必填字段的 202 答复（中）。**
+
+- **核实：** 两个 C04 用例的 202 都是 `json(202, {})`。OpenAPI 的 `JobReceipt` 要求 `job_id` 与 `status_url`，后端也两样都回。
+- **复现（`fix-r1/before-12c67fe1/t10/`）：** #102（答复带 `job_id` 时仍标为重试中）在 `12c67fe1` 上只跑 T10 的用例时存活。
+- **修复（`275a4585`）：** 第一次 202 答复所点任务完整的 `JobReceipt`。两次都回 202 的那一种，第二次仍回正文没有完整到来的 202，所以两种答复都有覆盖。ADR-086 T10 加上 #102（`702f1124`）。
+- **修复后：** 见下面的验证。
+
+**R1-F05｜ADR 指向的追踪表仍是旧归因（低）。** “最终修复单元”一节的逐对追踪表是 `358b7fe4` 上的结果：99 对，T8/#85 还在，T2/#51、T10/#38 用的是初始化失败的证据。
+
+- 那张表原地加注：已被取代。
+- 本节附上新的逐对追踪表。
+- ADR-086 改为指向最近一次证据运行的追踪表，被取代的表都标明。
+
+（R1-F05 的改动与本节同一个提交。）
+
+**审核给的后续建议（不在本单元范围，不阻塞）。**
+
+- 按用例清理共享的会话状态。这与上一节列的后续待办“每个回执用例结束时重置模块里共享的状态”是同一件事。
+- 区分 #97 是被哪条检查抓到的。最终差异复核以前（`f21f12a1`），交错跑法的 16 个失败都来自别的不变量，不是旧 I2 的检查；F01 修复以后，这些序列由 I2 的 `a request` 报出。上一节只写了“修复前已被杀死”，在此补明。
+
+**验证（`275a4585`，`t007s6-p1/fix-r1/final-275a4585/`）。** 按 `run.sh` 一项一项地跑，每项都在限内存的作用域里，开始与结束时工作树都干净（`head.txt`、`status-after.txt`）。用了 1007 秒。
+
+- **用例：**
+  - 回执 369 个（原有 367 个，加替身自己的 2 个），前端 `npm test` 1005 个，全部通过；
+  - typecheck、prettier、eslint 通过。
+- **交错用例的种子：** 都通过。
+  - 1–1000 号 40 步与 80 步，各 1008 个；
+  - 1001–3000 号 40 步，2008 个。
+
+  内存峰值依次是 464、527、499 MB（字节数在 `*.result`），没有 OOM。
+- **ADR：** `verify.py` 的 docs 档与 manifest 档都通过。
+- **变异体：** 102 个，其中 13 个不适用，89 个适用。
+  - 两种跑法合起来杀死 87 个；只有判为等价的 #13、#43 两种跑法都存活；没有一个无效或错误。
+  - 确定性跑法：杀死 82 个，存活 7 个。除等价的两个，还有 #68、#78、#82、#96、#101，它们都只在交错用例里核对。
+  - 交错跑法：杀死 32 个。
+  - 变异运行的内存峰值最高 276 MiB。
+- **新变异体：**
+  - #100：两种跑法都杀死。交错跑法的报错里，I2 的 `a request` 报出 `GET /api/v1/jobs88888888-…`。
+  - #101：确定性跑法存活；交错跑法 38/38 以断言失败，`a request GET /auth/me`。
+  - #102：确定性跑法 89 个断言失败；只跑 T10 的用例时，2 个以断言失败（`iso/T10/`）。
+- **替身变异体（只改测试文件，`LIST=harness`）：** 5 个，全部杀死。
+  - #201（被截住的请求不理会放弃、结束时也不放弃，即修复以前的写法）：后一个检查替身的用例开页时以断言失败，报 the command bar is on the home page。前一个用例截住的查会话挡住了它的会话那一轮，开页于是失败，这正是 R1-F02 说的连带失败。
+  - #202（`later` 不检查超限）：报 Missing expected rejection: the clock moved by later。
+  - #203（超限不保持）：报 a millisecond on, still none answered。
+  - #204、#205（I2 的名单去掉 auth/me 或 preferences）：交错用例 38/38 以断言失败，报 `a request GET /api/v1/auth/me` 与 `a request GET /api/v1/settings/preferences`。可见名单上的每一项都是页面真会发的请求。
+- **按条单独判定（`iso/`）：** P、T 两组 70 对（等价的除外），每对只跑这一条的用例，全部判为杀死，峰值最高 179 MiB。比上一次多出来的是 T10/#102。
+- **追踪表：**
+  - `run.sh` 里的 `trace.py` 是从 `fix-f` 原样调用的，它的变异体名单只到 #99，所以报了 3 个问题：#100、#101、#102 不在名单里，退出码 1（`trace.out`，保留）。
+  - 改用 `fix-r1/trace.py`：原样复制，只换成本轮的名单。对同一批结果重跑，结果是 TRACE OK，28 条、106 对（`trace-fixr1.md`、`trace-fixr1.out`）。下面的表就是它的输出。
+- **同时运行的情况：** 这批证据跑到一半时（19:44–19:51 UTC），落地分支在另一个检出上跑了两样东西：结构任务的 pytest（92 个用例），以及 5 个 pytest 变异体（`t007-s7-s10-land/mutants-r1fix-25fee5a9.log`）。这违反了“不同时跑两批变异体”的做法。核对过本批结果：判定都按断言作出，没有 OOM、超时、无效或错误，峰值与上一次相近。以后照旧严格串行。
+
+**追踪表（`275a4585`，`fix-r1/final-275a4585/trace-fixr1.md`；取代“最终修复单元”一节的表与上一节的汇总）。**
+
+| 条 | 变异体 | 跑法 | 判定 | 以断言失败的、属于这一条的用例或检查 | 日志（runs/，SHA-256 前 12 位） |
+|---|---|---|---|---|---|
+| P1 | #7 pt1 a title-only read that fails is asked again as a step | 只跑 P1 的用例 | KILLED | 7 个用例，如 `R3-F04: a read asked only for a title that fails (503) is asked again …`：the save between not read again for the title settled | 07.jsonl a4533d27d93e |
+| P1 | #8 pt1 a title read settled since is still made | 只跑 P1 的用例 | KILLED | 7 个用例，如 `R3-F04: a read asked only for a title that fails (503) is asked again …`：the save between not read again for the title settled | 08.jsonl 4ee5cd66c922 |
+| P1 | #9 pt1 a title-only read and a step merged into one ask | 只跑 P1 的用例 | KILLED | 7 个用例，如 `R3-F04: a read asked only for a title that fails (503) is asked again …`：the save between not read again for the title settled | 09.jsonl 357be80d769a |
+| P1 | #14 settleTitles: a title asked of a receipt that owes one already (its backoff past its hour) | 只跑 P1 的用例 | KILLED | 5 个用例，如 `a title pending, both saves that show it read once more failed, each n…`：Expected values to be strictly deep-equal: | 14.jsonl b32a53a13f5f |
+| P1 | #15 settleTitles: a title read due past its hour counted as due | 只跑 P1 的用例 | KILLED | 5 个用例，如 `a title pending, both saves that show it read once more failed, each n…`：Expected values to be strictly deep-equal: | 15.jsonl 9b8c5bb967af |
+| P1 | #25 R2-F01 settleTitles drops no settled or given-up title's read | 只跑 P1 的用例 | KILLED | 6 个用例，如 `ADR-086 point 1: a read owed only for a title that another read settle…`：read once more through the latest receipt that shows it | 25.jsonl ea0cfafb33b2 |
+| P1 | #26 R2-F01 settleTitles drops every title read, settled or not | 只跑 P1 的用例 | KILLED | 8 个用例，如 `a title pending, both saves that show it read once more failed, each n…`：Expected values to be strictly deep-equal: | 26.jsonl f5c0f2351df4 |
+| P1 | #27 R2-F01 the sweep before the titles are looked at, not after (a title given up keeps its read) | 只跑 P1 的用例 | KILLED | 3 个用例，如 `round 2 R2-F01: a title given up while a read asked only for it is sti…`：not read for the title given up | 27.jsonl 1265b10a4563 |
+| P1 | #72 R1-F06 settleTitles: a title's read kept while a job read is out | 只跑 P1 的用例 | KILLED | 2 个用例，如 `round 2 R2-F01, rebuilt (plan one round 1 R1-F06): a title given up wh…`：not read for the title given up | 72.jsonl 978510bcd3c5 |
+| P2 | #3 pt2 the recheck keeps every read owed, held or not (C02) | 只跑 P2 的用例 | KILLED | 2 个用例，如 `a retried save whose next read is due as the home page shows again: ba…`：no save read left from before back home | 03.jsonl 17bade657b5a |
+| P2 | #4 pt2 the recheck keeps no held read of its steps | 只跑 P2 的用例 | KILLED | 1 个用例，如 `ADR-086 point 2: a read held by a job 404 asked again sooner (the rech…`：the read held, made after its job read failed | 04.jsonl be47cc37019f |
+| P2 | #5 pt2 the recheck keeps no held title read | 只跑 P2 的用例 | KILLED | 5 个用例，如 `round 1 R1-F01: a title left to settle while a save’s job 404 is held …`：the read held for the title, made after its job’s read faile | 05.jsonl c8213577a46f |
+| P2 | #6 pt2 a sooner ask drops the held mark | 只跑 P2 的用例 | KILLED | 1 个用例，如 `ADR-086 point 2: a read held by a job 404 asked again sooner (the rech…`：the read held, made after its job read failed | 06.jsonl 2a3a792bd5f9 |
+| P2 | #23 R1-F01 letGo marks the step only | 只跑 P2 的用例 | KILLED | 5 个用例，如 `round 1 R1-F01: a title left to settle while a save’s job 404 is held …`：the read held for the title, made after its job’s read faile | 23.jsonl c64b495f1e8e |
+| P2 | #24 R1-F01 letGo marks the title only | 只跑 P2 的用例 | KILLED | 1 个用例，如 `ADR-086 point 2: a read held by a job 404 asked again sooner (the rech…`：the read held, made after its job read failed | 24.jsonl a15a4107d18d |
+| P2 | #45 L R1-F01 resume lets a job hold go unmarked | 只跑 P2 的用例 | KILLED | 2 个用例，如 `ADR-086 point 2: a read held by a job 404 asked again sooner (the rech…`：the read held, made after its job read failed | 45.jsonl ba9210d1a8ac |
+| P2 | #46 L R1-F01 a job check not answered lets go unmarked | 只跑 P2 的用例 | KILLED | 1 个用例，如 `round 1 R1-F01: a title left to settle while a save’s job 404 is check…`：the read held for the title, made after its job’s read faile | 46.jsonl 7173b63710dc |
+| P2 | #47 L R1-F01 a retry's answer voids the check unmarked | 只跑 P2 的用例 | KILLED | 1 个用例，如 `round 1 R1-F01: a title left to settle while a save’s job 404 is check…`：the read held for the title, made after its job’s read faile | 47.jsonl 0307b74cf157 |
+| P2 | #48 L R1-F01 the job gone lets go unmarked | 只跑 P2 的用例 | KILLED | 2 个用例，如 `round 1 R1-F01: a title left to settle while a save’s job is read, its…`：the read held for the title, made after its job’s read faile | 48.jsonl cffe02c2de20 |
+| P2 | #49 L R2-F05 the job gone lets go only with a recheck | 只跑 P2 的用例 | KILLED | 1 个用例，如 `round 2 R2-F05: a title left to settle while a save’s job is read, tha…`：the read held for the title, made after its job’s read faile | 49.jsonl a94f30ba4ddf |
+| P3 | #10 pt3 a save read due before the job read when both are due | 只跑 P3 的用例 | KILLED | 2 个用例，如 `R1-F02: a save’s job read 404 held till the home page shows (off the h…`：the recheck at its end | 10.jsonl 8ede08dad835 |
+| P3 | #11 pt3 a read made while a 404 of it is checked | 只跑 P3 的用例 | KILLED | 1 个用例，如 `a save’s job read 404 twice, neither check answered, a second apart: t…`：its save not read while its job’s 404 is checked | 11.jsonl bc22a8eb78cf |
+| P3 | #12 pt3 the job read made before the save read made again | 只跑 P3 的用例 | KILLED | 1 个用例，如 `a failed save’s job asked again while its save read 404 off the home p…`：nor before the read made again | 12.jsonl a01f6a6d4bac |
+| P4 | #13 pt4 a save 404 check unanswered: a title-only read stands in (expected equivalent: none is asked while it is out) | 两种 | SURVIVED / SURVIVED（等价） | — | 13.jsonl 1d72a63293a6 / 13f6682b585e |
+| P4 | #16 R1 pt4 resume: a read made only for a title, under way, stands in (follow-up) | 只跑 P4 的用例 | KILLED | 2 个用例，如 `ADR-086 point 4 (a save under way): a failed save whose job runs again…`：its save read at once, not after its job’s backoff | 16.jsonl d94ed43d1c87 |
+| P4 | #18 R1 pt4 a save read made for a title marked as not (forTitle always false) | 只跑 P4 的用例 | KILLED | 2 个用例，如 `ADR-086 point 4 (a save under way): a failed save whose job runs again…`：its save read at once, not after its job’s backoff | 18.jsonl 5587df3d84a2 |
+| P4 | #42 L pt4 resume: a title-only read stands in for the next read (C01) | 只跑 P4 的用例 | KILLED | 3 个用例，如 `round 1: a failed save’s read owed only for a title, the title still p…`：its job, not known, read as the home page shows again (ADR-0 | 42.jsonl 8dfa52cb8de0 |
+| P4 | #43 L pt4 resume: a title-only ask stands in for a refresh's owed read (expected equivalent: one going on is read at once) | 两种 | SURVIVED / SURVIVED（等价） | — | 43.jsonl adce2469c367 / 2907611b10d6 |
+| P4 | #44 L R1 pt4 resume: a read made only for a title, under way, stands in for one going on | 只跑 P4 的用例 | KILLED | 1 个用例，如 `ADR-086 point 4 (a save under way): a failed save whose job runs again…`：its save read at once, not after its job’s backoff | 44.jsonl c4e4dd2088ad |
+| I1 | #61 INV nextRead: a read made while another is out | 交错 | KILLED | `a read begun while another is out` | 61.jsonl fcad967bea5c |
+| I2 | #76 R2-F03 readJob: a recheck's job read asked by its save's id | 交错 | KILLED | `a request`、`asked as` | 76.jsonl 36cdacfc85c3 |
+| I2 | #83 R3-F02 readJob: a recheck's job read asked of its retry's path (GET /jobs/{id}/retry) | 交错 | KILLED | `a request`、`asked as` | 83.jsonl f7edbfaa6612 |
+| I2 | #90 C01 readJob: a job read neither a backoff's nor a recheck's asked with a trailing slash | 交错 | KILLED | `a request` | 90.jsonl d0d42263a6a1 |
+| I2 | #95 FR-F01 readJob: a job read neither a backoff's nor a recheck's asked with the API prefix twice | 交错 | KILLED | `a request` | 95.jsonl e9eedac93afe |
+| I2 | #96 FR-F01 api: every GET of a job sent without the API prefix | 交错 | KILLED | `a request` | 96.jsonl e9ccc0301ba9 |
+| I2 | #97 FR-F01 readJob: a job read neither a backoff's nor a recheck's asked of the id the stub gives save 0 | 交错 | KILLED | `a request` | 97.jsonl 6208adeca7eb |
+| I2 | #100 FU1-I2 readJob: the job read asked as /jobs<id>, no slash between | 交错 | KILLED | `a request` | 100.jsonl 157868043cad |
+| I2 | #101 FU1-I2 api: the session's own /auth/me (four arguments) asked without /api/v1 | 交错 | KILLED | `a request` | 101.jsonl 6d375dff7bea |
+| I3 | #82 R3-F01 readJob: a job read made of the newest receipt's job while that one has completed | 交错 | KILLED | `keeps a job state of attempt`、`not kept` | 82.jsonl e2b03f7ba7d4 |
+| I3 | #91 C02 readJob: its job's answer not kept (jobState left null) | 交错 | KILLED | `not kept` | 91.jsonl cd909ecb10fb |
+| I4 | #28 R2-F02 resume: one past its hour skipped (not followed an hour more, not read) | 交错 | KILLED | `not followed exactly an hour more` | 28.jsonl f74fc406ae2d |
+| I4 | #29 R2-F02 resume: one past its hour asked a read but not followed an hour more | 交错 | KILLED | `not followed exactly an hour more` | 29.jsonl dafbef5b512f |
+| I4 | #68 R1-F03 resume: one with no status yet followed ten minutes as the home page shows | 交错 | KILLED | `not followed exactly an hour more` | 68.jsonl d895c9e745b4 |
+| I4 | #78 R2-F04 resume: one with no status yet followed two hours as the home page shows | 交错 | KILLED | `not followed exactly an hour more` | 78.jsonl 6f5fc617dad7 |
+| I4 | #80 R2-F05 the hour a millisecond short | 交错 | KILLED | `not followed exactly an hour more` | 80.jsonl 82635b689952 |
+| I5 | #59 C04 a receipt rechecking hides every other receipt's retry | 交错 | KILLED | `retries of saves`、`retries shown for` | 59.jsonl 39c1ba7ee88a |
+| I5 | #60 C04 a retry posts to the job of a receipt already rechecking | 交错 | KILLED | `retries asked`、`retry clicked, asked` | 60.jsonl 83c94665a91e |
+| I5 | #64 R1-F01 retryJob: the request of the other failed save's job (two swapped) | 交错 | KILLED | `retries asked`、`retry clicked, asked` | 64.jsonl 42adba4ed7e7 |
+| I5 | #65 R1-F01 retryJob: the requests of two offering a retry swapped (those rechecking counted) | 交错 | KILLED | `retries asked`、`retry clicked, asked` | 65.jsonl 26c23ed3b9bc |
+| I5 | #66 R1-F01 retryJob: the request with the save's ingestion id | 交错 | KILLED | `retries asked`、`retry clicked, asked` | 66.jsonl f785fb657da3 |
+| I5 | #74 R2-F01 retryJob: queued while another rechecks, the retry asked once more on a timer | 交错 | KILLED | `retries asked`、`retry clicked, asked` | 74.jsonl c9ebc1b94f37 |
+| I5 | #81 R2-F06 jobRetryable: a retry offered past its day | 交错 | KILLED | `retries shown for` | 81.jsonl 4bfd1bb8c926 |
+| I6 | #38 R3-F02 a retry answered 202 left retrying | 交错 | KILLED | `its retry answered`、`its retry left unanswered` | 38.jsonl 8be78eb62a08 |
+| I6 | #67 R1-F02 retryJob: no read asked while another receipt rechecks | 交错 | KILLED | `its retry answered` | 67.jsonl b38c0cc3c4c8 |
+| I6 | #84 R3-F03 retryJob: the read its answer asks given up at once while another receipt rechecks | 交错 | KILLED | `its retry answered` | 84.jsonl 71f19f9b1f5d |
+| I7 | #30 R2-F03 readJob: a recheck's save not asked after its job | 交错 | KILLED | `not read afresh before its save` | 30.jsonl 37d816178890 |
+| I7 | #32 R2-F03 resume: failed with its job queued again not read | 交错 | KILLED | `not followed exactly an hour more`、`under way, its save not read` | 32.jsonl 95a10487e941 |
+| I7 | #62 INV resume: a failed save whose job is not known asks no read of its job | 交错 | KILLED | `its job not known, not read` | 62.jsonl 73874518c705 |
+| I7 | #63 INV resume: one under way asks no read of its save | 交错 | KILLED | `under way, its save not read` | 63.jsonl cbfe506840aa |
+| I7 | #77 R2-F03 resume: a recheck takes the job read out already, none afresh | 交错 | KILLED | `not read afresh before its save` | 77.jsonl 10ada63bb3e8 |
+| I8 | #28 R2-F02 resume: one past its hour skipped (not followed an hour more, not read) | 交错 | KILLED | `past every hour` | 28.jsonl f74fc406ae2d |
+| I8 | #62 INV resume: a failed save whose job is not known asks no read of its job | 交错 | KILLED | `past every hour` | 62.jsonl 73874518c705 |
+| I8 | #63 INV resume: one under way asks no read of its save | 交错 | KILLED | `past every hour` | 63.jsonl cbfe506840aa |
+| T0 | #69 R1-F04 readJob: queued again, its save read cut to its hour's last millisecond | 只跑 T0 的用例 | KILLED | 1 个用例，如 `ADR-086 timing (closing C02): a failed save whose job is read as queue…`：none made sooner, to its hour’s last millisecond | 69.jsonl e29c641ea2b0 |
+| T0 | #70 R1-F04 askJobAgain: its backoff cut to its hour's last millisecond | 只跑 T0 的用例 | KILLED | 3 个用例，如 `ADR-086 timing (round 3 R3-F05, closing C05): a failed save whose job …`：not read in its hour, to its last millisecond | 70.jsonl bb137e45eccd |
+| T0 | #71 R1-F04 again: the next read cut to its hour's last millisecond | 只跑 T0 的用例 | KILLED | 4 个用例，如 `closing C01: a failed save’s job 404 met two seconds before its hour e…`：read for the title: 503, asked again for it in half a minute | 71.jsonl 0f207a8e45b4 |
+| T0 | #79 R2-F05 the three seconds a millisecond short | 只跑 T0 的用例 | KILLED | 3 个用例，如 `ADR-086 timing (round 3 R3-F01): a failed save whose job read failed a…`：nor before it ends | 79.jsonl ec9045046d5f |
+| T0 | #80 R2-F05 the hour a millisecond short | 只跑 T0 的用例 | KILLED | 3 个用例，如 `ADR-086 timing (round 3 R3-F05, closing C05): a failed save whose job …`：in its hour from the save: not followed longer | 80.jsonl 7ff2abb0a6d5 |
+| T1 | #50 L R2-F04 resume: the job asked three seconds on | 只跑 T1 的用例 | KILLED | 3 个用例，如 `a failed save whose job read fails as its hour ends is not asked again…`：Expected values to be strictly equal: | 50.jsonl 8e2bec34a251 |
+| T1 | #62 INV resume: a failed save whose job is not known asks no read of its job | 只跑 T1 的用例 | KILLED | 3 个用例，如 `a failed save whose job read fails as its hour ends is not asked again…`：Expected values to be strictly equal: | 62.jsonl 192970c76f78 |
+| T2 | #51 L R2-F04 a job read not answered asked again at once (no backoff) | 只跑 T2 的用例 | KILLED | 4 个用例，如 `ADR-085, closing check C02 and C03: a failed save’s job read 404 check…`：Expected values to be strictly equal: | 51.jsonl a64b0984aa91 |
+| T2 | #52 L R2-F04 a job read not answered asked again thirty seconds on, from the start | 只跑 T2 的用例 | KILLED | 4 个用例，如 `ADR-085, closing check C02 and C03: a failed save’s job read 404 check…`：its job read three seconds on: failed, the retry offered | 52.jsonl 3319efec1240 |
+| T2 | #53 L ADR-053 pt 6 a job read not answered asked again three seconds on, past ten minutes too | 只跑 T2 的用例 | KILLED | 2 个用例，如 `a failed save whose job cannot be read: asked every three seconds, eve…`：Expected values to be strictly equal: | 53.jsonl 7664487881e7 |
+| T2 | #54 L R3-F01 resume reads a job at once, its backoff pending | 只跑 T2 的用例 | KILLED | 3 个用例，如 `ADR-086 timing (round 3 R3-F01): a failed save whose job read failed a…`：its backoff pending: not read as the home page shows | 54.jsonl 5ce0688387a3 |
+| T2 | #86 R3-F05 checkGone: a job 404 whose check is not answered asked again three seconds on, past ten minutes too | 只跑 T2 的用例 | KILLED | 1 个用例，如 `ADR-086 timing (plan one round 3 R3-F05): a failed save’s job read 404…`：nor before it ends | 86.jsonl 9aa9e0ebffb1 |
+| T2 | #87 R3-F05 ten minutes a millisecond long | 只跑 T2 的用例 | KILLED | 1 个用例，如 `ADR-086 timing (plan one round 3 R3-F05): a failed save’s job read 404…`：nor before it ends | 87.jsonl da10371f601c |
+| T2 | #88 R3-F05 ten minutes a millisecond short | 只跑 T2 的用例 | KILLED | 1 个用例，如 `ADR-086 timing (plan one round 3 R3-F05): a failed save’s job read 404…`：read as it ends | 88.jsonl 30989da89e97 |
+| T2 | #93 C04 the session check given up a millisecond early | 只跑 T2 的用例 | KILLED | 2 个用例，如 `ADR-086 timing (plan one round 3 R3-F05): a failed save’s job read 404…`：its check still out | 93.jsonl 90f97e65119d |
+| T3 | #55 L R3-F05 a job backoff past its hour read at once | 只跑 T3 的用例 | KILLED | 4 个用例，如 `a failed save whose job read fails as its hour ends is not asked again…`：Expected values to be strictly equal: | 55.jsonl 98607cd47021 |
+| T4 | #30 R2-F03 readJob: a recheck's save not asked after its job | 只跑 T4 的用例 | KILLED | 2 个用例，如 `a retried save whose next read is due as the home page shows again: ba…`：Expected values to be strictly equal: | 30.jsonl ae4de31fb635 |
+| T4 | #31 R2-F03 readJob: a job queued again asks no read of its save | 只跑 T4 的用例 | KILLED | 3 个用例，如 `a failed save whose job is queued again (a retry from another page) ha…`：read again: processing | 31.jsonl 1ed839a24664 |
+| T4 | #32 R2-F03 resume: failed with its job queued again not read | 只跑 T4 的用例 | KILLED | 2 个用例，如 `a failed save whose job was queued again as its hour ended is followed…`：read again when the home page shows | 32.jsonl 3e543b8ed525 |
+| T4 | #39 R3-F03 a job queued again: its save read half a second on | 只跑 T4 的用例 | KILLED | 3 个用例，如 `ADR-086 timing (round 3 R3-F03): a failed save whose job is read as qu…`：not before three seconds on | 39.jsonl 5b9ab67bfc2a |
+| T4 | #56 C01 resume: a failed save whose job read is out also asked a save read half a second on | 只跑 T4 的用例 | KILLED | 1 个用例，如 `ADR-086 timing (closing C01): a failed save whose job read is out as t…`：its save not read before three seconds on | 56.jsonl 00183803923c |
+| T4 | #57 C02 readJob: queued again with three seconds past its hour, its save read half a second on | 只跑 T4 的用例 | KILLED | 1 个用例，如 `ADR-086 timing (closing C02): a failed save whose job is read as queue…`：none made sooner, to its hour’s last millisecond | 57.jsonl 6b9d9ef5ad52 |
+| T4 | #73 R1-F07 readJob: queued again puts every save read owed off three seconds | 只跑 T4 的用例 | KILLED | 1 个用例，如 `ADR-086 timing (plan one round 1 R1-F07): a failed save whose job is r…`：the read for the title owed before: made at once | 73.jsonl 2272ddeeeed0 |
+| T4 | #85 R3-F04 readJob: a rechecked job's answer reads its save three seconds on, not at once | 只跑 T4 的用例 | KILLED | 2 个用例，如 `a retried save whose next read is due as the home page shows again: ba…`：Expected values to be strictly equal: | 85.jsonl 1e613d88877e |
+| T5 | #40 R3-F04 a save read due less than half a second before its hour ends dropped | 只跑 T5 的用例 | KILLED | 1 个用例，如 `ADR-086 timing (round 3 R3-F04): a save’s read due less than half a se…`：made 0.4 s before its hour ends | 40.jsonl 0efae27e10ac |
+| T6 | #44 L R1 pt4 resume: a read made only for a title, under way, stands in for one going on | 只跑 T6 的用例 | KILLED | 1 个用例，如 `ADR-086 point 4 (a save under way): a failed save whose job runs again…`：its save read at once, not after its job’s backoff | 44.jsonl 9d4e5747c58e |
+| T6 | #58 C03 readSave: a read made only for a title, answered failed with its job not known, asks no job read | 只跑 T6 的用例 | KILLED | 2 个用例，如 `R3-F04: a read asked only for a title that fails (503) is asked again …`：Expected values to be strictly deep-equal: | 58.jsonl 6a91a6f2f258 |
+| T7 | #59 C04 a receipt rechecking hides every other receipt's retry | 只跑 T7 的用例 | KILLED | 2 个用例，如 `ADR-086 (closing C04, plan one round 1 R1-F02): two failed saves each …`：the first save’s retry still offered | 59.jsonl 4c6aaa0557a2 |
+| T7 | #60 C04 a retry posts to the job of a receipt already rechecking | 只跑 T7 的用例 | KILLED | 2 个用例，如 `ADR-086 (closing C04, plan one round 1 R1-F02): two failed saves each …`：each asks its own job | 60.jsonl 728d1436d8e1 |
+| T7 | #64 R1-F01 retryJob: the request of the other failed save's job (two swapped) | 只跑 T7 的用例 | KILLED | 2 个用例，如 `ADR-086 (closing C04, plan one round 1 R1-F02): two failed saves each …`：each asks its own job | 64.jsonl d371562c389b |
+| T7 | #65 R1-F01 retryJob: the requests of two offering a retry swapped (those rechecking counted) | 只跑 T7 的用例 | KILLED | 2 个用例，如 `ADR-086 (closing C04, plan one round 1 R1-F02): two failed saves each …`：each asks its own job | 65.jsonl d9b946fc254d |
+| T7 | #67 R1-F02 retryJob: no read asked while another receipt rechecks | 只跑 T7 的用例 | KILLED | 2 个用例，如 `ADR-086 (closing C04, plan one round 1 R1-F02): two failed saves each …`：each queued: its save read at once | 67.jsonl c537da34300b |
+| T7 | #74 R2-F01 retryJob: queued while another rechecks, the retry asked once more on a timer | 只跑 T7 的用例 | KILLED | 1 个用例，如 `ADR-086 (closing C04, plan one round 1 R1-F02): two failed saves each …`：none asked again (round 2 R2-F01) | 74.jsonl 20de5bdfbc87 |
+| T7 | #84 R3-F03 retryJob: the read its answer asks given up at once while another receipt rechecks | 只跑 T7 的用例 | KILLED | 2 个用例，如 `ADR-086 (closing C04, plan one round 1 R1-F02): two failed saves each …`：a read of 66666666-6666-4666-8666-000000000001 out | 84.jsonl 04cd57b5583e |
+| T8 | #75 R2-F02 retryJob: no read asked while a read of it is out | 只跑 T8 的用例 | KILLED | 2 个用例，如 `ADR-086 (plan one round 2 R2-F02): a failed save retried while its rea…`：queued: its save read at once | 75.jsonl b9ab5905591b |
+| T8 | #92 C03 readSave: a read made only for a title ends a recheck its answer finds | 只跑 T8 的用例 | KILLED | 1 个用例，如 `ADR-086 (plan one round 3 R3-F04): a failed save retried (202) while i…`：the answer of a read sent before the retry ends no recheck | 92.jsonl 9d7cb9e06df0 |
+| T8 | #99 FU-T8 readSave: a read sent before a retry answered failed asks no job read while its recheck goes on | 只跑 T8 的用例 | KILLED | 1 个用例，如 `ADR-086 (plan one round 3 R3-F04): a failed save retried (202) while i…`：its job, not known now, read first | 99.jsonl 35ee82b54ebf |
+| T9 | #81 R2-F06 jobRetryable: a retry offered past its day | 只跑 T9 的用例 | KILLED | 2 个用例，如 `a retry is offered a day from the first try: then the save can be put …`：no retry once its day is over | 81.jsonl 16a54152e9b7 |
+| T9 | #89 R3-F06 jobRetryable: its day a millisecond short | 只跑 T9 的用例 | KILLED | 2 个用例，如 `ADR-040 (plan one round 2 R2-F06): a failed save’s job retry is offere…`：its day’s last millisecond: still offered | 89.jsonl e44bc4e3ee97 |
+| T9 | #94 C05 retryJob: its day nearly over, the retry asked again on a zero timer | 只跑 T9 的用例 | KILLED | 1 个用例，如 `ADR-040 (plan one round 3 R3-F06): a failed save’s job retry clicked a…`：none asked again | 94.jsonl 30370bb9987b |
+| T10 | #38 R3-F02 a retry answered 202 left retrying | 只跑 T10 的用例 | KILLED | 2 个用例，如 `ADR-086 (closing C04, plan one round 1 R1-F02): two failed saves each …`：Expected values to be strictly equal: | 38.jsonl a152b2b47f39 |
+| T10 | #98 FR-F02 retryJob: queued (202), its retry left marked as asked (retrying stays true) | 只跑 T10 的用例 | KILLED | 2 个用例，如 `ADR-086 (closing C04, plan one round 1 R1-F02): two failed saves each …`：answered 202: not left retrying (structure round 3 R3-F02) | 98.jsonl 8cc1b2d96d56 |
+| T10 | #102 FU1-T10 retryJob: a 202 carrying its job_id leaves the receipt retrying | 只跑 T10 的用例 | KILLED | 2 个用例，如 `ADR-086 (closing C04, plan one round 1 R1-F02): two failed saves each …`：Expected values to be strictly equal: | 102.jsonl 6f18026ca628 |
+
+原始结果的 SHA-256（`fix-r1/hashes.txt`；各次运行的原始输出另列在 `final-275a4585/runs-sha256.txt`，共 862 个文件）：
+
+```
+8dfcbadbdc4fc2b6b566eec25b44eccf693f4cc3f13b0ceb1aa0299af4473247  fix-r1/mutants-fu1.py
+58a2563319c023f21e769cc5efa4adf60812f04f4d7b382b1ac56723b7fe3cf3  fix-r1/mutants-judged.py
+bcb3ad4b5c65e3e084120d25678e741f78dcbfe8ebe1e1d3847dcf9db5a2813f  fix-r1/list-mutants.py
+9b49091ceb6b9c8703029860f4240203fa0a53a754db58ec6e3fc47703daae93  fix-r1/iso-all.py
+34a8d702243e6a95a70c5ee63cd5db06de97fd67291aca4020b35d39984c4c1c  fix-r1/trace.py
+3213334fc447fc078cdf24a9f507f8b4f30869b56aead984ed4b7ffcf1398a95  fix-r1/capped.sh
+0cf5383b82d93656049f8f58d1229e5e6cfd4aec76a4780980f835bd7a613ba8  fix-r1/before.sh
+6c64a1327fc2f2f59062b2fa72717ac78dd2e11c7ab020c88589ee18451fe905  fix-r1/before-12c67fe1/i2-interleaved/verdicts.log
+ec18757f0fc79ea908c425a1346d3abd19718dc0e553a2d2968d7f1d0faee24f  fix-r1/before-12c67fe1/t10/verdicts.log
+f99c34803028d7f0bc0c6a9ab9d1d291f15d88b57847e5ad890b0eacc4205bcd  fix-r1/hookorder/h.test.mjs
+b2f3f0e204de478b83b712eaa8ca40f31d6c038c2e6975720cfd375b83b5eb17  fix-r1/hookorder/h2.test.mjs
+a15b2ef778f617c17ba4dafdd0c51a07898075cd91b4344c118d8730643c0c68  fix-r1/hookorder/h.tap
+d4ffb34efa29f415de54963584a6ca12bfa3e6677f0f7d71913a34ab61f41581  fix-r1/hookorder/h2.tap
+f125f6ad92e51b726e9cb602b336d7087a1646148bdfd6170333e96a1658c496  fix-r1/quick-uncommitted/exits.txt
+5a6229d57cbb1ac40312cd8c55010a3d298f0c87bf924f54ddacb0b78407bb30  fix-r1/final-275a4585/run.sh
+fadbf81cd6eed063e0eb037d093380899696b6504ca5ea217c1dd51dcbd35303  fix-r1/final-275a4585/head.txt
+bb3fec64059f275dbb0fe1a7015b96750535a4f8c707e3fd703cd1898d301617  fix-r1/final-275a4585/exits.txt
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  fix-r1/final-275a4585/status-after.txt
+eb3e2c88f94b8a5eec891aeab56d259e0d2c7a453aa8742d7beff317165764d4  fix-r1/final-275a4585/mutants-deterministic/verdicts.log
+dc4347c1898d87daab6f87d292e6f34a715c67011d689e52b5c7f3689c6d987d  fix-r1/final-275a4585/mutants-interleaved/verdicts.log
+a0b0e71098f60c12f77475b8b456a4fc92c3900afbb4ceac0f00c5cfe8de30c8  fix-r1/final-275a4585/iso/summary.tsv
+58eba8d3fe959a80e04114cc2d81398602f23fb767417db3da12d5b5a9d1bc13  fix-r1/final-275a4585/harness-g2/verdicts.log
+c1e069bade2fdd30cd5f49b64490e1831c6c82594f9a3a55eff5b096ff07e1f4  fix-r1/final-275a4585/harness-i2/verdicts.log
+1a2e209f8e2f59d4e673ac27f8ea26d6bed6b87d9418339d52cce267b7e2e5a6  fix-r1/final-275a4585/trace.out
+c3623102dde3e2121c33cb1f4f32160aafcce799834ff3c08020001fca580da4  fix-r1/final-275a4585/trace-fixr1.out
+aebf70a4ffa49cd7082e72a4da2b569af69d919da915e95bedd67842137b1bbf  fix-r1/final-275a4585/trace-fixr1.md
+1315838da66a4763fa6ecabba9b174f382d60de7d1817ffba43465811be9d5de  fix-r1/final-275a4585/runs-sha256.txt
 ```
