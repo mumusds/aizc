@@ -26,7 +26,7 @@ from test_ingestions_api import PATH, SEARCH, Saver
 
 from app import idempotency, pipeline, worker
 from app.api import ingestions
-from app.api.ingestions import FETCH_KEY_ENDS, READ_STATUS
+from app.api.ingestions import KEY_ENDS, READ_STATUS
 from app.db import create_db_engine, set_context
 from app.errors import ApiError
 
@@ -300,7 +300,7 @@ def test_the_status_reads_no_text_of_generated_content_and_the_worker_only_its_t
                     "ws": saver.account.workspace_id,
                     "id": receipt["ingestion_id"],
                     "job_key": "",
-                    **FETCH_KEY_ENDS,
+                    **KEY_ENDS,
                     "titles": True,
                 },
             ).one()
@@ -339,7 +339,7 @@ def test_a_status_read_once_the_article_is_made_reads_no_part_of_its_payload(
                     "ws": saver.account.workspace_id,
                     "id": receipt["ingestion_id"],
                     "job_key": "",
-                    **FETCH_KEY_ENDS,
+                    **KEY_ENDS,
                     "titles": titles,
                 },
             ).scalar_one()

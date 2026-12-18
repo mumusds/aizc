@@ -38,6 +38,7 @@ from app import detect, idempotency, jobs, worker
 from app.api import schemas
 from app.auth import AuthContext, authenticated_transaction, policy, still_signed_in
 from app.errors import ApiError, error_response
+from app.extracting import EXTRACT, EXTRACT_KEY_HEAD, EXTRACT_KEY_TAIL
 from app.links import links_in
 from app.pipeline import (
     FETCH,
@@ -261,7 +262,8 @@ def create_ingestion(
 # read without its Markdown or its input text (? and #> look into the payload in place, copying no part of it). The
 # payload is read only while an item is not made: once every item is, each shows its resource's own. Its tags are its
 # resource's user tags, none (null) before it has one (ADR-044): no part of the payload is read for them. An item's
-# fetch job (ADR-050) is read by its key too: what an administrator did to it shows before the worker catches up
+# fetch job (ADR-050) is read by its key too, and so is its extract job once its page is kept (ADR-058: the key has the
+# hash of the original its resource points at): what an administrator did to them shows before the worker catches up
 # (fetching_now).
 READ_STATUS = """
     SELECT g.state,
@@ -286,6 +288,13 @@ READ_STATUS = """
                                                          AND j.dedupe_key = :fetch_head || i.id::text || ':'
                                                              || encode(sha256(convert_to(i.input_url, 'UTF8')), 'hex')
                                                              || :fetch_tail),
+                                                      (SELECT json_build_array(j.state, j.error_code)
+                                                       FROM artifacts a
+                                                       JOIN jobs j ON j.workspace_id = a.workspace_id
+                                                        AND j.dedupe_key = :extract_head || i.id::text || ':'
+                                                                           || a.sha256 || :extract_tail
+                                                       WHERE a.workspace_id = r.workspace_id
+                                                         AND a.id = r.source_artifact_id),
                                                       r.type, r.subtype, r.title, CASE WHEN :titles THEN
                                                           (SELECT COALESCE(json_agg(t.name ORDER BY
                                                                    t.normalized_name COLLATE "C"), '[]')
@@ -303,7 +312,9 @@ READ_STATUS = """
     WHERE g.workspace_id = :ws AND g.id = :id"""
 
 
-FETCH_KEY_ENDS = {"fetch_head": FETCH_KEY_HEAD, "fetch_tail": FETCH_KEY_TAIL}  # READ_STATUS's, around an item's
+# READ_STATUS's, around an item's (and its original's hash)
+KEY_ENDS = {"fetch_head": FETCH_KEY_HEAD, "fetch_tail": FETCH_KEY_TAIL, "extract_head": EXTRACT_KEY_HEAD,
+            "extract_tail": EXTRACT_KEY_TAIL}  # fmt: skip
 
 
 @router.get("/api/v1/ingestions/{id}", operation_id="getIngestion")
@@ -322,7 +333,7 @@ def get_ingestion(
             "ws": ctx.principal.workspace_id,
             "id": ingestion_id,
             "job_key": first_job_key(ingestion_id),
-            **FETCH_KEY_ENDS,
+            **KEY_ENDS,
             "titles": titles,
         },
     ).one_or_none()
@@ -340,10 +351,15 @@ def get_ingestion(
     else:
         follows = None
     shown_states, caught_up = [], True
-    for item_id, stored, resource_id, warnings, error_code, link, fetch_job, *made in row.items:
+    for item_id, stored, resource_id, warnings, error_code, link, fetch_job, extract_job, *made in row.items:
         made_type, made_subtype, made_title, made_tags = made  # the resource's, once made
-        # a save cancelled (cancelIngestion) shows its items as the cancel ended them, whatever their jobs do after
-        state = stored if row.state == "cancelled" else fetching_now(stored, error_code, *(fetch_job or (None, None)))
+        # a save cancelled (cancelIngestion) shows its items as the cancel ended them, whatever their jobs do after;
+        # else as the latest stage's job has it
+        state = (
+            stored
+            if row.state == "cancelled"
+            else fetching_now(stored, error_code, *(extract_job or fetch_job or (None, None)))
+        )
         caught_up = caught_up and state == stored
         notes = list(warnings) + ([error_code] if error_code and state == stored else [])  # its code is its warning
         if (
@@ -366,18 +382,21 @@ def get_ingestion(
             )
         )
     if not caught_up and status in ("processing", "partial"):
-        status = state_of(shown_states)  # as the items show it, what an administrator did to a fetch job included
+        status = state_of(shown_states)  # as the items show it, what an administrator did to a stage's job included
     return schemas.IngestionStatus(id=ingestion_id, status=status, items=items, total=len(items))
 
 
 def fetching_now(state: str, error_code: str | None, fetch_job: str | None, job_code: str | None) -> str:
-    """An item's state as its fetch job has it now, when the item has not caught up with it (ADR-050), the job's
-    state and error code given. An administrator (admin_job_action) cancelled the job while the item waited for its
-    page: cancelled. Or queued it again after it failed for good, and the worker has not taken it back yet
-    (pipeline.reopen_fetch): processing; and cancelled it then, before the worker did: cancelled. A retry clears the
-    job's error code, which a cancel leaves as it is; a job taken again that failed before it took its item back has
-    a code no handler gives (the worker's handler_error, or reaping's lease_expired). A job that blocked and was
-    cancelled keeps the reason it blocked with, a fetch's, and its item, which had ended, keeps its state."""
+    """An item's state as its fetch job has it now, when the item has not caught up with it (ADR-050), the job's state
+    and error code given; once its page is kept, its extract job's (ADR-058), which ends it in turn, the fetch having
+    succeeded: an item waiting for its first extraction is processing (cancelled once an administrator cancels that
+    job); one that failed for good ended its item, which a retry of it leaves ended (ADR-058 point 3). An administrator
+    (admin_job_action) cancelled the job while the item waited for it: cancelled. Or queued it again after it failed for
+    good, and the worker has not taken it back yet (pipeline.reopen_fetch): processing; and cancelled it then, before
+    the worker did: cancelled. A retry clears the job's error code, which a cancel leaves as it is; a job taken again
+    that failed before it took its item back has a code no handler gives (the worker's handler_error, or reaping's
+    lease_expired). A job that blocked and was cancelled keeps the reason it blocked with, a fetch's, and its item,
+    which had ended, keeps its state."""
     if state == "processing" and fetch_job == "cancelled":
         return "cancelled"
     if state == "needs_action" and error_code == FETCH_BLOCKED:
@@ -391,11 +410,20 @@ def fetching_now(state: str, error_code: str | None, fetch_job: str | None, job_
 AGAIN = ("queued", "retry_wait", "running")  # the first job queued again after a failure, as getIngestion shows it
 LOCK_SAVE = text("SELECT state FROM ingestions WHERE workspace_id = :ws AND id = :id FOR UPDATE")
 LOCK_JOBS = text(
-    """SELECT id, state, type, item_id, error_code FROM jobs WHERE workspace_id = :ws AND ingestion_id = :id
+    """SELECT id, state, type, item_id, error_code, dedupe_key FROM jobs WHERE workspace_id = :ws AND ingestion_id = :id
        ORDER BY id FOR UPDATE"""
 )  # every job of the save, whatever its state: one a retry is queuing is waited for, then seen queued
 # Its items as they stand, read under the save's row, which every writer of them takes first.
 ITEMS = text("SELECT id, state, error_code FROM ingestion_items WHERE workspace_id = :ws AND ingestion_id = :id")
+# The key of each item's extract job, as READ_STATUS works it out: the hash in it is the original's its resource points
+# at now (ADR-058 point 3); an item whose resource is gone or points at none has no extract job shown, or found here.
+EXTRACT_KEYS = text(
+    """SELECT :extract_head || i.id::text || ':' || a.sha256 || :extract_tail
+       FROM ingestion_items i
+       JOIN resources r ON r.workspace_id = i.workspace_id AND r.id = i.resource_id
+       JOIN artifacts a ON a.workspace_id = r.workspace_id AND a.id = r.source_artifact_id
+       WHERE i.workspace_id = :ws AND i.ingestion_id = :id"""
+)
 # Their times on the clock, after the locks: a worker that changed a job while this waited wrote its own time then,
 # after this transaction's start (now()), and a job's time does not go back.
 CANCEL_SAVE = text(
@@ -468,15 +496,16 @@ def cancel_ingestion(
     """Stops a save still in progress (ADR-040, J04, ADR-050 point 5).
 
     In progress is what getIngestion shows as accepted or processing: the save is accepted or processing, or it failed
-    and its first job is queued again (retried), or an item's fetch job is (fetching_now). The save's row first, then
-    its jobs' (the order the worker's write-backs take them in): the save, and each job not yet ended, become cancelled
-    (a running job's lease cleared, so its write-back is rolled back whole); so do its items with work left
-    (CANCEL_ITEMS). The first job's writes and its end are one transaction, so a cancel comes either before them
-    (nothing is made) or after; after, the save is in progress only while its articles' pages are fetched (ADR-050),
-    and what it made goes to the trash when the caller may delete and no one else has a hand in it (TRASH); a caller
-    that may only save leaves it. A save done is 409. One already shown cancelled is answered 200 (a repeat whose
-    answer was lost; or its first job was cancelled by an administrator, and the rest of it is cancelled now); another
-    workspace's, or none, 404.
+    and its first job is queued again (retried), or an item's fetch job is (fetching_now; an extract job queued again
+    after it failed for good leaves its item ended: ADR-058 point 3). The save's row first, then its jobs' (the order
+    the worker's write-backs take them in): the save, and each job not yet ended, become cancelled (a running job's
+    lease cleared, so its write-back is rolled back whole); so do its items with work left (CANCEL_ITEMS). The first
+    job's writes and its end are one transaction, so a cancel comes either before them (nothing is made) or after;
+    after, the save is in progress only while its articles' pages are fetched and read (ADR-050, ADR-058: its extract
+    jobs are its jobs too), and what it made goes to the trash when the caller may delete and no one else has a hand in
+    it (TRASH); a caller that may only save leaves it. A save done is 409. One already shown cancelled is answered 200
+    (a repeat whose answer was lost; or its first job was cancelled by an administrator, and the rest of it is cancelled
+    now); another workspace's, or none, 404.
     """
     conn, p = ctx.conn, ctx.principal
     params = {"ws": p.workspace_id, "id": ingestion_id}
@@ -489,6 +518,11 @@ def cancel_ingestion(
         return schemas.OK(ok=True)  # cancelled already (a repeat whose answer was lost)
     states = {row.id: row.state for row in held}
     fetches = {row.item_id: (row.state, row.error_code) for row in held if row.type == FETCH}
+    ends = {"extract_head": EXTRACT_KEY_HEAD, "extract_tail": EXTRACT_KEY_TAIL}
+    shown_keys = set(conn.execute(EXTRACT_KEYS, params | ends).scalars())  # the receipt's (READ_STATUS)
+    fetches |= {
+        row.item_id: (row.state, row.error_code) for row in held if row.type == EXTRACT and row.dedupe_key in shown_keys
+    }  # the latest stage's
     items = conn.execute(ITEMS, params).all()
     now = [fetching_now(item.state, item.error_code, *fetches.get(item.id, (None, None))) for item in items]
     shown = save.state

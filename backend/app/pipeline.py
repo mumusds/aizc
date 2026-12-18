@@ -197,14 +197,16 @@ def settle(w: jobs.Writes, ws: UUID, ingestion: UUID) -> None:
     w.execute(SETTLE, {"ws": ws, "id": ingestion})
 
 
-def lock_save(w: jobs.Writes, ws: UUID, item: UUID) -> None:
-    """The row of the save an item is of, locked (LOCK_SAVE_OF_ITEM)."""
-    w.execute(LOCK_SAVE_OF_ITEM, {"ws": ws, "item": item})
+def lock_save(w: jobs.Writes, ws: UUID, item: UUID) -> UUID | None:
+    """The row of the save an item is of, locked (LOCK_SAVE_OF_ITEM); its id, None for no such item."""
+    saved: UUID | None = w.execute(LOCK_SAVE_OF_ITEM, {"ws": ws, "item": item}).scalar_one_or_none()
+    return saved
 
 
 def end_fetch(w: jobs.Writes, ws: UUID, item: UUID, resource: UUID, blocked: bool) -> None:
-    """A fetch's item ends: succeeded, or needs_action with FETCH_BLOCKED and its resource needs_action (docs/09
-    section 2: only the link, its body not to be had); its ingestion's state follows. An item a cancel ended first
+    """A fetch's item ends (by the fetch job, or by the extract job after it once the page is kept: ADR-058):
+    succeeded, or needs_action with FETCH_BLOCKED and its resource needs_action (docs/09 section 2: only the link, its
+    body not to be had); its ingestion's state follows. An item a cancel ended first
     stays as the cancel left it, and so do its resource and ingestion."""
     lock_save(w, ws, item)
     state, code = ("needs_action", FETCH_BLOCKED) if blocked else ("succeeded", None)
