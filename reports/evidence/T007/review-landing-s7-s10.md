@@ -127,7 +127,7 @@ T007 第 7 片（短正文存为链接，ADR-060）、第 8 片（结构操作�
 
 **检查：**
 
-- `tests/security/test_structure_job.py` 93 个用例全部通过；ruff、ruff format、mypy 也都通过。
+- `tests/security/test_structure_job.py` 93 个用例全部通过；ruff、ruff format、mypy 也都通过。（第 4 轮以后更正：mypy 当时没有按 `pyproject.toml` 的配置整体跑。整体跑 `uv run --frozen mypy`（G1 的 `npm run check` 也这样跑），这个文件第 603 行有一处缺类型标注（`taken`，第 2 轮加的），G1 会因此失败；第 4 轮以后补上标注，见第 4 轮一节。）
 - 变异体（`mutants-r2fix.py`，判定规则同前，在 `cb678cb8` 上，日志 `mutants-r2fix-cb678cb8.log`）6 个，全部杀死：
   - 锁下不看 `lost`；
   - 开始前不看 `lost`（第 1 轮误判为等价的那个）；

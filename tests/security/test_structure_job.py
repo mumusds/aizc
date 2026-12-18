@@ -600,7 +600,7 @@ def test_a_mark_whose_lease_the_heartbeat_gave_up_before_it_began_takes_no_conne
     claimed = jobs.claim(engine, ws, [structuring.STRUCTURE])
     assert claimed is not None
     ((made,),) = saver.rows(RECORD, ws, claimed.id, "structure", *UNCHECKED)
-    lost, taken = threading.Event(), []
+    lost, taken = threading.Event(), list[None]()
     lost.set()
 
     def took(*_: Any) -> None:
