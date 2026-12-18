@@ -21,6 +21,7 @@ import tracemalloc
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -906,6 +907,26 @@ def test_markdown_is_made_blocks_in_the_child() -> None:
         ("heading", "一", {"level": 1}),
         ("paragraph", "<b>正文</b> 😀 代码", {"marks": [{"type": "code", "start": 12, "end": 14}]}),
         ("code", "ls -l\n", {"raw_code": "ls -l\n", "language": "sh"}),
+    ]
+
+
+def test_a_paragraph_of_many_dollars_is_made_blocks_in_the_child() -> None:
+    """R3-F03: a paragraph of prices (`$1 `), of dollars no formula closes (`$a `) and of formulas (`$a$ `), each in a
+    block's bound, is made blocks within the child's: no dollar is searched past the next one for a closing one, and
+    no formula costs the ones before it. The child's code, if any, is the value compared."""
+
+    def made(markdown: str) -> Any:
+        try:
+            found = sandbox.run("markdown", json.dumps({"title": "T", "markdown": markdown}).encode())
+        except sandbox.Failed as failed:
+            return failed.code
+        return [(block["type"], block["text"], len(block["attrs"].get("marks", []))) for block in found["blocks"]]
+
+    prices, unclosed, formulas = "$1 " * 65_536, "$a " * 65_536, "$a$ " * 50_000
+    assert [made(prices), made(unclosed), made(formulas)] == [
+        [("paragraph", prices.strip(), 0)],
+        [("paragraph", unclosed.strip(), 0)],
+        [("paragraph", " ".join(["a"] * 50_000), 50_000)],
     ]
 
 

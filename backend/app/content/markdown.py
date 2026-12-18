@@ -8,9 +8,9 @@ extract.extract (ADR-056, ADR-057) with no address of its own: a relative link o
 kept), an absolute http(s) one is. One set of rules makes blocks from HTML and from Markdown. Two changes to the preset
 (ADR-064 point 1): raw HTML is recognised, each HTML block, inline tag and comment whole, and rendered as its text, so
 nothing in it becomes an element and no Markdown in it is parsed; a footnote's definition ([^label]: text, not
-CommonMark) is a paragraph of text, not the link reference CommonMark would read it as. Two more (review round 2): TeX
-between dollars is text as written, not read as Markdown, and display math (`$$` lines) is one paragraph; a table row
-keeps the cells past its header's that the table rule drops.
+CommonMark) is a paragraph of text, not the link reference CommonMark would read it as. Two more (review rounds 2
+and 3): TeX between dollars is a formula, its TeX as written (not read as Markdown, its spaces not folded), and
+display math (`$$` lines) is one block; a table row keeps the cells past its header's that the table rule drops.
 
 The parser skips what is nested deeper than its bound (maxNesting); a document with a token as deep as that bound less
 one is refused instead, AST_LIMIT_EXCEEDED, before anything could be skipped. The input is {"title": str, "markdown":
@@ -19,12 +19,13 @@ str} as UTF-8 JSON with each field once, each string whole (no lone surrogate); 
 
 import html
 import json
+import re
 from collections.abc import Sequence
 from typing import Any
 
 from markdown_it import MarkdownIt
 from markdown_it.common.utils import escapeHtml, mdTrim
-from markdown_it.renderer import RendererProtocol
+from markdown_it.renderer import RendererHTML, RendererProtocol
 from markdown_it.rules_block import paragraph, reference, table
 from markdown_it.rules_block.state_block import StateBlock
 from markdown_it.rules_block.table import escapedSplit, getLine
@@ -37,6 +38,8 @@ from app.content.canonical import LIMIT, Invalid
 
 INPUT = "MARKDOWN_INPUT"
 FIELDS = frozenset({"title", "markdown"})
+MATH = "math_tex"  # a formula's token (_math)
+SCRIPT_END = re.compile(r"</script|<!--", re.IGNORECASE)
 
 
 def _footnote(state: StateBlock, start: int, end: int, silent: bool) -> bool:
@@ -49,41 +52,55 @@ def _footnote(state: StateBlock, start: int, end: int, silent: bool) -> bool:
     return silent or paragraph(state, start, end, False)
 
 
+def _escaped(src: str, at: int) -> bool:
+    """Whether the character at `at` is escaped: an odd run of backslashes before it."""
+    run = at
+    while run > 0 and src[run - 1] == "\\":
+        run -= 1
+    return (at - run) % 2 == 1
+
+
 def _math(state: StateInline, silent: bool) -> bool:
-    """TeX between dollars is text as written, not read as Markdown (ADR-064 point 1, R2-F01): read as Markdown, `*`
-    would make emphasis and a backslash would escape the next character, so `$a*b*c$` lost its stars and `$\\{1,2\\}$`
-    its backslashes. As pandoc has it: `$…$` when the opening `$` has no space after it and the closing one no space or
-    backslash before it and no digit after it (`$5 and $6` is no math); `$$…$$` to the next `$$`."""
+    """TeX between dollars is a formula, its TeX as written (ADR-064 point 1, R2-F01, R3-F01 to R3-F03): read as
+    Markdown, `*` would make emphasis and a backslash would escape the next character; as text, cleaning would fold its
+    spaces. `$$…$$` to the next `$$`, display math. `$…$` when the opening `$` has no space and no digit after it (a
+    price, `$5`, opens nothing) and the first unescaped `$` after it closes it: no space before it, no digit after it,
+    else there is no formula here (as pandoc has it: a closing `$` that is not valid is not looked past, so a scan ends
+    at the next `$`). A formula of blank TeX, or one holding `</script` or `<!--` (no TeX does; they would end or
+    change the script it is written as, _Renderer), is text."""
     src, at, last = state.src, state.pos, state.posMax
     if src[at] != "$":
         return False
-    if src.startswith("$$", at):
-        close = src.find("$$", at + 2, last)
-        if close <= at + 2:  # none, or nothing between
+    display = src.startswith("$$", at)
+    start = at + 2 if display else at + 1
+    if display:
+        close = src.find("$$", start, last)
+        if close == -1:
             return False
         end = close + 2
     else:
-        if at + 1 >= last or src[at + 1].isspace():
+        if start >= last or src[start].isspace() or src[start].isdigit():
             return False
-        close = at
-        while True:
+        close = src.find("$", start, last)
+        while close != -1 and _escaped(src, close):
             close = src.find("$", close + 1, last)
-            if close == -1:
-                return False
-            after = src[close + 1] if close + 1 < last else ""
-            if not src[close - 1].isspace() and src[close - 1] != "\\" and not after.isdigit():
-                break
+        if close == -1 or src[close - 1].isspace() or (close + 1 < last and src[close + 1].isdigit()):
+            return False
         end = close + 1
+    tex = src[start:close]
+    if not tex.strip() or SCRIPT_END.search(tex):
+        return False
     if not silent:
-        state.push("text", "", 0).content = src[at:end]
+        token = state.push(MATH, "script", 0)
+        token.content, token.markup, token.meta = tex, src[at:start], {"display": display}
     state.pos = end
     return True
 
 
 def _display_math(state: StateBlock, start: int, end: int, silent: bool) -> bool:
     """Display math, a line that begins with `$$` and the lines up to the first with `$$` again (no blank line between),
-    is one paragraph, read as text by _math (R2-F01): it ends a paragraph as a code fence does, and none of its lines
-    starts a list, a quote or a heading. A line with both `$$` is left to its paragraph."""
+    is one paragraph, its formula read by _math (R2-F01): it ends a paragraph as a code fence does, and none of its
+    lines starts a list, a quote or a heading. A line with both `$$` is left to its paragraph."""
     if state.is_code_block(start):
         return False
     at, stop = state.bMarks[start] + state.tShift[start], state.eMarks[start]
@@ -150,7 +167,28 @@ def _as_text(self: RendererProtocol, tokens: Sequence[Token], index: int, option
     return written if token.type == "html_inline" else f"<p>{written}</p>\n"
 
 
-PARSER = MarkdownIt("js-default", {"html": True})  # recognised whole, rendered as text (_as_text)
+def _as_script(self: RendererProtocol, tokens: Sequence[Token], index: int, options: OptionsDict, env: Any) -> str:
+    """A formula as the TeX script extract makes math of (ADR-057): its TeX as written, display math with mode=display
+    (a block where it stands); _math keeps out what would end the script."""
+    token = tokens[index]
+    kind = "math/tex; mode=display" if token.meta["display"] else "math/tex"
+    return f'<span><script type="{kind}">{token.content}</script></span>'
+
+
+class _Renderer(RendererHTML):
+    """HTML as markdown-it renders it, but a formula in an image's alternative text is its Markdown as written."""
+
+    def renderInlineAsText(self, tokens: Sequence[Token] | None, options: OptionsDict, env: Any) -> str:
+        written = [
+            f"{token.markup}{token.content}{token.markup}"
+            if token.type == MATH
+            else RendererHTML.renderInlineAsText(self, [token], options, env)
+            for token in tokens or []
+        ]
+        return "".join(written)
+
+
+PARSER = MarkdownIt("js-default", {"html": True}, renderer_cls=_Renderer)  # raw HTML recognised whole, as text
 PARSER.block.ruler.before("reference", "footnote_text", _footnote)
 PARSER.block.ruler.at("table", _table, {"alt": ["paragraph", "reference"]})
 PARSER.block.ruler.before(
@@ -159,6 +197,7 @@ PARSER.block.ruler.before(
 PARSER.inline.ruler.before("escape", "math_text", _math)
 PARSER.add_render_rule("html_block", _as_text)
 PARSER.add_render_rule("html_inline", _as_text)
+PARSER.add_render_rule(MATH, _as_script)
 NESTING: int = PARSER.options["maxNesting"]
 
 

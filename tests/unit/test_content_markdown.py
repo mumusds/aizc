@@ -303,37 +303,86 @@ def test_an_ai_written_article_keeps_all_its_text() -> None:
     assert [text for text in texts if text] == AI_GOLDEN
 
 
+def math(start: int, end: int, tex: str) -> dict[str, Any]:
+    """An inline formula's mark: its TeX as written (the block's text has it with its spaces folded)."""
+    return {"type": "math", "start": start, "end": end, "notation": "tex", "tex": tex}
+
+
 @pytest.mark.parametrize(
     ("markdown", "expected"),
     [
-        ("公式 $a*b*c$ 和 $\\{1,2\\}$", [("paragraph", "公式 $a*b*c$ 和 $\\{1,2\\}$", {})]),
-        ("行内 $$x_1 * y_1 \\\\ z$$ 也是", [("paragraph", "行内 $$x_1 * y_1 \\\\ z$$ 也是", {})]),
+        ("公式 $a*b*c$ 和 $\\{1,2\\}$",
+         [("paragraph", "公式 a*b*c 和 \\{1,2\\}", {"marks": [math(3, 8, "a*b*c"), math(11, 18, "\\{1,2\\}")]})]),
+        ("行内 $$x_1 * y_1 \\\\ z$$ 也是",
+         [("paragraph", "行内", {}), ("math", "x_1 * y_1 \\\\ z", {"notation": "tex"}), ("paragraph", "也是", {})]),
         ("其中：\n$$\n\\begin{aligned}\na &= b \\\\\n- c &= d\n\\end{aligned}\n$$\n后文 *强调*",
          [("paragraph", "其中：", {}),
-          ("paragraph", "$$ \\begin{aligned} a &= b \\\\ - c &= d \\end{aligned} $$", {}),
+          ("math", "\\begin{aligned}\na &= b \\\\\n- c &= d\n\\end{aligned}", {"notation": "tex"}),
           ("paragraph", "后文 强调", {})]),
-        ("> $$\n> a*b \\\\\n> $$", [("quote", "", {}), ("paragraph", "$$ a*b \\\\ $$", {})]),
+        ("> $$\n> a*b \\\\\n> $$", [("quote", "", {}), ("math", "a*b \\\\", {"notation": "tex"})]),
         ("[看 $x*y$ 这里](https://e.org/a)",
-         [("paragraph", "看 $x*y$ 这里",
-           {"marks": [{"type": "link", "href": "https://e.org/a", "start": 0, "end": 10}]})]),
+         [("paragraph", "看 x*y 这里",
+           {"marks": [{"type": "link", "href": "https://e.org/a", "start": 0, "end": 8}, math(2, 5, "x*y")]})]),
+        ("# 标题 $x$\n\n- 项 $y$",
+         [("heading", "标题 x", {"level": 1, "marks": [math(3, 4, "x")]}), ("list", "", {"ordered": False}),
+          ("list_item", "项 y", {"marks": [math(2, 3, "y")]})]),
+        ("| $a$ | b |\n|---|---|\n| $c  d$ | e |",
+         [("table", "a\tb\nc d\te",
+           {"cells": [[{"text": "a", "header": True, "marks": [math(0, 1, "a")]}, {"text": "b", "header": True}],
+                      [{"text": "c d", "header": False, "marks": [math(0, 3, "c  d")]},
+                       {"text": "e", "header": False}]]})]),
+        ("公式$x$表示", [("paragraph", "公式x表示", {"marks": [math(2, 3, "x")]})]),
+        ("$\\verb!a  b!$ 与 $$x  +  y$$ 后",
+         [("paragraph", "\\verb!a b! 与", {"marks": [math(0, 10, "\\verb!a  b!")]}),
+          ("math", "x  +  y", {"notation": "tex"}), ("paragraph", "后", {})]),
         ("价格 $5 与 $10，*强调*", [("paragraph", "价格 $5 与 $10，强调", {})]),
+        ("价格 $5 与 $10，见 [说明](https://e.org/)，再看 $x$。",
+         [("paragraph", "价格 $5 与 $10，见 说明，再看 x。",
+           {"marks": [{"type": "link", "href": "https://e.org/", "start": 14, "end": 16}, math(20, 21, "x")]})]),
+        ("价格 $5 与 $10，公式是$a*b*c$",
+         [("paragraph", "价格 $5 与 $10，公式是a*b*c", {"marks": [math(15, 20, "a*b*c")]})]),
+        ("$a $b$", [("paragraph", "$a b", {"marks": [math(3, 4, "b")]})]),
         ("从 $5*到*$6", [("paragraph", "从 $5到$6", {})]),
+        ("$x$5 与 $2x$", [("paragraph", "$x$5 与 $2x$", {})]),
         ("$ a*b*c$ 不是", [("paragraph", "$ abc$ 不是", {})]),
         ("$a *b* $ 后", [("paragraph", "$a b $ 后", {})]),
         ("\\$a*b*c$ 不是公式", [("paragraph", "$abc$ 不是公式", {})]),
-        ("$a\\$*b*$ 价", [("paragraph", "$a\\$*b*$ 价", {})]),
+        ("$a\\$*b*$ 价", [("paragraph", "a\\$*b* 价", {"marks": [math(0, 6, "a\\$*b*")]})]),
+        ("$a\\\\$ 后", [("paragraph", "a\\\\ 后", {"marks": [math(0, 3, "a\\\\")]})]),
+        ("$$ $$ 空", [("paragraph", "$$ $$ 空", {})]),
+        ("$a</script>b$ 与 $c<!--d$ 与 $e</SCRIPT f$ 与 $a<b$",
+         [("paragraph", "$a</script>b$ 与 $c<!--d$ 与 $e</SCRIPT f$ 与 a<b", {"marks": [math(43, 46, "a<b")]})]),
         ("$$\n- a\n\n$$",
          [("paragraph", "$$", {}), ("list", "", {"ordered": False}), ("list_item", "a", {}), ("paragraph", "$$", {})]),
     ],
-    ids=["inline", "inline between $$", "display math", "display math in a quote", "in a link text",
-         "dollars before digits", "a closing dollar before a digit", "a space after the opening dollar",
+    ids=["inline", "inline between $$: display math", "display math", "display math in a quote", "in a link text",
+         "in a heading and a list item", "in a table's cells", "between words", "TeX's spaces as written",
+         "dollars before digits",
+         "a closing dollar not valid is not looked past", "a dollar before a digit opens nothing",
+         "the first dollar after the opening one decides", "a closing dollar before a digit",
+         "a digit after the closing dollar or the opening one", "a space after the opening dollar",
          "a space before the closing dollar", "an escaped dollar", "a dollar escaped inside",
+         "a closing dollar after an escaped backslash", "blank TeX", "what would end the script",
          "a blank line: no display math"],
 )  # fmt: skip
-def test_math_between_dollars_is_kept_as_written(markdown: str, expected: list[tuple[str, str, Any]]) -> None:
-    """ADR-064 point 1 (R2-F01): TeX between dollars is not read as Markdown (no emphasis, no escapes); display math
-    is one paragraph that ends the one before it and starts no list or quote; dollars that are no math are text."""
+def test_math_between_dollars_is_a_formula_its_tex_as_written(
+    markdown: str, expected: list[tuple[str, str, Any]]
+) -> None:
+    """ADR-064 point 1 (R2-F01, R3-F01, R3-F02): TeX between dollars is a formula (a math mark, display math a math
+    block) whose TeX is as written: not read as Markdown (no emphasis, no escapes), its spaces not folded; display
+    math ends the paragraph before it and starts no list or quote; dollars that make no formula are text, and a
+    closing dollar that is not valid ends the search for one."""
     assert every(markdown) == expected
+
+
+def test_each_formula_is_a_tex_script_in_a_span_of_its_own() -> None:
+    """A formula is written as the TeX script extract makes math of (ADR-057), its TeX as written, display math with
+    mode=display; each in a <span> of its own: extract puts a <math> in a script's place at a cost of the siblings
+    before it, so a paragraph of many formulas would cost their square (R3-F03)."""
+    assert converting.page("T", "$a  b$ 与 $$c$$") == (
+        '<html><head><title>T</title></head><body><article><p><span><script type="math/tex">a  b</script></span> 与 '
+        '<span><script type="math/tex; mode=display">c</script></span></p>\n</article></body></html>'
+    )
 
 
 def test_a_table_row_keeps_the_cells_past_its_header_s() -> None:
@@ -357,11 +406,12 @@ def test_a_table_row_keeps_the_cells_past_its_header_s() -> None:
 @pytest.mark.parametrize(
     ("markdown", "alt"),
     [("![`id` 不可为空](ref.png)", "id 不可为空"), ("![<!-- 唯一信息 -->](ref.png)", "<!-- 唯一信息 -->"),
-     ("![<b>粗</b>字](ref.png)", "<b>粗</b>字")],
-    ids=["inline code", "a comment", "a tag"],
+     ("![<b>粗</b>字](ref.png)", "<b>粗</b>字"), ("![图 $x*y$ 与 `c`](ref.png)", "图 $x*y$ 与 c")],
+    ids=["inline code", "a comment", "a tag", "a formula, as written"],
 )  # fmt: skip
 def test_an_image_s_alternative_text_keeps_code_and_html_as_text(markdown: str, alt: str) -> None:
-    """ADR-064 points 1 and 2: a relative image is no address, its alternative text kept, HTML in it as text."""
+    """ADR-064 points 1 and 2: a relative image is no address, its alternative text kept, HTML in it as text and a
+    formula in it as written (R3-F02)."""
     assert every(markdown) == [("image", "", {"image_state": "missing", "artifact_id": None, "alt": alt})]
 
 
