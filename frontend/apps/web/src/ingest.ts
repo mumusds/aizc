@@ -842,6 +842,12 @@ function jobGone(id: number, session: number) {
 export const keptReceipts = (): readonly Receipt[] => store.receipts;
 /** Whether a receipt's save is read no more for the session (its 404 checked): what the tests read. */
 export const readNoMore = (id: number): boolean => store.unreadable.has(id);
+/** When the receipt's save is next to be read for what it owes now (saveDue), if it owes a read: what the tests read. */
+export const saveReadDue = (id: number): number | null => {
+  const f = store.followers.get(id);
+  const due = f ? saveDue(f, find(id)) : Infinity;
+  return due === Infinity ? null : due;
+};
 
 /** Drops this page's receipts and stops following them (a page's memory between tests, which share the module). */
 export function forgetReceipts() {
