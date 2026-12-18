@@ -1706,3 +1706,53 @@ acdfa4ef7204c5a636316d00e31c60e722802560952c977c2b7b5eab04a21232  r3/repro/r3-de
 ddbc71c084823618a12b2e0c58dccd078b73125155db2d2d5aae64a06f3f701f  review/review-r3.out
 3ff68aa015a5d57d528834fd83a0696c70d788919a86de9eae1df35bea48a88d  review/review-r3.sh
 ```
+
+### 方案一单元收口复核：0 高 5 中；未通过，BLOCKED（2026-12-18）
+
+**审核。** Codex（`gpt-6.3-astra`，xhigh，只读），收口复核（不算一轮），只审第 3 轮以后的修复 `e3f856e1..cb18228c`。脚本 `reports/runtime/t007s6-p1/review/review-closing.sh`，输出 `review-closing.out`，日志 `review/closing-codex.log`，结果 `reports/runtime/t007-review/t007s6p1-closing.json`。0 高 5 中 0 低，五条都是测试缺陷；审核写明“未发现新增产品缺陷”，提交顺序、变异表统计与 MANIFEST 里改动文件的哈希一致。按规则收口复核有中级问题即不通过，本单元记为 BLOCKED，不再修补（所有者 2026-12-18 第 7 条）。审核在 not_checked 里提到记录里变异表正文的 SHA-256（`6987d5dc…`）与 `r3/final/table.md` 的不同：表正文就是 `table.md` 里以 `|` 开头的行，按审核的算法重算正是 `6987d5dc1a40a9474afce41b0c8134e7d477656a99c8b2ecdf7ffabd72b25156`；`table.md` 另有一行空行与一行合计，所以整个文件的哈希不同，不是内容不一致。
+
+**复现（`cb18228c` 的独立工作树，真实 React/jsdom 用例，按第 2 轮的判定规则）。** 按审核的描述写成变异体（`closing/mutants-closing.py`），由 `closing/mutants-judged.py` 只跑这五个（`closing/repro/`）：
+
+| 编号 | 类别 | 问题 | 变异体 | 跳过交错用例 | 只跑交错用例 | 对用户与产品运行的影响 | 风险 | 最小解决办法 |
+|---|---|---|---|---|---|---|---|---|
+| C01 | 测试缺陷 | 完整路径只在替身交给用例的读上查；替身不认的路径直接抛错，产品当作网络失败退避，后面正常的读把它盖过 | 既不是退避也不是重查的任务读末尾多一个斜杠 | 无效（ERROR）：42 个用例以断言失败以后，已有用例 `a retry asked once the browser is signed in as another account …` 的 `assert.equal(page.section(), null)` 失败时格式化整个 jsdom 元素，作用域在 2 GiB 触顶 | 存活 | 现在没有：产品的路径都对（审核与三轮都没有发现路径错误）；只是今后有人把读的路径写错时，交错用例看不到，确定性用例虽然断言失败，判定却被同一类内存问题作废 | 低（产品）；中（测试保证） | 替身在分派以前把每个请求的方法与完整路径交给用例；交错用例要求存入与任务的请求只能是合同里的四种 |
+| C02 | 测试缺陷 | 归属检查只在状态不为空时比对，答复整个丢掉也能通过 | 任务的答复不记下（jobState 留空） | 杀死（291 个断言失败） | 存活 | 没有：确定性用例已经护住“答复要记下” | 低 | 每次答复一次仍在路上的读以后，核对这张回执记下的正是这次的任务状态与次数、存入状态 |
+| C03 | 测试缺陷 | R3-F04 的用例只在最后查重查结束，过时的标题读答复提前结束重查也能通过 | 只为标题的读的答复也结束重查 | 存活 | 存活 | 若真发生：重查被一次过时的答复结束，回执要等下一次正常跟进才显示新状态（延迟，不丢数据） | 低 | 过时答复以后、任务答复以后各查一次重查仍在进行 |
+| C04 | 测试缺陷 | 一次推进五秒，提前一毫秒放弃查会话看不到 | 查会话的时限短一毫秒 | 存活 | 存活 | 若真发生：恰在第十分钟附近的退避由三十秒变三秒，多发一次读 | 低 | 先推进 5 秒少 1 毫秒，查仍在路上，再推进 1 毫秒才放弃 |
+| C05 | 测试缺陷 | 最后一毫秒点重试以后没有运行定时器，零延时的重复重试看不到 | 一天将尽时由零延时定时器再发一次重试 | 存活 | 存活 | 若真发生：同一任务多发一次重试请求（服务器回 409，产品读任务） | 低 | 点击以后推进零毫秒，时间不变，重试请求仍是一次 |
+
+**最小修复的草稿（只作建议的证据，没有提交到分支，也没有送审）。** 在 `cb18228c` 的独立工作树上改 `receipts.test.tsx`（加 37 行、改 2 行，`closing/draft-patch.diff`），产品代码不改：回执用例 367 个通过（`closing/draft-patch-receipts.out`），1–1000 号种子 1008 个通过（`closing/draft-patch-seeds-1-1000.out`，新检查没有误报）；五个变异体都以断言失败杀死：C02 至 C05 由确定性用例，C01、C02 由交错用例（`closing/draft-patch-*/verdicts.log`）。C01 在跳过交错用例时仍是无效：同一处旧断言格式化 jsdom 元素。`receipts.test.tsx` 里这类拿 jsdom 元素与 null 比较的旧断言共 70 处（`page.bar()` 24、`page.button(…)` 32、`page.section()` 14；一天用例那一处已改），每一处在变异体让它失败时都会耗尽内存、让判定作废；建议按所有者 2026-12-18 同意的写法一并改成等价的布尔断言（机械改写，只改失败时的报错），这超出了那次同意的“一处”，要所有者决定。
+
+**不收敛的分析。** 方案一四次审核的高、中级依次是 7、6、6、5（收口）。自方案一开始，审核没有报告产品缺陷：全部是测试缺陷与验收文字（第 3 轮 R3-F04 的探查也证实产品照 ADR-086 第 3 条）。原因在验收的写法：交错用例的验收写的是没有边界的全称性质（“每次读的完整路径”“每次答复记在读它的回执上”“答复要的读生效”），每轮补一项检查，审核就在替身与用例的边界上找到一个刚好落在检查之外的变异体（分派以前的路径、丢掉的答复、推进的粒度、点击以后的定时器）。这类缺口可以一直找下去，与产品是否正确无关。结构上的建议（要改 ADR-086 的验收，由所有者定）：把交错用例的验收改成列举的、可核对的检查清单，变异表作为验收的一部分；审核只问“清单里的每一项有没有护住、产品有没有缺陷”，清单以外的新检查作为后续，不作为本单元的阻塞项。
+
+**T003 独立交付的评估（所有者第 7 条，只读，没有移植）。**
+- 依赖：任务表里 T003 只依赖 T001（已完成）。实际代码：五片（合同 ADR-082、预览接口、命令栏预览、多于 20 项的回执、端到端 J04）共 37 个文件、加 2240 行、删 86 行（`closing/t003/t003-own.diff`，相对 `agent/T060-video`），只在本地，没有推送。
+- 套到最新 main（`429d7e3e`）上（`git apply --3way`，`closing/t003/`）：10 个文件冲突、27 处（`MANIFEST.json` 6、`backend/app/api/ingestions.py` 3、`docs/26_ADR.md` 1、`docs/29_REVIEW_CHANGELOG.md` 1、`frontend/apps/web/src/Receipts.tsx` 1、`ingest.ts` 2、`pages.css` 1、`tests/contract/test_auth_contract.py` 1、`tests/e2e/accounts.ts` 1、`tests/e2e/backend.py` 10）；其余 26 个文件干净套上。
+- 成本与风险：MANIFEST 可以重生成，ADR 与变更日志是追加；`ingest.ts`、`Receipts.tsx` 的冲突正在第 6 片的回执代码上，按第 6 片以前的代码重写以后，第 6 片落地时还要再合一次、再审一次；端到端的替身（`tests/e2e/backend.py` 10 处）跟着 T008、T027、T023 变过。五片从来没有经过 Codex 审核（`reports/evidence/T003/review-1.md`：当时额度用完，排在 T006 至 T060 之后），合同片（ADR-082、OpenAPI、文案）要所有者合并；预览接口有权限与请求体上限，按高风险任务审。按以往的节奏，五片审核合计约 10 至 25 轮、数天，外加全部门禁（约 40 分钟一次）。
+- ADR 编号：main 上到 ADR-058，T003 是 ADR-082；先落地会让编号不连续（059 至 081 在未合并的分支上），没有脚本检查顺序，但读起来乱。
+- 结论：可以独立交付，但不便宜，而且与第 6 片在同一处回执代码上互相牵连。建议先定第 6 片，不先移植 T003。
+
+**证据文件 SHA-256**（`reports/runtime/t007s6-p1/`；每次变异运行的原始文件 72 个的 SHA-256 在 `closing/runs-sha256.txt`）：
+
+```
+8a9c8519c375f09ce2c58313a09ae11638fdac76fbd099100db4e9514a87d014  ../t007-review/t007s6p1-closing.json
+9de169e17e3bf25353e34aae4c4750c106be50c5508b229bdb927d61081d3913  closing/draft-patch-deterministic/verdicts.log
+9923fb01e75fe38efa5d5ed0df9acbff1988054147a8fee2e235cb0e591bc0e3  closing/draft-patch-interleaved/verdicts.log
+8a4166c18da976ff54afb93265cae1b698902cb7f9362bdff0a8d0e6d4467713  closing/draft-patch-receipts.out
+a4740d1cdf6ef4c693e2cc0b8db6e9a2de49e97292555bb152cc07aea0e40ee4  closing/draft-patch-seeds-1-1000.out
+4fe16b6755123453b175a1b8c9f54ed6ab82155adf8ec31f2c00a13942200ec7  closing/draft-patch.diff
+286a91300a54ccde76c9c7f6dcb0bfdcf07f124218741871be39a44c76d44892  closing/mutants-closing.py
+e763944823fed98c2469749245a34558901ba085740b4b13cfb439a19044c8e9  closing/mutants-judged.py
+671b7d89d472dcbae90d8c4bdc4d9d37d50a7d01c2d8be74ce4c8ba11b2d05cd  closing/repro/closing-deterministic-on-cb18228c/verdicts.log
+49d25b60843f790c9caf7b0061e07d976d6c76f23a8c5885486223002f003346  closing/repro/closing-interleaved-on-cb18228c/verdicts.log
+602aedc2dd9d37147ec0b8545247c5b021edf427ecec8b053219f5082833b6cd  closing/runs-sha256.txt
+a1a9659531a3db7860c9cf9264ca09c16700324fa116f12f5e91ad2925b0e5ae  closing/t003/apply-3way.out
+5214d0ee366693c5c51d52826c7a2205223fcfbbf320612f890e5e2ffcd0a442  closing/t003/conflict-hunks.txt
+aea8136bbc1a693baa1fc328e76f3014b22bf780a64afa4dfc28fdf016fe28ca  closing/t003/conflicted.txt
+9ab301dffc0543e5aac23a84ddbe8559c81c1bfaaa71b0a0d218c73162ba39c2  closing/t003/t003-own.diff
+c2f3bf69ec22fb4f065f3a281cfdfe2e3cc56822e539e270aa74490224b871c7  review/closing-codex.log
+4f980732dfefb63ba99c14dd73c9041a860566540c34c621fd7731e0cfe624d7  review/closing-meta.txt
+7f8e26ebdd7844a03e05c5433841e112e60a604fd252690786a47ac18395cd0c  review/closing-prompt.md
+21f61b793c525386b73050df0d17790302d4ff523c9c0cf801dff57a003c5725  review/review-closing.out
+0bdaa87476e7f1ca2ce3e440778b1955c8c0a42795dffba9a526107d0e37cad4  review/review-closing.sh
+```
