@@ -2209,8 +2209,9 @@ def test_a_page_whose_charset_was_written_quoted_is_read_in_it(
     saver: Saver, site: Site, run: Callable[..., None]
 ) -> None:
     """The fetch job writes a charset that is no token as a quoted string (ADR-050 point 3): the extract job reads the
-    original back and decodes the page in it (landing review R1 F01)."""
-    text = "Zażółć gęślą jaźń: zdanie dość długie, aby było treścią strony."
+    original back and decodes the page in it (landing review R1 F01). Its text is over SHORT_CHARS, so the page is kept
+    as an article (ADR-060), not as a link."""
+    text = " ".join(["Zażółć gęślą jaźń: zdanie dość długie, aby było treścią strony."] * 9)
     body = f"<article><p>{text}</p></article>".encode("iso-8859-2")
     url = fetched(saver, site, run, body, ("Content-Type", 'text/html; charset="ISO_8859-2:1987"'))
     run()
