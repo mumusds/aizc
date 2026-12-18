@@ -50,13 +50,17 @@ A model that gives no reply to read is tried again later, as the job's attempts 
 connector's entry has the job wait (T052). A reply not taken is one dropped, or read and never checked (its attempt's
 lease lost before it marked it); a call with no reply read, in flight or ended without one, is not counted (TALLY).
 A reply is marked only while its attempt holds the job's lease (_mark: checked under the job's row lock after the
-mark's own writes, before its commit): an attempt that lost it writes nothing more. A result not faithful whose mark
-the database refused twice still fails the job (REVIEW), its failure written back under the lease with the mark.
+mark's own writes, before its commit): an attempt that lost it writes nothing more. Nor does one whose lease the
+worker's heartbeat has given up (`lost`; the database may still hold it, ADR-050 point 2): looked at before the mark
+begins and under the job's row lock before its commit, and before the model is asked again (landing review R1 F01).
+A result not faithful whose mark the database refused twice still fails the job (REVIEW), its failure written back
+under the lease with the mark.
 """
 
 import functools
 import json
 import logging
+import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -333,27 +337,36 @@ def _noted(w: jobs.Writes, ws: UUID, job: UUID, run: UUID | None, valid: bool, f
     _checked(w, ws, run, valid, faithful)
 
 
-def _mark(engine: Engine, job: jobs.Claimed, run: UUID | None, valid: bool, *, faithful: bool = True) -> bool:
+def _mark(
+    engine: Engine, job: jobs.Claimed, run: UUID | None, valid: bool, lost: threading.Event, *, faithful: bool = True
+) -> bool:
     """Whether a reply passed (and, `faithful` False, that its result was not faithful), in its run's record, before
-    the job asks again or ends, while the attempt holds its lease (R2-F03): False, nothing written, when it is gone (the
-    job its next holder's, or the reaper's). Made once more when the database refused it for a moment (as
-    suggest._dropped); refused again, it raises (run: a result not faithful still fails the job)."""
+    the job asks again or ends, while the attempt holds its lease (R2-F03), as the database and the worker's heartbeat
+    both have it (`lost`, landing review R1 F01): False, nothing written, when it is gone (the job its next holder's,
+    or the reaper's). Made once more when the database refused it for a moment (as suggest._dropped); refused again,
+    it raises (run: a result not faithful still fails the job)."""
     try:
-        return _marked(engine, job, run, valid, faithful)
+        return _marked(engine, job, run, valid, faithful, lost)
     except (OperationalError, InterfaceError):
-        return _marked(engine, job, run, valid, faithful)
+        return _marked(engine, job, run, valid, faithful, lost)
 
 
-def _marked(engine: Engine, job: jobs.Claimed, run: UUID | None, valid: bool, faithful: bool) -> bool:
+def _marked(
+    engine: Engine, job: jobs.Claimed, run: UUID | None, valid: bool, faithful: bool, lost: threading.Event
+) -> bool:
     """The mark, under the job's row lock (as the job's end and the reaper take it), its lease checked on the
     database's time (jobs.STILL_HELD) after its writes, which may wait for the run's row while the lease runs out
-    (R3-F02), before its commit: rolled back when it is gone."""
+    (R3-F02), before its commit: rolled back when it is gone. A lease the heartbeat has given up (`lost`: the database
+    may still hold it) writes nothing either: none begun once it has, and rolled back when it has by the commit (ADR-050
+    point 2, landing review R1 F01)."""
+    if lost.is_set():
+        return False
     held = {"id": job.id, "ws": job.workspace_id, "token": job.lease_token}
     with engine.connect() as conn, conn.begin() as transaction:
         set_context(conn, workspace_id=job.workspace_id, user_id=UUID(str(job.payload["requested_by"])))
         conn.execute(jobs.LOCK, held)
         _checked(conn, job.workspace_id, run, valid, faithful)
-        if conn.execute(jobs.STILL_HELD, held).scalar_one_or_none() is None:
+        if conn.execute(jobs.STILL_HELD, held).scalar_one_or_none() is None or lost.is_set():
             transaction.rollback()
             return False
     return True
@@ -419,9 +432,13 @@ def _read(engine: Engine, job: jobs.Claimed) -> tuple[Row[Any], Version | None]:
                           row.parser_version, row.pipeline_version, row.cleaning_report, row.same)  # fmt: skip
 
 
-def run(engine: Engine, config: AppConfig, job: jobs.Claimed, *, fake: Fake | None = None) -> worker.Outcome:
+def run(
+    engine: Engine, config: AppConfig, job: jobs.Claimed, lost: threading.Event, *, fake: Fake | None = None
+) -> worker.Outcome:
     ws = job.workspace_id
     for _ in range(TRIES + 1):  # each pass that does not end the job drops a reply: the last one decides
+        if lost.is_set():  # the heartbeat gave the lease up: the model not asked (again), nothing more written
+            return worker.Drop(LEASE_LOST)
         tally, version = _read(engine, job)
         decided = _decided(tally, version is not None, None if version is None else version.same)
         if decided == REUSE and version is not None:  # nothing asked: the key's version made current
@@ -436,14 +453,14 @@ def run(engine: Engine, config: AppConfig, job: jobs.Claimed, *, fake: Fake | No
             return worker.Done(write=functools.partial(_noted, ws=ws, job=job.id, run=got.run,
                                                        valid=got.reply is not None))  # fmt: skip
         if got.reply is None:
-            if not _mark(engine, job, got.run, False):
+            if not _mark(engine, job, got.run, False, lost):
                 return worker.Drop(LEASE_LOST)
             continue
         try:
             made = structure.applied(version.document, got.reply, offered=got.shown.ids)
         except Invalid:  # structure.applied raises REVIEW alone: back to the version made by rules, not asked again
             try:
-                if not _mark(engine, job, got.run, True, faithful=False):
+                if not _mark(engine, job, got.run, True, lost, faithful=False):
                     return worker.Drop(LEASE_LOST)
             except (OperationalError, InterfaceError):  # refused twice: the result is still not faithful (R3-F03),
                 pass  # and the failure, written back under the lease, carries the mark
@@ -460,4 +477,4 @@ def run(engine: Engine, config: AppConfig, job: jobs.Claimed, *, fake: Fake | No
 def handler(config: AppConfig, engine: Engine | None = None, *, fake: Fake | None = None) -> worker.Handler:
     """The worker's handler of structure jobs; its own engine, as the worker's, unless given. `fake`: a test's only."""
     calls = engine if engine is not None else worker.worker_engine(config.database_url, jobs.LEASE)
-    return worker.Handler(lambda job, lost: run(calls, config, job, fake=fake), keeps_outcome=True)
+    return worker.Handler(lambda job, lost: run(calls, config, job, lost, fake=fake), keeps_outcome=True)

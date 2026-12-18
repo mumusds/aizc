@@ -438,11 +438,11 @@ def test_a_result_not_faithful_whose_mark_is_refused_twice_still_fails_the_job(
         real_apply(operation, places)
         places["b_2"].block["text"] = "改写过的正文"
 
-    def refusing(engine: Engine, job: Any, made: Any, valid: bool, faithful: bool) -> bool:
+    def refusing(engine: Engine, job: Any, made: Any, valid: bool, faithful: bool, lost: threading.Event) -> bool:
         if not faithful:
             refused.append(made)
             raise OperationalError("UPDATE ai_runs", {}, ConnectionError("the database refused it"))
-        return real_marked(engine, job, made, valid, faithful)
+        return real_marked(engine, job, made, valid, faithful, lost)
 
     monkeypatch.setattr(structure, "_apply", wrong)
     monkeypatch.setattr(structuring, "_marked", refusing)
@@ -520,7 +520,7 @@ def test_a_mark_waits_for_the_job_s_row_and_checks_the_lease_after_it(
     with saver.db.admin() as holder, holder.transaction():
         holder.execute("SELECT 1 FROM jobs WHERE id = %s FOR UPDATE", (claimed.id,))
         holder.execute("UPDATE jobs SET lease_expires_at = now() - interval '1 minute' WHERE id = %s", (claimed.id,))
-        marking = behind(saver, holder, lambda: structuring._mark(engine, claimed, made, False))
+        marking = behind(saver, holder, lambda: structuring._mark(engine, claimed, made, False, threading.Event()))
     assert marking.finish() is False
     assert [row[2:] for row in runs(saver)] == [("succeeded", None)]
 
@@ -556,11 +556,66 @@ def test_a_mark_that_waits_for_its_run_s_row_past_the_lease_writes_nothing(
     ((made,),) = saver.rows(RECORD, ws, claimed.id, "structure", *UNCHECKED)
     with saver.db.admin() as holder, holder.transaction():
         holder.execute("SELECT 1 FROM ai_runs WHERE id = %s FOR UPDATE", (made,))
-        marking = behind(saver, holder, lambda: structuring._mark(engine, claimed, made, True, faithful=False))
+        marking = behind(
+            saver, holder, lambda: structuring._mark(engine, claimed, made, True, threading.Event(), faithful=False)
+        )
         past_the_lease(saver, claimed.id)
     assert marking.finish() is False
     assert [row[2:] for row in runs(saver)] == [("succeeded", None)]
     assert saver.rows("SELECT result FROM ai_runs WHERE id = %s", made) == [({},)]
+
+
+def test_a_mark_that_waits_for_its_run_s_row_while_the_heartbeat_gives_the_lease_up_writes_nothing(
+    saver: Saver, site: Site, run: Callable[..., None], engine: Engine
+) -> None:
+    """Landing review R1 F01 (ADR-050 point 2): the heartbeat gives the lease up (`lost`) while the mark waits for its
+    run's row, the database still holding the lease: under the job's row lock, before its commit, the mark sees it and
+    writes nothing (here: the result not faithful), the job left running for its lease's holder or the reaper. Checked
+    on the database's time alone, it would commit the mark, and the next attempt would end the job by it."""
+    saved(saver, site, run)
+    ws = uuid.UUID(str(saver.account.workspace_id))
+    claimed = jobs.claim(engine, ws, [structuring.STRUCTURE])
+    assert claimed is not None
+    ((made,),) = saver.rows(RECORD, ws, claimed.id, "structure", *UNCHECKED)
+    lost = threading.Event()
+    with saver.db.admin() as holder, holder.transaction():
+        holder.execute("SELECT 1 FROM ai_runs WHERE id = %s FOR UPDATE", (made,))
+        marking = behind(saver, holder, lambda: structuring._mark(engine, claimed, made, True, lost, faithful=False))
+        lost.set()
+    assert marking.finish() is False
+    assert saver.rows("SELECT result FROM ai_runs WHERE id = %s", made) == [({},)]
+    held = "SELECT state, clock_timestamp() < lease_expires_at, lease_token = %s FROM jobs WHERE id = %s"
+    assert saver.rows(held, claimed.lease_token, claimed.id) == [("running", True, True)]
+
+
+def test_an_attempt_whose_lease_the_heartbeat_gave_up_asks_and_marks_nothing_more(
+    saver: Saver, site: Site, run: Callable[..., None], engine: Engine, config: AppConfig, fake: Model
+) -> None:
+    """Landing review R1 F01 (ADR-050 point 2): the heartbeat gives the lease up as the model answers, the database
+    still holding it: a reply off the contract is not marked (the mark not begun), the model not asked again, the
+    attempt dropped, its job left running; given up before it began, the attempt asks nothing (the worker's handler
+    passes its event on). The next holder reads the reply as never checked, a reply not taken, and asks once more."""
+    url = saved(saver, site, run)
+    before = current_of(saver, url)
+    ws = uuid.UUID(str(saver.account.workspace_id))
+    claimed = jobs.claim(engine, ws, [structuring.STRUCTURE])
+    assert claimed is not None
+    given_up = threading.Event()
+    given_up.set()
+    assert isinstance(structuring.handler(config, engine, fake=fake).run(claimed, given_up), worker.Drop)
+    assert (fake.calls, runs(saver)) == ([], [])
+    lost = threading.Event()
+    fake.after = lost.set
+    fake.reply_for("structure", answer({"op": "rewrite", "block_ids": ["b_2"]}, version=before[0]))  # off the contract
+    assert isinstance(structuring.run(engine, config, claimed, lost, fake=fake), worker.Drop)
+    assert (len(fake.calls), runs(saver)) == (1, [("structure", "structure-v2", "succeeded", None)])
+    assert [row[1] for row in structure_jobs(saver)] == ["running"]
+    fake.after = None
+    fake.reply_for("structure", answer({"op": "fold", "block_ids": ["b_2"]}, version=before[0]))
+    admin(saver, "UPDATE jobs SET lease_expires_at = now() - interval '1 minute' WHERE id = %s", claimed.id)
+    run()
+    assert [row[1:3] for row in structure_jobs(saver)] == [("succeeded", None)]
+    assert (current_of(saver, url) != before, len(fake.calls)) == (True, 2)
 
 
 @pytest.mark.parametrize(
