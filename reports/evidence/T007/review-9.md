@@ -447,4 +447,3 @@
 审核 `57bbf9e1..4d7ae2f1`（xhigh，gpt-6.3-astra：审核目录 `codex-review-20261215T052154Z-r3.eNVNSW` 里 `codex.log` 的 `model:` 行；启动脚本 `reports/runtime/t007s9-fix/review-r3.sh`，SHA-256 `be9e996b5ea4efa10abeebff4f730f181fa91b850fc63506cc8f972a73b7a87c`）。`reports/runtime/t007-review/t007s9fix-r3.json`（`review.json` 的副本，SHA-256 `1fbd57d72b7f82559ee6b6e0438af4cd62d175b5a2365bb3997385e78c898b09`）：通过，0 高 0 中 0 低，1 条跟进（同第 2 轮的跟进：竞争方的任务没核对状态等别的列，已记，没有改）。结论：修复与 ADR-062 第 1 条及验收一致，三组用例识别得出事务提前提交、回滚，保存点提前释放、回滚；用例数 159、160、161，结构任务的用例 90 个，两轮的补丁与 `MANIFEST.json` 都与记录一致；没有新的高、中级问题。
 
 **结论：修复单元通过。** 3 轮依次 1、1、0 条中级，都只改用例与 ADR-062 验收（收口复核的 R8-C01 与本单元两轮的缺口），产品代码没改。按 D4，合并顺序照旧：下面各片与 T006 的堆栈合入以后，这一片连同修复单元开 PR。
-
