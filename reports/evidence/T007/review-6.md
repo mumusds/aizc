@@ -1547,3 +1547,162 @@ ed18d6afd74ca75fd1b4b9ce0472b7777a1f5b2a0365c2e3bf1c5b115111718d  review/r2-code
 01a100a303314667ab73fcafa981e112a7cc36d165eedc8df4917e93fc6b40ce  review/review-r2.out
 02282f0029052c860e9c807e468b97644d327e7581ba32807467e718a6641af5  review/review-r2.sh
 ```
+
+### 方案一单元第 3 轮（最后一轮）：6 中 1 低；全部成立，全部修复（2026-12-18）
+
+**审核。** Codex（`gpt-6.3-astra`，xhigh，只读），本单元第 3 轮（所有者定的上限），审 `9af6a72f..e3f856e1`。脚本 `reports/runtime/t007s6-p1/review/review-r3.sh`（审核指令里写进了所有者对本轮的要求：以真实产品风险、既定验收、已知反例与修复正确性为重点，每条写明依据并标明类别，没有验收依据的扩展写进后续），输出 `review-r3.out`，日志 `review/r3-codex.log`，结果 `reports/runtime/t007-review/t007s6p1-r3.json`（工作树里的原件 `reports/runtime/codex-review-20261218T142046Z-r3.DzJJFe/`）。0 高 6 中 1 低，没有后续；k = 6（第 1、2 轮 7、6）。审核核对了三张变异表的数字与提交顺序，说自洽，认为改写成布尔的那一处已有断言等价；没有运行前端用例，反例是只读推演，所以每条先在真实环境复现。类别：5 条测试缺陷（R3-F01、F02、F03、F05、F06），1 条规格争议（R3-F04），1 条低级的规格文字（R3-F07）；没有产品缺陷。
+
+**复现（`e3f856e1` 的独立工作树，真实 React/jsdom 用例，按第 2 轮的判定规则）。** 按审核的描述写成变异体（`r3/mutants-r3.py`），由 `r3/mutants-judged.py`（第 2 轮的脚本加上本轮的表，规则、限额、判定都不变）只跑本轮的：
+
+- 跳过交错用例（`r3/repro/r3-deterministic-on-e3f856e1/`）：R3-F01（读任务时用最新一张已完成回执的任务）、R3-F03（另一张在重查时把重试答复要的读立即放弃）、R3-F05 的两个（任务 404 的查没有答复以后一律三秒再读；十分钟的常量长一毫秒）、R3-F06（重试的一天短一毫秒）都存活；R3-F02（重查的任务读带上重试的路径）被已有的确定性用例杀死（93 个断言失败）。
+- 只跑交错用例（`r3/repro/r3-interleaved-on-e3f856e1/`）：六个都存活。R3-F01、F02、F03 是交错用例的缺口，成立；R3-F05、F06 是确定性用例的缺口，成立。
+- R3-F04：探查用例（`r3/repro/probe-r3f04.snippet.tsx`，只加在独立工作树上、跑完复原，输出 `probe-r3f04.out`）把 R2-F02 的 202 用例里那次只为标题的读改成答复 200、失败：重试以后先读任务（任务这时未知，第 3 条），任务答复重新排上以后立即读存入，存入答复进行中，重查结束，都在这次首页上。产品照第 3 条做；第 2 轮写的验收“那次读结束以后立即读存入”不分答复，过宽。规格争议成立，产品不改。
+- R3-F07：ADR-086 变更测试一段写第 3 轮的五种变异“都有交错用例失败”，方案一以后其中四种（第 2 轮变异表 #39、#40、#54、#55）只跑交错用例时存活。成立。
+
+| 编号 | 级别 | 类别 | 问题 | 核实 | 修复 |
+|---|---|---|---|---|---|
+| R3-F01 | 中 | 测试缺陷 | 交错用例由请求本身反推读属于哪张回执，读了另一张回执的任务也算对 | 成立 | 任务的答复各带回执自己的序号作为次数（1 至 3，失败的仍提供重试），每次答复以后核对每张回执记下的存入状态是它自己的存入、任务状态的次数是它自己的；固定种子 1067 杀死变异体 |
+| R3-F02 | 中 | 测试缺陷 | 读的检查只看截取出的编号，`GET /jobs/{id}/retry` 也算任务读 | 成立 | 替身把完整路径交给用例；交错用例要求路径正好是 `/ingestions/{这张回执的存入}` 或 `/jobs/{这张回执的任务}`（替身只在 GET 时交给用例） |
+| R3-F03 | 中 | 测试缺陷 | 重试答复要的读只查开始过，立即被放弃也算生效；C04 只查请求记录 | 成立 | 交错用例要求那次读开始以后仍在路上、没有被放弃；C04 两个用例答复这些读，两张的重查都在这次首页上结束 |
+| R3-F04 | 中 | 规格争议 | R2-F02 的验收“那次读结束以后立即读存入（202）”不分答复；答复为失败时产品先读任务 | 成立（产品照第 3 条） | ADR-086 写明：那次读 503 时立即读存入或任务；答复失败的（重试以前发出、已过时）先读任务、再立即读存入，重查在这次首页上结束；新的确定性用例照此，配变异体“重查中的任务答复三秒以后才读存入” |
+| R3-F05 | 中 | 测试缺陷 | 任务 404 的查没有答复以后的三十秒退避没有第十分钟的边界用例 | 成立 | 两个确定性用例：查会话恰在一小时的第十分钟放弃，三十秒以后再读；早一毫秒放弃，三秒以后；退避中回首页不提前读，到期前一毫秒不读、到期读。变异体：一律三秒、十分钟的常量长或短一毫秒 |
+| R3-F06 | 中 | 测试缺陷 | 一天最后一毫秒的断言只看了旧的按钮，没有重新判断 | 成立 | R2-F06 的用例在最后一毫秒回首页（会话核对有答复）再看；新的确定性用例在最后一毫秒点重试，恰好发出一次请求 |
+| R3-F07 | 低 | 规格文字 | ADR-086 把方案一以前的交错用例变异结果写成现行要求 | 成立 | 注明那是结构性方案第 3 轮的结果，方案一以后四种时序规则由确定性用例杀死 |
+
+本轮修复：`34bfe765`（ADR-086 与变更日志；`r3/adr/`：`gen_docs`、`--write-manifest`、`gen_docs --check` 通过，docs 档 551 通过、0 失败），`45ffe1b9`（用例）。产品代码没有改。
+
+**变异测试（`45ffe1b9`）。** `r3/mutants-judged.py`：方案一的 63 个、第 1 轮的 10 个、第 2 轮的 8 个、本轮的 8 个，共 89 个，两种跑法，按第 2 轮的规则判定；日志 `r3/final/mutants-deterministic/verdicts.log`、`r3/final/mutants-interleaved/verdicts.log`，每次运行的原始输出在各自的 `runs/` 下，表由 `r3/final/table.py` 生成：
+
+| # | 来源 | 变异体 | 只跑确定性用例 | 只跑交错用例 | 合并 |
+|---|---|---|---|---|---|
+| 3 | 方案一 | pt2 the recheck keeps every read owed, held or not (C02) | 杀死（2 个断言失败） | 存活 | 杀死 |
+| 4 | 方案一 | pt2 the recheck keeps no held read of its steps | 杀死（1 个断言失败） | 存活 | 杀死 |
+| 5 | 方案一 | pt2 the recheck keeps no held title read | 杀死（8 个断言失败） | 存活 | 杀死 |
+| 6 | 方案一 | pt2 a sooner ask drops the held mark | 杀死（1 个断言失败） | 存活 | 杀死 |
+| 7 | 方案一 | pt1 a title-only read that fails is asked again as a step | 杀死（11 个断言失败） | 存活 | 杀死 |
+| 8 | 方案一 | pt1 a title read settled since is still made | 杀死（12 个断言失败） | 存活 | 杀死 |
+| 9 | 方案一 | pt1 a title-only read and a step merged into one ask | 杀死（13 个断言失败） | 存活 | 杀死 |
+| 10 | 方案一 | pt3 a save read due before the job read when both are due | 杀死（16 个断言失败） | 存活 | 杀死 |
+| 11 | 方案一 | pt3 a read made while a 404 of it is checked | 杀死（314 个断言失败） | 存活 | 杀死 |
+| 12 | 方案一 | pt3 the job read made before the save read made again | 杀死（1 个断言失败） | 存活 | 杀死 |
+| 13 | 方案一 | pt4 a save 404 check unanswered | 存活 | 存活 | 存活 |
+| 14 | 方案一 | settleTitles | 杀死（7 个断言失败） | 存活 | 杀死 |
+| 15 | 方案一 | settleTitles | 杀死（5 个断言失败） | 存活 | 杀死 |
+| 16 | 方案一 | R1 pt4 resume | 杀死（2 个断言失败） | 存活 | 杀死 |
+| 18 | 方案一 | R1 pt4 a save read made for a title marked as not (forTitle always false) | 杀死（2 个断言失败） | 存活 | 杀死 |
+| 23 | 方案一 | R1-F01 letGo marks the step only | 杀死（8 个断言失败） | 存活 | 杀死 |
+| 24 | 方案一 | R1-F01 letGo marks the title only | 杀死（1 个断言失败） | 存活 | 杀死 |
+| 25 | 方案一 | R2-F01 settleTitles drops no settled or given-up title's read | 杀死（6 个断言失败） | 存活 | 杀死 |
+| 26 | 方案一 | R2-F01 settleTitles drops every title read, settled or not | 杀死（63 个断言失败） | 存活 | 杀死 |
+| 27 | 方案一 | R2-F01 the sweep before the titles are looked at, not after (a title given up keeps its read) | 杀死（3 个断言失败） | 存活 | 杀死 |
+| 28 | 方案一 | R2-F02 resume | 杀死（9 个断言失败） | 杀死（8 个断言失败） | 杀死 |
+| 29 | 方案一 | R2-F02 resume | 杀死（1 个断言失败） | 杀死（5 个断言失败） | 杀死 |
+| 30 | 方案一 | R2-F03 readJob | 杀死（68 个断言失败） | 杀死（8 个断言失败） | 杀死 |
+| 31 | 方案一 | R2-F03 readJob | 杀死（6 个断言失败） | 存活 | 杀死 |
+| 32 | 方案一 | R2-F03 resume | 杀死（3 个断言失败） | 杀死（9 个断言失败） | 杀死 |
+| 38 | 方案一 | R3-F02 a retry answered 202 left retrying | 杀死（89 个断言失败） | 杀死（9 个断言失败） | 杀死 |
+| 39 | 方案一 | R3-F03 a job queued again | 杀死（3 个断言失败） | 存活 | 杀死 |
+| 40 | 方案一 | R3-F04 a save read due less than half a second before its hour ends dropped | 杀死（1 个断言失败） | 存活 | 杀死 |
+| 42 | 方案一 | L pt4 resume | 杀死（3 个断言失败） | 存活 | 杀死 |
+| 43 | 方案一 | L pt4 resume | 存活 | 存活 | 存活 |
+| 44 | 方案一 | L R1 pt4 resume | 杀死（1 个断言失败） | 存活 | 杀死 |
+| 45 | 方案一 | L R1-F01 resume lets a job hold go unmarked | 杀死（5 个断言失败） | 存活 | 杀死 |
+| 46 | 方案一 | L R1-F01 a job check not answered lets go unmarked | 杀死（1 个断言失败） | 存活 | 杀死 |
+| 47 | 方案一 | L R1-F01 a retry's answer voids the check unmarked | 杀死（1 个断言失败） | 存活 | 杀死 |
+| 48 | 方案一 | L R1-F01 the job gone lets go unmarked | 杀死（2 个断言失败） | 存活 | 杀死 |
+| 49 | 方案一 | L R2-F05 the job gone lets go only with a recheck | 杀死（1 个断言失败） | 存活 | 杀死 |
+| 50 | 方案一 | L R2-F04 resume | 杀死（12 个断言失败） | 存活 | 杀死 |
+| 51 | 方案一 | L R2-F04 a job read not answered asked again at once (no backoff) | 杀死（314 个断言失败） | 存活 | 杀死 |
+| 52 | 方案一 | L R2-F04 a job read not answered asked again thirty seconds on, from the start | 杀死（18 个断言失败） | 存活 | 杀死 |
+| 53 | 方案一 | L ADR-053 pt 6 a job read not answered asked again three seconds on, past ten minutes too | 杀死（5 个断言失败） | 存活 | 杀死 |
+| 54 | 方案一 | L R3-F01 resume reads a job at once, its backoff pending | 杀死（3 个断言失败） | 存活 | 杀死 |
+| 55 | 方案一 | L R3-F05 a job backoff past its hour read at once | 杀死（9 个断言失败） | 存活 | 杀死 |
+| 56 | 方案一 | C01 resume | 杀死（3 个断言失败） | 存活 | 杀死 |
+| 57 | 方案一 | C02 readJob | 杀死（1 个断言失败） | 存活 | 杀死 |
+| 58 | 方案一 | C03 readSave | 杀死（5 个断言失败） | 存活 | 杀死 |
+| 59 | 方案一 | C04 a receipt rechecking hides every other receipt's retry | 杀死（2 个断言失败） | 杀死（2 个断言失败） | 杀死 |
+| 60 | 方案一 | C04 a retry posts to the job of a receipt already rechecking | 杀死（2 个断言失败） | 杀死（2 个断言失败） | 杀死 |
+| 61 | 方案一 | INV nextRead | 杀死（26 个断言失败） | 杀死（1 个断言失败） | 杀死 |
+| 62 | 方案一 | INV resume | 杀死（12 个断言失败） | 杀死（9 个断言失败） | 杀死 |
+| 63 | 方案一 | INV resume | 杀死（18 个断言失败） | 杀死（20 个断言失败） | 杀死 |
+| 64 | 方案一第 1 轮 | R1-F01 retryJob | 杀死（2 个断言失败） | 杀死（4 个断言失败） | 杀死 |
+| 65 | 方案一第 1 轮 | R1-F01 retryJob | 杀死（2 个断言失败） | 杀死（2 个断言失败） | 杀死 |
+| 66 | 方案一第 1 轮 | R1-F01 retryJob | 杀死（291 个断言失败） | 杀死（8 个断言失败） | 杀死 |
+| 67 | 方案一第 1 轮 | R1-F02 retryJob | 杀死（2 个断言失败） | 杀死（1 个断言失败） | 杀死 |
+| 68 | 方案一第 1 轮 | R1-F03 resume | 存活 | 杀死（15 个断言失败） | 杀死 |
+| 69 | 方案一第 1 轮 | R1-F04 readJob | 杀死（1 个断言失败） | 存活 | 杀死 |
+| 70 | 方案一第 1 轮 | R1-F04 askJobAgain | 杀死（4 个断言失败） | 存活 | 杀死 |
+| 71 | 方案一第 1 轮 | R1-F04 again | 杀死（11 个断言失败） | 存活 | 杀死 |
+| 72 | 方案一第 1 轮 | R1-F06 settleTitles | 杀死（2 个断言失败） | 存活 | 杀死 |
+| 73 | 方案一第 1 轮 | R1-F07 readJob | 杀死（1 个断言失败） | 存活 | 杀死 |
+| 74 | 方案一第 2 轮 | R2-F01 retryJob | 杀死（1 个断言失败） | 杀死（1 个断言失败） | 杀死 |
+| 75 | 方案一第 2 轮 | R2-F02 retryJob | 杀死（2 个断言失败） | 存活 | 杀死 |
+| 76 | 方案一第 2 轮 | R2-F03 readJob | 杀死（97 个断言失败） | 杀死（9 个断言失败） | 杀死 |
+| 77 | 方案一第 2 轮 | R2-F03 resume | 杀死（7 个断言失败） | 杀死（1 个断言失败） | 杀死 |
+| 78 | 方案一第 2 轮 | R2-F04 resume | 存活 | 杀死（13 个断言失败） | 杀死 |
+| 79 | 方案一第 2 轮 | R2-F05 the three seconds a millisecond short | 杀死（4 个断言失败） | 存活 | 杀死 |
+| 80 | 方案一第 2 轮 | R2-F05 the hour a millisecond short | 杀死（3 个断言失败） | 杀死（29 个断言失败） | 杀死 |
+| 81 | 方案一第 2 轮 | R2-F06 jobRetryable | 杀死（3 个断言失败） | 杀死（2 个断言失败） | 杀死 |
+| 82 | 方案一第 3 轮 | R3-F01 readJob | 存活 | 杀死（1 个断言失败） | 杀死 |
+| 83 | 方案一第 3 轮 | R3-F02 readJob | 杀死（97 个断言失败） | 杀死（9 个断言失败） | 杀死 |
+| 84 | 方案一第 3 轮 | R3-F03 retryJob | 杀死（2 个断言失败） | 杀死（1 个断言失败） | 杀死 |
+| 85 | 方案一第 3 轮 | R3-F04 readJob | 杀死（73 个断言失败） | 存活 | 杀死 |
+| 86 | 方案一第 3 轮 | R3-F05 checkGone | 杀死（1 个断言失败） | 存活 | 杀死 |
+| 87 | 方案一第 3 轮 | R3-F05 ten minutes a millisecond long | 杀死（1 个断言失败） | 存活 | 杀死 |
+| 88 | 方案一第 3 轮 | R3-F05 ten minutes a millisecond short | 杀死（1 个断言失败） | 存活 | 杀死 |
+| 89 | 方案一第 3 轮 | R3-F06 jobRetryable | 杀死（2 个断言失败） | 存活 | 杀死 |
+
+89 个：13 个是修复分支的写法，落地分支上没有（不跑）；76 个适用（第 2 轮的 68 个加本轮 8 个），两种跑法合起来杀死 74 个，存活 2 个，就是判为等价的两个。没有一个无效或错误；杀死的都只有断言失败。变异运行的内存峰值最高 257 MiB。跳过交错用例时杀死 71 个：存活的除了等价的两个，是 R1-F03、R2-F04（续一小时）与本轮的 R3-F01（答复记在别的回执上），都是交错用例的不变量，由交错用例杀死。只跑交错用例时杀死 24 个：第 2 轮的 21 个，加上本轮的 R3-F01、R3-F02、R3-F03；本轮其余五个是时序规则，只由确定性用例杀死。前 81 个在两种跑法下的结论与第 2 轮（`r2/final/`）逐条相同。R3-F01 在交错用例里由固定种子 1067 杀死（审核给出反例的种子）。
+
+**其余检查（`45ffe1b9`，`t007s6-p1/r3/final/`，按 `r3/final/run.sh` 一个接一个跑，每项在限内存的作用域里，起止 `git status` 干净）。** 回执用例 367 个通过（`r3/final/receipts.out`，比第 2 轮多 4 个：R3-F04、R3-F05 两个、R3-F06 的点重试）；前端 `npm test` 1003 个通过（`r3/final/web.out`）；typecheck、prettier、eslint 通过（`r3/final/typecheck.out`、`lint.out`）。交错用例（本轮改了，所以重跑）：1–1000 号种子 40 步与 80 步各 1008 个，1001–3000 号 40 步 2008 个，都通过（`r3/final/seeds-*.out`，各含 8 个固定种子）。各项作用域的退出码、内存峰值与 OOM 次数在 `r3/final/*.result`，都没有 OOM（前端全部用例峰值约 1.9 GiB，其余 0.5 GiB 以下）。合同（`r3/adr/`，`34bfe765`）：`gen_docs` 与 `gen_docs --check` 通过，MANIFEST 重写，docs 档 551 通过、0 失败。起止的 `git status` 都是干净的（`r3/final/head.txt`、`r3/final/status-after.txt`，两次变异运行的日志末尾 `clean after=True`）。草稿（提交以前，同样的用例放在 `e3f856e1` 的独立工作树上作一次临时提交，不推送）：`draft1-r3-*` 是本轮最初六个变异体，`draft2-r3-added-*` 是后加的两个（R3-F04 的读存入推迟三秒、十分钟短一毫秒），都被杀死；`draft3-seeds-1-300.log` 是 1–300 号种子，都通过。每次变异运行的原始文件（564 个）的 SHA-256 在 `r3/runs-sha256.txt`。
+
+**证据文件 SHA-256**（`reports/runtime/t007s6-p1/`）：
+
+```
+8a51815625ce27695d14bca2ac7f04709f091f5cdf29cd5be5c757a6ccef28d3  ../t007-review/t007s6p1-r3.json
+8ca566b63abf4e512c318392d793134cbc9a46f6fd6f157d3a05a2d9e2c690ef  r3/adr-r3.py
+0aa261690da33fdfb63735e4d384b5641f4e3140d80122e36409003676c07f38  r3/adr/docs.out
+bdd7c7a46410618e0ec5a2626dfb3f5b6ac03f1f87f6bd5dbf76f57ccc8bbea4  r3/adr/exits.txt
+0e5b7e4bf090d3151a1bf32abbf57a99214d0ae47241567021cd7b293440a877  r3/adr/gen-docs-check.out
+0e5b7e4bf090d3151a1bf32abbf57a99214d0ae47241567021cd7b293440a877  r3/adr/gen-docs.out
+2a8864694aa0b133d863fcf36e313f625f0ab431913fee40a4769a080c268640  r3/adr/manifest.out
+d3196d82c81e5996377441ad6239adb297cc7f9bd09e50851cf475ca6a0df10f  r3/draft1-r3-deterministic/verdicts.log
+8a06620b6e80950fced92d4fdf33497e00b1359ed0ccbeca2d59fcbb2510adb7  r3/draft1-r3-interleaved/verdicts.log
+822c8a244a54bf3c49310e10d42d29607465291887f1248e2ecf7d50a7f6c425  r3/draft2-r3-added-deterministic/verdicts.log
+562e2e4bbadd0077b2406da5e236b0d02f49e1aff0494da19e937748a7b6f3f7  r3/draft2-r3-added-interleaved/verdicts.log
+3900854f720cafb41e9248aeb0e21c9fc33f7bbba76c184ec84bfcfe02c0043c  r3/draft3-seeds-1-300.log
+25d5787f096a4ea701900b72f3112e1f884b175c7d35d0c1713b6f6ed32be24d  r3/final/exits.txt
+60e2fe88f99015e5507a7ef4979295e05539dbb43598a5c7135fa292212f0698  r3/final/head.txt
+17aa973d3f004560237d9a95171210b0671deff23d61628eecf7322ff5938f20  r3/final/lint.out
+4bdbbf2d323757cf58decd13c101382c0263c164c8b0dacd8c6bca58e49294f8  r3/final/lint.result
+88400359253879d3fb8597d506ba8a16241913a1b541e2935b5e6646a730be13  r3/final/mutants-deterministic/verdicts.log
+b5b3a7660103f86abe7b28718cd6b630a5bde044821072eede97277f572f7a4e  r3/final/mutants-interleaved/verdicts.log
+d92fd5d29e65e44d6853349c31dfb386f675c87094b7330a2a669ff5e4b519ee  r3/final/receipts.out
+0d816f76a61ff7faacd02b01f4e33c6c295681d2c30355ccf67639463c6502b1  r3/final/receipts.result
+7aa0c8bf69a4fc24284111302b8e5cbddb5bc19ba69b193ee07ddb6514994d95  r3/final/run.sh
+6be377b1da258bf7591337e2e4896d6bd36a78571b5edfcaaf981ca379c4c188  r3/final/seeds-1-1000.out
+c8f63b7995552988b03944b1a122cd7a101a5d8dea236164117fbf607002bf7a  r3/final/seeds-1-1000.result
+ba97e7c849cc1fc2dfe162e6050473753d808a0e623315dca2add96d2b859cea  r3/final/seeds-1-1000x80.out
+bc978c3c5b5678644b4fe2fd5b9bc3f547c1416e5a8ed2ba67518467423aa7c2  r3/final/seeds-1-1000x80.result
+7aa1af376b69cf3e04dd9ce2f497f99e136f543efc3678a75053e6aad51291e8  r3/final/seeds-1001-3000.out
+7fcb52499d952f7d85b427643501682f004ce75c720ffde61a0d592b073cd569  r3/final/seeds-1001-3000.result
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  r3/final/status-after.txt
+64d56fc90ba037881d94e0730c37223a5b6916eab2d0a9a9b139cb661cfcf4d7  r3/final/table.md
+717c29de9a51426832b142cca08ca5d041800c0bfefe6b7ec295543f4b5c0127  r3/final/table.py
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  r3/final/typecheck.out
+b7755adcf821ff9d0f6839b8a4c92f2d5122602606f1aa8fbaf31223a56c8c0d  r3/final/typecheck.result
+09b59a5eee356cde10e035ccee2d20a1ca4726e102b0460abae0537e2443867d  r3/final/web.out
+660db53cc39afc9643fd37af9bffc1c5fdbc64d192ec78a0a0222b5fb8728d39  r3/final/web.result
+c57f02827d70d322fe5a5e4d49001c239e3c3bde4609d174b4f6b623a834e139  r3/mutants-judged.py
+08c4a6d76a6f7bc4141a4e249b0e31438b3be9a1feb381f4d227e631d427467d  r3/mutants-r3.py
+58ee1a521b749f52f530476f1028abd20016a0a661da295178707cdf32175321  r3/repro/probe-r3f04.out
+b494ef2761d2d442dcd91cf0f4e14942a884ad8f30d7c9fd151f59b668a82487  r3/repro/probe-r3f04.snippet.tsx
+acdfa4ef7204c5a636316d00e31c60e722802560952c977c2b7b5eab04a21232  r3/repro/r3-deterministic-on-e3f856e1/verdicts.log
+1ace9c586c94e7b4013eb95abfd52f0bc56786ae43ba2a2917d5dd1a046baa75  r3/repro/r3-interleaved-on-e3f856e1/verdicts.log
+087e43fb115c0f91fd2c84e464732c29ccbff2f0fa655a70bb8a227a6735b446  r3/runs-sha256.txt
+922eafed74eb2734e5fe535c75d0e5e0495e8da1e30f2f17efd4e8909144c993  review/r3-codex.log
+99188e4693e07b8b69dd7e467e27f0b4da91727d24b351a6a8edcc3ffb2b2083  review/r3-meta.txt
+4ba8fe45c5c3109ebb8d8e1e8992cbe8841c9ff3525b16f751f9de8309813fbb  review/r3-prompt.md
+ddbc71c084823618a12b2e0c58dccd078b73125155db2d2d5aae64a06f3f701f  review/review-r3.out
+3ff68aa015a5d57d528834fd83a0696c70d788919a86de9eae1df35bea48a88d  review/review-r3.sh
+```
