@@ -1064,7 +1064,7 @@ test('two titles left to settle when a 401 ends the session: the read once more 
   await page.wait(0);
   await page.wait(0);
   assert.ok(ended, 'read once more, and answered 401');
-  assert.equal(page.bar(), null, 'signed out');
+  assert.equal(page.bar() === null, true, 'signed out');
   await page.signIn();
   await page.wait(0);
   assert.deepEqual(
@@ -1965,7 +1965,7 @@ test('a save read 404 while its session is checked, a refresh asked meanwhile: n
     assert.equal(page.gets.length, 2, `not read again (${step} ms on)`);
   }
   assert.ok(page.button(KEEP), 'its link can be kept');
-  assert.equal(page.button(AGAIN), null, 'not fetched again');
+  assert.equal(page.button(AGAIN) === null, true, 'not fetched again');
 });
 
 test('a retried save read 404 as the home page shows again, its own check first: what comes next is the 404 check’s', async (t) => {
@@ -2398,7 +2398,7 @@ test('a save’s job read under way when its retry answers 404 (the job gone): t
   await settle();
   await page.wait(0);
   assert.equal(other()?.jobState?.state, 'gone', 'its answer not taken');
-  assert.equal(page.button(zh['error.retry']), null, 'no retry of a job no longer there');
+  assert.equal(page.button(zh['error.retry']) === null, true, 'no retry of a job no longer there');
   for (const step of [0, POLL_LATER_MS, POLL_SLOW_MS]) {
     await page.wait(step);
     assert.deepEqual([page.gets.length, page.jobGets.length], [4, 2], `read no more (${step} ms on)`);
@@ -2462,7 +2462,7 @@ test('a retried save’s job 404 checked while the home page shows again twice: 
     await page.wait(step);
     assert.deepEqual([page.gets.length, page.jobGets.length], [3, 2], `read no more (${step} ms on)`);
   }
-  assert.equal(page.button(zh['error.retry']), null, 'no retry of a job no longer there');
+  assert.equal(page.button(zh['error.retry']) === null, true, 'no retry of a job no longer there');
   assert.deepEqual(metas(page), [FAILED + zh['receipt.restore'], FAILED]);
   assert.equal(page.mostOut(), 1, 'one status read out at a time');
 });
@@ -2974,7 +2974,7 @@ test('a save read 404 whose session check meets a 401, a refresh answered meanwh
   await act(async () => end()); // the check meets a 401: the session ends
   await settle();
   await page.wait(0);
-  assert.equal(page.bar(), null, 'signed out');
+  assert.equal(page.bar() === null, true, 'signed out');
   assert.equal(page.gets.length, 2);
   await page.signIn();
   await page.wait(0);
@@ -3010,7 +3010,7 @@ test('a save read 404 whose session check gets no answer after another request e
   await page.type('https://e.org/c');
   await page.enter(); // 401: the session ends
   await page.wait(0);
-  assert.equal(page.bar(), null, 'signed out');
+  assert.equal(page.bar() === null, true, 'signed out');
   await page.wait(CHECK_AGAIN_MS); // the check given up
   for (const step of [0, POLL_FIRST_MS, POLL_LATER_MS]) {
     await page.wait(step);
@@ -3049,7 +3049,7 @@ test('a save read 404 in a session that ended, answered while the home page chec
   await page.type('https://e.org/c');
   await page.enter(); // 401: the session ends
   await page.wait(0);
-  assert.equal(page.bar(), null, 'signed out');
+  assert.equal(page.bar() === null, true, 'signed out');
   hold = true;
   await page.signIn(); // the home page's own check, held
   await page.wait(0);
@@ -3125,7 +3125,7 @@ test("a save read 404 off the home page for a refresh's read, back home: the ses
   await settle();
   await page.type('https://e.org/c');
   await page.enter(); // 401 before the read's turn: the session ends
-  assert.equal(page.bar(), null, 'signed out');
+  assert.equal(page.bar() === null, true, 'signed out');
   for (const step of [0, POLL_FIRST_MS]) {
     await page.wait(step);
     assert.equal(page.gets.length, 2, `not read while signed out (${step} ms on)`);
@@ -3188,7 +3188,7 @@ test('a title pending, both saves that show it read once more failed, each next 
   await page.type('https://e.org/c');
   await page.enter();
   await page.wait(0);
-  assert.equal(page.bar(), null, 'signed out');
+  assert.equal(page.bar() === null, true, 'signed out');
   await page.signIn();
   await page.wait(0);
   await page.wait(0);
@@ -3371,7 +3371,7 @@ test('a refused save goes back only into an empty bar; with a draft there, its r
   assert.deepEqual(page.rows(), [
     { mark: null, title: '第一条', sub: zh['receipt.error'], meta: zh['receipt.not_saved'] + zh['receipt.restore'] },
   ]);
-  assert.equal(page.button(zh['error.retry']), null, 'a refused payload is not sent again as it was');
+  assert.equal(page.button(zh['error.retry']) === null, true, 'a refused payload is not sent again as it was');
   const restore = page.button(zh['receipt.restore']);
   assert.ok(restore?.disabled, 'not while the bar holds a draft');
   await page.type('');
@@ -3379,7 +3379,7 @@ test('a refused save goes back only into an empty bar; with a draft there, its r
   await act(async () => restore.click());
   await settle();
   assert.equal(page.field.value, '第一条\nhttps://e.org/a');
-  assert.equal(page.button(zh['receipt.restore']), null, 'once back in the bar');
+  assert.equal(page.button(zh['receipt.restore']) === null, true, 'once back in the bar');
 });
 
 test('a first try refused for its session waits in the page for the same user and workspace', async (t) => {
@@ -3392,7 +3392,7 @@ test('a first try refused for its session waits in the page for the same user an
   });
   await page.type('https://e.org/a 会话过期');
   await page.enter();
-  assert.equal(page.bar(), null, 'the sign-in page');
+  assert.equal(page.bar() === null, true, 'the sign-in page');
   await page.signIn(); // the same user, in the same workspace
   assert.equal(page.bar()?.value, 'https://e.org/a 会话过期', 'back in the empty bar');
   assert.deepEqual(
@@ -3407,11 +3407,11 @@ test('a first try refused for its session waits in the page for the same user an
     field.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
   });
   await settle(); // refused again: signed out once more, and someone else signs in
-  assert.equal(page.bar(), null);
+  assert.equal(page.bar() === null, true);
   refuse = false;
   await page.signIn(); // wang
   assert.equal(page.bar()?.value, '', 'not another user’s input');
-  assert.equal(page.section(), null, 'nor its receipts');
+  assert.equal(page.section() === null, true, 'nor its receipts');
   assert.equal(page.posts.length, 2);
 });
 
@@ -3445,7 +3445,7 @@ test('two first tries refused for their session both wait; a retry refused so wa
     ],
   );
   assert.equal(page.bar()?.value, 'https://e.org/b', 'the latest, into the empty bar');
-  assert.equal(page.button(zh['error.retry']), null, 'from an earlier session: not retried');
+  assert.equal(page.button(zh['error.retry']) === null, true, 'from an earlier session: not retried');
   assert.equal(page.container.querySelectorAll('.receipts button.linkish:not([disabled])').length, 1, 'only Clear');
 });
 
@@ -3461,14 +3461,14 @@ test('a retry that meets an ended session stays unknown: back after signing in, 
   await act(async () => page.button(zh['error.retry'])?.click());
   await settle();
   assert.equal(page.posts.length, 2);
-  assert.equal(page.bar(), null, 'the sign-in page');
+  assert.equal(page.bar() === null, true, 'the sign-in page');
   await page.signIn();
   assert.deepEqual(
     page.rows().map((r) => r.sub),
     [zh['receipt.unknown']],
   );
   assert.equal(page.bar()?.value, '', 'an unknown draft is not put back by itself: Enter would save it again');
-  assert.equal(page.button(zh['error.retry']), null);
+  assert.equal(page.button(zh['error.retry']) === null, true);
   assert.ok(page.button(zh['receipt.restore']));
 });
 
@@ -3510,7 +3510,7 @@ test('after an unknown outcome, a retry that cannot be sent stays unknown, and n
   assert.equal(page.field.value, '', 'an unknown save is not put back: Enter would save it again with another key');
   await page.later(DAY_MS); // a day on, nothing else run in it
   await page.type('任何一次重绘');
-  assert.equal(page.button(zh['error.retry']), null);
+  assert.equal(page.button(zh['error.retry']) === null, true);
   assert.deepEqual(
     page.rows().map((r) => r.sub),
     [zh['receipt.unknown']],
@@ -3650,7 +3650,7 @@ test('a retry asks who is signed in first: as someone else (another tab), nothin
   await act(async () => page.button(zh['error.retry'])?.click());
   await settle();
   assert.equal(page.posts.length, 1, 'not sent as another user');
-  assert.equal(page.section(), null, 'gone before the page has caught up with who is signed in');
+  assert.equal(page.section() === null, true, 'gone before the page has caught up with who is signed in');
   assert.ok(!page.container.textContent?.includes('旧账号的文字'));
   await act(async () => caughtUp());
   await settle();
@@ -3722,7 +3722,7 @@ test('an unknown save that can no longer be retried offers its draft back, once 
   await page.enter();
   assert.ok(page.button(zh['error.retry']));
   await page.wait(24 * 60 * 60 * 1000 + 1);
-  assert.equal(page.button(zh['error.retry']), null, 'no retry after a day, nothing else having happened');
+  assert.equal(page.button(zh['error.retry']) === null, true, 'no retry after a day, nothing else having happened');
   await act(async () => page.button(zh['receipt.restore'])?.click());
   await settle();
   assert.equal(page.field.value, '第一行\n第二行 https://e.org/a', 'the whole draft, every line');
@@ -3769,7 +3769,7 @@ test('the receipts are still there after another page and back, and their items 
   assert.equal(page.rows()[0]?.meta, zh['state.processing.processing']);
   await act(async () => navigate('/settings'));
   await settle();
-  assert.equal(page.section(), null, 'not on the settings page');
+  assert.equal(page.section() === null, true, 'not on the settings page');
   await page.wait(1000); // followed by the page, whichever page shows
   assert.equal(page.gets.length, 2);
   await act(async () => navigate('/'));
@@ -3945,7 +3945,7 @@ test('once another account is found, the bar goes too, even if the page cannot c
   await act(async () => page.button(zh['error.retry'])?.click());
   await settle();
   assert.equal(page.field.value, '', 'not left for the other account to see');
-  assert.equal(page.section(), null);
+  assert.equal(page.section() === null, true);
 });
 
 test('the same user signed in again in another tab is another session: nothing resent, the draft can come back', async (t) => {
@@ -3960,7 +3960,7 @@ test('the same user signed in again in another tab is another session: nothing r
   await act(async () => page.button(zh['error.retry'])?.click());
   await settle();
   assert.equal(page.posts.length, 1, 'not sent in a session that is not this page’s');
-  assert.equal(page.button(zh['error.retry']), null);
+  assert.equal(page.button(zh['error.retry']) === null, true);
   assert.ok(page.button(zh['receipt.restore']));
 });
 
@@ -3980,7 +3980,7 @@ test('following stops when the session ends, and starts again when the same user
       ? ((ended = true), json(401, { error: { code: 'not_authenticated' } }))
       : original(url, init)) as typeof fetch;
   await page.wait(1000);
-  assert.equal(page.bar(), null, 'signed out');
+  assert.equal(page.bar() === null, true, 'signed out');
   const asked = page.gets.length;
   await page.wait(30_000);
   assert.equal(page.gets.length, asked, 'no reads while no one is signed in');
@@ -4330,7 +4330,7 @@ test('the same user in a new session: the draft can come back at once, even if t
   await act(async () => page.button(zh['error.retry'])?.click());
   await settle();
   assert.equal(page.posts.length, 1);
-  assert.equal(page.button(zh['error.retry']), null);
+  assert.equal(page.button(zh['error.retry']) === null, true);
   await act(async () => page.button(zh['receipt.restore'])?.click());
   await settle();
   assert.equal(page.field.value, 'https://e.org/a');
@@ -4356,7 +4356,7 @@ test('another account found while another page shows: nothing of the first comes
   await act(async () => navigate('/'));
   await settle();
   assert.equal(page.bar()?.value, '', 'not shown again on the way back');
-  assert.equal(page.section(), null);
+  assert.equal(page.section() === null, true);
 });
 
 test('once the session ends, no status read is sent, whichever request ended it', async (t) => {
@@ -4372,7 +4372,7 @@ test('once the session ends, no status read is sent, whichever request ended it'
   await page.wait(0);
   await page.type('https://e.org/ends');
   await page.enter(); // this ends the session, not a status read
-  assert.equal(page.bar(), null, 'signed out');
+  assert.equal(page.bar() === null, true, 'signed out');
   const asked = page.gets.length;
   await page.wait(10_000);
   assert.equal(page.gets.length, asked);
@@ -4632,7 +4632,7 @@ test('back on the page offline, a new save shows at once and its input comes bac
   offline();
   await act(async () => navigate('/'));
   await settle();
-  assert.equal(page.section(), null, 'the earlier receipt waits for the check');
+  assert.equal(page.section() === null, true, 'the earlier receipt waits for the check');
   await page.type('https://e.org/now');
   await page.enter();
   assert.deepEqual(
@@ -4718,7 +4718,7 @@ test('a check of whose session it is that never answers is given up after five s
   await settle();
   await act(async () => navigate('/'));
   await settle();
-  assert.equal(page.section(), null, 'waiting for the answer');
+  assert.equal(page.section() === null, true, 'waiting for the answer');
   await page.wait(5000); // given up
   await page.wait(0); // and asked again at once
   assert.ok(page.container.textContent?.includes('https://e.org/earlier'), 'asked again, and answered');
@@ -4751,10 +4751,10 @@ test('a new session’s own save is followed at once, while the earlier receipts
   });
   await page.type('https://e.org/earlier');
   await page.enter(); // the session ends: the sign-in page
-  assert.equal(page.bar(), null);
+  assert.equal(page.bar() === null, true);
   hold = true; // the check of the earlier receipt gets no answer
   await page.signIn(); // the same user, a new session
-  assert.equal(page.section(), null, 'the earlier receipt waits for the check');
+  assert.equal(page.section() === null, true, 'the earlier receipt waits for the check');
   await page.type('https://github.com/xxx/xxx');
   await page.enter();
   await page.wait(0);
@@ -4838,7 +4838,7 @@ test('getIngestion that fails is asked again; Clear empties the receipts and ask
   assert.ok(clear);
   await act(async () => clear.click());
   await settle();
-  assert.equal(page.section(), null);
+  assert.equal(page.section() === null, true);
   const asked = page.gets.length;
   await page.wait(60_000);
   assert.equal(page.gets.length, asked);
@@ -4890,13 +4890,13 @@ test('a save whose job failed for good has one retry, on its first failed item; 
   await page.wait(0); // the save (failed), then its job
   assert.deepEqual(metas(page), [FAILED + zh['error.retry'], FAILED]);
   assert.equal(page.jobGets.length, 1);
-  assert.equal(page.button(zh['receipt.restore']), null, 'one remedy at a time: the retry');
+  assert.equal(page.button(zh['receipt.restore']) === null, true, 'one remedy at a time: the retry');
   assert.ok(!page.container.textContent?.includes(zh['error.fetch.keep_link']), 'no keep-the-link-only in M1');
   await act(async () => page.button(zh['error.retry'])?.click());
   await settle();
   assert.equal(page.retries(), 1);
-  assert.equal(page.button(zh['error.retry']), null, 'asked once: it goes');
-  assert.equal(page.button(zh['receipt.restore']), null, 'nor is the bar offered meanwhile');
+  assert.equal(page.button(zh['error.retry']) === null, true, 'asked once: it goes');
+  assert.equal(page.button(zh['receipt.restore']) === null, true, 'nor is the bar offered meanwhile');
   await page.wait(0); // read again at once
   assert.deepEqual(metas(page), [zh['state.processing.queued']]);
   await page.wait(1000);
@@ -4910,14 +4910,14 @@ test('a job whose attempts are spent has no retry: the save can be put back into
   await page.enter();
   await page.wait(0);
   assert.deepEqual(metas(page), [FAILED + zh['receipt.restore'], FAILED]);
-  assert.equal(page.button(zh['error.retry']), null);
+  assert.equal(page.button(zh['error.retry']) === null, true);
   await page.type('next');
   assert.ok(page.button(zh['receipt.restore'])?.disabled, 'the bar holds another draft');
   await page.type('');
   await act(async () => page.button(zh['receipt.restore'])?.click());
   await settle();
   assert.equal(page.bar()?.value, LINKS, 'what was typed is back in the bar, to be changed and saved anew');
-  assert.equal(page.button(zh['receipt.restore']), null, 'put back: the button goes');
+  assert.equal(page.button(zh['receipt.restore']) === null, true, 'put back: the button goes');
   assert.equal(page.retries(), 0);
 });
 
@@ -4938,9 +4938,13 @@ test('a failed save put back comes with the mode Tab chose; its button is back o
   await settle();
   assert.equal(page.field.value, '向量');
   assert.equal(page.label(), zh['command.mode.save'], 'the mode it was saved in');
-  assert.equal(page.button(zh['receipt.restore']), null);
+  assert.equal(page.button(zh['receipt.restore']) === null, true);
   await page.type('');
-  assert.equal(page.button(zh['receipt.restore']), null, 'emptied, nothing saved: not yet (ADR-037 as T001 does it)');
+  assert.equal(
+    page.button(zh['receipt.restore']) === null,
+    true,
+    'emptied, nothing saved: not yet (ADR-037 as T001 does it)',
+  );
   await page.type('https://e.org/else');
   await page.enter();
   await page.wait(0);
@@ -5005,8 +5009,8 @@ test('a retry whose answer is lost reads the job again: queued after all, the sa
   await act(async () => page.button(zh['error.retry'])?.click());
   await settle();
   assert.equal(page.retries(), 1);
-  assert.equal(page.button(zh['error.retry']), null, 'while the retry is asked, no retry');
-  assert.equal(page.button(zh['receipt.restore']), null, 'nor the bar: the job may be queued again');
+  assert.equal(page.button(zh['error.retry']) === null, true, 'while the retry is asked, no retry');
+  assert.equal(page.button(zh['receipt.restore']) === null, true, 'nor the bar: the job may be queued again');
   await page.wait(SAVE_WAIT_MS); // given up
   await page.wait(0);
   assert.equal(page.jobGets.length, 2, 'the job read again, and the save after it');
@@ -5120,7 +5124,7 @@ test('a retry asked once the browser is signed in as another account sends nothi
   await act(async () => page.button(zh['error.retry'])?.click());
   await settle();
   assert.equal(page.retries(), 0);
-  assert.equal(page.section(), null);
+  assert.equal(page.section() === null, true);
 });
 
 test('in a long list the items a save did not make are shown before those it made, within the twelve rows', async (t) => {
@@ -5158,11 +5162,15 @@ test('signed in again as the same user, a failed save of the earlier session has
       : original(url, init)) as typeof fetch;
   await act(async () => page.button(zh['error.retry'])?.click()); // the session has ended meanwhile
   await settle();
-  assert.equal(page.bar(), null, 'signed out');
+  assert.equal(page.bar() === null, true, 'signed out');
   await page.signIn();
   await page.wait(0);
   assert.equal(page.retries(), 0);
-  assert.equal(page.button(zh['error.retry']), null, 'saved in an earlier session: not retried in this one (ADR-037)');
+  assert.equal(
+    page.button(zh['error.retry']) === null,
+    true,
+    'saved in an earlier session: not retried in this one (ADR-037)',
+  );
   assert.ok(page.button(zh['receipt.restore']), 'its draft can come back');
 });
 
@@ -5178,7 +5186,7 @@ test('a failed save put back once the browser is found to be another account’s
   await act(async () => page.button(zh['receipt.restore'])?.click());
   await settle();
   assert.equal(page.bar()?.value ?? '', '', 'the other account’s bar holds nothing of it');
-  assert.equal(page.section(), null);
+  assert.equal(page.section() === null, true);
 });
 
 test('a failed save put back in another session of the same user comes back once the page has caught up', async (t) => {
@@ -5229,7 +5237,7 @@ test('a retry answered after the session ended reads nothing until the same user
   assert.equal(page.retries(), 1);
   await page.type('https://e.org/ends');
   await page.enter(); // this ends the session
-  assert.equal(page.bar(), null, 'signed out');
+  assert.equal(page.bar() === null, true, 'signed out');
   await act(async () => answer(json(202, { job_id: JOB, status_url: `/api/v1/jobs/${JOB}` })));
   await settle();
   const asked = page.gets.length;
@@ -5299,7 +5307,7 @@ test('a retry whose check of the session gets no answer is given up after five s
   await page.wait(0);
   await act(async () => page.button(zh['error.retry'])?.click());
   await settle();
-  assert.equal(page.button(zh['error.retry']), null);
+  assert.equal(page.button(zh['error.retry']) === null, true);
   await page.wait(5000);
   assert.ok(page.button(zh['error.retry']), 'not asked: it can be asked again');
   assert.equal(page.retries(), 0);
@@ -5468,7 +5476,11 @@ test('a retry refused for the session (403) reads nothing: the page catches up, 
   assert.equal(page.retries(), 1);
   assert.equal(page.gets.length, asked, 'not done: the save is not read');
   assert.equal(page.jobGets.length, 1);
-  assert.equal(page.button(zh['error.retry']), null, 'the browser is another session now: not retried (ADR-037)');
+  assert.equal(
+    page.button(zh['error.retry']) === null,
+    true,
+    'the browser is another session now: not retried (ADR-037)',
+  );
   assert.ok(page.button(zh['receipt.restore']));
 });
 
@@ -5661,7 +5673,7 @@ test('a put-back waits while another tab signs in or out, then checks the accoun
     await settle();
     assert.ok(names.length > 0 && names.every((name) => name === 'techvault-session'), 'the sign-ins’ turn');
     assert.equal(page.bar()?.value ?? '', '', 'nothing of the first account comes back');
-    assert.equal(page.section(), null);
+    assert.equal(page.section() === null, true);
   } finally {
     Reflect.deleteProperty(dom.window.navigator, 'locks');
   }
@@ -5753,7 +5765,7 @@ test('a job read 404 once another tab signed in as someone else is no cleared jo
   await page.wait(SAVE_WAIT_MS); // given up: the job read again
   await page.wait(0);
   assert.equal(page.jobGets.length, 2);
-  assert.equal(page.section(), null, 'no remedy offered on another account’s answer: the receipts go');
+  assert.equal(page.section() === null, true, 'no remedy offered on another account’s answer: the receipts go');
   assert.equal(page.bar()?.value ?? '', '');
 });
 
@@ -6050,7 +6062,7 @@ test('a retry answered 202 once another tab signed in as someone else reads the 
   await settle();
   await page.wait(0);
   assert.equal(page.gets.length, 2);
-  assert.equal(page.section(), null, 'the first account’s receipts go');
+  assert.equal(page.section() === null, true, 'the first account’s receipts go');
   await page.wait(10_000);
   assert.equal(page.gets.length, 2, 'not read over and over');
 });
@@ -6104,7 +6116,11 @@ test('a failed job read with a save whose items all failed for their own data ha
   await page.wait(0);
   await page.wait(0);
   assert.equal(page.jobGets.length, 3);
-  assert.equal(page.button(zh['error.retry']), null, 'what was read of the job does not fit the save: no retry');
+  assert.equal(
+    page.button(zh['error.retry']) === null,
+    true,
+    'what was read of the job does not fit the save: no retry',
+  );
 });
 
 // ---------------------------------------------------------------- an item whose page was not to be had (T006, ADR-053)
@@ -6134,7 +6150,7 @@ test('an item whose page was not to be had says so, and offers its link kept or 
   await page.wait(0);
   assert.deepEqual(subs(page), [zh['receipt.saved_processing'], zh['receipt.fetch_blocked']]);
   assert.deepEqual(metas(page), [zh['receipt.done'], NEEDS + KEEP + AGAIN]);
-  assert.equal(page.button(zh['receipt.restore']), null, 'its link is saved: no draft to put back');
+  assert.equal(page.button(zh['receipt.restore']) === null, true, 'its link is saved: no draft to put back');
   await page.wait(60_000);
   assert.equal(page.gets.length, 1, 'ended: read no more');
   assert.equal(page.refreshes.length, 0);
@@ -6167,8 +6183,8 @@ test('fetched again in the session that saved it: the save is read at once and f
   await settle();
   assert.equal(page.checks(), checks + 1, 'whose session it is, asked first');
   assert.deepEqual(page.refreshes, [{ resource: resource(2), body: { target: 'content' } }]);
-  assert.equal(page.button(AGAIN), null, 'asked: no retry until the save is read after the answer');
-  assert.equal(page.button(KEEP), null, 'nor its link kept meanwhile');
+  assert.equal(page.button(AGAIN) === null, true, 'asked: no retry until the save is read after the answer');
+  assert.equal(page.button(KEEP) === null, true, 'nor its link kept meanwhile');
   await page.wait(0); // read again at once
   assert.deepEqual(metas(page), [zh['receipt.done'], zh['state.processing.processing']]);
   await page.wait(1000);
@@ -6392,7 +6408,7 @@ test('a read begun before the answer, landing after it, does not give the retry 
   assert.equal(page.refreshes.length, 1);
   await act(async () => land());
   await settle();
-  assert.equal(page.button(AGAIN), null, 'read before the answer: not what the item is now');
+  assert.equal(page.button(AGAIN) === null, true, 'read before the answer: not what the item is now');
   await page.wait(POLL_FIRST_MS);
   assert.equal(page.gets.length, 3);
   assert.deepEqual(metas(page), [zh['state.processing.processing'], zh['state.processing.processing']]);
@@ -6553,7 +6569,7 @@ test('fetched again while a read is out, the session ending before that read ans
   await page.signIn(); // the same user again
   await page.wait(0);
   assert.equal(page.gets.length, 3, 'the read owed made');
-  assert.equal(page.button(AGAIN), null, 'its page being fetched again');
+  assert.equal(page.button(AGAIN) === null, true, 'its page being fetched again');
   await page.wait(POLL_FIRST_MS);
   assert.equal(page.gets.length, 4, 'followed');
 });
@@ -6572,7 +6588,7 @@ test('signed in again as the same user, an item of the earlier session is not fe
       : original(url, init)) as typeof fetch;
   await act(async () => page.button(AGAIN)?.click()); // the session has ended meanwhile
   await settle();
-  assert.equal(page.bar(), null, 'signed out');
+  assert.equal(page.bar() === null, true, 'signed out');
   await page.signIn();
   await page.wait(0);
   assert.equal(page.refreshes.length, 0);
@@ -6619,7 +6635,7 @@ test('a save whose only items not made are pages not to be had does not wait: th
     await page.wait(0);
   }
   assert.equal(page.rows().length, RECEIPTS_KEPT);
-  assert.equal(page.button(KEEP), null, 'pushed out');
+  assert.equal(page.button(KEEP) === null, true, 'pushed out');
   assert.equal(receiptsKept(), RECEIPTS_KEPT, 'and not kept out of sight either');
 });
 
@@ -6690,7 +6706,7 @@ test('fetched again, the save read after the answer met an ended session: the sa
   await settle();
   assert.equal(page.refreshes.length, 1);
   await page.wait(0); // the save read after the answer: the session has ended
-  assert.equal(page.bar(), null, 'signed out');
+  assert.equal(page.bar() === null, true, 'signed out');
   await page.signIn();
   await page.wait(0);
   assert.equal(page.gets.length, 2, 'read once the same user is back, though last read as partial');
@@ -6782,7 +6798,7 @@ test('fetched again and answered 401: once the same user is back, the save is re
   await act(async () => page.button(AGAIN)?.click());
   await settle();
   assert.equal(page.refreshes.length, 1);
-  assert.equal(page.bar(), null, 'signed out');
+  assert.equal(page.bar() === null, true, 'signed out');
   await page.signIn();
   await page.wait(0);
   assert.equal(page.gets.length, 2, 'read again once the same user is back (fetched elsewhere meanwhile)');
@@ -6934,7 +6950,7 @@ test('fetched again, its answer (401) coming once the same user is back: the sav
   assert.equal(page.refreshes.length, 1, 'asked, not answered yet');
   await page.type('https://e.org/other');
   await page.enter(); // its answer ends the session
-  assert.equal(page.bar(), null, 'signed out');
+  assert.equal(page.bar() === null, true, 'signed out');
   await page.signIn();
   await page.wait(0);
   assert.equal(page.gets.length, 1, 'the fetch not answered: not read yet');
@@ -7926,7 +7942,7 @@ test('ADR-085: a save’s job read 404 whose session check meets a 401: nothing 
   await act(async () => end()); // the check meets a 401: the session ends
   await settle();
   await page.wait(0);
-  assert.equal(page.bar(), null, 'signed out');
+  assert.equal(page.bar() === null, true, 'signed out');
   for (const step of [POLL_LATER_MS, POLL_LATER_MS]) await page.wait(step);
   assert.deepEqual([page.gets.length, page.jobGets.length], [1, 1], 'nothing read signed out');
   await page.signIn();
@@ -8073,7 +8089,7 @@ test('ADR-085: a save’s job read 404 checked while its retry is out: the retry
   await page.wait(POLL_FIRST_MS);
   assert.equal(page.gets.length, 6, 'its save followed on');
   assert.equal(page.jobGets.length, 2);
-  assert.equal(page.button(zh['receipt.restore']), null);
+  assert.equal(page.button(zh['receipt.restore']) === null, true);
 });
 
 test('ADR-085, closing check C04: a session check given up before it began is recorded given up, not answered', async (t) => {
@@ -8203,7 +8219,7 @@ test('ADR-085: a save’s job read 404 whose session check finds the same user i
   assert.deepEqual(page.gets, [path(ID), path(ID)], 'its save read afresh once back home');
   assert.equal(page.jobGets.length, 2, 'its job, not known, read afresh');
   assert.deepEqual(metas(page), [FAILED + zh['receipt.restore'], zh['receipt.done']]);
-  assert.equal(page.button(zh['error.retry']), null);
+  assert.equal(page.button(zh['error.retry']) === null, true);
 });
 
 // ------------------------------------------------------- ADR-085's fix unit, review round 1 (R1-F01 to R1-F06)
@@ -8678,7 +8694,7 @@ for (const answer of ['202', '409', '404'] as const) {
     await page.type('https://e.org/c');
     await page.enter();
     await page.wait(0); // a fourth save meets a 401: the session ends
-    assert.equal(page.bar(), null, 'signed out');
+    assert.equal(page.bar() === null, true, 'signed out');
     const answers = {
       '202': json(202, { job_id: JOB, status_url: `/api/v1/jobs/${JOB}` }),
       '409': json(409, { error: { code: 'invalid_state' } }),
@@ -8956,7 +8972,7 @@ test('R3-F01: a save’s job read 404 with a read of its save asked (a refresh a
   await page.type('https://e.org/c');
   await page.enter();
   await page.wait(0); // a second save meets a 401: the session ends
-  assert.equal(page.bar(), null, 'signed out');
+  assert.equal(page.bar() === null, true, 'signed out');
   for (const step of [0, POLL_LATER_MS, POLL_SLOW_MS]) {
     await page.wait(step); // its check given up meanwhile
     assert.deepEqual([page.gets.length, page.jobGets.length], [1, 1], `nothing read signed out (${step} ms on)`);
@@ -9003,7 +9019,7 @@ test('R3-F02: a title pending while a save’s job 404 is checked, the session e
   await page.type('https://e.org/c');
   await page.enter();
   await page.wait(0); // a fourth save meets a 401: the session ends
-  assert.equal(page.bar(), null, 'signed out');
+  assert.equal(page.bar() === null, true, 'signed out');
   await act(async () => answerRetry(json(404, { error: { code: 'not_found' } }))); // the job gone; nothing asked
   await settle();
   for (const step of [0, POLL_LATER_MS, POLL_SLOW_MS]) {
@@ -9208,7 +9224,7 @@ test('R3-F02 follow-up: back as the same user, a title pending between two saves
   await page.type('https://e.org/c');
   await page.enter();
   await page.wait(0); // a save meets a 401: the session ends
-  assert.equal(page.bar(), null, 'signed out');
+  assert.equal(page.bar() === null, true, 'signed out');
   hold = true;
   await page.signIn(); // the same user: the home page's check, held
   assert.equal(checks.length, 1);
@@ -9275,7 +9291,7 @@ test('R3-F01 follow-up: a retried save’s job read 404 with a read of its save 
   await page.type('https://e.org/c');
   await page.enter();
   await page.wait(0); // a second save meets a 401: the session ends
-  assert.equal(page.bar(), null, 'signed out');
+  assert.equal(page.bar() === null, true, 'signed out');
   for (const step of [0, POLL_LATER_MS, POLL_SLOW_MS]) {
     await page.wait(step); // its check given up meanwhile
     assert.deepEqual([page.gets.length, page.jobGets.length], [1, 2], `nothing read signed out (${step} ms on)`);
