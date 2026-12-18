@@ -3144,3 +3144,60 @@ f0b20f604ec59afab9ada8b3d1fa6840111dba74a742419a0cf784fcccf62002  fix-r3/final-9
 022ad96bf45071f36d8423c7e6ad18c010405c9ca71f60c1edb78013bb3b3c5a  review/fu-r3-review.json
 ec1a84c7f38add7726b7676d02600a2893fdde9a9547f56297ea984a29b872dd  review/review-fu-closing.sh
 ```
+
+### F01–F04 修复单元的收口复核：0 高 2 中；未通过，BLOCKED（2026-12-18）
+
+**复核。** Codex（`gpt-6.3-astra`，xhigh，只读）审 `dd96f547..dd43cc0a`，即第 3 轮以后的修复差异（`221cb324`、`9f791fd3` 与记录 `dd43cc0a`）。本单元只做这一次收口复核，不算一轮。原始结果在 `codex-review-20261218T212520Z-rclosing.ZQ5rAr/review.json`，副本 `t007s6-p1/review/fu-closing-review.json`；启动脚本 `review/review-fu-closing.sh`。
+
+复核确认的部分：
+- 没有产品代码改动；
+- 374 个回执用例、28 条规则、107 对映射、71 对单独判定，提交号与能重算的 SHA-256，都与记录一致。
+
+两条中级都是替身（测试）的缺陷，没有产品缺陷。
+
+**C01｜前置 fetch 的检查放过“先等前层答复、再计数和截住”的替身（中）。**
+
+- **依据：** ADR-086 G2 写明，用例自己换上的 fetch 排在计数与截住这一关后面，它直接答复或挂起的请求同样计数。
+- **核实：成立（读代码）。** R3-F01 的检查有三处看不出这种错误：
+  - 前层对搜索立即回 503，别的请求立即交给替身；
+  - 计数在 `settle()` 以后才看；
+  - 超限的检查只看结果是否挂起，不看被截住的请求有没有进入前层。
+
+  把这一关改成先 `await` 前层、再计数和截住，这几条断言照样成立。文件里本来就有挂起请求的前层（第 3 轮 R3-F01 记的那些），这样的实现下，它们挂起的请求不会被计数。第 3 轮的替身变异体 #214、#215 都抓不到这种写法。
+
+**C02｜Request 信号的检查只用不带 `init` 的调用（中）。**
+
+- **依据：** ADR-086 G2 写的是“以 Request 发出的，取 Request 自己的”；第 3 轮修复写的是 `init` 没有信号时取 Request 的。
+- **核实：成立（读代码）。** R3-F02 的检查只调用 `fetch(request)`。如果取信号的写法改成 `init ? init.signal : …`，像 `fetch(request, { credentials: 'same-origin' })` 这样带 `init`、但 `init` 里没有信号的调用，就不再听 Request 自己的信号，检查照样通过。#213 只抓得到完全不理 Request 信号的写法。
+
+**复核提的后续建议（不阻塞）：** 前层要是以 `original(url)` 转交请求、不带 `init`，`BELOW` 标记就会丢掉，同一个请求被再计一次。现有 17 处前层都原样转交 `init`，没有受影响的。以后可以改成显式传入下层的处理函数。
+
+**核实的方式。** 我对照代码与 ADR-086 G2 逐条读过，没有跑这两个变异体：
+- S11 的整批检查正在同一台虚拟机上跑，所有者规定不同时跑两批测试；
+- 本单元按规则已经受阻，复现留给以后的修复单元，作为“修复以前”的证据。
+
+**处理。**
+- 收口复核不通过，所以按 codex-review 的规则与所有者 2026-12-18 的指示，本单元记为 BLOCKED，不再修补。
+- 本片不开 PR，也不由代理合并：已知的中级问题没有解决，不合并（D4）。
+- 第 7–14 片叠在本片上，一并等待。第 7–10 片的落地分支 `agent/T007-s7-s10-land` 的合并审核已经通过（第 4 轮）。
+
+**最小修复的建议，交所有者决定：**
+- C01：
+  - 加一个替身检查：前层对某个地址挂起、不答复，请求在发出时就计数；超限以后被截住的请求不进入前层（前层记下的调用次数不变）。
+  - 配一个替身变异体：先 `await` 前层，再计数和截住。
+- C02：
+  - R3-F02 的检查再用 `fetch(request, { credentials: 'same-origin' })` 发一次。
+  - 配一个替身变异体：`init ? init.signal : …`。
+- 两条都只改 `receipts.test.tsx` 的替身与它的检查，约 30 行；ADR-086 G2 的替身检查清单加两句。
+- 后续建议（显式传入下层）可以一起做，不做也不影响这两条。
+
+各文件的 SHA-256（`reports/runtime/t007s6-p1/` 下）：
+
+```
+5a1aced57b817488b7187773cf2edb85877e4af3c2efc20141de948716c4829f  review/fu-closing-review.json
+4464914cd62d940d82adaaacd5d7f0b2a04aee3b30c2c257723bffaf8a32b7d0  review/fu-closing-codex.log
+631b72ee4a6c8e356ac8b91817ae3cfb399f59daa200ccba0aa2335e37d1e4c6  review/fu-closing-prompt.md
+d7da996b3e3292ba186b53077155bf85b0befcf059291162740669dd6a13bf56  review/fu-closing-meta.txt
+ec1a84c7f38add7726b7676d02600a2893fdde9a9547f56297ea984a29b872dd  review/review-fu-closing.sh
+4cd147ebb15000816b4212ed5e979591ca90523988b97a8f96033e8228ef1548  review/review-fu-closing.out
+```
