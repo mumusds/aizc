@@ -133,6 +133,9 @@ interface Read {
 let users_ = 0;
 // More requests than this in one millisecond: the page asks again at once without end (ADR-086 G2, home: runaway)
 const RUNAWAY = 1000;
+/** The case's runaway check as it ends: the hook keeps only `loop`, not the page's scope (node:test keeps its hooks). */
+const endsWithoutRunaway = (loop: { runaway: boolean }) => () =>
+  assert.equal(loop.runaway, false, `over ${RUNAWAY} requests in one millisecond, the case over`);
 const LIN = { id: 'u-0', workspace_id: 'w-1', username: 'lin', csrf_token: 't' };
 const lin = () => ({ ...LIN, id: `u-${(users_ += 1)}` });
 
@@ -182,10 +185,10 @@ async function home(
   let checksOut = 0; // GET /auth/me requests the page has not had answered nor given up
   let checks = 0; // GET /auth/me requests once the page is up
   let requests = 0; // every request once the page is up
-  let inMs = { at: Number.NaN, n: 0 }; // the requests asked in the latest millisecond any was (the test's clock)
-  let runaway = false; // more than RUNAWAY of them
+  // the requests asked in the latest millisecond any was (the test's clock), and whether they passed RUNAWAY
+  const loop = { at: Number.NaN, n: 0, runaway: false };
   // a case that asks no more wait after a runaway fails too, as it ends (a hook's failure: no pass, nor a kill)
-  t.after(() => assert.equal(runaway, false, `over ${RUNAWAY} requests in one millisecond, the case over`));
+  t.after(endsWithoutRunaway(loop));
   let hangReads = false; // status reads that never answer (until given up)
   const posts: Sent[] = [];
   const gets: string[] = [];
@@ -224,11 +227,11 @@ async function home(
     const method = init?.method ?? 'GET';
     if (started) requests += 1;
     if (started) {
-      inMs = Date.now() === inMs.at ? { at: inMs.at, n: inMs.n + 1 } : { at: Date.now(), n: 1 };
+      [loop.at, loop.n] = Date.now() === loop.at ? [loop.at, loop.n + 1] : [Date.now(), 1];
       // asked again at once without end (each read made again as it fails), the case would never go on and the process
       // would run out of memory: past RUNAWAY none is answered, and the case fails at its next wait, by an assertion
-      if (inMs.n > RUNAWAY) {
-        runaway = true;
+      if (loop.n > RUNAWAY) {
+        loop.runaway = true;
         return new Promise<Response>(() => {});
       }
     }
@@ -394,7 +397,7 @@ async function home(
   const wait = async (ms: number) => {
     await act(async () => t.mock.timers.tick(ms));
     await settle();
-    assert.equal(runaway, false, `over ${RUNAWAY} requests in one millisecond: asked again at once without end`);
+    assert.equal(loop.runaway, false, `over ${RUNAWAY} requests in one millisecond: asked again at once without end`);
   };
   /** The clock moved on, no timer run. */
   const later = (ms: number) => act(async () => t.mock.timers.setTime(Date.now() + ms));
