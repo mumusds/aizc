@@ -111,7 +111,10 @@ class Retry:
 
 @dataclass(frozen=True)
 class Fail:
+    """A failure for good; `write` (what it decided), when given, is written with it (jobs.fail)."""
+
     code: str
+    write: jobs.WriteBack | None = None
 
 
 @dataclass(frozen=True)
@@ -366,7 +369,8 @@ def _write(
     elif isinstance(outcome, Retry):
         jobs.fail(engine, job, outcome.code, retryable=True, before_commit=last, not_before=outcome.after)
     elif isinstance(outcome, Fail):
-        jobs.fail(engine, job, outcome.code, retryable=False, before_commit=last)
+        written = None if outcome.write is None else _within(outcome.write, deadline)
+        jobs.fail(engine, job, outcome.code, retryable=False, before_commit=last, write=written)
     else:
         jobs.block(engine, job, outcome.code, _within(outcome.write, deadline), before_commit=last)
 

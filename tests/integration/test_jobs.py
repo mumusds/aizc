@@ -480,7 +480,7 @@ def a_value_returning_write(conn: jobs.Writes) -> object:
     "write",
     [an_async_write, a_generator_write, an_async_generator_write, a_context_manager_write, a_value_returning_write],
 )
-@pytest.mark.parametrize("name", ["complete", "block"])
+@pytest.mark.parametrize("name", ["complete", "block", "fail"])
 def test_a_write_back_whose_body_would_not_run_is_refused(
     engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID, name: str, write: jobs.WriteBack
 ) -> None:
@@ -489,8 +489,10 @@ def test_a_write_back_whose_body_would_not_run_is_refused(
     with pytest.raises(TypeError):
         if name == "complete":
             jobs.complete(engine, job, write)
-        else:
+        elif name == "block":
             jobs.block(engine, job, "x", write)
+        else:  # a failure's write (worker.Fail's)
+            jobs.fail(engine, job, "x", retryable=False, write=write)
     assert row(live_db, job_id)["state"] == "running"
     with live_db.admin() as su:
         assert su.execute("SELECT count(*) FROM jobs WHERE workspace_id = %s", (workspace,)).fetchone() == (1,)
@@ -514,6 +516,49 @@ def test_a_write_back_cannot_commit_ahead_of_the_transition(
             jobs.block(engine, job, "x", commits_early)
     assert count_key(live_db, f"early-{name}") == 0
     assert row(live_db, job_id)["state"] == "running"
+
+
+# T007 slice 9, R6-F01: in when_failed's path, the failure's write and the type's record of the failure each return
+# None; anything else is refused as a write-back is, and nothing of the failure is recorded.
+_RECORD: dict[str, Callable[[jobs.Writes], object]] = {}
+
+
+def _recorded_as_set(w: jobs.Writes, ws: uuid.UUID, payload: Any, code: str) -> Any:
+    """test_failed_with: its record of a failure for good, as the test sets it."""
+    return _RECORD["record"](w)
+
+
+jobs.register(jobs.JobType("test_failed_with", {}, when_failed=_recorded_as_set))
+
+
+def a_plain_write(conn: jobs.Writes) -> None:
+    jobs.enqueue(conn, conn_workspace(conn), "test_fetch", {"resource_id": uuid.uuid4()}, dedupe_key=uuid.uuid4().hex)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [an_async_write, a_generator_write, an_async_generator_write, a_context_manager_write, a_value_returning_write],
+)
+@pytest.mark.parametrize("which", ["the record", "the record after a write", "the write"])
+def test_a_failure_s_write_or_record_whose_body_would_not_run_is_refused(
+    engine: Engine,
+    live_db: LiveDatabase,
+    workspace: uuid.UUID,
+    monkeypatch: pytest.MonkeyPatch,
+    which: str,
+    bad: jobs.WriteBack,
+) -> None:
+    monkeypatch.setitem(_RECORD, "record", a_plain_write if which == "the write" else bad)
+    with engine.begin() as conn:
+        conn.execute(text("SELECT set_config('app.workspace_id', :ws, true)"), {"ws": str(workspace)})
+        jobs.enqueue(conn, workspace, "test_failed_with", {}, dedupe_key=uuid.uuid4().hex)
+    job = taken_as(engine, workspace, ["test_failed_with"])
+    write = None if which == "the record" else a_plain_write if which == "the record after a write" else bad
+    with pytest.raises(TypeError):
+        jobs.fail(engine, job, "boom", retryable=False, write=write)
+    assert row(live_db, job.id)["state"] == "running"
+    with live_db.admin() as su:
+        assert su.execute("SELECT count(*) FROM jobs WHERE workspace_id = %s", (workspace,)).fetchone() == (1,)
 
 
 class Refused(Exception):
@@ -1305,3 +1350,185 @@ def test_only_a_job_type_that_ends_by_its_records_records_how_its_jobs_ended() -
         jobs.register(jobs.JobType("test_ended_alone", {}, ended=ended))
     with pytest.raises(jobs.BadJob):
         jobs.check_payload("test_ended_alone", {})
+
+
+# T007 slice 9, R5-F02, R6-F04: a failure that carries a write (worker.Fail's), written in the transaction that
+# records the failure: its lease checked first, before the job's row is taken, as complete's write-back; before a
+# type's records are read (`ends` reads it) and before its record of the failure (`when_failed` reads it too).
+def _written(w: jobs.Writes, ws: uuid.UUID) -> int:
+    """How many failures' writes the workspace has, read in the caller's transaction."""
+    found = w.execute(
+        text("SELECT count(*) FROM jobs WHERE workspace_id = :ws AND dedupe_key LIKE 'written-%'"), {"ws": ws}
+    )
+    return int(found.scalar_one())
+
+
+def _written_or_not(w: jobs.Writes, ws: uuid.UUID, job_id: uuid.UUID, payload: Any) -> jobs.Verdict | None:
+    """test_ends_written: the job done when what its failure decided is there (the failure's write), else as the
+    failure says."""
+    return jobs.Verdict("succeeded") if _written(w, ws) else None
+
+
+def _failure_recorded(w: jobs.Writes, ws: uuid.UUID, payload: Any, code: str) -> None:
+    """test_failed_written: its record of a failure for good, naming how many failures' writes it read."""
+    jobs.enqueue(w, ws, "test_other", {}, dedupe_key=f"recorded-{_written(w, ws)}-{uuid.uuid4().hex}")
+
+
+jobs.register(jobs.JobType("test_ends_written", {}, ends=_written_or_not))
+jobs.register(jobs.JobType("test_failed_written", {}, when_failed=_failure_recorded))
+FAILED_AS: dict[tuple[str, str], tuple[str, str | None]] = {  # (kind, how): its state and code, the lease held
+    ("test_other", "for good"): ("failed", "boom"),
+    ("test_other", "to be retried"): ("retry_wait", "boom"),
+    ("test_ends_written", "for good"): ("succeeded", None),  # what its write says
+    ("test_ends_written", "to be retried"): ("succeeded", None),
+    ("test_failed_written", "for good"): ("failed", "boom"),
+    ("test_failed_written", "to be retried"): ("retry_wait", "boom"),  # no record: not for good
+}
+
+
+@pytest.mark.parametrize("kind", ["test_other", "test_ends_written", "test_failed_written"])
+@pytest.mark.parametrize("how", ["for good", "to be retried", "the lease gone", "the lease lost while writing"])
+def test_a_failure_s_write_is_recorded_with_it_before_the_job_s_row_and_records_are_read(
+    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID, kind: str, how: str
+) -> None:
+    """A failure with a write (what the failure decided), for good or to be retried: the write runs before the job's
+    row is taken, its lease checked first, in the transaction that records the failure; a type's `ends` reads it (here
+    the job done when it is there), and so does its record of a failure for good (`when_failed`), which comes after
+    it. A lease gone before the write, or lost while it ran, has nothing of it written."""
+    with engine.begin() as conn:
+        conn.execute(text("SELECT set_config('app.workspace_id', :ws, true)"), {"ws": str(workspace)})
+        jobs.enqueue(conn, workspace, kind, {}, dedupe_key=uuid.uuid4().hex)
+    job = taken_as(engine, workspace, [kind])
+    seen: list[bool] = []
+
+    def write(w: jobs.Writes) -> None:
+        held = _held_elsewhere(live_db, job.id)
+        seen.append(held)
+        jobs.enqueue(w, workspace, "test_other", {}, dedupe_key=f"written-{job.id}")
+        if how == "the lease lost while writing" and not held:
+            expire(live_db, job.id)
+
+    if how == "the lease gone":
+        expire(live_db, job.id)
+    ended: tuple[str, str | None] = ("running", None)
+    if how.startswith("the lease"):
+        with pytest.raises(jobs.LeaseLost):
+            jobs.fail(engine, job, "boom", retryable=False, write=write)
+        written = 0
+    else:
+        ended, written = FAILED_AS[(kind, how)], 1
+        assert jobs.fail(engine, job, "boom", retryable=how == "to be retried", write=write) == ended[0]
+    found = row(live_db, job.id)
+    assert (found["state"], found["error_code"]) == ended
+    assert (count_key(live_db, f"written-{job.id}"), seen) == (written, [] if how == "the lease gone" else [False])
+    with live_db.admin() as su:
+        recorded = su.execute(  # its record names one failure's write: it came after the write
+            "SELECT dedupe_key LIKE 'recorded-1-%%' FROM jobs"
+            " WHERE workspace_id = %s AND dedupe_key LIKE 'recorded-%%'",
+            (workspace,),
+        ).fetchall()
+    assert recorded == ([(True,)] if (kind, how) == ("test_failed_written", "for good") else [])
+
+
+def done_or_waiting(live_db: LiveDatabase, holder_pid: int, thread: threading.Thread) -> None:
+    """Returns once the thread is done or some session waits for a lock the holder has; fails after 10 s."""
+    deadline = time.monotonic() + 10
+    with live_db.admin() as su:
+        while thread.is_alive():
+            waiting = su.execute(
+                "SELECT count(*) FROM pg_stat_activity WHERE %s = ANY(pg_blocking_pids(pid))", (holder_pid,)
+            ).fetchone()
+            if waiting and waiting[0] > 0:
+                return
+            assert time.monotonic() < deadline, "neither done nor waiting"
+            time.sleep(0.02)
+
+
+@pytest.mark.parametrize("held", ["locked", "set cancelled"])
+def test_a_job_queued_unless_its_key_is_taken_neither_locks_nor_waits_for_the_job_there(
+    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID, held: str
+) -> None:
+    """T007 slice 9, R6-F03, R7-F01: enqueue_unless_taken queues the job, its payload checked, when no job has its
+    dedupe key; when one has (the same job, or another), it returns None, queues nothing and raises nothing, and neither
+    locks nor waits for the job there: one held FOR UPDATE (as a cancel holds its save's jobs), or set cancelled and not
+    committed yet (as a cancel then sets them; an insert that meets its key would wait for that commit), holds it up in
+    no way."""
+    key = f"free, {held}"  # one of its own: the database is the session's
+
+    def put(payload: dict[str, Any]) -> uuid.UUID | None:
+        with engine.begin() as conn:
+            conn.execute(text("SELECT set_config('app.workspace_id', :ws, true)"), {"ws": str(workspace)})
+            return jobs.enqueue_unless_taken(conn, workspace, "test_fetch", payload, dedupe_key=key)
+
+    first = put({"resource_id": RESOURCE})
+    assert first is not None
+    assert row(live_db, first)["payload"] == {"resource_id": str(RESOURCE)}
+    with pytest.raises(jobs.BadJob):
+        put({"resource_id": RESOURCE, "body": 1})
+    with live_db.admin() as holder, holder.transaction():
+        holder.execute("SELECT 1 FROM jobs WHERE id = %s FOR UPDATE", (first,))
+        if held == "set cancelled":
+            holder.execute("UPDATE jobs SET state = 'cancelled', lease_token = NULL WHERE id = %s", (first,))
+        holder_pid = holder.execute("SELECT pg_backend_pid()").fetchone()[0]  # type: ignore[index]
+        thread, outcome = in_background(lambda: [put({"resource_id": RESOURCE}), put({"resource_id": uuid.uuid4()})])
+        done_or_waiting(live_db, holder_pid, thread)
+        assert not thread.is_alive(), "it waited for the job there"
+    thread.join(10)
+    assert outcome == [[None, None]]
+    assert count_key(live_db, key) == 1
+
+
+@pytest.mark.parametrize("called", ["in the transaction", "in a savepoint of it", "in a savepoint it then rolls back"])
+def test_a_job_queued_by_another_transaction_between_the_read_and_the_insert_is_left_as_it_is(
+    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID, called: str
+) -> None:
+    """T007 slice 9, R8-F01: enqueue_unless_taken reads the key and finds no job; before its insert, another
+    transaction queues one with that key (another payload) and commits. The insert inserts nothing (ON CONFLICT DO
+    NOTHING): the call returns None, raises nothing, and leaves the caller's transaction as it was: the jobs the caller
+    queued in it before the call (and in the savepoint it called it in) are not committed by the call, nor taken back,
+    and are there, as queued, once that transaction commits (closing check R8-C01, fix unit R1-F01); the savepoint is
+    still the caller's to release or roll back, rolling it back takes back only what was queued in it (R2-F01); the job
+    of the key is the other's, its payload as that one queued it."""
+    key, theirs = f"raced {workspace}", uuid.uuid4()
+    marks = [f"{key}, the caller's own", f"{key}, the caller's own, in its savepoint"]
+    raced: list[uuid.UUID] = []
+
+    def scoped(conn: Any) -> Any:
+        conn.execute(text("SELECT set_config('app.workspace_id', :ws, true)"), {"ws": str(workspace)})
+        return conn
+
+    def meanwhile(conn: Any, cursor: Any, statement: str, *_: Any) -> None:
+        if statement.lstrip().startswith("INSERT INTO jobs") and not raced:  # read, not inserted yet
+            raced.append(theirs)  # once: the other's own insert passes here too
+            with engine.begin() as other:
+                payload = {"resource_id": theirs}
+                raced.append(jobs.enqueue(scoped(other), workspace, "test_fetch", payload, dedupe_key=key))
+
+    with engine.begin() as conn:
+        payload = {"resource_id": RESOURCE}
+        own = [jobs.enqueue(scoped(conn), workspace, "test_fetch", payload, dedupe_key=marks[0])]
+        savepoint = None if called == "in the transaction" else conn.begin_nested()
+        if savepoint is not None:
+            own.append(jobs.enqueue(conn, workspace, "test_fetch", payload, dedupe_key=marks[1]))
+        event.listen(engine, "before_cursor_execute", meanwhile)  # once the caller's own jobs are queued
+        try:
+            mine = jobs.enqueue_unless_taken(conn, workspace, "test_fetch", payload, dedupe_key=key)
+        finally:
+            event.remove(engine, "before_cursor_execute", meanwhile)
+        if savepoint is not None:
+            # still open, the caller's to end: released (or rolled back) here, it was not before
+            assert savepoint.is_active and conn.get_nested_transaction() is savepoint, "the call ended the savepoint"
+            if called == "in a savepoint it then rolls back":
+                savepoint.rollback()
+            else:
+                savepoint.commit()
+        # the caller's transaction still open: what it queued is not committed yet (seen from another connection)
+        assert [count_key(live_db, mark) for mark in marks] == [0, 0], "the call committed the caller's transaction"
+    assert mine is None
+    assert len(raced) == 2
+    assert count_key(live_db, key) == 1
+    assert row(live_db, raced[1])["payload"] == {"resource_id": str(theirs)}
+    kept = own[:1] if called == "in a savepoint it then rolls back" else own  # the savepoint's taken back with it
+    queued = [1, 1 if called == "in a savepoint of it" else 0]
+    assert [count_key(live_db, mark) for mark in marks] == queued, "the caller's own jobs are gone: rolled back"
+    assert [row(live_db, job)["payload"] for job in kept] == [{"resource_id": str(RESOURCE)}] * len(kept)
