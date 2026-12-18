@@ -911,12 +911,6 @@ export const keptReceipts = (): readonly Receipt[] => store.receipts;
 export const readNoMore = (id: number): boolean => store.unreadable.has(id);
 /** How many receipts the page keeps, shown or not (its memory, for tests). */
 export const receiptsKept = () => store.receipts.length;
-/** When the receipt's save is next to be read for what it owes now (saveDue), if it owes a read: what the tests read. */
-export const saveReadDue = (id: number): number | null => {
-  const f = store.followers.get(id);
-  const due = f ? saveDue(f, find(id)) : Infinity;
-  return due === Infinity ? null : due;
-};
 
 /** Drops this page's receipts and stops following them (a page's memory between tests, which share the module). */
 export function forgetReceipts() {
