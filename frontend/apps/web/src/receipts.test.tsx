@@ -9438,8 +9438,9 @@ const TITLES = ['页的标题', PAGE_LINK] as const;
  * session check answered or not, retries answered 202, 409 or 404, the clock moved on with timers run or not (a page
  * asleep, or to just before a receipt's hour ends), the home page left and shown again. Only what holds whatever came
  * before (ADR-086 acceptance, plan one): after each event no receipt has two reads out (ADR-059 point 2); at the end,
- * each retry offered is asked once, of its own job, its answer taken; back home, each past its hour is followed an
- * hour more, each retried one rechecked to its end, and none to be read stalls (ADR-040). When a read comes (a backoff,
+ * each time the home page shows, each past its hour is followed an hour more; each retry offered is asked once, each
+ * click of the clicked receipt's own job, its answer taken and the read it asks made; back home, each retried one
+ * rechecked to its end, and none to be read stalls (ADR-040). When a read comes (a backoff,
  * a job queued again, the end of an hour) is for the deterministic cases below. What breaks any of these, with the
  * events that led to it.
  */
@@ -9450,7 +9451,8 @@ async function interleaved(t: TestContext, seed: number, steps = 40): Promise<st
   const log: string[] = [];
   const pending: (Read & { answer: (a: IngestionStatus | Job | 'fail' | 'gone') => void })[] = [];
   const saves = new Map<string, number>(); // each save's ingestion and job: which save it is
-  const retries: { n: number; status: 202 | 409 | 404 }[] = []; // each retry asked: of which save's job, its answer
+  const retries: { path: string; status: 202 | 409 | 404 }[] = []; // each retry asked: its path, its answer
+  const begun: { kind: 'save' | 'job'; n: number }[] = []; // each read begun, in order
   let me: 'same' | 'none' = 'same';
   let away = false;
   const titled = (state: IngestionItem['status']) => titledItem(state, pick(TITLES));
@@ -9470,12 +9472,13 @@ async function interleaved(t: TestContext, seed: number, steps = 40): Promise<st
         const n = saves.get(read.of);
         if (pending.some((p) => saves.get(p.of) === n && !p.signal?.aborted))
           broken.push(`save ${n}: a read begun while another is out (${log.join(' ')})`);
+        begun.push({ kind: read.kind, n: n ?? 0 });
         pending.push({ ...read, answer });
       }),
     meWait: () => (me === 'same' ? Promise.resolve() : Promise.reject(new Error('no answer'))),
     retried: (_, path) => {
       const status = pick([202, 202, 409, 404] as const);
-      retries.push({ n: saves.get(/^\/jobs\/([^/]+)\/retry$/.exec(path)?.[1] ?? '') ?? 0, status });
+      retries.push({ path, status });
       if (status === 202) return json(202, {});
       return status === 409
         ? json(409, { error: { code: 'invalid_state' } })
@@ -9576,83 +9579,6 @@ async function interleaved(t: TestContext, seed: number, steps = 40): Promise<st
       }
     }
   }
-  // the home page shown again in the same session, its check answered (one not answered keeps the receipts out of
-  // sight till the page asks again)
-  me = 'same';
-  await go('/settings');
-  await go('/');
-  // each receipt offering a retry (a failed save, its job failed with attempts left: ADR-040) retried once, of its own
-  // job (no other one's retry hidden by it, nor sent for it), its recheck left to the home page showing again; each
-  // answer taken: none left retrying, none offering a retry again; queued (202), its save to be read; a 409, its job;
-  // a 404, its job gone (ADR-085)
-  const offers = keptReceipts()
-    .filter(
-      (r) =>
-        r.phase === 'saved' &&
-        r.status?.status === 'failed' &&
-        r.jobState?.state === 'failed' &&
-        !r.retrying &&
-        r.recheck === null,
-    )
-    .map((r) => saves.get(r.ingestion ?? '') ?? 0);
-  const shown = [...(page.section()?.querySelectorAll('button') ?? [])].filter(
-    (b) => b.textContent === zh['error.retry'],
-  ).length;
-  if (shown !== offers.length) broken.push(`${shown} retries shown for ${offers.length} to offer (${log.join(' ')})`);
-  const retriedFrom = retries.length;
-  for (let k = 0, button = page.button(zh['error.retry']); button; k += 1, button = page.button(zh['error.retry'])) {
-    if (k > offers.length) break; // one more than offered: told below
-    const retry = button;
-    await act(async () => retry.click());
-    // its session checked, then its retry answered (no clock moved)
-    for (let tries = 0; tries < 10 && keptReceipts().some((r) => r.retrying); tries += 1) await settle();
-  }
-  const asked = retries.slice(retriedFrom).map((x) => x.n);
-  const sorted = (ns: number[]) => [...ns].sort((a, b) => a - b).join(',');
-  if (sorted(asked) !== sorted(offers))
-    broken.push(`retries asked of saves ${sorted(asked)}, offered by ${sorted(offers)} (${log.join(' ')})`);
-  if (page.button(zh['error.retry'])) broken.push(`a retry offered again once each was retried (${log.join(' ')})`);
-  for (const r of keptReceipts())
-    if (r.retrying) broken.push(`save ${saves.get(r.ingestion ?? '')}: its retry left unanswered (${log.join(' ')})`);
-  for (const { n, status } of retries.slice(retriedFrom)) {
-    const r = keptReceipts().find((x) => x.ingestion === save(n));
-    const taken =
-      status === 404
-        ? r?.jobState?.state === 'gone' && r.recheck === null
-        : r?.recheck === (status === 202 ? 'save' : 'job');
-    if (!taken) broken.push(`save ${n}: its retry answered ${status}, not taken (${log.join(' ')})`);
-  }
-  // Back home, every read the page made answered at once: a save's as its receipt shows it; a job's as queued again (a
-  // read of its save then owed, ADR-040), a rechecked one's as failed (its recheck's own read of its save then owed);
-  // the clock moved on half a second at a time for half a minute
-  const reads: { kind: 'save' | 'job'; n: number }[] = []; // the reads answered, in the order made
-  const same = (of: string) =>
-    keptReceipts().find((r) => r.ingestion === of)?.status ?? {
-      ...status('processing', [titled('processing')]),
-      id: of,
-    };
-  const drain = async () => {
-    while (pending.length > 0) {
-      const first = pending[0];
-      const n = saves.get(first?.of ?? '') ?? 0;
-      if (first && !first.signal?.aborted) reads.push({ kind: first.kind, n });
-      const rechecked = (keptReceipts().find((r) => r.ingestion === save(n))?.recheck ?? null) !== null;
-      await answerOne(0, (r) =>
-        r.kind === 'save'
-          ? same(r.of)
-          : rechecked
-            ? job({ id: r.of, attempt: 1 })
-            : job({ id: r.of, state: 'running', attempt: 2, error_code: null }),
-      );
-    }
-  };
-  const run = async () => {
-    for (let gone = 0; gone < POLL_SLOW_MS; gone += 500) {
-      await drain();
-      await page.wait(500);
-    }
-    await drain();
-  };
   const AGAIN_STATES = ['queued', 'retry_wait', 'running'];
   /** Each receipt to be read as the home page shows, by its state now: its job, its save, or both. */
   const owed = (at: number) =>
@@ -9687,6 +9613,119 @@ async function interleaved(t: TestContext, seed: number, steps = 40): Promise<st
       if (o.past && (r?.deadline ?? 0) < at + POLL_FOR_MS)
         broken.push(`save ${o.n}: past its hour, not followed an hour more ${when} (${log.join(' ')})`);
     }
+  };
+  // the home page shown again in the same session, its check answered (one not answered keeps the receipts out of
+  // sight till the page asks again): each owed past its hour followed an hour more as it shows, as known before it
+  // shows (plan one, round 1 R1-F03)
+  me = 'same';
+  await go('/settings');
+  const shownAt = Date.now();
+  const before = owed(shownAt);
+  await go('/');
+  await page.wait(0);
+  longer(before, shownAt, 'as the home page shows to retry');
+  // Each receipt offering a retry (ADR-040: a failed save, its job failed for the job's sake with attempts left, within
+  // a day of its first try; plan one, round 1 R1-F05) has it shown, the latest save's first: one of those shown
+  // clicked at a time, at random, asks exactly one retry, of the job of the receipt clicked (R1-F01); each is retried
+  // once. Each answer taken with no other showing of the home page (R1-F02): none left retrying nor offering a retry
+  // again; queued (202), its save read; a 409, its job (a read of it out already, made before, ended first); a 404, its
+  // job gone (ADR-085)
+  const offering = () =>
+    keptReceipts().filter(
+      (r) =>
+        r.phase === 'saved' &&
+        r.status?.status === 'failed' &&
+        r.jobState?.state === 'failed' &&
+        r.jobState.attempt < ATTEMPTS_MAX &&
+        r.status.items.some((i) => i.status === 'failed' && !i.warnings.includes('ITEM_FAILED')) &&
+        Date.now() - r.first < DAY_MS &&
+        !r.retrying &&
+        r.recheck === null,
+    );
+  const retryButtons = () =>
+    [...(page.section()?.querySelectorAll('button') ?? [])].filter((b) => b.textContent === zh['error.retry']);
+  const offers = offering().map((r) => saves.get(r.ingestion ?? '') ?? 0);
+  const clicked: { n: number; status: number; from: number; out: boolean }[] = [];
+  for (let k = 0; ; k += 1) {
+    const now = offering();
+    const buttons = retryButtons();
+    if (buttons.length !== now.length) {
+      broken.push(`${buttons.length} retries shown for ${now.length} to offer (${log.join(' ')})`);
+      break;
+    }
+    if (buttons.length === 0) break;
+    if (k === offers.length) {
+      broken.push(`a retry offered again once each was retried (${log.join(' ')})`);
+      break;
+    }
+    const at = Math.floor(next() * buttons.length);
+    const n = saves.get(now[at]?.ingestion ?? '') ?? 0;
+    const asked = retries.length;
+    const from = begun.length;
+    const out = pending.some((p) => saves.get(p.of) === n && !p.signal?.aborted);
+    await act(async () => buttons[at]?.click());
+    // its session checked, then its retry answered (no clock moved)
+    for (let tries = 0; tries < 10 && keptReceipts().some((r) => r.retrying); tries += 1) await settle();
+    const sent = retries.slice(asked);
+    if (sent.length !== 1 || sent[0]?.path !== `/jobs/${jobOf(n)}/retry`)
+      broken.push(
+        `save ${n}'s retry clicked, asked: ${sent.map((x) => x.path).join(', ') || 'none'} (${log.join(' ')})`,
+      );
+    clicked.push({ n, status: sent[0]?.status ?? 0, from, out });
+  }
+  const sorted = (ns: number[]) => [...ns].sort((a, b) => a - b).join(',');
+  if (sorted(clicked.map((x) => x.n)) !== sorted(offers))
+    broken.push(`retries of saves ${sorted(clicked.map((x) => x.n))}, offered by ${sorted(offers)} (${log.join(' ')})`);
+  for (const r of keptReceipts())
+    if (r.retrying) broken.push(`save ${saves.get(r.ingestion ?? '')}: its retry left unanswered (${log.join(' ')})`);
+  await page.wait(0); // a save's read due at once made on its timer, no clock moved
+  for (const { n, status, from, out } of clicked) {
+    const r = keptReceipts().find((x) => x.ingestion === save(n));
+    const taken =
+      status === 404
+        ? r?.jobState?.state === 'gone' && r.recheck === null
+        : r?.recheck === (status === 202 ? 'save' : 'job');
+    if (!taken) broken.push(`save ${n}: its retry answered ${status}, not taken (${log.join(' ')})`);
+    const kind = status === 202 ? 'save' : 'job';
+    if (
+      taken &&
+      status !== 404 &&
+      !out &&
+      !readNoMore(r?.id ?? 0) &&
+      !begun.slice(from).some((b) => b.n === n && b.kind === kind)
+    )
+      broken.push(`save ${n}: its retry answered ${status}, its ${kind} not read (${log.join(' ')})`);
+  }
+  // Back home, every read the page made answered at once: a save's as its receipt shows it; a job's as queued again (a
+  // read of its save then owed, ADR-040), a rechecked one's as failed (its recheck's own read of its save then owed);
+  // the clock moved on half a second at a time for half a minute
+  const reads: { kind: 'save' | 'job'; n: number }[] = []; // the reads answered, in the order made
+  const same = (of: string) =>
+    keptReceipts().find((r) => r.ingestion === of)?.status ?? {
+      ...status('processing', [titled('processing')]),
+      id: of,
+    };
+  const drain = async () => {
+    while (pending.length > 0) {
+      const first = pending[0];
+      const n = saves.get(first?.of ?? '') ?? 0;
+      if (first && !first.signal?.aborted) reads.push({ kind: first.kind, n });
+      const rechecked = (keptReceipts().find((r) => r.ingestion === save(n))?.recheck ?? null) !== null;
+      await answerOne(0, (r) =>
+        r.kind === 'save'
+          ? same(r.of)
+          : rechecked
+            ? job({ id: r.of, attempt: 1 })
+            : job({ id: r.of, state: 'running', attempt: 2, error_code: null }),
+      );
+    }
+  };
+  const run = async () => {
+    for (let gone = 0; gone < POLL_SLOW_MS; gone += 500) {
+      await drain();
+      await page.wait(500);
+    }
+    await drain();
   };
   /** Half a minute after the home page showed at `at`: each retried one has had its job read, then its save, its
    * recheck ended; each with more than a minute of its hour left has been read: its job, if failed and not known; its
@@ -9738,7 +9777,8 @@ for (let seed = range[0] ?? 1; seed <= (range[1] ?? 30); seed += 1) {
 }
 // review round 3: the seeds its findings were shown with, whatever the range (R3-F01: 311 at 80 steps, and 2577; R3-F04:
 // 119; R3-F05: 197; R3-F02's 12 and R3-F03's 10 are in the default range); the closing check's C04: 1067, and 779, each
-// with two receipts offering a retry at the end (779's second one rechecking already)
+// with two receipts offering a retry at the end (779's second one rechecking already); plan one's round 1 R1-F05: 244
+// and 316 at 1000 steps, their first saves more than a day old at the end (no retry offered: ADR-040)
 for (const [seed, steps] of [
   [311, 80],
   [2577, 40],
@@ -9746,6 +9786,8 @@ for (const [seed, steps] of [
   [197, 40],
   [1067, 40],
   [779, 40],
+  [244, 1000],
+  [316, 1000],
 ] as const) {
   test(`ADR-086, the reviews’ seeds: the following’s events interleaved at random (seed ${seed}, ${steps} steps)`, async (t) => {
     assert.deepEqual(await interleaved(t, seed, steps), []);
@@ -9755,8 +9797,9 @@ for (const [seed, steps] of [
 // ----------------------------------- ADR-086, plan one: when each read comes, one deterministic case per timing rule
 // The interleaved cases above check only what holds whatever came before. When a read comes, or does not (a backoff
 // pending or past its hour, a job queued again, the end of an hour) and the exceptions to it, each have a case here, as
-// review round 3 and the closing check found them (R3-F01 to R3-F05, C01 to C05; review-6.md maps each rule, case and
-// mutant). A save's job backoff is as ADR-053 point 6 has it: three seconds, thirty past the first ten minutes.
+// review round 3 and the closing check found them (R3-F01 to R3-F05, C01 to C05), and plan one's review round 1 (its
+// R1-F02, R1-F04, R1-F06, R1-F07); review-6.md maps each rule, case and mutant. A save's job backoff is as ADR-053
+// point 6 has it: three seconds, thirty past the first ten minutes.
 
 /** The home page left and shown again, no clock moved: the session checked, the following resumed (ADR-053 point 6). */
 const backHome = async () => {
@@ -9790,6 +9833,18 @@ async function byHand(t: TestContext, over: Parameters<typeof home>[1] = {}) {
   return { page, reply };
 }
 const queuedAgain = job({ state: 'queued', error_code: null });
+/**
+ * The clock moved on to `to`, each timer run when due: half a second at most each time, and once at the last
+ * millisecond before each of `ends` (a receipt's hour, a read's due time), so a read made even a millisecond early is
+ * made then, not given up as the clock jumps past the end (plan one, round 1 R1-F04).
+ */
+const walk = async (page: Awaited<ReturnType<typeof home>>, to: number, ends: number[] = []) => {
+  await page.wait(0);
+  while (Date.now() < to) {
+    const stops = ends.map((end) => end - 1).filter((stop) => stop > Date.now());
+    await page.wait(Math.min(to, Date.now() + 500, ...stops) - Date.now());
+  }
+};
 
 test('ADR-086 timing (round 3 R3-F01): a failed save whose job read failed a second before the home page shows again is not read at once: its job read as its backoff ends, three seconds on', async (t) => {
   const page = await home(t, { statuses: [status('failed', failed())], jobs: ['fail', job()] });
@@ -9822,8 +9877,11 @@ test('ADR-086 timing (round 3 R3-F05, closing C05): a failed save whose job read
   await settle();
   assert.equal(page.jobGets.length, 1);
   await page.wait(0); // given up (its time ran out as the page slept); its backoff thirty seconds, past its hour
-  for (let gone = 0; gone < 20 * SECOND + POLL_SLOW_MS; gone += 500) await page.wait(500); // each timer run when due
-  assert.equal(page.jobGets.length, 1, 'not read in its hour, nor past it (ADR-053 point 6)');
+  assert.equal(keptReceipts()[0]?.deadline, saved + POLL_FOR_MS, 'in its hour from the save: not followed longer');
+  await walk(page, saved + POLL_FOR_MS - 1);
+  assert.equal(page.jobGets.length, 1, 'not read in its hour, to its last millisecond');
+  await walk(page, Date.now() + 20 * SECOND + POLL_SLOW_MS);
+  assert.equal(page.jobGets.length, 1, 'nor past it (ADR-053 point 6)');
   assert.deepEqual(metas(page), [FAILED, FAILED], 'no remedy before its job is known');
   await backHome(); // past its hour: an hour more, its job read at once (ADR-040)
   assert.equal(page.jobGets.length, 2);
@@ -9879,8 +9937,11 @@ test('ADR-086 timing (closing C02): a failed save whose job is read as queued ag
   await page.later(saved + POLL_FOR_MS - 2 * SECOND - Date.now()); // asleep, no timer run: two seconds left
   await page.wait(0); // its job read: queued again; its save's read due three seconds on, past its hour
   assert.deepEqual([page.gets.length, page.jobGets.length], [1, 2]);
-  for (let gone = 0; gone < POLL_LATER_MS + SECOND; gone += 500) await page.wait(500); // each timer run when due
-  assert.equal(page.gets.length, 1, 'its read due past its hour lapses (ADR-053), none made sooner');
+  assert.equal(keptReceipts()[0]?.deadline, saved + POLL_FOR_MS, 'its hour from the save');
+  await walk(page, saved + POLL_FOR_MS - 1);
+  assert.equal(page.gets.length, 1, 'none made sooner, to its hour’s last millisecond');
+  await walk(page, Date.now() + POLL_LATER_MS + SECOND);
+  assert.equal(page.gets.length, 1, 'its read due past its hour lapses (ADR-053)');
   await backHome();
   await page.wait(0);
   assert.equal(page.gets.length, 2, 'back home: followed an hour more, read at once');
@@ -9899,8 +9960,11 @@ test('ADR-086 timing (round 3 R3-F04): a save’s read due less than half a seco
   assert.equal(page.gets.length, before);
   await page.wait(1);
   assert.equal(page.gets.length, before + 1, 'made 0.4 s before its hour ends');
-  await page.wait(POLL_SLOW_MS);
-  assert.equal(page.gets.length, before + 1, 'its next past its hour: not made');
+  assert.equal(keptReceipts()[0]?.deadline, saved + POLL_FOR_MS, 'its hour from the save');
+  await walk(page, saved + POLL_FOR_MS - 1);
+  assert.equal(page.gets.length, before + 1, 'its next past its hour: not made at its last millisecond');
+  await walk(page, Date.now() + POLL_SLOW_MS);
+  assert.equal(page.gets.length, before + 1, 'nor past it');
 });
 
 test('ADR-086 point 4 (a save under way): a failed save whose job runs again, its read made only for a title out as the home page shows again, has its save read at once once that read fails, the title settled by then', async (t) => {
@@ -9938,31 +10002,71 @@ test('ADR-086 point 4 (a save under way): a failed save whose job runs again, it
   assert.equal(page.jobGets.length, jobs);
 });
 
-test('ADR-086 (closing C04): two failed saves each offer a retry; the one retried first rechecking, the other’s is still offered, and asks its own job', async (t) => {
-  const paths: string[] = [];
-  const { page, reply } = await byHand(t, {
-    retried: (_, path) => {
-      paths.push(path);
-      return json(202, {});
-    },
+for (const second of [202, 409] as const) {
+  test(`ADR-086 (closing C04, plan one round 1 R1-F02): two failed saves each offer a retry; the one retried first rechecking, the other’s is still offered, and asks its own job; each answer (202, then ${second}) has its read made at once, the home page not shown again`, async (t) => {
+    const paths: string[] = [];
+    const { page, reply } = await byHand(t, {
+      retried: (_, path) => {
+        paths.push(path);
+        return paths.length === 1
+          ? json(202, {})
+          : second === 202
+            ? json(202, {})
+            : json(409, { error: { code: 'invalid_state' } });
+      },
+    });
+    for (let n = 1; n <= 2; n += 1) {
+      await page.type(LINKS);
+      await page.enter();
+      await page.wait(0);
+      await reply(save(n), { ...status('failed', failed()), id: save(n) });
+      await reply(jobOf(n), job({ id: jobOf(n), attempt: 1 }));
+    }
+    const [gets, jobGets] = [page.gets.length, page.jobGets.length];
+    const retry = () => page.button(zh['error.retry']);
+    await act(async () => retry()?.click()); // the latest save's, shown first: queued, its recheck to read its save
+    await settle();
+    assert.equal(keptReceipts()[0]?.recheck, 'save');
+    const other = retry();
+    assert.ok(other, 'the first save’s retry still offered');
+    await act(async () => other.click());
+    await settle();
+    assert.deepEqual(paths, [`/jobs/${jobOf(2)}/retry`, `/jobs/${jobOf(1)}/retry`], 'each asks its own job');
+    assert.equal(retry(), null, 'none offered again while rechecked');
+    await page.wait(0); // no clock moved, the home page not shown again
+    if (second === 202) {
+      assert.deepEqual(page.gets.slice(gets), [path(save(2)), path(save(1))], 'each queued: its save read at once');
+      assert.equal(page.jobGets.length, jobGets);
+    } else {
+      assert.deepEqual(page.gets.slice(gets), [path(save(2))], 'the first queued: its save read at once');
+      assert.deepEqual(page.jobGets.slice(jobGets), [`/jobs/${jobOf(1)}`], 'the second’s 409: its job read at once');
+    }
+  });
+}
+
+test('ADR-086 timing (plan one round 1 R1-F07): a failed save whose job is read as queued again, a read for a title owed already while that read was out, has that read made at once, not put off three seconds', async (t) => {
+  // ADR-086 points 1 and 3: the three seconds after a job queued again bound only the read that answer asks; a sooner
+  // one owed before it keeps its time (of a kind of read, the earliest owed stays)
+  const { page, reply } = await byHand(t);
+  const of = (n: number, state: IngestionStatus['status'], items: IngestionItem[]) => ({
+    ...status(state, items),
+    id: save(n),
   });
   for (let n = 1; n <= 2; n += 1) {
-    await page.type(LINKS);
+    await page.type(PAGE_LINK);
     await page.enter();
     await page.wait(0);
-    await reply(save(n), { ...status('failed', failed()), id: save(n) });
-    await reply(jobOf(n), job({ id: jobOf(n), attempt: 1 }));
   }
-  const retry = () => page.button(zh['error.retry']);
-  await act(async () => retry()?.click()); // the latest save's, shown first: queued, its recheck to read its save
-  await settle();
-  assert.equal(keptReceipts()[0]?.recheck, 'save');
-  const other = retry();
-  assert.ok(other, 'the first save’s retry still offered');
-  await act(async () => other.click());
-  await settle();
-  assert.deepEqual(paths, [`/jobs/${jobOf(2)}/retry`, `/jobs/${jobOf(1)}/retry`], 'each asks its own job');
-  assert.equal(retry(), null, 'none offered again while rechecked');
+  await reply(save(2), of(2, 'failed', [failedOf(PAGE_LINK)])); // its job read at once
+  // the first save's read, begun before, answers with another title: pending, to be read for through the second (the
+  // latest in its hour), whose job read is out
+  await reply(save(1), of(1, 'completed', [titledItem('succeeded', '页的标题')]));
+  const before = page.gets.length;
+  await page.wait(0);
+  assert.deepEqual([page.gets.length, page.jobGets.length], [before, 1], 'its job read out: nothing more read of it');
+  await reply(jobOf(2), job({ id: jobOf(2), state: 'running', attempt: 2, error_code: null })); // queued again
+  await page.wait(0);
+  assert.deepEqual(page.gets.slice(before), [path(save(2))], 'the read for the title owed before: made at once');
 });
 
 test('ADR-086 point 1: a read owed only for a title that another read settles first is owed no more; the title pending again later is read once more through the latest receipt', async (t) => {
@@ -10413,6 +10517,71 @@ for (const order of ['the late read first', 'the home page first'] as const) {
     await go('/'); // its hour more (its job not known): its job read
     if (order === 'the home page first') await late();
     assert.equal(page.jobGets.length, 2);
+    await reply(jobOf(2), job({ id: jobOf(2), attempt: 1 }));
+    for (let s = 0; s < POLL_SLOW_MS; s += 1000) await page.wait(1000);
+    assert.ok(page.gets.length > before, 'the third save read on');
+    assert.deepEqual(
+      page.gets.slice(before).filter((p) => p === path(save(2))),
+      [],
+      'not read for the title given up',
+    );
+  });
+}
+
+for (const order of ['the late read first', 'its job read failing first'] as const) {
+  test(`round 2 R2-F01, rebuilt (plan one round 1 R1-F06): a title given up while the second save’s job read is out across their hour (${order}), pending again then: back home in its hour more, it is not read for the title`, async (t) => {
+    // ADR-086 point 1, as round 2 had it before ADR-053 point 6 came from main: a title given up while a read of the
+    // second save's job is out is owed no more by it, whether that read fails before or after the title is pending
+    // again. Its job's backoff is thirty seconds this late in its hour, past it; the home page shown again three
+    // seconds on reads its job at once (its backoff dropped, closing C05): that read is out as their hour ends
+    const { page, reply } = await byHand(t);
+    const go = async (to: string) => {
+      await act(async () => navigate(to));
+      await settle();
+    };
+    const of = (n: number, state: IngestionStatus['status'], items: IngestionItem[]) => ({
+      ...status(state, items),
+      id: save(n),
+    });
+    for (let n = 1; n <= 2; n += 1) {
+      await page.type(PAGE_LINK);
+      await page.enter();
+      await page.wait(0);
+      await reply(save(n), of(n, 'processing', [titledItem('processing', '页的标题')]));
+    }
+    await page.later(POLL_FOR_MS - 7000); // the page asleep: seven seconds of their hour left
+    await page.type(PAGE_LINK);
+    await page.enter();
+    await page.wait(0); // the first two read on their steps; the third save's read, out till past their hour
+    assert.deepEqual(page.gets.slice(2), [path(save(1)), path(save(2)), path(save(3))]);
+    await reply(save(2), of(2, 'failed', [failedOf('页的标题')])); // its job read at once
+    await reply(save(1), of(1, 'completed', [titledItem('succeeded', PAGE_LINK)])); // the two titles differ: pending
+    assert.equal(page.jobGets.length, 1);
+    await reply(jobOf(2), 'fail'); // its backoff past the hour: not asked again in it; the read for the title
+    await page.wait(0);
+    await reply(save(2), 'fail'); // asked again half a minute on, past the hour; read through the first instead
+    await page.wait(0);
+    assert.deepEqual(page.gets.slice(5), [path(save(2)), path(save(1))]);
+    await page.wait(3 * SECOND);
+    assert.equal(page.jobGets.length, 1, 'nothing due in their hour');
+    await go('/settings');
+    await go('/'); // four seconds left, its job not known, no read of it owed: read at once
+    assert.equal(page.jobGets.length, 2, 'its job read, out as their hour ends');
+    await page.later(5000); // past their hour, no timer run
+    await reply(save(1), 'fail'); // past its hour: not asked again; none that shows the title in its hour: given up
+    const late = () => reply(save(3), of(3, 'processing', [titledItem('processing', '另一个页的标题')]));
+    const jobFails = () => reply(jobOf(2), 'fail'); // past its hour: not asked again
+    if (order === 'the late read first') {
+      await late(); // begun before the titles were given: pending again, the third read on its steps
+      await jobFails();
+    } else {
+      await jobFails();
+      await late();
+    }
+    const before = page.gets.length;
+    await go('/settings');
+    await go('/'); // its hour more (its job not known): its job read
+    assert.equal(page.jobGets.length, 3);
     await reply(jobOf(2), job({ id: jobOf(2), attempt: 1 }));
     for (let s = 0; s < POLL_SLOW_MS; s += 1000) await page.wait(1000);
     assert.ok(page.gets.length > before, 'the third save read on');
