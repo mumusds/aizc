@@ -196,3 +196,33 @@ a20f215681183cf2747b6445e9d93c4f9719e4fffaceada1773a22de34811a52  review-r2/revi
 7453deafdd2c616465363e0c54b6bdf3a5076a59fbb873ad187fe27f5cbc2645  review-r3.sh
 92a43a7f46d01b892bc68ec79ce7f699eed1b5856e7c0d461475587058b5abd4  review-r3/review.json
 ```
+
+## 落地审核第 4 轮：0 高 0 中 1 低，通过（2026-12-18）
+
+审核范围同前，重点是第 3 轮以后的修复提交（`0ff12dd1..19010647`）。模型 gpt-6.3-astra，推理强度 xhigh。启动脚本与审核结果：`review-r4.sh`、`review-r4/review.json`。结论：可以合并；没有发现落地丢掉任何一侧的规则，第 9 片的修复完整带上，第 3 轮的新用例覆盖了结果不保真时失租的路径。
+
+**F01｜ADR-062 说失租的几种尝试都经工作进程的处理器传入，用例并非如此（低）。**
+
+- **核实：成立。** 读版本时放弃、不合合同的回复两种，用例直接调用 `structuring.run`；第 3 轮一节对修复以前的说法也不准确。
+- **修复（`0e323dc5`）：** 这两种也改成经 `structuring.handler(...).run`；ADR-062 的验收写明几种都经处理器传入事件，并补上结果不保真的那一种（第 3 轮 F01）；第 3 轮一节原地更正。
+
+**审核以外自己发现的：mypy。** 按 `pyproject.toml` 的配置整体跑 `uv run --frozen mypy`（G1 的 `npm run check` 也这样跑），`tests/security/test_structure_job.py` 有一处缺类型标注（第 2 轮加的 `taken`），G1 会因此失败。第 2 轮一节写的“mypy 也都通过”不对（当时没有按配置整体跑），已原地更正；`0efff085` 补上标注，现在 144 个文件没有问题。
+
+**后续建议（同第 3 轮，不阻塞）：** main 的 `suggest._dropped`；第 7 片回执用例 `two types` 补一个只有类型不同的样本。
+
+**检查（在 `0efff085` 上）：**
+
+- `tests/security/test_structure_job.py` 94 个用例全部通过（`pytest-structure-0efff085.out`）。
+- `uv run --frozen mypy`：144 个文件没有问题；`ruff check backend tests`、`ruff format --check backend tests` 通过；`verify.py` 的 docs、manifest 两档 PASS（551 项，288 个文件）。
+- 变异体（`mutants-r3fix.py`，同第 3 轮的 13 个，日志 `mutants-r4low-0efff085.log`）全部杀死；前端那个选中 4 个用例，2 个以断言失败。运行前后工作区都干净。
+- 全部门禁要在最终候选上重跑一次：合进第 6 片的最终头以后。
+
+**sha256（`reports/runtime/t007-s7-s10-land/` 下的文件）：**
+
+```
+b1d11b72058c8cab983e078d03cdbf230ae632e43d07586d91043cea3916ee6f  review-r4.sh
+959bb4c7ef56acfb41e0ce6ececa83f82e1df77897beee45202a5d3c35e9aedc  review-r4/review.json
+cdc1c47f6e87a21ca4266ebc0a20436ea7d47f22091c6d14835870e24c9df234  pytest-structure-0efff085.out
+078cbcfd82d829c2feb265f1577d411d1cfe9190bc88a291bd59d6a5065b2b13  mutants-r4low-0efff085.log
+a8f313ee6c7f4fc6dabb293591fa98658a5c52d00302477bb53731763f8fea11  mutants-r3fix.py
+```
