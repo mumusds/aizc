@@ -2253,3 +2253,73 @@ e763944823fed98c2469749245a34558901ba085740b4b13cfb439a19044c8e9  ../closing/mut
 286a91300a54ccde76c9c7f6dcb0bfdcf07f124218741871be39a44c76d44892  ../closing/mutants-closing.py
 d39ff070b9704b75631af47c9f370ee5363ae03467538c82ff213282f64182ef  ../r2/verdict-reporter.mjs
 ```
+
+### 最终差异复核：0 高 3 中 1 低；未通过，BLOCKED，按所有者要求停下（2026-12-18）
+
+**复核。** Codex（`gpt-6.3-astra`，xhigh，只读），所有者授权的唯一一次最终差异复核（收口复核的范围，不算一轮），审 `5ddec216..33fea010`。
+
+- 脚本：`reports/runtime/t007s6-p1/review/review-final.sh`；输出 `review-final.out`；日志 `review/final-codex.log`。
+- 结果：`reports/runtime/t007-review/t007s6p1-final.json`，SHA-256 `22bd4475025a35c8eae5e07431aa73bc058399313ea427daebd1be00110082c6`。
+- 结论：changes_requested，0 高 3 中 1 低，后续待办 1 条。
+- 审核写明的部分：C02 至 C05 的针对性修复、70 处断言改写、原验收要求的保留，都没有发现实质问题；产品代码没有改。它在内存中复算了：草稿补丁、修复差异的行、验收正文、变异表、追踪表与 MANIFEST 的 SHA-256；70 处还原以后与基线逐字节相同；断言数 1341、1341、1347；99 对映射。
+
+**核实。** 都在受审提交 `33fea010` 上做，工作树干净，产品代码不动。
+
+- F01、F02：照审核的描述写成变异体（`final-review/mutants-review.py`），用同一判定脚本（`final-review/mutants-judged.py`，只换了列表），两种跑法各跑一次（`final-review/run.sh`）。
+- F03：
+  - 先用已有日志逐对分析（`final-review/f03-attribution.py`）；
+  - 再把涉及的变异体只配它所在那一条的用例，单独跑（`final-review/run2.sh`，pattern 跑法），排除前面用例失败带来的连锁影响。
+
+| 编号 | 级别 | 类别 | 问题 | 核实（证据） | 对产品运行的影响 | 风险 | 最小解决办法 |
+|---|---|---|---|---|---|---|---|
+| F01 | 中 | 测试缺陷（违反 ADR-086 I2 的明文：页面发出的每个存入与任务请求，替身认不认得都算） | 替身先用 `replace` 去掉一次 `/api/v1`，新检查又跳过不以 `/ingestions`、`/jobs` 开头的路径：前缀重复的请求不受检查；完全没有前缀时 `replace` 什么也不做，照样放行 | **成立（前缀部分）。** 普通任务读把前缀写两遍：交错跑法存活（`review-interleaved` #1），确定性跑法以 216 个断言失败杀死。所有任务 GET 都不带前缀（改 `api.ts`）：回执文件两种跑法都存活（#2）；前端整套 `npm test` 有 44 个用例以断言失败（全是 `ERR_ASSERTION`，在 `models.test.tsx`；`web-api-mutant.out`）。**不成立（编号 0 部分）。** 读替身给存入 0 的任务编号：两种跑法都被杀死（确定性 216 个，交错 16 个） | 没有。产品代码没有这种写错；真有这种写错时，确定性用例或前端整套会以断言失败报出 | 低 | 替身核对原始地址：必须以 `/api/v1/` 开头，且只出现一次；`seen` 对每个请求都核对，不只对认得的路径；编号不在用例做过的存入里时直接记为违例，不再当作 0。只改测试，约 6 行 |
+| F02 | 中 | 测试缺陷（违反 ADR-086 T10：确定性用例要护住“重试回 202 以后不停在重试中”） | T10 列的两个用例没有核对 202 以后的重试标记 | **成立。** 把 `again()` 里的 `retrying: false` 改成 `retrying: queued`：只配 T10 的用例时存活（`iso-T10-38-FRF02` #2）；整套里被别的确定性用例杀死（3 个断言失败，用例不在 T10 之列），交错跑法由 I6 杀死（9 个）。T10 原列的 #38 只配 T10 的用例时，以 2 个断言失败杀死 | 没有。这种写错会被别的确定性用例和交错用例抓到 | 低 | 在 T10 的第一个用例里，202 答复以后加一条断言：这张回执的 `retrying` 为 false；把这个变异体列入 T10。约 2 行 |
+| F03 | 中 | 测试缺陷（追踪证据违反 G3 与 P、T 组的预期：变异体须由这一条自己的用例以断言失败杀死） | 追踪脚本只看失败的用例属不属于这一条，前面用例失败以后连锁造成的首页初始化断言（`the command bar is on the home page`）也算了进去 | **成立。** 在全套日志里，T2/#51、T8/#85、T10/#38 三对，属于该条的失败全部是初始化断言（`f03-attribution.txt`）。三个变异体在全套里都另有真实的断言失败，作为“杀死”仍然有效。只配该条用例单独跑：<br>• T10/#38：以 2 个真实断言失败杀死，归因成立；<br>• T2/#51：唯一跑完的用例 `ADR-085, closing check C02 and C03` 以真实断言失败（`2 !== 1`），但其余 4 个没有跑完（172 秒，峰值 1.3 GiB），按 G2 判为 INCONCLUSIVE，不能算数；<br>• T8/#85：存活，T8 的用例杀不死它，这一对是错列的（#85 在 T4 的用例里有 2 个真实的断言失败） | 没有。影响的是证据的归因：T8 这条规则目前没有一个由它自己的用例杀死的变异体 | 低 | 追踪脚本排除初始化断言；P、T 组每一对都只配该条用例单独跑，作为证据。#85 只留在 T4，给 T8 另写变异体，并用它的用例验证。T2 的 #51 改用单独跑能有效判定的变异体，或者只保留 T2 的其他变异体。连锁失败的根源是用例之间共享的模块状态，见后续待办 |
+| F04 | 低 | 记录文字 | 记录里三个数不对：草稿 8 段中偏移的是 5 段（第 4–8 段各偏移 16 行），不是 3 段；prettier 折行 4 处，不是 6 处；固定种子 8 个（另有 244、316，各 1000 步，方案一第 1 轮 R1-F05 加的），不是 6 个。ADR-086 I9 也漏列了 244、316 | **成立。** `final-review/f04-apply.txt`；`git diff 5ddec216 f0f2b7c9` 里有 4 处折行；测试文件第 9860–9869 行 | 没有 | 低 | 改正三处数字，I9 补上 244 与 316 |
+
+**按所有者的四类列出。**
+
+1. **已证实的产品行为缺陷：** 没有。本单元没有改产品代码。核实中写进产品的几种写错，都被已有用例以断言失败报出，只是有的不是被审核点名的那一条用例报出：
+   - 前缀重复：确定性用例 216 个；
+   - 不带前缀：前端整套 44 个；
+   - 202 以后留着重试标记：确定性用例 3 个、交错用例 9 个。
+2. **违反现有明确验收规则的测试缺陷：** F01（I2）、F02（T10）、F03（G3 与 P、T 组的归因证据），各为中级；F04 低级。四条都只涉及测试与记录，最小办法见上表：合计只改测试与追踪脚本约 10 行，再加 T8 的一个变异体，不改产品代码。
+3. **规格矛盾：** 没有新的。
+4. **范围外的增强建议（后续待办，不阻塞）：**
+   - 审核的后续待办：交错用例点重试前已有读在路上时，用 `!out` 排除了立即读的检查，这种情形由 T8 的确定性用例承担；可以在 I6 写明这项分工。
+   - 回执用例之间共享模块状态：一个用例失败以后，后面的用例在初始化就失败（F03 的根源）。可以在每个用例之后重置页面的模块状态，让一次失败只影响它自己的用例。这一条改测试框架，不在本单元范围内。
+
+按所有者的要求，一次最终复核以后仍有阻塞问题，就停下，不再修补，也不追加轮次、不开新的修复单元。第 6 片维持 BLOCKED，交所有者决定。
+
+**证据 SHA-256**（`reports/runtime/t007s6-p1/`；运行文件的完整哈希在 `final-review/runs-sha256.txt`，51 个）：
+
+```
+062d5c08647f4dfd0c83e7739b5598204a573517ba27ad30fd79d34c320c0052  review/review-final.sh
+39a5e63b8f4b3262e58503ec2769ce6f086e76ac75f1f6151303b0e9c4911bd8  review/review-final.out
+771054202fc46e55ea3bfeadbf129ab1418360fcfc4ca6efab912427cc355e1a  review/final-codex.log
+b56498e2a143f4373dc129fee69b50a3a447c742930a7cdb5a639787572f5a59  review/final-meta.txt
+22bd4475025a35c8eae5e07431aa73bc058399313ea427daebd1be00110082c6  ../t007-review/t007s6p1-final.json
+1839a94810dccdc0e7c92434e43ea2f188185701a1798e7c82fc5cbc81d9f686  final-review/mutants-review.py
+88b8301963bdbf16b83b992016fc8fc72605fbf7341442513c2fa26b90bb0f6d  final-review/mutants-judged.py
+108ac9379d7957e01a415addc54da283de542efa6d8ffa8fa59aa2b36a9bff3a  final-review/run.sh
+d76588ecc54428c9c4ecce0e6d3b109558de58473388bca097254c3504b392cb  final-review/run2.sh
+c23efb074df33015cfc468db25fb4c60d5c3cbfa3172dd14a9677603db8c56c7  final-review/head.txt
+7c445fa2290782436852bb14706da9356cf59a2953b312317e82118470bc31d1  final-review/head2.txt
+0ef06dce337d5d248391280ec7d411ff7a83c9c19e4bb984ebe7f5cf28e5f15c  final-review/exits.txt
+da15e126b5951d428cb908c1ca80cfd5b2c0d946cb401608532607c33cb102ad  final-review/exits2.txt
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  final-review/status-after.txt
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  final-review/status-after2.txt
+fad9cf938d509771654e2760abc26df315255777c03190d7034206df6948f57d  final-review/review-deterministic/verdicts.log
+b1c947999b4ae813cdb8b3fa980991d51d9755b8349c4589ea73e008fbcb8eac  final-review/review-interleaved/verdicts.log
+a14af12d80f4ac60150ba75e53bf145cca170598d686b784ad1192edbb721d81  final-review/iso-T2-51/verdicts.log
+c7f64cb3a59fc0d4d0bf7ae3e7fc5925a7e80fc6b0313453ab75e1f9d2c31011  final-review/iso-T8-85/verdicts.log
+99a9d4cf7329b66df6d48f02cbb96288736be85e6e97259a0baddf18219b7f5d  final-review/iso-T10-38-FRF02/verdicts.log
+5313524261009a902eac4f917f23558d14af75b5131ba085f49dc7703b914bf1  final-review/web-api-mutant.out
+5fa552a37dd6584cd17baacfd0f919830f60351c0b3d5c5303cea5d0f578283a  final-review/web-api-mutant.result
+22e9383a1c0dcbdd37633de91df63455ae9c2c1da7fb5ac2faac08023dfb350b  final-review/f03-attribution.py
+053eee952daf171520dbcac915a92a9278583dbe8f698c6752f9520460d1409e  final-review/f03-attribution.txt
+56eb6be5d45cf07a3dfb6d4f1adf20e818011434afa41a39c13f63bae8c2ff65  final-review/f04-apply.txt
+603afaa84a1f3c1e31e14b90c1387cac4c2ceb9928ff9b9de36b6eea36832cef  final-review/runs-sha256.txt
+83b987e9c4fe8ff29c9db767c3c6d0be0964bda145cc9522605170b75aa64f7b  final-unit/final-gates.sh
+888eeed544ee12604d573affcbd46aa0736b9f5d7f279491fea83c5e0d8329fa  final-unit/gates-inner.sh
+```
