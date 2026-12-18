@@ -36,6 +36,7 @@ import { AUTH_TURN_MS } from './session.tsx';
 
 const { document } = dom.window;
 const original = globalThis.fetch;
+const FETCH = Object.getOwnPropertyDescriptor(globalThis, 'fetch'); // put back as each case ends
 const zh = catalogs['zh-CN'];
 const en = catalogs.en;
 const json = (status: number, body: unknown) =>
@@ -94,7 +95,9 @@ afterEach(async () => {
   // sign-in waits for this page's session turns) waits on them
   const ended = loops.splice(0);
   for (const loop of ended) for (const giveUp of [...loop.stalled]) giveUp();
-  globalThis.fetch = original;
+  // the browser's own back (home put its guard in front of the case's fetches, R3-F01)
+  if (FETCH) Object.defineProperty(globalThis, 'fetch', FETCH);
+  else globalThis.fetch = original;
   Reflect.deleteProperty(dom.window.navigator, 'onLine'); // back to the browser's own (online)
   // a case that moved the clock no more after its runaway fails as it ends, after its cleanups (this hook runs before
   // the case's own t.after hooks, which run whatever it throws): a hook's failure, no pass, nor a kill (ADR-086 G2)
@@ -150,6 +153,9 @@ const RUNAWAY = 1000;
  */
 type Loop = { at: number; n: number; runaway: boolean; stalled: Set<() => void> };
 const loops: Loop[] = [];
+/** A request a case's own fetch passes on (home): which fetch below it answers it. */
+const BELOW = Symbol('below');
+type Passed = RequestInit & { [BELOW]?: number };
 const LIN = { id: 'u-0', workspace_id: 'w-1', username: 'lin', csrf_token: 't' };
 const lin = () => ({ ...LIN, id: `u-${(users_ += 1)}` });
 
@@ -235,28 +241,10 @@ async function home(
   const searches: unknown[] = []; // POST /search, the live search's included
   const tokens: (string | null)[] = []; // the CSRF token each save carried: whose session sent it
   const preferenceTokens: (string | null)[] = []; // the CSRF token each preferences write carried (the settings page)
-  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
-    // the request as the page asked it, whatever it asked with (a URL or a Request too), seen before all else (R2-F03)
+  const stub = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
     const method = init?.method ?? (input instanceof Request ? input.method : 'GET');
-    seen?.(method, url);
     if (started) requests += 1;
-    // counted from the page's first request, the session's as it opens included (fix unit round 2 R2-F02)
-    [loop.at, loop.n] = Date.now() === loop.at ? [loop.at, loop.n + 1] : [Date.now(), 1];
-    // asked again at once without end (each read made again as it fails), the case would never go on and the process
-    // would run out of memory: past RUNAWAY none is answered, from then on, and the case fails as its clock next moves
-    // (wait, later), by an assertion. One held is given up as the page aborts it (a session turn's limit too) and as
-    // the case ends; one asked with a signal aborted already is held till then, so none is asked again at once.
-    if (loop.runaway || loop.n > RUNAWAY) {
-      loop.runaway = true;
-      return new Promise<Response>((_, reject) => {
-        const giveUp = () => {
-          if (loop.stalled.delete(giveUp)) reject(new DOMException('given up', 'AbortError'));
-        };
-        loop.stalled.add(giveUp);
-        init?.signal?.addEventListener('abort', giveUp);
-      });
-    }
     const path = url.replace('/api/v1', ''); // routed once seen (R2-F03)
     if (path === '/auth/me') {
       if (started) {
@@ -384,6 +372,48 @@ async function home(
     }
     throw new Error(`unexpected ${method} ${url}`);
   }) as typeof fetch;
+  // Every request the page makes passes this first, whatever fetch a case puts in front of the stub (fix unit round 3
+  // R3-F01): a case's `globalThis.fetch = …` goes between this and the stub; its call of the fetch it replaced (this,
+  // as read) goes on to the one below it, and putting that back (`globalThis.fetch = …` with it) takes the case's away.
+  const layers: (typeof fetch)[] = [stub];
+  const below = (input: string | URL | Request, init: Passed | undefined, at: number) =>
+    (layers[at] ?? stub)(input, at > 0 ? { ...init, [BELOW]: at - 1 } : init);
+  const guard = (async (input: string | URL | Request, init?: Passed) => {
+    const passed = init?.[BELOW];
+    if (passed !== undefined) return below(input, init, passed); // passed on by a case's fetch: seen, counted already
+    // the request as the page asked it, whatever it asked with (a URL or a Request too), seen before all else (R2-F03)
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    const method = init?.method ?? (input instanceof Request ? input.method : 'GET');
+    seen?.(method, url);
+    // counted from the page's first request, the session's as it opens included (fix unit round 2 R2-F02)
+    [loop.at, loop.n] = Date.now() === loop.at ? [loop.at, loop.n + 1] : [Date.now(), 1];
+    // asked again at once without end (each read made again as it fails), the case would never go on and the process
+    // would run out of memory: past RUNAWAY none is answered, from then on, and the case fails as its clock next moves
+    // (wait, later), by an assertion. One held is given up as the page aborts it (a session turn's limit too; the
+    // signal it was asked with, a Request's own included, R3-F02) and as the case ends; one asked with a signal aborted
+    // already is held till then, so none is asked again at once.
+    if (loop.runaway || loop.n > RUNAWAY) {
+      loop.runaway = true;
+      const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+      return new Promise<Response>((_, reject) => {
+        const giveUp = () => {
+          if (loop.stalled.delete(giveUp)) reject(new DOMException('given up', 'AbortError'));
+        };
+        loop.stalled.add(giveUp);
+        signal?.addEventListener('abort', giveUp);
+      });
+    }
+    return below(input, init, layers.length - 1);
+  }) as typeof fetch;
+  Object.defineProperty(globalThis, 'fetch', {
+    configurable: true,
+    enumerable: true,
+    get: () => guard,
+    set: (next: typeof fetch) => {
+      if (next !== guard) layers.push(next);
+      else if (layers.length > 1) layers.pop();
+    },
+  });
   dom.window.history.replaceState(null, '', '/');
   const container = document.body.appendChild(document.createElement('div'));
   const root = createRoot(container);
@@ -7400,8 +7430,22 @@ const cached = (type: 'pagehide' | 'pageshow') =>
     dom.window.dispatchEvent(new dom.window.PageTransitionEvent(type, { persisted: true }));
   });
 
-// The harness's own checks (ADR-086 G2; fix unit round 1 R1-F02, R1-F03; round 2 R2-F02 to R2-F04), each named
-// `ADR-086 G2 harness`: the first two run in this order.
+/** How a request a check of the harness asked stands: held, answered, or the name of what it failed with (R3-F04). */
+const standing = <T,>(asked: Promise<T>) => {
+  let now = 'held';
+  asked.then(
+    () => {
+      now = 'answered';
+    },
+    (failure: unknown) => {
+      now = (failure as { name?: string } | null)?.name ?? String(failure);
+    },
+  );
+  return () => now;
+};
+
+// The harness's own checks (ADR-086 G2; fix unit round 1 R1-F02, R1-F03; round 2 R2-F02 to R2-F04; round 3 R3-F01 to
+// R3-F04), each named `ADR-086 G2 harness`: the first two run in this order.
 test('ADR-086 G2 harness (fix unit round 1 R1-F02, R1-F03): past RUNAWAY requests in one millisecond none is answered, from then on, a session check included; the clock then moved, by later or by wait, fails by an assertion', async (t) => {
   const page = await home(t, { post: () => json(422, { error: { code: 'invalid_request' } }) });
   const loop = loops.at(-1);
@@ -7489,9 +7533,89 @@ test('ADR-086 G2 harness (fix unit round 2 R2-F03): each request is seen as the 
   assert.deepEqual(asked.slice(-2), ['GET http://localhost/api/v1/search', 'POST http://localhost/api/v1/search']);
   const ask = () => fetch('/api/v1/search', { method: 'POST', body: '{}' });
   await Promise.all(Array.from({ length: RUNAWAY - (loop.at === Date.now() ? loop.n : 0) }, ask));
-  void fetch('/api/v1/nowhere').catch(() => undefined); // past RUNAWAY: held, given up as the case ends
+  const giving = new AbortController();
+  const nowhere = standing(fetch('/api/v1/nowhere', { signal: giving.signal })); // past RUNAWAY
   await settle();
-  assert.deepEqual([loop.runaway, asked.at(-1)], [true, 'GET /api/v1/nowhere'], 'held, and seen');
+  assert.deepEqual([loop.runaway, asked.at(-1), nowhere()], [true, 'GET /api/v1/nowhere', 'held'], 'held, and seen');
+  giving.abort();
+  await settle();
+  assert.equal(nowhere(), 'AbortError', 'given up as its signal aborts (fix unit round 3 R3-F04)');
+  loop.runaway = false;
+});
+
+test('ADR-086 G2 harness (fix unit round 3 R3-F03): as the checklist has it, counted from the page’s first, the 1000th request in one millisecond is answered and the 1001st held', async (t) => {
+  let asked = 0;
+  await home(t, {
+    seen: () => {
+      asked += 1;
+    },
+  });
+  const loop = loops.at(-1);
+  assert.ok(loop, 'the page’s');
+  const ask = () => standing(fetch('/api/v1/search', { method: 'POST', body: '{}' }));
+  const LIMIT = 1000; // ADR-086 G2, not the harness's RUNAWAY: a change of it is seen here
+  const opened = asked; // the page's own as it opened, in the same millisecond
+  // with the page's own, LIMIT; none awaited, so one held too soon does not keep the case waiting
+  const upTo = Array.from({ length: LIMIT - opened }, ask);
+  for (let turn = 0; turn < 3; turn += 1) await settle();
+  assert.deepEqual(
+    [upTo.filter((one) => one() === 'answered').length, loop.runaway],
+    [LIMIT - opened, false],
+    'the 1000th answered',
+  );
+  const next = ask();
+  await settle();
+  assert.deepEqual([next(), loop.runaway], ['held', true], 'the 1001st held');
+  loop.runaway = false;
+});
+
+test('ADR-086 G2 harness (fix unit round 3 R3-F01): a case’s own fetch in front of the stub: each request still counted, once though passed on below, and held past RUNAWAY though answered in front; put back, the stub answers again', async (t) => {
+  await home(t);
+  const loop = loops.at(-1);
+  assert.ok(loop, 'the page’s');
+  const below = globalThis.fetch;
+  const front = (async (url: string, init?: RequestInit) =>
+    url.endsWith('/search') ? json(503, { error: { code: 'unavailable' } }) : below(url, init)) as typeof fetch;
+  globalThis.fetch = front;
+  const search = () => fetch('/api/v1/search', { method: 'POST', body: '{}' });
+  const ask = () => standing(search());
+  const n = loop.n;
+  const inFront = ask();
+  const passedOn = standing(fetch('/api/v1/auth/me'));
+  await settle();
+  assert.deepEqual([inFront(), passedOn(), loop.n], ['answered', 'answered', n + 2], 'each counted once');
+  globalThis.fetch = below;
+  assert.equal((await search()).status, 200, 'put back: the stub answers');
+  globalThis.fetch = front;
+  assert.equal((await search()).status, 503, 'in front again');
+  const upTo = Array.from({ length: RUNAWAY - loop.n }, ask);
+  await settle();
+  assert.deepEqual(
+    [upTo.filter((one) => one() === 'answered').length, loop.runaway],
+    [upTo.length, false],
+    'answered in front, counted',
+  );
+  const next = ask();
+  await settle();
+  assert.deepEqual([next(), loop.runaway], ['held', true], 'the next one held, though answered in front');
+  loop.runaway = false;
+});
+
+test('ADR-086 G2 harness (fix unit round 3 R3-F02): a Request held past RUNAWAY fails as given up once its own signal aborts, before the case ends', async (t) => {
+  await home(t);
+  const loop = loops.at(-1);
+  assert.ok(loop, 'the page’s');
+  const ask = () => standing(fetch('/api/v1/search', { method: 'POST', body: '{}' }));
+  Array.from({ length: RUNAWAY - loop.n }, ask);
+  await settle();
+  const giving = new AbortController();
+  const request = new Request('http://localhost/api/v1/search', { method: 'POST', body: '{}', signal: giving.signal });
+  const held = standing(fetch(request));
+  await settle();
+  assert.deepEqual([held(), loop.runaway], ['held', true], 'held');
+  giving.abort();
+  await settle();
+  assert.equal(held(), 'AbortError', 'given up as its own signal aborts');
   loop.runaway = false;
 });
 
