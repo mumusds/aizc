@@ -113,3 +113,28 @@ a776b965cd6c46e9e858daf2f81deb91b4f88c25c39a30220f8f076148257a82  t007s12-r1/jud
 dba3389b63372bdea9134b06daa01c13a4c8077d0121fee6374390d8ef502cee  t007s12-r1/fix-r1-3f189af7/verify-db.out
 6cf895d7f125d15103445a016996b4a6fb0b2fc4bb1ab01ca2e47978f413135b  t007s12-r1/fix-r1-3f189af7/contract-adr.out
 ```
+
+## 审核第 2 轮：通过（0 高 0 中 0 低，2026-12-18）
+
+审核范围 `af5d6d2f..e0ff2658`，模型 gpt-6.3-astra，推理强度 xhigh（`reports/runtime/t007s12-r1/r2-review.json`，启动脚本 `t007s12-r2.sh`）。启动参数点名上一轮以后的提交（修复 `3f189af7`，记录 `15b85b4f`、`e0ff2658`），没有转述上一轮的意见。
+
+审核结论：本片可以合并。放开 `ai` 有明确的验收依据，与别的合同和锁定的决定一致；ADR-065 对已建好的库的说法成立；R1-F01 已修复；提交关系、可复算的数字与 SHA-256 都吻合。没有新的意见。
+
+审核没有核对的（照录）：`reports/runtime/` 不在树里，原始日志、变异体结果、门禁的实际输出与它们的哈希无法独立核对；只读，没有实际建库、执行 `ALTER TABLE`、数据库验收用例或变异体；第 13、14 片只把 ADR-066、ADR-067 当背景读，没有审核它们的实现。
+
+**后续待办（审核提出，不在本片范围内，不改代码）：**
+- 继续单独跟踪第 11 片以前就有的 `test_checkpoints_and_agent_state` 失败。
+- 以后可以在验收用例里核对 `CheckViolation` 的 `diag.constraint_name`，免得将来新加的别的 CHECK 被误当作作者约束的拒绝。
+
+本片审核到此结束：第 1 轮 1 条中级意见已修复，第 2 轮通过。本片改了库的约束（ADR-065），属于合同类改动，随 T007 第 7–14 片的交付 PR 由所有者合并。
+
+各文件的 SHA-256（`reports/runtime/t007s12-r1/` 下）：
+
+```
+cfec943f0813a169191d189f04663e2ef59b1523d8f9d190747718db5b469517  t007s12-r2.sh
+0270080cb68da204d87d75f84b5dbebdd035182ca1dbcc03b6a1570e60315a5a  review-r2.out
+a53145e8f66166348125f24d94843b5151989ab7844d6c974471c3cdd51e11c9  r2-review.json
+1f2aacfe48cc47ab201d6f29904993a8e50e1bfb329dd930afb327d5e23ace0c  r2-codex.log
+0cdd2d348679e67e187dc973768d495ad02267168c5dc9337b7ce2acbbffbea5  r2-prompt.md
+34b0202c1a0db53c589b2e8b9d3782b1aee5dea3a4115d2ba069fbbd57943212  r2-meta.txt
+```
