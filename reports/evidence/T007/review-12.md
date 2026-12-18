@@ -76,3 +76,40 @@ dba3389b63372bdea9134b06daa01c13a4c8077d0121fee6374390d8ef502cee  merge-check-74
 0e5b7e4bf090d3151a1bf32abbf57a99214d0ae47241567021cd7b293440a877  merge-check-743958b6/gen-docs.out
 6cf895d7f125d15103445a016996b4a6fb0b2fc4bb1ab01ca2e47978f413135b  merge-check-743958b6/contract-adr.out
 ```
+
+## 审核第 1 轮：0 高 1 中；成立，已修复（2026-12-18）
+
+审核范围 `af5d6d2f..f7ee747c`（第 11 片 `af5d6d2f` 以后本片的全部改动，合入第 11 片的两个合并不在范围内），模型 gpt-6.3-astra，推理强度 xhigh（`reports/runtime/t007s12-r1/r1-review.json`，启动脚本 `t007s12-r1.sh`）。
+
+审核认为：这一处合同改动有必要，与枚举、内容 schema、接口、决定都一致；ADR-065 对已建好的库的说法成立；提交关系与变更文件的哈希一致。
+
+**R1-F01｜无关的数据库错误会被当作杀死变异体的断言（中）。**
+
+- **核实：成立。** `4bb6f8f1` 的 `written()` 接住任何 `psycopg.Error`，把它的类型交给断言比较。语句超时、锁等待超时这类与作者约束无关的错误，也会成为断言失败，变异体就会因此被算作杀死，与所有者的规则（别的异常、超时都是无效）相反。
+- 已记录的三次结果（`judged-4bb6f8f1.log`）都是 `CheckViolation` 与 `written` 的比较，没有别的错误类型，所以没有误判。规则本身的漏洞成立。
+- **修复（`3f189af7`，只改用例）：** 只接住 `CheckViolation`，别的数据库错误照样抛出，不成为断言。`MANIFEST.json` 重新生成。
+- **修复以后（`fix-r1-3f189af7/`，`judged-3f189af7.log`）：**
+  - manifest、db（32 个）两档 PASS，`check_contract_adr.py` 通过；
+  - docs 档只有已知的 1 个失败（`test_checkpoints_and_agent_state`；审核也把它列为后续待办，它与本片无关，在第 11 片以前就有）；
+  - 3 个变异体都以断言失败被杀死，每次 32 个用例都跑完。
+
+第 11 片第 2 轮发现了同样的问题（它的辅助函数接住任何异常），一起改了。
+
+**后续待办：** `test_checkpoints_and_agent_state` 的失败单独跟踪，不在本片范围内。
+
+各文件的 SHA-256（`reports/runtime/` 下）：
+
+```
+340813bdbefd2ea8a387280d30401c2d2ae4c319ef2288b25dba26091a696b83  t007s12-r1/t007s12-r1.sh
+09c388f2cf1dac841e559f3264e8f14b1fd20883067aeb581053e16ad53b652e  t007s12-r1/review-r1.out
+280187361c3e83b695649aacf8346aea7f11f7e7e2916a9b3e04989f62652ad8  t007s12-r1/r1-review.json
+3639159feb659c1faba16f8278a8729a2b58d98e2451b628d78a61eccc15dfc8  t007s12-r1/r1-codex.log
+7f706386fe737582fdc0e2ce9f8ac090784215e13e0b9a0f677cf0dab7f50813  t007s12-r1/r1-prompt.md
+8a4331793c9e1d49ab550536677380a835ef1a96ffe6349ae7c5265049a3a9a5  t007s12-r1/r1-meta.txt
+a776b965cd6c46e9e858daf2f81deb91b4f88c25c39a30220f8f076148257a82  t007s12-r1/judged-3f189af7.log
+854f91943b737b61744ffa2673f2a89ffa0067aeaff2d4f780a719e5d57e76b1  t007s12-r1/fix-r1-3f189af7/exits.txt
+8604b60860d08f72ecd591c79c2f5a6ec7c041be9a77f196bfbf9148cc13598c  t007s12-r1/fix-r1-3f189af7/verify-manifest.out
+613efa2800b631d9fd70310235192fc805d2f05a922f9c66afcc3acc1ac9d30a  t007s12-r1/fix-r1-3f189af7/verify-docs.out
+dba3389b63372bdea9134b06daa01c13a4c8077d0121fee6374390d8ef502cee  t007s12-r1/fix-r1-3f189af7/verify-db.out
+6cf895d7f125d15103445a016996b4a6fb0b2fc4bb1ab01ca2e47978f413135b  t007s12-r1/fix-r1-3f189af7/contract-adr.out
+```
