@@ -615,6 +615,43 @@ def test_a_mark_whose_lease_the_heartbeat_gave_up_before_it_began_takes_no_conne
     assert saver.rows("SELECT result FROM ai_runs WHERE id = %s", made) == [({},)]
 
 
+def test_a_result_not_faithful_seen_once_the_heartbeat_gave_the_lease_up_is_not_marked(
+    saver: Saver, site: Site, run: Callable[..., None], engine: Engine, config: AppConfig, fake: Model,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """Landing review R3 F01 (ADR-062 point 3): through the worker's handler, the heartbeat gives the lease up as the
+    model answers, the database still holding it; the reply is the contract's and its result not faithful: neither
+    its mark (passing, not faithful) nor the failure is written, the attempt dropped, the job left running. Its next
+    holder reads the reply as never checked, asks once more and keeps a good reply. With the handler's event not passed
+    on to that mark, it would commit, and the job end CONTENT_REVIEW_REQUIRED by it."""
+    url = saved(saver, site, run)
+    before = current_of(saver, url)
+    ws = uuid.UUID(str(saver.account.workspace_id))
+    real_apply = structure._apply
+
+    def wrong(operation: Any, places: Any) -> None:
+        real_apply(operation, places)
+        places["b_2"].block["text"] = "改写过的正文"
+
+    monkeypatch.setattr(structure, "_apply", wrong)
+    claimed = jobs.claim(engine, ws, [structuring.STRUCTURE])
+    assert claimed is not None
+    lost = threading.Event()
+    fake.after = lost.set
+    fake.reply_for("structure", answer({"op": "fold", "block_ids": ["b_2"]}, version=before[0]))
+    assert isinstance(structuring.handler(config, engine, fake=fake).run(claimed, lost), worker.Drop)
+    marks = "SELECT result->'output_valid', result->'faithful' FROM ai_runs WHERE workspace_id = %s ORDER BY created_at"
+    assert saver.rows(marks, ws) == [(None, None)]  # neither mark written
+    assert [row[1] for row in structure_jobs(saver)] == ["running"]
+    monkeypatch.setattr(structure, "_apply", real_apply)
+    fake.after = None
+    admin(saver, "UPDATE jobs SET lease_expires_at = now() - interval '1 minute' WHERE id = %s", claimed.id)
+    run()
+    assert [row[1:3] for row in structure_jobs(saver)] == [("succeeded", None)]
+    assert (current_of(saver, url)[0] != before[0], len(fake.calls)) == (True, 2)
+    assert saver.rows(marks, ws) == [(None, None), (True, None)]  # only a result not faithful is marked so
+
+
 def test_an_attempt_whose_lease_the_heartbeat_gave_up_asks_and_marks_nothing_more(
     saver: Saver, site: Site, run: Callable[..., None], engine: Engine, config: AppConfig, fake: Model,
     monkeypatch: pytest.MonkeyPatch,
