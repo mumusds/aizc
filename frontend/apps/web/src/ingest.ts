@@ -466,8 +466,8 @@ function nextRead(f: Follower, r: Receipt | undefined, now: number): { kind: Kin
 
 /**
  * Makes the receipt's next read (nextRead) when it may, else sets its one timer for it. A read asked only for a title
- * another read has settled since is owed no more (ADR-086 point 1). A job's read due now is made at once, a save's on
- * the timer.
+ * settled since is not counted (ADR-086 point 1: settleTitles drops it). A job's read due now is made at once, a
+ * save's on the timer.
  */
 function pump(id: number, fired = false): void {
   const f = store.followers.get(id);
@@ -477,10 +477,8 @@ function pump(id: number, fired = false): void {
   // in the browser's back-forward cache, or back from it and its session not checked since: nothing is read nor timed,
   // what it owes kept; the check, once answered, resumes it (ADR-053 point 6, R8-02)
   if (store.held) return;
-  const receipt = find(id);
-  if (f.title && !titleOwed(f, receipt)) f.title = null;
   const now = Date.now();
-  const next = nextRead(f, receipt, now);
+  const next = nextRead(f, find(id), now);
   if (!next) return;
   if (next.kind === 'job' && next.due <= now) return readJob(id, f);
   if (fired && next.due <= now) return readSave(id, f);
@@ -766,9 +764,6 @@ function share(status: IngestionStatus, number: number) {
  * none to read now, it waits (looked at again when one's hour ends, or the following resumes).
  */
 function settleTitles(session = store.current?.() ?? -1) {
-  // a read asked only for a title that has settled since is owed no more, before a title pending again counts it
-  // (ADR-086 point 1; a timer set for it finds nothing due when it runs)
-  for (const [id, f] of store.followers) if (f.title && !titleOwed(f, find(id))) f.title = null;
   for (const [resource, titled] of store.titles) {
     if (titled.pending === null) continue;
     const showing = store.receipts.filter(
@@ -797,6 +792,11 @@ function settleTitles(session = store.current?.() ?? -1) {
     if (next) want(next.id, session, 'save', Date.now(), false, true);
     else if (inHour.length === 0) store.titles.set(resource, { ...titled, pending: null });
   }
+  // a read asked only for a title that has settled since, or that was given up just now, is owed no more: dropped
+  // before the title can be pending again (ADR-086 point 1; a timer set for it finds nothing due when it runs). Every
+  // change that settles a title, gives one up or changes a receipt's rows (a status read's answer) comes here before
+  // anything else runs; till then what reads next counts only a title still owed (titleOwed)
+  for (const [id, f] of store.followers) if (f.title && !titleOwed(f, find(id))) f.title = null;
 }
 
 /** A row of the receipt shows a resource whose title is still to settle (settleTitles). */
