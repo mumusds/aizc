@@ -52,7 +52,8 @@ lease lost before it marked it); a call with no reply read, in flight or ended w
 A reply is marked only while its attempt holds the job's lease (_mark: checked under the job's row lock after the
 mark's own writes, before its commit): an attempt that lost it writes nothing more. Nor does one whose lease the
 worker's heartbeat has given up (`lost`; the database may still hold it, ADR-050 point 2): looked at before the mark
-begins and under the job's row lock before its commit, and before the model is asked again (landing review R1 F01).
+begins and under the job's row lock before its commit, and before the model is asked (after the version is read; given
+up after that, the egress fences the request by the database's lease alone, as for a probe: landing review R1 F01).
 A result not faithful whose mark the database refused twice still fails the job (REVIEW), its failure written back
 under the lease with the mark.
 """
@@ -437,8 +438,6 @@ def run(
 ) -> worker.Outcome:
     ws = job.workspace_id
     for _ in range(TRIES + 1):  # each pass that does not end the job drops a reply: the last one decides
-        if lost.is_set():  # the heartbeat gave the lease up: the model not asked (again), nothing more written
-            return worker.Drop(LEASE_LOST)
         tally, version = _read(engine, job)
         decided = _decided(tally, version is not None, None if version is None else version.same)
         if decided == REUSE and version is not None:  # nothing asked: the key's version made current
@@ -446,6 +445,8 @@ def run(
                                                        document=None, report=None))  # fmt: skip
         if decided is not None or version is None:
             return worker.Done() if decided in (None, NOTHING_TO_DO) else worker.Fail(decided)
+        if lost.is_set():  # seen lost by the time the version was read: the model not asked (again), nothing written
+            return worker.Drop(LEASE_LOST)
         got = _ask(engine, config, job, version, fake)
         if not isinstance(got, Answer):
             return got

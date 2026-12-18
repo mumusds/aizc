@@ -16,7 +16,7 @@ from typing import Any
 
 import pytest
 from conftest import ROOT, LiveDatabase
-from sqlalchemy import Engine
+from sqlalchemy import Engine, event
 from sqlalchemy.exc import OperationalError
 from test_ai_settings_api import add_connector
 from test_cancel_retry_api import Background, behind, blockers, cancel, issue, waiting
@@ -588,13 +588,42 @@ def test_a_mark_that_waits_for_its_run_s_row_while_the_heartbeat_gives_the_lease
     assert saver.rows(held, claimed.lease_token, claimed.id) == [("running", True, True)]
 
 
-def test_an_attempt_whose_lease_the_heartbeat_gave_up_asks_and_marks_nothing_more(
-    saver: Saver, site: Site, run: Callable[..., None], engine: Engine, config: AppConfig, fake: Model
+def test_a_mark_whose_lease_the_heartbeat_gave_up_before_it_began_takes_no_connection(
+    saver: Saver, site: Site, run: Callable[..., None], engine: Engine
 ) -> None:
+    """Landing review R2 F02 (ADR-062 point 3): the heartbeat gave the lease up before the mark began: it takes no
+    connection, so holds no row of the job's and waits for none of its run's (a cancel or the reaper not kept waiting by
+    an attempt already given up), writes nothing and says so. Checked only under the job's row lock, it would take one,
+    lock the job's row and update its run's before rolling back."""
+    saved(saver, site, run)
+    ws = uuid.UUID(str(saver.account.workspace_id))
+    claimed = jobs.claim(engine, ws, [structuring.STRUCTURE])
+    assert claimed is not None
+    ((made,),) = saver.rows(RECORD, ws, claimed.id, "structure", *UNCHECKED)
+    lost, taken = threading.Event(), []
+    lost.set()
+
+    def took(*_: Any) -> None:
+        taken.append(None)
+
+    event.listen(engine, "checkout", took)
+    try:
+        assert structuring._mark(engine, claimed, made, True, lost, faithful=False) is False
+    finally:
+        event.remove(engine, "checkout", took)
+    assert taken == []
+    assert saver.rows("SELECT result FROM ai_runs WHERE id = %s", made) == [({},)]
+
+
+def test_an_attempt_whose_lease_the_heartbeat_gave_up_asks_and_marks_nothing_more(
+    saver: Saver, site: Site, run: Callable[..., None], engine: Engine, config: AppConfig, fake: Model,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
     """Landing review R1 F01 (ADR-050 point 2): the heartbeat gives the lease up as the model answers, the database
     still holding it: a reply off the contract is not marked (the mark not begun), the model not asked again, the
-    attempt dropped, its job left running; given up before it began, the attempt asks nothing (the worker's handler
-    passes its event on). The next holder reads the reply as never checked, a reply not taken, and asks once more."""
+    attempt dropped, its job left running; given up before it began, or while it read the version (landing review R2
+    F01), the attempt asks nothing (the worker's handler passes its event on). The next holder reads the reply as never
+    checked, a reply not taken, and asks once more."""
     url = saved(saver, site, run)
     before = current_of(saver, url)
     ws = uuid.UUID(str(saver.account.workspace_id))
@@ -604,6 +633,17 @@ def test_an_attempt_whose_lease_the_heartbeat_gave_up_asks_and_marks_nothing_mor
     given_up.set()
     assert isinstance(structuring.handler(config, engine, fake=fake).run(claimed, given_up), worker.Drop)
     assert (fake.calls, runs(saver)) == ([], [])
+    real_read, reading = structuring._read, threading.Event()
+
+    def read_then_lost(*args: Any) -> Any:
+        got = real_read(*args)
+        reading.set()  # the heartbeat gives the lease up as the version is read
+        return got
+
+    monkeypatch.setattr(structuring, "_read", read_then_lost)
+    assert isinstance(structuring.run(engine, config, claimed, reading, fake=fake), worker.Drop)
+    assert (fake.calls, runs(saver)) == ([], [])
+    monkeypatch.setattr(structuring, "_read", real_read)
     lost = threading.Event()
     fake.after = lost.set
     fake.reply_for("structure", answer({"op": "rewrite", "block_ids": ["b_2"]}, version=before[0]))  # off the contract
