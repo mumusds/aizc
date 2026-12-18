@@ -37,15 +37,13 @@ def tree(blocks: list[dict[str, Any]]) -> list[tuple[Any, ...]]:
 
 
 def answer(data: bytes) -> Any:
-    """What the conversion gives for `data`: its result, `refused: <code>` for an `Invalid`, or any other exception by
-    its type and message. Nothing is swallowed: each is a value an assertion compares, so whatever went wrong fails
-    that assertion (a mutant counts as killed only by a failed assertion)."""
+    """What the conversion gives for `data`: its result, or `refused: <code>` for an `Invalid`, a value an assertion
+    compares (a mutant counts as killed only by a failed assertion). Any other exception passes through: a crash is no
+    refusal, and no assertion (the parsing child's own tests see what such a crash answers)."""
     try:
         return converting.blocks(data)
     except Invalid as refusal:
         return f"refused: {refusal.code}"
-    except Exception as other:  # named in the value asserted, never passed over
-        return f"{type(other).__name__}: {other}"
 
 
 def refused(data: bytes, code: str) -> None:
@@ -305,6 +303,65 @@ def test_an_ai_written_article_keeps_all_its_text() -> None:
     assert [text for text in texts if text] == AI_GOLDEN
 
 
+@pytest.mark.parametrize(
+    ("markdown", "expected"),
+    [
+        ("公式 $a*b*c$ 和 $\\{1,2\\}$", [("paragraph", "公式 $a*b*c$ 和 $\\{1,2\\}$", {})]),
+        ("行内 $$x_1 * y_1 \\\\ z$$ 也是", [("paragraph", "行内 $$x_1 * y_1 \\\\ z$$ 也是", {})]),
+        ("其中：\n$$\n\\begin{aligned}\na &= b \\\\\n- c &= d\n\\end{aligned}\n$$\n后文 *强调*",
+         [("paragraph", "其中：", {}),
+          ("paragraph", "$$ \\begin{aligned} a &= b \\\\ - c &= d \\end{aligned} $$", {}),
+          ("paragraph", "后文 强调", {})]),
+        ("> $$\n> a*b \\\\\n> $$", [("quote", "", {}), ("paragraph", "$$ a*b \\\\ $$", {})]),
+        ("[看 $x*y$ 这里](https://e.org/a)",
+         [("paragraph", "看 $x*y$ 这里",
+           {"marks": [{"type": "link", "href": "https://e.org/a", "start": 0, "end": 10}]})]),
+        ("价格 $5 与 $10，*强调*", [("paragraph", "价格 $5 与 $10，强调", {})]),
+        ("$ a*b*c $ 不是", [("paragraph", "$ abc $ 不是", {})]),
+        ("\\$a*b*c$ 不是公式", [("paragraph", "$abc$ 不是公式", {})]),
+        ("$a\\$*b*$ 价", [("paragraph", "$a\\$*b*$ 价", {})]),
+        ("$$\n- a\n\n$$",
+         [("paragraph", "$$", {}), ("list", "", {"ordered": False}), ("list_item", "a", {}), ("paragraph", "$$", {})]),
+    ],
+    ids=["inline", "inline between $$", "display math", "display math in a quote", "in a link text",
+         "dollars before digits", "a space inside", "an escaped dollar", "a dollar escaped inside",
+         "a blank line: no display math"],
+)  # fmt: skip
+def test_math_between_dollars_is_kept_as_written(markdown: str, expected: list[tuple[str, str, Any]]) -> None:
+    """ADR-064 point 1 (R2-F01): TeX between dollars is not read as Markdown (no emphasis, no escapes); display math
+    is one paragraph that ends the one before it and starts no list or quote; dollars that are no math are text."""
+    assert every(markdown) == expected
+
+
+def test_a_table_row_keeps_the_cells_past_its_header_s() -> None:
+    """R2-F04: GFM drops a row's cells past the header's; their text is kept, each a cell after the row's others."""
+    for markdown, rows in [
+        (
+            "字段|值\n---|---\n温度|20|单位是华氏度\n湿度|30",
+            [["字段", "值"], ["温度", "20", "单位是华氏度"], ["湿度", "30"]],
+        ),
+        ("| a | b |\n|---|---|\n| 1 | 2 | *三* | 4 |", [["a", "b"], ["1", "2", "三", "4"]]),
+    ]:
+        (table,) = converted(markdown)["blocks"]
+        assert [[cell["text"] for cell in row] for row in table["attrs"]["cells"]] == rows
+    # a table still ends the paragraph before it, as GFM has it
+    assert [(b[0], b[1]) for b in every("前文\n字段|值\n---|---\n温度|20|华氏")] == [
+        ("paragraph", "前文"),
+        ("table", "字段\t值\n温度\t20\t华氏"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("markdown", "alt"),
+    [("![`id` 不可为空](ref.png)", "id 不可为空"), ("![<!-- 唯一信息 -->](ref.png)", "<!-- 唯一信息 -->"),
+     ("![<b>粗</b>字](ref.png)", "<b>粗</b>字")],
+    ids=["inline code", "a comment", "a tag"],
+)  # fmt: skip
+def test_an_image_s_alternative_text_keeps_code_and_html_as_text(markdown: str, alt: str) -> None:
+    """ADR-064 points 1 and 2: a relative image is no address, its alternative text kept, HTML in it as text."""
+    assert every(markdown) == [("image", "", {"image_state": "missing", "artifact_id": None, "alt": alt})]
+
+
 def test_u_0000_is_replaced_as_commonmark_says() -> None:
     assert every("a\x00b") == [("paragraph", "a�b", {})]
 
@@ -323,10 +380,11 @@ def test_markdown_nested_within_the_ast_s_depth_is_kept_and_past_it_refused() ->
 
 
 def test_inline_markup_nested_past_the_parser_s_bound_is_kept_as_text() -> None:
+    """Every character but the innermost link's own syntax kept, in order, the link a mark (R2-F05)."""
     nested = "[" * (converting.NESTING + 20) + "x](https://e.org/a)" + "]" * (converting.NESTING + 20)
-    (block,) = every(nested)
-    assert block[1].replace("[", "").replace("]", "").replace("(https://e.org/a)", "") == "x"
-    assert block[1].count("[") + block[1].count("]") >= 2 * converting.NESTING
+    left = converting.NESTING + 19
+    link = {"type": "link", "href": "https://e.org/a", "start": left, "end": left + 1}
+    assert every(nested) == [("paragraph", "[" * left + "x" + "]" * (left + 1), {"marks": [link]})]
 
 
 @pytest.mark.parametrize(

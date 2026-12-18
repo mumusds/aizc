@@ -930,15 +930,12 @@ def test_markdown_with_a_host_not_in_ascii_is_made_blocks_in_the_child() -> None
 
 
 def refusal(call: Callable[[], object]) -> str:
-    """The code `call` refuses with as `Invalid`, `answered` when it answers, or any other exception by its type and
-    message. Nothing is swallowed: each is a value an assertion compares, so whatever went wrong fails that assertion
-    (a mutant counts as killed only by a failed assertion)."""
+    """The code `call` refuses with as `Invalid`, or `answered`, a value an assertion compares (a mutant counts as
+    killed only by a failed assertion). Any other exception passes through: a crash is no refusal, and no assertion."""
     try:
         call()
     except Invalid as refused:
         return refused.code
-    except Exception as other:  # named in the value asserted, never passed over
-        return f"{type(other).__name__}: {other}"
     return "answered"
 
 
@@ -976,7 +973,35 @@ def test_the_markdown_entry_checks_what_its_answer_holds_outside_its_strings(mon
     assert refusal(lambda: parse(data)) == "AST_LIMIT_EXCEEDED"
 
 
-def test_markdown_input_the_child_cannot_take_is_its_own_code() -> None:
+@pytest.mark.parametrize(
+    "data",
+    [b'{"title": "T"}', b"\xff{}", b"[]", b'"x"', b"null", b'{"title": null, "markdown": "x"}',
+     b'{"title": "T", "markdown": ["x"]}', b'{"title": "T", "markdown": "a\\ud800b"}',
+     b'{"title": "T", "markdown": ' + b"[" * 100_000 + b"]" * 100_000 + b"}"],
+    ids=["no Markdown", "not UTF-8", "a list", "a string", "null", "a title not a string", "Markdown not a string",
+         "a lone surrogate", "nested past Python's bound"],
+)  # fmt: skip
+def test_markdown_input_the_child_cannot_take_is_its_own_code(data: bytes) -> None:
+    """What the worker gets for input not of the entry's shape: MARKDOWN_INPUT, not a crash (ADR-064 point 2)."""
     with pytest.raises(Failed) as caught:
-        sandbox.run("markdown", b'{"title": "T"}')
+        sandbox.run("markdown", data)
     assert caught.value.code == "MARKDOWN_INPUT"
+
+
+def test_run_takes_from_each_entry_only_its_own_codes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """ADR-055 point 4 through sandbox.run itself (R2-F06): a child's error code is taken only from its own entry's
+    list; another entry's code is PARSER_OUTPUT. The child's answer is given (spawn), so each entry meets every code."""
+    codes = sorted(set().union(*child.ERRORS.values()))
+    got: dict[tuple[str, str], str] = {}
+    for entry in child.ERRORS:
+        for code in codes:
+            written = json.dumps({"error": code}).encode()
+            monkeypatch.setattr(sandbox, "spawn", lambda command, data, wall_s=sandbox.WALL_S, w=written: w)
+            with pytest.raises(Failed) as caught:
+                sandbox.run(entry, b"{}")
+            got[entry, code] = caught.value.code
+    assert got == {
+        (entry, code): code if code in child.ERRORS[entry] else "PARSER_OUTPUT"
+        for entry in child.ERRORS
+        for code in codes
+    }
