@@ -207,6 +207,8 @@ e60733254ff60243708a8ca6a7003b83b0fbccdf14eb5181b80850e50b3844f3  t007s11-r1/qui
 - “不是对象也读”：`assert "AttributeError: …" == 'refused: MARKDOWN_INPUT'`；
 - “按 ASCII 解码”：UTF-8 的用例 `AssertionError: refused: MARKDOWN_INPUT`。
 
+（第 2 轮更正：这 13 个里有 4 个——“不是对象也读”“标题任何类型”“Markdown 任何类型”“深 JSON 崩溃”——只是因为 `answer()` 把被测代码的崩溃转成了一个值才失败，第一个例子就是这样。被测代码崩溃，不能证明用例的断言抓住了它，所以这 4 个不算杀死的证据。第 2 轮把两个辅助函数收窄为只接住 `Invalid`，并让子进程的用例覆盖九种输入：这 4 个改由子进程的回答（`PARSER_CRASHED`，不是 `MARKDOWN_INPUT`）以断言杀死。见下一节。）
+
 各文件的 SHA-256（`reports/runtime/t007s11-r2/` 下）：
 
 ```
@@ -232,4 +234,127 @@ de756a3343dfabbb09fbb012a6495d2d938fb2190868c9ff0e3eb8f931dc3ff4  precommit-judg
 377a3fc9b4c9d552d2fcdaa6d047bd82b9197c42719a0d72b08d251a0c8f8a9e  precommit-judged/two-files.out
 44c87c1dbb99f09198aa9ef2494752b85e61794ec703cc093bfc70f38a4858ad  precommit-judged/mypy.out
 fad54215b7220f6e9736258a6587b3ca9cb09da2cbce5cbab57a3f9de61a2608  judged-2accee53/mutants.log
+```
+
+## 审核第 2 轮：2 高 4 中；4 条成立并修复，2 条不成立（2026-12-18）
+
+审核范围 `7945d9fd..af5d6d2f`，模型 gpt-6.3-astra，推理强度 xhigh（`reports/runtime/t007s11-r2/r2-review.json`，启动脚本 `t007s11-r2.sh`）。审核环境里只有 markdown-it-py 3.0.0，它的探针都在 3.0.0 上；锁定的是 4.3.0。我在 4.3.0 上逐条复现（`fix-r2/probe-r2.py`，输出 `probe-r2-af5d6d2f.out`）。高、中级意见两轮依次是 5、6 条。
+
+**R2-F01｜`$…$` 里的公式被当作 Markdown 改写（高）。**
+
+- **核实：成立。** 在 4.3.0 上，`公式 $a*b*c$ 和 $\{1,2\}$` 成为 `公式 $abc$ 和 ${1,2}$`：星号成了强调，反斜杠成了转义。`$$` 的公式段里，`\\` 也少一个反斜杠，以 `-` 开头的行还会成为列表。ADR-064 的代价写的是公式照文字保留。
+- **修复（`c816fbf2` 改 ADR-064 第 1 条，`b77647e8` 改代码）：**
+  - 行内规则照 pandoc 的规则读 `$…$`：开头的 `$` 后面不是空白；结尾的 `$` 前面不是空白、也不是反斜杠，后面不是数字。`$$…$$` 到下一个 `$$` 为止。两种都照写下的文字保留，不再当 Markdown 读。
+  - 块规则：以 `$$` 开头的一行，到之后第一行有 `$$` 的为止、中间没有空行，是一段。它像代码围栏一样结束前面的段落。
+- **新用例：** `test_math_between_dollars_is_kept_as_written`，共 12 种：
+  - 照文字保留的：行内、`$$` 之间、`$$` 的段落、引用里的、链接文字里的、公式里转义的 `$`；
+  - 不是公式的：美元符号后面是数字、结尾的 `$` 后面是数字、开头的 `$` 后面是空白、结尾的 `$` 前面是空白、转义的开头、跨空行。
+
+  三个“不是公式”的用例（结尾的 `$` 后面是数字、开头后面是空白、结尾前面是空白）在 `0c2e9788` 才补上。原因是本轮自己的这三个变异体在 `b77647e8` 上存活：那时的用例先碰到了别的条件，见下文。
+
+**R2-F02｜跨块的 `<!--` 让图片成为图片（高）。**
+
+- **核实：不成立。** 在 4.3.0 上，`段落 <!--\n> ![图](https://e.org/i)\n--> 后` 确实得到段落、引用和真的图片。但这正是 CommonMark 的读法：块的结构先于行内（规范第 3.2 节）。`<!--` 在它的段落里没有结束，所以它不是注释，只是文字；下一行的 `>` 开始引用，引用里的图片是 Markdown 的图片。任何 CommonMark 渲染器都给出同样的图片。
+- ADR-064 第 1 条说解析器认出原始 HTML、照 CommonMark 划界。第 1 轮 R1-F02 修的是解析器认出的注释。
+- **处理（`c816fbf2`）：** ADR-064 第 1 条写明，行内的标签与注释只在一段之内认出，在本段里没有结束的 `<!--` 是文字。代码不改。
+
+**R2-F03｜图片替代文字里的代码与 HTML 被删掉（中）。**
+
+- **核实：在锁定的 4.3.0 上不成立。**
+  - `![`id` 不可为空](ref.png)` 的替代文字是 `id 不可为空`；
+  - `![<!-- 唯一信息 -->](ref.png)` 的是 `<!-- 唯一信息 -->`；
+  - 标签照文字保留。
+
+  审核的探针跑在 3.0.0 上。
+- **处理（`b77647e8`）：** 新用例 `test_an_image_s_alternative_text_keeps_code_and_html_as_text` 把这三种钉住。以后换了解析器的版本，行为一变就会有用例失败。
+
+**R2-F04｜表格一行比表头多出的格子在清洗以前就没了（中，规格争议）。**
+
+- **核实：成立。** 4.3.0 照 GFM 丢掉多出的格子：`温度|20|单位是华氏度` 只剩两格，“单位是华氏度”没了。ADR-064 第 3 条要求 Markdown 里的每段文字都成为块。
+- **修复（`c816fbf2` 改 ADR-064 第 1 条第 4 点，`b77647e8` 改代码）：** 表格规则外面包一层。表格规则做完以后，按它切格子的同样办法再切一次表体的每一行，把多出的格子接在这一行后面，各是一格。表格照旧可以结束它前面的段落：替换规则时带上原来的 `alt`。
+- **新用例：** `test_a_table_row_keeps_the_cells_past_its_header_s`，含多出两格、格子里有强调、表格紧接在段落之后三种情况。
+
+**R2-F05｜行内嵌套的用例丢了大量原文也能通过（中）。**
+
+- **核实：成立（只是用例的问题）。** `fix-r2/f05-check.py` 给出一个丢了字的结果：100 个 `[`、`x`、100 个 `]`，没有链接标记。第 1 轮的两条断言在它上面都成立，新的断言不成立（`before/f05-check.out`）。
+- **修复（`b77647e8`）：** 整段逐字比较，链接作为标记，也逐字比较。
+
+**R2-F06｜错误码的用例没有经过 `sandbox.run` 本身（中）。**
+
+- **核实：成立（只是用例的问题）。** 把 `sandbox.run` 里的 `parser.ERRORS[entry]` 改成两个入口错误码的并集，在 `af5d6d2f` 的用例上存活：219 个全部通过（`before/f06-old-tests.log`）。
+- **修复（`b77647e8`）：** 新用例 `test_run_takes_from_each_entry_only_its_own_codes`。它替换 `spawn`，给出子进程的回答，让每个入口遇到每一个错误码：自己的照收，别的入口的回 `PARSER_OUTPUT`。
+
+**自己发现的同类问题（第 12 片第 1 轮 R1-F01 指出了同样的问题）。**
+
+- `2accee53` 的两个辅助函数接住任何异常，把它转成被比较的值。这样被测代码崩溃也会成为断言失败，变异体就会因为崩溃而被算作杀死，与所有者的规则相反。
+- 修复（`b77647e8`）：
+  - 两个函数只接住 `Invalid`，别的异常照样抛出；
+  - 子进程的用例从一种输入扩到九种不合形状的输入，每种都要回 `MARKDOWN_INPUT`，而不是 `PARSER_CRASHED`。
+- 这样，让读入崩溃的变异体，由子进程的回答以断言杀死。被观察的是产品经子进程给出的错误码，不是被转换的异常。
+
+**修复以前（`fix-r2/before.sh`，在 `af5d6d2f` 的代码上，输出 `before/`）：**
+- 本轮的两份用例文件（`test_content_*.r2.py`）在旧代码上：6 个失败（公式 5 个、表格 1 个），236 个通过；
+- R2-F06 的变异体在旧用例上存活；
+- R2-F05 的检查如上。
+
+**提交以前（`fix-r2/precommit/`，在工作树里未提交的修复上）：**
+- 两份用例文件 242 个通过，`tests/unit` 与 `tests/contract` 2065 个通过（`-W error`）；
+- `mypy`（不带路径）、`ruff check`、`ruff format --check` 通过；
+- manifest 通过，`gen_docs.py --check` 一致，`check_contract_adr.py` 通过；
+- docs 档只有已知的 1 个失败。
+
+**提交以后的变异体（所有者的规则）：**
+- 在 `b77647e8` 上跑全部 50 个（本片 15、合并 5、第 1 轮 18、本轮 12：`t007-mutants/mutants-t007s11-r2.py`；判定脚本 `mutants-judged-r2.py`，日志 `fix-r2/judged-b77647e8/mutants.log`）：
+  - 43 个杀死、4 个不适用（同上一节）；
+  - 3 个存活，都是本轮写的公式边界：结尾的 `$` 后面是数字、开头的 `$` 后面是空白、结尾的 `$` 前面是空白。
+- 那 4 个原来靠崩溃转成的值失败的变异体，现在都由子进程的用例以断言杀死（`'PARSER_CRASHED' == 'MARKDOWN_INPUT'` 不成立）；“落单的代理码点”由单元用例以断言杀死。
+- `0c2e9788` 只补上三个边界的用例。在它上面重跑本轮的 12 个（`mutants-judged-r2only.py`，日志 `fix-r2/judged-r2only-0c2e9788/mutants.log`）：12 个全部以断言杀死，每次 244 个用例都跑完。
+- 其余 38 个只重跑在 `b77647e8` 上：`0c2e9788` 只加用例，没有删改原来的用例。
+
+修复后与修复前探针输出的对比（`probe-r2-b77647e8.out`、`probe-r2b-b77647e8.out`）：
+- 公式与多出的格子都照写下的保留；
+- 跨块的注释照 CommonMark 不变；
+- 替代文字不变。
+
+本轮手写的代码加 106 行、删 3 行，用例加 101 行、删 15 行（`git diff --numstat af5d6d2f..0c2e9788`）。
+
+各文件的 SHA-256（`reports/runtime/` 下）：
+
+```
+3a3d4cf9c18914e2ffb3706d84faecba21c292d49e5b3200efbc0fbafbb2354b  t007s11-r2/t007s11-r2.sh
+66512a39439d3f2ba1a0e320a902bf6ca045890b880053e71bd42ed3f4c84faa  t007s11-r2/review-r2.out
+c6f81daae6bac8eb3cd6b10bc9825dfd17dd66bd904a2fe81c3a2460237561e2  t007s11-r2/r2-review.json
+2566666a2c8fab841ac9c9628aeab8116c5844b01544f2a08431522407dd4a98  t007s11-r2/r2-codex.log
+2b0f534b9b4e8b1b29869f84d57cc2357fdc3213034d216ab03311f178a9837b  t007s11-r2/r2-prompt.md
+6271eafda305be84a8b61ee3585f2fac34d795597d3b10a3bdbc1ec4935c990b  t007s11-r2/r2-meta.txt
+f47e1ddfb38029f7b3122ff26c0b0c9b9912ab9b1a5e8a63a4b4ad6da8a7f53f  t007s11-r2/fix-r2/probe-r2.py
+355f71b8dd17eeecbcfcee7a4a24b655438911d8803ac13db2135dcbfadc06c2  t007s11-r2/fix-r2/probe-r2b.py
+d1b18784eaaaf3929cd0ecb243d2206aad66766e441d40f2c183cb16721ce2ae  t007s11-r2/fix-r2/probe-r2-af5d6d2f.out
+4238fb43cc71d4dac7f9fcd9a534735d75b9f3ee06dfc96a24f54a52d0472174  t007s11-r2/fix-r2/probe-r2-b77647e8.out
+d63d6b9099a8511a2b32c68ca343725da289cde02c4bb3e944856cbaf498d6a1  t007s11-r2/fix-r2/probe-r2b-b77647e8.out
+3631f91064cd8338536665913eea507a39f9d9c113db7f67d3e82483acdd34e6  t007s11-r2/fix-r2/f05-check.py
+a1bab358310f2b0282ad44c47aa9214b6967ddaf4d78a06114717410107c21c9  t007s11-r2/fix-r2/before.sh
+801d80e792cea34eb4eb42b23ebfcf8938a2110aa30c834f0d5118088330d83e  t007s11-r2/fix-r2/test_content_markdown.r2.py
+0f8a955218cef0606808c7e016a42dc8bf9ced41ad2f8d1e8be51143f65aa2ec  t007s11-r2/fix-r2/test_content_sandbox.r2.py
+69241040ab8808af1ab0f12c8e9166c7c7688656e2d0f0da1ca0071f32d0ff72  t007s11-r2/fix-r2/before/exits.txt
+1e775c97e4dae67ab410c1932e452acfcbd118ac2bff2264b12ab8a2c18a59c3  t007s11-r2/fix-r2/before/new-tests-old-code.out
+1d0cd66b9261ccaeb340ff111f58ccb3b2c98e17d5de9bfe79dc44a80c8c5a3b  t007s11-r2/fix-r2/before/f06-old-tests.log
+b85e2ea36e4646d771175b1f0740c1155e4a27cafe6052c5436a3563407f0aa5  t007s11-r2/fix-r2/before/f05-check.out
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  t007s11-r2/fix-r2/before/status-after.txt
+9da86dd6765e4ce02c9372fb51a2457396991481fc49d1edfee05c1f47096ad6  t007s11-r2/fix-r2/precommit/fix.diff
+3847bd0c8ccb49eebafbce6762361707442f29d45c78d34ebb4a7f964e572740  t007s11-r2/fix-r2/precommit/exits.txt
+4228a23d660d3020e8b8cd186c7156c1b0d97940294e54a81e5eaa24298cb8c0  t007s11-r2/fix-r2/precommit/two-files.out
+30959c7c7e70bf09698b9c09f99de878ad246358fa394adf8e9439d91e197d91  t007s11-r2/fix-r2/precommit/unit-contract.out
+44c87c1dbb99f09198aa9ef2494752b85e61794ec703cc093bfc70f38a4858ad  t007s11-r2/fix-r2/precommit/mypy.out
+82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18  t007s11-r2/fix-r2/precommit/ruff.out
+e65898e2baba2c4f040a1dd77e92e960c83c8dd19b461f5ee55dcb165bf49ab8  t007s11-r2/fix-r2/precommit/format.out
+8604b60860d08f72ecd591c79c2f5a6ec7c041be9a77f196bfbf9148cc13598c  t007s11-r2/fix-r2/precommit/verify-manifest.out
+8bf458dd128fe143d4cf4c27dfe62f885786587f3716b12bcc2a4d825735f868  t007s11-r2/fix-r2/precommit/verify-docs.out
+0e5b7e4bf090d3151a1bf32abbf57a99214d0ae47241567021cd7b293440a877  t007s11-r2/fix-r2/precommit/gen-docs.out
+6cf895d7f125d15103445a016996b4a6fb0b2fc4bb1ab01ca2e47978f413135b  t007s11-r2/fix-r2/precommit/contract-adr.out
+009625493cb4cf4a2bd8e54e5599f98f45836eadd2adcaf7fcf262f5cbcacd5d  t007-mutants/mutants-t007s11-r2.py
+3511eb93d252ea22b62649d6c75e4e808772638c6e9bd44367c5e1055b73fe7b  t007s11-r2/mutants-judged-r2.py
+652e2c4bca1de91edfc384850346c64025c6fdf605d226fd748c10426c96f386  t007s11-r2/mutants-judged-r2only.py
+2c346ea9cdf8dbe952155dd7a0fe40392e8575b9dd8762064d9d87521c00b149  t007s11-r2/fix-r2/judged-b77647e8/mutants.log
+3c43ac10cd28ab19bc571dd7e99c788a4fa2e560476b619789c599f0428342ec  t007s11-r2/fix-r2/judged-r2only-0c2e9788/mutants.log
 ```
