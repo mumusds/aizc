@@ -136,20 +136,23 @@ let begun = 0;
 
 type Kind = 'save' | 'job';
 /**
- * A read a receipt is to make: by when (Date.now()); `inHour`, a job asked again, made only in the receipt's hour;
- * `title`, a save's asked only for a title to settle (settleTitles), by nothing else since; `kept`, a save's read a
- * job's 404 held in this session: its recheck keeps it each time the home page shows again till it is made (ADR-085
- * point 4).
+ * A read of its save the receipt owes, by when (Date.now()), for one reason (ADR-086 point 1). `held`: owed when a 404
+ * of its job held the receipt in this session and the hold was let go, so each recheck begun again keeps it till it is
+ * made (ADR-085 point 4); a mark of the obligation, not of the reads asked later (ADR-086 point 2).
  */
-interface Want {
+interface Ask {
+  due: number;
+  held: boolean;
+}
+/** A read of its job the receipt owes, by when; `inHour`, asked again after one not answered: made only in its hour. */
+interface JobAsk {
   due: number;
   inHour: boolean;
-  title: boolean;
-  kept: boolean;
 }
 /**
- * How one receipt is followed (ADR-059 point 2, ADR-040, ADR-053, ADR-085): the reads it is to make, its save's
- * (getIngestion) and its job's (getJob), each by when; at most one timer, for the earliest of them, and one read under
+ * How one receipt is followed (ADR-059 point 2, ADR-040, ADR-053, ADR-085, ADR-086): the reads it owes, each for its
+ * reason and by when: its save's (getIngestion) as its following asks (`step`) or only for a title (`title`), and its
+ * job's (getJob); the next read is the earliest of them (nextRead), at most one timer for it, and one read under
  * way. A read asked for while another is under way is made once that one ends, and one asked for while a 404 of its
  * save or of its job waits for the session to be checked, once the check says it is read on: none is dropped for
  * another (only `stop` drops them, and a session's end: what was to be read in it is not the next one's). Each timer,
@@ -158,8 +161,13 @@ interface Want {
  */
 interface Follower {
   session: number; // the session it follows in: its reads, its timer and its check are that session's
-  save: Want | null; // its save's read, if it is to make one
-  job: Want | null; // its job's read, if it is to make one
+  // Its save's read as its following asks: its steps, a save's answer, a refresh's, a retry's, a recheck's, a job
+  // read's, a 404's read made again, the home page showing again. Made in its hour (but a read made again).
+  step: Ask | null;
+  // Its save's read asked only for a title to settle (settleTitles): owed only while a title it shows still waits
+  // (dropped once another read settles it), and it stands in for no other read (ADR-086 point 1).
+  title: Ask | null;
+  job: JobAsk | null; // its job's read, if it owes one
   timer: ReturnType<typeof setTimeout> | null; // for the earliest read it is to make
   read: { kind: Kind; abort: AbortController } | null; // the read under way
   // A 404 a read of its save or of its job met (`kind`), the browser's session not checked yet: nothing of it is read
@@ -275,16 +283,17 @@ function resume() {
       // of its save its job's 404 held in this session (kept so each time the home page shows again till it is made),
       // or one a refresh's answer still owes (a later visit of the home page included), is still made (ADR-085 point
       // 4): after the job's read, and before it if that one fails
+      // (ADR-086 point 2: the reads owed when the hold is let go are marked so, each for its own reason; one asked
+      // only for a title, kept while the title waits)
       const owes = receipt.refreshing.some((x) => x.after !== null);
-      const kept = owes
-        ? { due: Date.now(), inHour: false, title: false, kept: false }
-        : f?.save && ((held && !saveHeld) || f.save.kept)
-          ? { ...f.save, kept: true }
-          : null;
+      const letGo = held !== null && !saveHeld;
+      const keep = (ask: Ask | null | undefined) => (ask && (letGo || ask.held) ? { ...ask, held: true } : null);
+      const step = owes ? { due: Date.now(), held: false } : keep(f?.step);
+      const title = keep(f?.title); // owed only while the title waits (pump)
       stop(id);
       if (redo) follower(id, session).fresh = true;
       update(id, () => ({ recheck: 'job', deadline: Math.max(receipt.deadline, Date.now() + POLL_FOR_MS) }));
-      if (kept) follower(id, session).save = kept;
+      if (step || title) Object.assign(follower(id, session), { step, title });
       want(id, session, 'job', Date.now());
       continue;
     }
@@ -302,9 +311,10 @@ function resume() {
     if (Date.now() >= receipt.deadline) update(id, () => ({ deadline: Date.now() + POLL_FOR_MS }));
     const now = store.followers.get(id);
     // a read under way or asked makes the next; but a refresh's owed read is asked unless a read of its save is (a
-    // session's change dropped what was asked, and a read of its job asks none after it: ADR-085 point 4)
-    const unasked = owed && (now?.save ?? null) === null && now?.read?.kind !== 'save';
-    if (!unasked && now && (now.read !== null || now.save !== null || now.job !== null)) continue;
+    // session's change dropped what was asked, and a read of its job asks none after it: ADR-085 point 4). A read
+    // asked only for a title stands in for none (ADR-086 point 4: it may not be made)
+    const unasked = owed && (now?.step ?? null) === null && now?.read?.kind !== 'save';
+    if (!unasked && now && (now.read !== null || now.step !== null || now.job !== null)) continue;
     want(id, session, goingOn ? 'save' : 'job', Date.now());
   }
   settleTitles(session);
@@ -348,7 +358,8 @@ function follower(id: number, session: number): Follower {
   }
   const next: Follower = {
     session,
-    save: null,
+    step: null,
+    title: null,
     job: null,
     timer: null,
     read: null,
@@ -360,36 +371,63 @@ function follower(id: number, session: number): Follower {
 }
 
 /**
- * Asks for a read of the receipt's save or its job by `due`; one asked for already stays if it is due sooner. Nothing
- * is asked in a session that has ended (the home page resumes it then), nor of a save gone for the session.
+ * Asks for a read of the receipt's save or its job by `due`, for its reason (`forTitle`: a save's only for a title); one
+ * owed already for the same reason stays if it is due sooner, keeping its mark. Nothing is asked in a session that has
+ * ended (the home page resumes it then), nor of a save gone for the session.
  */
 function want(id: number, session: number, kind: Kind, due: number, inHour = false, forTitle = false) {
   if (!find(id) || store.unreadable.has(id) || store.current?.() !== session) return;
   const f = follower(id, session);
-  const was = f[kind];
-  const title = forTitle && (was?.title ?? true); // only for a title while nothing else asks for it
-  if (!was || due < was.due) f[kind] = { due, inHour, title, kept: was?.kept ?? false };
-  else if (was.title !== title) f[kind] = { ...was, title };
+  if (kind === 'job') {
+    if (!f.job || due < f.job.due) f.job = { due, inHour };
+  } else {
+    const was = forTitle ? f.title : f.step;
+    const ask = !was || due < was.due ? { due, held: was?.held ?? false } : was;
+    if (forTitle) f.title = ask;
+    else f.step = ask;
+  }
   pump(id);
 }
 
+/** A title the receipt shows still waits (settleTitles): its read asked only for the title is still owed. */
+const titleOwed = (f: Follower, r: Receipt | undefined) => f.title !== null && r !== undefined && titleWaits(r);
+/** When its save's next read is due: the earliest it owes, a read asked only for a title once settled not counted. */
+const saveDue = (f: Follower, r: Receipt | undefined) =>
+  Math.min(f.step?.due ?? Infinity, titleOwed(f, r) ? (f.title?.due ?? Infinity) : Infinity);
+
 /**
- * Makes the receipt's next read when it may, else sets its one timer for it. Nothing while a read is under way (the
- * next is made once it ends) or a 404 of it is not checked (but its save's read made again); its job's first when both
- * are due. A job's read due now is made at once, a save's on the timer.
+ * The receipt's next read and by when, from what it owes (ADR-086 point 3): none while a read is under way (the next
+ * is made once it ends) or a 404 of it is not checked (but its save's read made again); its job's first when both are
+ * due; else the earliest.
+ */
+function nextRead(f: Follower, r: Receipt | undefined, now: number): { kind: Kind; due: number } | null {
+  if (f.read || (f.check && !f.check.redo)) return null;
+  const job = f.check ? Infinity : (f.job?.due ?? Infinity); // the read made again before its job's
+  if (job <= now) return { kind: 'job', due: job };
+  const save = saveDue(f, r);
+  const due = Math.min(job, save);
+  if (due === Infinity) return null;
+  return { kind: save <= job ? 'save' : 'job', due };
+}
+
+/**
+ * Makes the receipt's next read (nextRead) when it may, else sets its one timer for it. A read asked only for a title
+ * another read has settled since is owed no more (ADR-086 point 1). A job's read due now is made at once, a save's on
+ * the timer.
  */
 function pump(id: number, fired = false): void {
   const f = store.followers.get(id);
   if (!f) return;
   clearTimeout(f.timer ?? undefined);
   f.timer = null;
-  if (f.read || (f.check && !f.check.redo)) return;
-  const job = f.check ? null : f.job; // the read made again before its job's
+  const receipt = find(id);
+  if (f.title && !titleOwed(f, receipt)) f.title = null;
   const now = Date.now();
-  if (job && job.due <= now) return readJob(id, f);
-  if (fired && f.save && f.save.due <= now) return readSave(id, f);
-  const due = Math.min(job?.due ?? Infinity, f.save?.due ?? Infinity);
-  if (due === Infinity) return;
+  const next = nextRead(f, receipt, now);
+  if (!next) return;
+  if (next.kind === 'job' && next.due <= now) return readJob(id, f);
+  if (fired && next.due <= now) return readSave(id, f);
+  const { due } = next;
   const timer = setTimeout(
     () => {
       if (store.followers.get(id) === f && f.timer === timer) pump(id, true);
@@ -411,14 +449,13 @@ function pump(id: number, fired = false): void {
  * settle, a refresh's answer), which takes none of those marks.
  */
 function readSave(id: number, f: Follower): void {
-  const asked = f.save;
-  f.save = null;
+  // the one read made for all it owed of its save, its steps and a title (ADR-086 point 1)
+  const forTitle = f.step === null; // asked only for a title: asked again only for it, if it fails
+  f.step = null;
+  f.title = null;
   const receipt = find(id);
   const ingestion = receipt?.ingestion;
   if (!receipt || !ingestion || !store.call) return pump(id);
-  // asked only for a title that another save's read has settled since (its job's read, or a 404's hold, kept it that
-  // long): not made, a title being read once more, once (ADR-059 point 2, ADR-085 point 1)
-  if (asked?.title && !titleWaits(receipt)) return pump(id);
   const redo = f.check?.redo ?? false;
   const ends = receipt.recheck === 'save';
   const fresh = ends && f.fresh;
@@ -479,7 +516,7 @@ function readSave(id: number, f: Follower): void {
         }
         // the session ended (401): following stops until the same user signs in again (resume); a read asked only for a
         // title is asked again only for it (not made once the title is settled)
-        if (!(failure instanceof ApiFailure && failure.status === 401)) again(id, session, asked?.title ?? false);
+        if (!(failure instanceof ApiFailure && failure.status === 401)) again(id, session, forTitle);
         pump(id);
       },
     )
@@ -556,8 +593,9 @@ function checkGone(id: number, f: Follower, kind: Kind) {
         settleTitles(session);
         return;
       }
-      // a read asked for meanwhile, at once; else read again in its hour
-      if (f.save === null) again(id, session);
+      // a read asked for meanwhile, at once; else read again in its hour (one asked only for a title stands in for
+      // none: ADR-086 point 1)
+      if (f.step === null) again(id, session);
       pump(id);
     },
   );
@@ -658,7 +696,7 @@ function settleTitles(session = store.current?.() ?? -1) {
       const f = store.followers.get(r.id);
       if (!f) return false;
       if (f.check && !f.check.redo) return f.check.out; // its 404 being checked: as read now
-      return f.read?.kind === 'save' || (f.save?.due ?? Infinity) < r.deadline;
+      return f.read?.kind === 'save' || saveDue(f, r) < r.deadline;
     };
     if (showing.some(due)) continue;
     const inHour = showing.filter((r) => r.ingestion !== null && Date.now() < r.deadline);
@@ -669,7 +707,7 @@ function settleTitles(session = store.current?.() ?? -1) {
     const next = inHour.find((r) => {
       const f = store.followers.get(r.id);
       const readable = r.session === session || store.verified === session;
-      return readable && r.recheck === null && (!f || (f.save === null && f.check === null));
+      return readable && r.recheck === null && (!f || (f.step === null && f.title === null && f.check === null));
     });
     if (next) want(next.id, session, 'save', Date.now(), false, true);
     else if (inHour.length === 0) store.titles.set(resource, { ...titled, pending: null });
@@ -706,7 +744,8 @@ function readJob(id: number, f: Follower): void {
   if (!job || !store.call) return pump(id);
   // the session it was asked in has ended: nothing is asked until the same user is back (resume)
   if (store.current?.() !== f.session) {
-    f.save = null;
+    f.step = null;
+    f.title = null;
     return;
   }
   // asked again, its hour over by its turn (a page held asleep meanwhile reads nothing): when the home page shows
@@ -780,6 +819,8 @@ function jobGone(id: number, session: number) {
 
 /** The receipts the page keeps, the rows not shown included (the list shows twelve rows): what the tests read. */
 export const keptReceipts = (): readonly Receipt[] => store.receipts;
+/** Whether a receipt's save is read no more for the session (its 404 checked): what the tests read. */
+export const readNoMore = (id: number): boolean => store.unreadable.has(id);
 
 /** Drops this page's receipts and stops following them (a page's memory between tests, which share the module). */
 export function forgetReceipts() {
