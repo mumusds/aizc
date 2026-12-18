@@ -60,7 +60,7 @@ T007 第 7 片（短正文存为链接，ADR-060）、第 8 片（结构操作�
 | 回执行只按标题判断两次读是否相同，不看类型 | 第 7 片 ADR-060 第 4 条 | 回执用例 `(ADR-060, R1-F04)` 4 个（ERR_ASSERTION） |
 | 不读带引号的字符集 | main 交付分支审核 R1 F01（加长以后的用例仍护住） | `test_a_page_whose_charset_was_written_quoted_is_read_in_it` |
 
-同一批变异体先跑过一次，作废，日志改名为 `mutants-ad349dec-narrow.log` 保留。作废的原因：pytest 按 80 列截断失败摘要，失败原因被截掉，pytest 的五个都判成了 INCONCLUSIVE。之后加 `COLUMNS=10000` 重跑，才得到上面的结果。日志与脚本的 sha256 在 `reports/runtime/t007-s7-s10-land/hashes.txt`。
+同一批变异体先跑过一次，作废，日志改名为 `mutants-ad349dec-narrow.log` 保留。作废的原因：pytest 按 80 列截断失败摘要，失败原因被截掉，pytest 的五个都判成了 INCONCLUSIVE。之后加 `COLUMNS=10000` 重跑，才得到上面的结果。日志与脚本的 sha256 在 `reports/runtime/t007-s7-s10-land/hashes.txt`。（第 3 轮 F02：那个目录不入库，实际的 sha256 已列进第 3 轮一节。）
 
 ## 落地审核第 1 轮：0 高 1 中；成立，已修复（2026-12-18）
 
@@ -136,3 +136,63 @@ T007 第 7 片（短正文存为链接，ADR-060）、第 8 片（结构操作�
   - 处理器传自己的事件；
   - 不合格回复的标记不看 `lost`。
 - 运行前后工作区都干净。
+
+## 落地审核第 3 轮：0 高 1 中 1 低；都成立，已修复（2026-12-18）
+
+审核范围同前，重点是第 2 轮以后的修复提交（`1d259fdb..0ff12dd1`）。模型 gpt-6.3-astra，推理强度 xhigh。启动脚本与审核结果：`review-r3.sh`、`review-r3/review.json`。
+
+审核再次确认：两阶段的重试规则、取消锁、回执共享规则、第 9 片的修复都还在，第 2 轮的两项修复也已落实。
+
+**F01｜失租用例没有覆盖“结果不保真”从处理器到标记的整条路（中）。**
+
+- **核实：成立。** 修复以前，失租用例只经处理器走过不合合同的回复；不保真的用例则是靠改数据库里的租约来造失租。把不保真那次标记（`structuring.py` 第 464 行）收到的 `lost` 换成一个新的事件，在 `0ff12dd1` 上整个 `test_structure_job.py` 都选中跑，93 个用例全部通过，变异体存活（`mutants-r3before.py`，日志 `mutants-r3before-0ff12dd1.log`）。产品代码传参是对的，缺的是护住它的用例。
+- **修复（`752e627a`，只改用例）：** 新用例 `test_a_result_not_faithful_seen_once_the_heartbeat_gave_the_lease_up_is_not_marked`。
+  - 复用已有的“应用以后改了正文”的替身，经 `structuring.handler(...).run` 走；模型答复时心跳放弃租约，数据库里的租约还在。
+  - 断言：尝试放下（`Drop`）；调用记录既没有 `output_valid` 也没有 `faithful`；任务仍在运行。
+  - 租约过期以后，接手的尝试再问一次，任务成功，只有这一次的调用记录标了 `output_valid`。
+
+**F02｜记录把哈希留在不入库的目录（低）。**
+
+- **核实：成立。** `reports/runtime/` 被 `.gitignore` 排除，干净的检出核对不了日志。
+- **修复：** 下面列出实际的 sha256。门禁目录 `gates-0f10d9c4/` 有 382 个文件，逐个的 sha256 在 `gates-0f10d9c4-sha256.txt`，这里列它自己的 sha256。前端那个变异体的选中数与断言失败数分开记：选中 4 个用例，4 个都跑了，2 个以断言失败。
+
+**后续建议（不在落地范围，不阻塞）。**
+
+- main 的 `suggest._dropped`：第 1 轮已记为后续待办。
+- 第 7 片的回执用例 `two types` 同时改了类型与子类型，单独去掉类型的比较也能得到相同结果。以后补一个子类型相同、只有类型不同的样本。
+
+**检查：**
+
+- `tests/security/test_structure_job.py` 94 个用例全部通过；ruff、ruff format 也都通过。
+- 变异体（`mutants-r3fix.py`，判定规则同前，在 `752e627a` 上，日志 `mutants-r3fix-752e627a.log`）13 个，全部杀死：
+  - 合并决议的 6 个；其中前端那个选中 4 个用例，2 个以断言失败（ERR_ASSERTION）；
+  - 第 2 轮的 6 个失租变异体，选中的失租用例从 3 个变成 4 个；
+  - 第 3 轮 F01 的变异体：被新用例杀死。
+- 运行前后工作区都干净。
+
+**sha256（`reports/runtime/t007-s7-s10-land/` 下的文件）：**
+
+```
+1904037398d02fd86f661e6c92aad211ce6a71990e3fcf09935b621d1c9cc97d  gates.sh
+3e1dc68741c01c254c354ef537254b9b341b6fc82633986f0387dd36d52c3ee2  gates-0f10d9c4-sha256.txt
+01af96ac6399686da1c663b0510b8588eca929f2f635663cc337a679662efa5f  gates-0f10d9c4/final.out
+49b2a8c5354c45386e24d31aedf55b9769538aeed32c3e66999615a823ed6ff7  gates-0f10d9c4/run-gates.out
+c63dc02f29069492cd7514e1eea08caf56c1c529f05dd1818c3e0860aa509bb5  gates-0f10d9c4/20261218T185853-gates/gates.json
+3bef7f3bbafa2cfe3399f01e148243ed24453aa874e45d208665d3d9cd545767  mutants.py
+512190319cf6d8bc510efb6da95b9c90713d97afca72818d31a11859a6607230  mutants-ad349dec-narrow.log
+178bb5f9ad8eb76d74675031f2c42a978b26e04894020992eca489044302ffff  mutants-ad349dec-wide.log
+7cfb9c97bf62fb6b7c827f27bf436b1b2c01efee9ddda7bf90a3b8df38acc9d3  mutants-r1fix.py
+7f7b523909bbfc05528d8cb63f435009e18a80382156fb99faa4b441ea3dc17b  mutants-r1fix-25fee5a9.log
+4a63357a4ab71454ead75b61cbcc6acecd0a389b96feb41b62311c2a69f4974e  mutants-r2fix.py
+f95ec4b8ec20e088609a6c9d70984e2ff113c63df8d326ba7577e9cbc59ee1da  mutants-r2fix-cb678cb8.log
+b3bb738b71976ae361695b10073fec7a20c3581e2311a66461ea839f2cc0d4e8  mutants-r3before.py
+9a1c08be69cc400ee05b9cb16cd3742c9ef096f5cc37f8b5b49e015c8c266a44  mutants-r3before-0ff12dd1.log
+a8f313ee6c7f4fc6dabb293591fa98658a5c52d00302477bb53731763f8fea11  mutants-r3fix.py
+c0c6b74b16dfe8d74962b53861136b101d1fcf40e1cb9606ceb80a11bce13c42  mutants-r3fix-752e627a.log
+32e4320135efa1b2b7c8a2f8615bcffb8524c674c531ee954b3c891dddc1f611  review-r1.sh
+bdedc22d966537acc1ce62bb3301412cff6adca630cd7e6a8861a3c3ec303df1  review-r1/review.json
+631e06e230dd7550f0ba8871c251dd8ca288f9485d6fbce157806121e8dfdf70  review-r2.sh
+a20f215681183cf2747b6445e9d93c4f9719e4fffaceada1773a22de34811a52  review-r2/review.json
+7453deafdd2c616465363e0c54b6bdf3a5076a59fbb873ad187fe27f5cbc2645  review-r3.sh
+92a43a7f46d01b892bc68ec79ce7f699eed1b5856e7c0d461475587058b5abd4  review-r3/review.json
+```
