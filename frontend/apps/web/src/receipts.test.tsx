@@ -184,6 +184,8 @@ async function home(
   let requests = 0; // every request once the page is up
   let inMs = { at: Number.NaN, n: 0 }; // the requests asked in the latest millisecond any was (the test's clock)
   let runaway = false; // more than RUNAWAY of them
+  // a case that asks no more wait after a runaway fails too, as it ends (a hook's failure: no pass, nor a kill)
+  t.after(() => assert.equal(runaway, false, `over ${RUNAWAY} requests in one millisecond, the case over`));
   let hangReads = false; // status reads that never answer (until given up)
   const posts: Sent[] = [];
   const gets: string[] = [];
