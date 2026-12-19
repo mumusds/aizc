@@ -46,10 +46,15 @@ def other(
     return Agent(Saver(page, sign_in(page, account), account, live_db, contract), live_app, ["ingest:write"])
 
 
-def queued(live_db: LiveDatabase) -> int:
-    """Step 2 run as the migration role, committed; the jobs it says it queued in all workspaces."""
+def queued(live_db: LiveDatabase) -> int | str:
+    """Step 2 run as the migration role, committed; the jobs it says it queued in all workspaces, or the name of the
+    integrity error that refused it: a value an assertion compares (the owner's rule of 2026-12-18: an exception is no
+    kill). Any other error passes through."""
     with psycopg.connect(live_db.migrator_url) as driver:
-        return v0002.queue_markdown(driver)
+        try:
+            return v0002.queue_markdown(driver)
+        except psycopg.errors.IntegrityError as refused:
+            return type(refused).__name__
 
 
 def everywhere(saver: Saver) -> int:
