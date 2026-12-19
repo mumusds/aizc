@@ -178,3 +178,70 @@ c244c6c0f283d89eb95f613c9c1e224016d8a7549fed2dfd9ccdcdd1ff7629ec  t007s14-r2/fix
 0d21f781a9eefd0ae2d0099b66bbbd7bfe37012e8eaf8127540ba6ee88c4b246  t007s14-r2/fix-check-41d2d901/mutants.log
 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  t007s14-r2/fix-check-41d2d901/status-after.txt
 ```
+
+## 审核第 2 轮：1 高 4 中；都成立，已修（2026-12-19）
+
+审核范围 `28a2d9fa..b9cd1ed8`，模型 gpt-6.3-astra，推理强度 xhigh（`reports/runtime/t007s14-r2/r2-review.json`，启动脚本 `t007s14-r2/t007s14-r2.sh`）。高、中级意见两轮都是 5 条：本轮没有减少，是第一次；下一轮再不减少就停审，做收口复核。
+
+**R2-F01｜从迁移以前的备份回退，丢掉升级期间已经确认的存入（高，规格争议）。**
+- **核实：成立。** 第 1 轮改的 docs/21 第 8 节先备份，再停 worker、迁移，api 照常收下存入（M1 的 `ingestions.py` 写下原件、存入记录与任务，回 202）。0002 不可回退，回滚只能恢复迁移以前的备份；新版本起不来、照文档恢复时，备份以后确认的存入就没有了，包括 ADR-039 的唯一 Markdown 原件（docs/22 第 4 节：正文原件不可丢）。
+- **修复（`0d1d42bc`，合同）：** ADR-067 第 5 条与 docs/21 第 8 节改为：先停掉 api 与所有 worker、等 worker 退出，这以后没有写入；再照 docs/22 第 3 节备份（服务已经停着，最后一步不恢复服务）；再 `migrate`；再启动新的 worker 与 api。旧代码在迁移以前已经停下，不在新结构上运行（docs/21 第 8 节第 4 条改写）。代价写明升级期间存入与阅读都不可用，以及新版本运行以后再回滚同样丢掉其间的写入（不可回退的迁移都是这样）。
+
+**R2-F02｜旧 api 与新 worker 同时运行，撤销存入留下没人管的资源（中）。**
+- **核实：成立。** 新 worker 先建网页资源、把项置为 `processing`、再排抓取；旧 api 撤销存入时取消任务，只改还没有资源的项，不把资源移进回收站（ADR-050 第 5 条）。
+- **修复：** 同上，升级时 api 与 worker 一起停下，旧 api 不与新 worker 同时运行。
+
+**R2-F03｜还排着队的存入的用例丢掉了 `queued()` 的返回值（中）。**
+- **核实：成立。** 补排若误把还没有文章的存入也排进去，撞上非空约束（`NotNullViolation`），事务回滚，用例看到的任务仍是空的，新 worker 照样建文章，用例照样通过。
+- **用例（`6df7a690`）：** 报的个数与所有工作区新增的任务数相同（拒绝时是错误的类型名，不相等）；回收站的用例同样比较。
+
+**R2-F04｜已有任务的快照漏了列（中）。**
+- **核实：成立。** 快照没有 `max_attempts`、`priority`、`ingestion_id`、`item_id`、`created_at`、`updated_at`。
+- **用例：** 快照取整行（`to_jsonb(j)`），每一列都比较。
+
+**R2-F05｜测试库的复原靠被测的 `mend_authors()`（中）。**
+- **核实：成立。** 两个经 Alembic 的用例在 `finally` 里用 `v0002.mend_authors()` 写回约束；它被改成什么也不做时，会话共用的测试库留下 M1 的约束、版本却回到 `0002`，污染后面的用例与变异结果；它抛错时，同一个事务里删触发器的语句也一起回滚。
+- **用例：** 复原改用测试自己的语句（`put_right`）：删掉故障的触发器与函数，用固定的语句写回 ADR-065 的约束，版本回到 `0002`，每一步单独提交。用例开头先确认库是 ADR-065 的约束、版本 `0002`（复原写回的就是它）。
+
+**两条后续建议：** 第 11、13 片最终版合入以后重跑本片的回归，已在计划里；同一工作区两篇 Markdown 相同的生成文章分别补排，记在后续。
+
+**修复以后的检查（`t007s14-r3/fix-check-6df7a690/`，在 `6df7a690` 的分离检出里，每步一个有内存上限的作用域，2026-12-19 02:48–02:53 UTC）：**
+- 本片的迁移用例、运行时角色的用例与库的验收文件（`-W error`）50 个通过；
+- `mypy`（不带路径，149 个源文件）、`ruff check`、`ruff format --check` 通过；
+- manifest（288 个文件）、db（32 个）两档 PASS，`gen_docs.py --check` 一致，`check_contract_adr.py` 通过；
+- docs 档只有已知的 1 个失败（`test_checkpoints_and_agent_state`：分支的授权文件与现在的 main 不同，要先合入 main；与本片无关）；
+- 跑完工作区干净。
+
+**变异体（判定脚本 `t007s14-r3/mutants-judged.py`，照所有者的规则）：** 本片的 19 个、第 1 轮的 6 个，加本轮的 5 个（`t007-mutants/mutants-t007s14-r2.py`：还没有文章的存入也排、已有的任务改尝试上限、改优先级、挂回存入、第一步什么也不做），每次跑整份 `tests/security/test_migration_0002.py`（`-W error -rf`），4 GiB 内存上限。在 `6df7a690` 上（`fix-check-6df7a690/mutants.log`）：未变异 10 个通过；29 个以断言杀死，1 个无效。
+- **无效的那个是变异体写错了：** “还没有文章的存入也排”把任务写在文章的工作区里，没有文章时它为空，行级安全先拒绝（`InsufficientPrivilege`），轮不到约束。照审核说的情形改写（`t007-mutants/mutants-t007s14-r2b.py`：任务在存入的工作区，文章的 id 为空，去重键为空，撞非空约束），单独判（`t007s14-r3/mutants-judged-r2b.py`，日志 `fix-check-6df7a690-r2b.log`）：以断言杀死，杀死它的正是本轮改的用例（`('NotNullViolation', []) == (0, [])`）。
+- “第一步什么也不做”只让两个经 Alembic 的用例失败，排在它们后面的用例照常通过：测试库由测试自己的语句复原（R2-F05）。
+
+本轮没有改产品代码；`tests/security/test_migration_0002.py` 加 52 行、删 22 行，ADR、`docs/21`、`docs/29` 与 `MANIFEST.json` 共加 28 行、删 21 行（`git diff --numstat b9cd1ed8..6df7a690`）。
+
+各文件的 SHA-256（`reports/runtime/` 下）：
+
+```
+ed854f02f284984a028d3f9ad95c38b0267ed77359e71a7572aad92c0be47169  t007s14-r2/r2-review.json
+2e34f2b8ddf860e975b1ca81d679b04e551acfcb3166bc36316766805f753d46  t007s14-r2/t007s14-r2.sh
+1c2408a474230aa6980a86b92447f6503c5527d764b970511627c58dfb693c81  t007-mutants/mutants-t007s14-r2.py
+4939b6fb98a21b88ca9ae9fef4d0fed71aa0504d2d67710e296e43af9d22ac97  t007-mutants/mutants-t007s14-r2b.py
+aa7ef6d67f3af529157dd941dcd23e70d66114151652ff20ac3e31293fcf7393  t007s14-r3/mutants-judged.py
+968c4cdf1e0c707a0cd76cb72f9cf409ede22e862a1e43bf3d11ee139cee18a9  t007s14-r3/mutants-judged-r2b.py
+e74a2720117164e2d13f9191933d9e626d73d83692575d6d50abf6f0392ab2e9  t007s14-r3/fix-check.sh
+fb64dc519441bf786ed0fe59bdca951fedc7bfc17271e9ef31aa7efe8e16c31d  t007s14-r3/run-next.sh
+3213334fc447fc078cdf24a9f507f8b4f30869b56aead984ed4b7ffcf1398a95  t007s11-r3/capped.sh
+6cf895d7f125d15103445a016996b4a6fb0b2fc4bb1ab01ca2e47978f413135b  t007s14-r3/fix-check-6df7a690/contract-adr.out
+fd01fabb05879ed27bbbdffdeb49178b92cfb42fd301063c0e3d033ce5083431  t007s14-r3/fix-check-6df7a690/format.out
+0e5b7e4bf090d3151a1bf32abbf57a99214d0ae47241567021cd7b293440a877  t007s14-r3/fix-check-6df7a690/gen-docs.out
+e0af688633fd8ea885ae820bfb137eff21a7e6cb34c05c6d99f300b9af2b9a98  t007s14-r3/fix-check-6df7a690/migration-and-db-tests.out
+e0882189711bb25ec70ba990a19f0fd4a9bc195cd7cd2484ec95ec37251d583c  t007s14-r3/fix-check-6df7a690/mypy.out
+82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18  t007s14-r3/fix-check-6df7a690/ruff.out
+dba3389b63372bdea9134b06daa01c13a4c8077d0121fee6374390d8ef502cee  t007s14-r3/fix-check-6df7a690/verify-db.out
+f4b835d6d5597c87cba0c730d14424b3d769cca75797729ce337d47c4cfc784f  t007s14-r3/fix-check-6df7a690/verify-docs.out
+8604b60860d08f72ecd591c79c2f5a6ec7c041be9a77f196bfbf9148cc13598c  t007s14-r3/fix-check-6df7a690/verify-manifest.out
+76ed26e90545e7c5460cb1eb2340c93b08c960b7fc898019bc10c9f1a1863923  t007s14-r3/fix-check-6df7a690/exits.txt
+9dcf87adbf89d6b802cae03e324c5edc42570c764a8ae6c2834779ad014b5d5f  t007s14-r3/fix-check-6df7a690/head.txt
+5ecb112d4e710ea8dc336031ee94ad3aaced6788e67c8f7bde35cf3af4834daf  t007s14-r3/fix-check-6df7a690/mutants.log
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  t007s14-r3/fix-check-6df7a690/status-after.txt
+5f60844c71408ecc4a789b8e95ec9c5f41d27ab109f837b6c2d079f508429813  t007s14-r3/fix-check-6df7a690-r2b.log
+```
