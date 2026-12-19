@@ -347,3 +347,49 @@
 数据：本轮高、中级 3 条（前三轮 6、4、4 条），误报 0 条，修复带进来的新问题 0 条。
 
 **后续待办**（第 4 轮的 follow_ups）：R006 的发布证明门禁是 G3，本片的测试在 `tests/security`，由 G6 执行。R006 完成时（图片归档等其余部分），要确认 G3 的集成证据也覆盖原站失效以后读正文。
+
+### 第 5 轮（受审 `fb85282b`）：0 高 2 中 1 低，不通过
+
+审核者 Codex `gpt-6.3-astra`，推理 xhigh。`review.json` 的 SHA-256 是 `9bab112fbf89409f7477d6a42b1a5b39a8572112981ef674261637010ef15eea`，`codex.log` 的是 `88967a3019484e8cf3e2e4ae91e129112bbad4efab11a57a0a97a21b0edb1ffe`，副本都在 `reports/runtime/t006s8-port/r5-review/`。
+
+3 条逐条核实，都成立。
+
+| 编号 | 级别 | 意见 | 处理 |
+| --- | --- | --- | --- |
+| R5-01 | 中 | 样本都是平铺的块，看不出丢了块里的块；也看不出把没有块的版本当成“还没有版本” | 已修复，两个用例：<br>- 引用里有段落与图片的网页（`test_extract_job.PICTURED`）：先确认嵌套，再整份读回。<br>- 什么也读不出的网页：抽取任务照样写下 `blocks` 为空的版本（实测如此），照原样读到，不是 404。 |
+| R5-02 | 中 | 没有测同时给 `version_id` 与 `format` 的请求（docs/07 第 4 节的写法） | 已修复：<br>- `version_id` 加 `format=ast` 读到那个版本；<br>- 加 `format=markdown` 仍是相同的 422，带 `no-store`。 |
+| R5-03 | 低 | 读不写东西的用例只比较了另一版的标题 | 已修复：比较整份文档。 |
+
+修复提交：`0d49e7b7`，只改测试（`tests/security/test_content_api.py`，31 个用例）。
+
+**检查**，`0d49e7b7` 的树上都通过：
+- 31 个用例（`-W error`）；
+- 不带路径的 mypy、ruff、format。
+
+**变异测试**，判定同上。本轮 4 个变异体：
+- 块里的块丢掉；
+- 没有块的版本当成没有版本；
+- 给了 `format` 时不看 `version_id`；
+- 指定版本时 markdown 照 ast 读。
+
+| 运行 | 结果 |
+| --- | --- |
+| 修复前：本轮名单单独跑，测试是 `fb85282b` 的（分离的检出） | 4 个都存活，两条中级意见都由此得到证实 |
+| 修复后：`0d49e7b7` 上 15 + 11 + 5 + 5 + 5 + 4，共 45 个 | 全部因断言失败被杀死 |
+
+| 文件 | SHA-256 |
+| --- | --- |
+| `r5-tests.out` | `ec1f37613d148abb1ed7221994af068d4f8725368c2877bed2d1085c6e0ca302` |
+| `r5-lint-mypy.out` | `4c4a665426bd7e2c31c03fe0525ff1f36866379468f399322f0e59d63cd7d4f7` |
+| `r5-lint-ruff.out` | `82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18` |
+| `r5-lint-format.out` | `964318833f36fc4b46ef2579d502bee6dacc9e35a11a75f619e781887df03cb9` |
+| 名单 `mutants-t006s8-r5.py` | `b94096876a51d05712d1b28a7411083a95a5552000900d25d0525f33e0611f86` |
+| 运行脚本 `mutants-judged-7.py` | `2cafe887ef0ed277be68ea672969fb4d87d78cd2e29b56940910052ed66cf955` |
+| 修复前 `mutants-r5-before-fb85282b.log` | `8508f15c8964793b0970f6c5a4886889313671e8e3620aff4fbfce6bc2c336d9` |
+| 修复后 `mutants-0d49e7b7.log` | `e91ab181b304e9f69339a6de7d5d9bc9522e4bc6e2183c53ade15cf079153be6` |
+
+数据：本轮高、中级 2 条（前四轮 6、4、4、3 条），误报 0 条，修复带进来的新问题 0 条。
+
+**后续待办**（第 5 轮的 follow_ups）：
+- 合同没有规定同名的查询参数重复出现时怎么处理（`version_id`、`format` 各给两次），以后统一定。
+- Markdown 导出那一片交付时，把本片“`format=markdown` 是 422”的验收换掉（ADR-069 第 4 条）。
