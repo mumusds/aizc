@@ -87,8 +87,10 @@ def _math(state: StateInline, silent: bool) -> bool:
     or digit after it, else there is no formula here (a closing `$` that is not valid is not looked past, so a scan
     ends at the next `$`). A formula of blank TeX, or one holding `</script` or `<!--` (no TeX does; they would end or
     change the script it is written as, _as_script), is text as written, its dollars with it: its closing ones open
-    nothing; but raw HTML that begins in it and ends past its closing dollar is raw HTML whole, the text before it
-    (_html_past, R6-F01)."""
+    nothing. Raw HTML that begins between the dollars and ends past the closing one makes no formula of them, the
+    blank or refused TeX's (R6-F01) and any other's alike (R7-F01: `$HOME。<span title="US$，![图](u)">` would end a
+    formula in the attribute and read the tag's second half as Markdown, an image): the text is to where the HTML
+    begins, the HTML raw HTML whole (_html_past)."""
     src, at, last = state.src, state.pos, state.posMax
     if src[at] != "$":
         return False
@@ -109,13 +111,12 @@ def _math(state: StateInline, silent: bool) -> bool:
         if close == -1 or src[close - 1].isspace() or (after.isascii() and after.isalnum()):
             return False
         end = close + 1
-    tex = src[start:close]
-    if tex.strip() and not SCRIPT_END.search(tex):
+    tex, html = src[start:close], _html_past(state, start, close)
+    if html == -1 and tex.strip() and not SCRIPT_END.search(tex):
         if not silent:
             token = state.push(MATH, "script", 0)
             token.content, token.markup, token.meta = tex, src[at:start], {"display": display}
     else:
-        html = _html_past(state, start, close)
         end = end if html == -1 else html
         if not silent:
             state.push("text", "", 0).content = src[at:end]
@@ -124,11 +125,12 @@ def _math(state: StateInline, silent: bool) -> bool:
 
 
 def _html_past(state: StateInline, start: int, close: int) -> int:
-    """Where raw HTML (an inline tag or comment, as the html_inline rule takes it) begins that starts in a refused
-    formula's TeX (from `start`) and ends past its closing dollar (at `close`), or -1 (R6-F01): the formula's text
-    stops there, and the HTML is whole, as text (ADR-064 point 1); `$HOME。<!-- 标价为 US$，![图](u) -->` would
-    otherwise end its text at `US$` and read the comment's second half as Markdown, an image. HTML that ends within the
-    TeX is text in it either way. The state's position is left where the search ended: the caller sets it."""
+    """Where raw HTML (an inline tag or comment, as the html_inline rule takes it) begins that starts between a
+    formula's dollars (its TeX from `start`) and ends past its closing dollar (at `close`), or -1 (R6-F01, R7-F01):
+    there is no formula, its text stops there, and the HTML is whole, as text (ADR-064 point 1);
+    `$HOME。<!-- 标价为 US$，![图](u) -->` would otherwise end its text at `US$` and read the comment's second half as
+    Markdown, an image, as would `$HOME。<span title="US$，![图](u)">` a formula. HTML that ends within the TeX is TeX,
+    or text in what is no formula. The state's position is left where the search ended: the caller sets it."""
     src = state.src
     at = src.find("<", start, close)
     while at != -1:

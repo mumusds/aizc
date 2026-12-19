@@ -367,6 +367,12 @@ def math(start: int, end: int, tex: str) -> dict[str, Any]:
         ("$a <b <!-- c$ ![图](https://e.org/p.png) --> 后",
          [("paragraph", "$a <b <!-- c$ ![图](https://e.org/p.png) --> 后", {})]),
         ("$<!-- 注 --> *强调*$ 后", [("paragraph", "$<!-- 注 --> *强调*$ 后", {})]),
+        ('路径 $HOME。<span title="US$，![图](https://e.org/p.png)">正文</span>',
+         [("paragraph", '路径 $HOME。<span title="US$，![图](https://e.org/p.png)">正文</span>', {})]),
+        ('路径 $$HOME。<span title="US$$，![图](https://e.org/p.png)">正文</span> 与 $x$',
+         [("paragraph", '路径 $$HOME。<span title="US$$，![图](https://e.org/p.png)">正文</span> 与 x',
+           {"marks": [math(67, 68, "x")]})]),
+        ("$x <b>$ 后", [("paragraph", "x <b> 后", {"marks": [math(0, 5, "x <b>")]})]),
         ("$$\n- a\n\n$$",
          [("paragraph", "$$", {}), ("list", "", {"ordered": False}), ("list_item", "a", {}), ("paragraph", "$$", {})]),
     ],
@@ -383,6 +389,8 @@ def math(start: int, end: int, tex: str) -> dict[str, Any]:
          "a comment begun in what is no formula, ended past its closing dollar",
          "the same between double dollars",
          "a tag not ended before the comment", "a comment ended within what is no formula",
+         "a tag begun in a formula, ended past its closing dollar", "the tag between double dollars",
+         "a tag ended at the closing dollar: TeX",
          "a blank line: no display math"],
 )  # fmt: skip
 def test_math_between_dollars_is_a_formula_its_tex_as_written(
@@ -393,7 +401,9 @@ def test_math_between_dollars_is_a_formula_its_tex_as_written(
     math ends the paragraph before it and starts no list or quote; dollars that make no formula are text, and a
     closing dollar that is not valid ends the search for one. A comment begun in what is no formula and ended past
     its closing dollar is a comment whole, as text: the image written in it is no image (R6-F01); one ended within it
-    leaves the rest of it text as written, its stars no emphasis."""
+    leaves the rest of it text as written, its stars no emphasis. A tag begun in what would be a formula and ended
+    past its closing dollar makes none: the tag is whole, as text, the image in its attribute no image (R7-F01); a tag
+    ended within the TeX, at its closing dollar too, is TeX."""
     assert every(markdown) == expected
 
 
@@ -531,8 +541,9 @@ a|b
     [
         (TOKENS, 82, ["heading", "paragraph", "image", "list", "quote", "table", "paragraph"]),
         ("*a* " * 10 + "![图](x)", 45, ["paragraph", "image"]),
+        ("|a|\n|-|\n|x|x", 22, ["table"]),
     ],
-    ids=["blocks, inline content and descriptions", "an image after text"],
+    ids=["blocks, inline content and descriptions", "an image after text", "a row's cell past its header's"],
 )
 def test_the_tokens_the_parser_makes_are_counted_up_to_their_bound(
     monkeypatch: pytest.MonkeyPatch, markdown: str, count: int, kinds: list[str]
@@ -542,7 +553,7 @@ def test_the_tokens_the_parser_makes_are_counted_up_to_their_bound(
     its blocks', its inline content's, an image's description's (one in another's too) and the last one made, are
     counted once each: up to TOKENS_MAX the document is converted, one more and it is refused. The tokens made
     (env["made"]) are the parsed document's, each one's children too; for an image after text, trying its description
-    counts none again (R6-F03)."""
+    counts none again (R6-F03); a row's cell past its header's is three, counted before it is added (R7-F02)."""
     bound = converting.TOKENS_MAX
     monkeypatch.setattr(converting, "TOKENS_MAX", 10**9)
     env: dict[str, Any] = {}

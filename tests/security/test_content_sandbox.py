@@ -959,7 +959,7 @@ def test_markdown_whose_tables_would_outgrow_the_child_as_they_are_parsed_is_ref
     assert code == "AST_LIMIT_EXCEEDED"
 
 
-# A table of 10 columns and 22,000 rows of one-letter cells: 220,010 cells, within CELLS_MAX (440,042 characters)
+# A table of 10 columns and 22,000 rows of one-letter cells: 220,010 cells, within CELLS_MAX (440,041 characters)
 TABLE_AT_THE_BOUND = "|".join("h" * 10) + "\n" + "|".join("-" * 10) + "\n" + ("|".join("a" * 10) + "\n") * 22_000 + "\n"
 
 
