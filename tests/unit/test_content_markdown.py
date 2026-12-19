@@ -366,6 +366,7 @@ def math(start: int, end: int, tex: str) -> dict[str, Any]:
          [("paragraph", "$$a <!-- b $$ ![图](https://e.org/p.png) --> 与 x", {"marks": [math(46, 47, "x")]})]),
         ("$a <b <!-- c$ ![图](https://e.org/p.png) --> 后",
          [("paragraph", "$a <b <!-- c$ ![图](https://e.org/p.png) --> 后", {})]),
+        ("$<!-- 注 --> *强调*$ 后", [("paragraph", "$<!-- 注 --> *强调*$ 后", {})]),
         ("$$\n- a\n\n$$",
          [("paragraph", "$$", {}), ("list", "", {"ordered": False}), ("list_item", "a", {}), ("paragraph", "$$", {})]),
     ],
@@ -381,7 +382,7 @@ def math(start: int, end: int, tex: str) -> dict[str, Any]:
          "a closing dollar after an escaped backslash", "blank TeX", "what would end the script",
          "a comment begun in what is no formula, ended past its closing dollar",
          "the same between double dollars",
-         "a tag not ended before the comment",
+         "a tag not ended before the comment", "a comment ended within what is no formula",
          "a blank line: no display math"],
 )  # fmt: skip
 def test_math_between_dollars_is_a_formula_its_tex_as_written(
@@ -391,7 +392,8 @@ def test_math_between_dollars_is_a_formula_its_tex_as_written(
     block) whose TeX is as written: not read as Markdown (no emphasis, no escapes), its spaces not folded; display
     math ends the paragraph before it and starts no list or quote; dollars that make no formula are text, and a
     closing dollar that is not valid ends the search for one. A comment begun in what is no formula and ended past
-    its closing dollar is a comment whole, as text: the image written in it is no image (R6-F01)."""
+    its closing dollar is a comment whole, as text: the image written in it is no image (R6-F01); one ended within it
+    leaves the rest of it text as written, its stars no emphasis."""
     assert every(markdown) == expected
 
 
@@ -458,17 +460,25 @@ def test_a_line_that_starts_another_block_is_no_table_s_header(
     assert every(markdown) == blocks
 
 
+@pytest.mark.parametrize(
+    ("markdown", "texts"),
+    [
+        ("a|b|c\n-|-|-\n|\n\n前|后\n-|-\n1|2|3|4", ["a\tb\tc\n\t\t", "前\t后\n1\t2\t3\t4"]),
+        ("前|后\n-|-\n1|2|3|4\n\na|b|c|d|e|f\n-|-|-|-|-|-", ["前\t后\n1\t2\t3\t4", "a\tb\tc\td\te\tf"]),
+    ],
+    ids=["the last cell one past its row's header's", "the last cell a header's, its table of no rows"],
+)
 def test_tables_with_more_cells_in_all_than_an_answer_holds_are_refused_as_they_are_parsed(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, markdown: str, texts: list[str]
 ) -> None:
     """R5-F02: the table rule fills a short row with empty cells (up to 65536 a table), so a short document can be
     made of more tokens than the child's memory holds before any of its HTML is counted. The cells of all the
     document's tables, those filled in and those past the header's too, are counted as each table is parsed; past
     CELLS_MAX, as many as an answer holds (a cell of a table of data is at least CELL_SKELETON bytes of it outside its
-    strings), the document is refused while it is parsed. Here 3 + 3 filled in, then 2 + 2 + 2 past the header's."""
+    strings), the document is refused while it is parsed. Here twelve cells in two tables, the one past the bound
+    either one past its row's header's (counted before the row's are added; 3 + 3 filled in before, 2 + 2 + 2 past the
+    header's) or one of a header (counted once its table is made: a table of no rows has no row to count it at)."""
     from app.content import child
-
-    markdown = "a|b|c\n-|-|-\n|\n\n前|后\n-|-\n1|2|3|4"
 
     def parsed() -> Any:
         try:
@@ -487,7 +497,7 @@ def test_tables_with_more_cells_in_all_than_an_answer_holds_are_refused_as_they_
     monkeypatch.setattr(converting, "CELLS_MAX", 11)
     assert [bound, at_the_bound, parsed(), outcome()] == [
         child.SKELETON_MAX // extract.CELL_SKELETON,
-        [12, ["a\tb\tc\n\t\t", "前\t后\n1\t2\t3\t4"]],
+        [12, texts],
         "refused: AST_LIMIT_EXCEEDED",
         "refused: AST_LIMIT_EXCEEDED",
     ]
