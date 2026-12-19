@@ -150,8 +150,7 @@ def test_a_generated_save_queues_its_markdown_job_and_the_job_makes_the_article_
         None,
         hashlib.sha256(MARKDOWN.encode()).hexdigest(),
     )
-    assert (parser, line) == (markdowning.PARSER_VERSION, "rules/1")
-    assert parser.startswith("markdown/1 markdown-it-py/")
+    assert (parser, line) == ("markdown/1 markdown-it-py/4.3.0", "rules/1")  # R2-F03: as written, the locked library's
     assert {key: made[key] for key in ("schema_version", "title", "language", "source")} == {
         "schema_version": "1.0", "title": TITLE, "language": "",
         "source": {"kind": "ai_generated", "url": None, "author": "configured-model", "published_at": None,
@@ -196,8 +195,14 @@ def test_with_no_producer_the_version_has_no_author(
         (" 题 目 ", "正文", "题 目"),
         (" ", "正文\n\n## 第一个标题", "第一个标题"),
         (" ", "```\n\n  第一行  \n第二行\n```", "第一行"),
+        (" ", "***\n\n![](a.png)\n\n  第二块的字  ", "第二块的字"),
     ],
-    ids=["the title given, collapsed", "else the first heading", "else the first line of the first text"],
+    ids=[
+        "the title given, collapsed",
+        "else the first heading",
+        "else the first line of the first text",
+        "else that of the first block with text",
+    ],
 )
 def test_the_version_s_title(
     saver: Saver, agent: Agent, run: Callable[..., None], given: str, markdown: str, title: str
@@ -261,6 +266,10 @@ def resource_row(saver: Saver, resource: Any) -> list[tuple[Any, ...]]:
            WHERE id = %s""",
         resource,
     )
+
+
+def another_state(saver: Saver, resource: Any) -> None:
+    admin(saver, "UPDATE resources SET processing_state = 'processing' WHERE id = %s", resource)
 
 
 def gone(saver: Saver, resource: Any) -> None:
@@ -407,19 +416,21 @@ def test_an_administrator_s_retry_of_a_failed_conversion_makes_the_article_ready
 
 @pytest.mark.parametrize(
     "change",
-    [None, no_longer_generated, no_longer_an_article],
-    ids=["as it was", "no longer generated", "no longer an article"],
+    [None, user_version, no_longer_generated, no_longer_an_article, another_state],
+    ids=["as it was", "a version there", "no longer generated", "no longer an article", "no longer partial"],
 )
 def test_the_last_lease_run_out_fails_only_a_generated_article_with_no_version(
     saver: Saver, agent: Agent, run: Callable[..., None], engine: Engine, change: Callable[[Saver, Any], None] | None
 ) -> None:
     """R1-F04, R1-F12: the job's last lease run out, the reaper fails it (lease_expired), and the article with it while
-    it is still a generated article with no version; one changed meanwhile is left as it is."""
+    it is still a partial generated article with no version; one changed meanwhile (R2-F06: a version made current,
+    no longer generated, no longer an article, no longer partial) is left as it is, its whole row."""
     ingestion = save(agent)
     run(converts_run=0)
     resource = article_of(saver, ingestion)[0]
     if change is not None:
         change(saver, resource)
+    left = resource_row(saver, resource)
     ws = uuid.UUID(str(saver.account.workspace_id))
     claimed = jobs.claim(engine, ws, [markdowning.MARKDOWN])
     assert claimed is not None
@@ -427,7 +438,10 @@ def test_the_last_lease_run_out_fails_only_a_generated_article_with_no_version(
           claimed.id)  # fmt: skip
     jobs.reap(engine, ws)
     assert (job_of(saver)[0], job_of(saver)[2]) == ("failed", jobs.LEASE_EXPIRED)
-    assert resource_row(saver, resource)[0][2:4] == ("failed" if change is None else "partial", None)
+    if change is None:
+        assert resource_row(saver, resource)[0][2:4] == ("failed", None)
+    else:
+        assert resource_row(saver, resource) == left
 
 
 @pytest.mark.parametrize(
@@ -456,8 +470,8 @@ def test_a_save_without_its_markdown_fails_the_job(
 
 @pytest.mark.parametrize(
     "change",
-    [user_version, no_longer_generated, no_longer_an_article],
-    ids=["a version made", "no longer generated", "no longer an article"],
+    [user_version, no_longer_generated, no_longer_an_article, another_state],
+    ids=["a version made", "no longer generated", "no longer an article", "no longer partial"],
 )
 def test_a_failed_conversion_leaves_an_article_changed_meanwhile_as_it_is(
     saver: Saver,
@@ -466,8 +480,9 @@ def test_a_failed_conversion_leaves_an_article_changed_meanwhile_as_it_is(
     monkeypatch: pytest.MonkeyPatch,
     change: Callable[[Saver, Any], None],
 ) -> None:
-    """R1-F04: while the child ran, the article got a body, or stopped being a generated article; the conversion that
-    fails leaves it partial, not failed: it is no longer the job's to fail."""
+    """R1-F04: while the child ran, the article got a body, stopped being a generated article, or (R2-F06) left the
+    partial state; the conversion that fails leaves it as the change did, not failed: it is no longer the job's to
+    fail."""
     ingestion = save(agent, markdown=DEEP)
     run(converts_run=0)
     resource = article_of(saver, ingestion)[0]
@@ -480,7 +495,7 @@ def test_a_failed_conversion_leaves_an_article_changed_meanwhile_as_it_is(
     monkeypatch.setattr(sandbox, "run", meanwhile)
     run()
     assert job_of(saver)[:3] == ("failed", 1, "AST_LIMIT_EXCEEDED")
-    assert resource_row(saver, resource)[0][2] == "partial"
+    assert resource_row(saver, resource)[0][2] == ("processing" if change is another_state else "partial")
     assert [row[1] for row in versions(saver)] == (["user"] if change is user_version else [])
 
 
@@ -569,7 +584,7 @@ def test_a_title_from_the_text_is_at_most_a_title_s_bound(saver: Saver, agent: A
     made = saver.rows(
         "SELECT canonical_ast->>'title' FROM content_versions WHERE workspace_id = %s", saver.account.workspace_id
     )
-    assert made == [("甲" * markdowning.TITLE_MAX,)]
+    assert made == [("甲" * 500,)]  # R2-F07: ADR-066's bound as written
 
 
 def test_a_folded_promotion_is_kept_in_the_version(saver: Saver, agent: Agent, run: Callable[..., None]) -> None:
@@ -903,8 +918,8 @@ def test_the_article_is_never_dated_before_what_its_write_back_waited_for(
     saver: Saver, agent: Agent, run: Callable[..., None], ends: str
 ) -> None:
     """R1-F07: the write-back waits for the article's row, which another transaction holds and dates; the article's
-    updated_at is never before that date: it is taken once the row is locked, with its version and when the
-    conversion fails for good."""
+    updated_at is after that date (R2-F05: after, not the same: a write-back that left the time as it was would keep
+    that date): it is taken once the row is locked, with its version and when the conversion fails for good."""
     ingestion = save(agent) if ends == "with its version" else save(agent, markdown=DEEP)
     run(converts_run=0)
     resource = article_of(saver, ingestion)[0]
@@ -917,4 +932,155 @@ def test_the_article_is_never_dated_before_what_its_write_back_waited_for(
     assert dated is not None
     conversion.finish()
     ((state, changed),) = saver.rows("SELECT processing_state, updated_at FROM resources WHERE id = %s", resource)
-    assert (state, changed >= dated[0]) == ("ready" if ends == "with its version" else "failed", True)
+    assert (state, changed > dated[0]) == ("ready" if ends == "with its version" else "failed", True)
+
+
+def test_a_write_back_that_raised_once_the_lease_was_lost_writes_nothing(
+    saver: Saver, agent: Agent, run: Callable[..., None], engine: Engine
+) -> None:
+    """R2-F01: the version there is used; its write-back waits for that version's row, which another transaction holds
+    and rejects; the heartbeat finds the lease lost meanwhile, and the write-back then raises (the version no longer
+    validated): the worker writes nothing, not even at the job's last attempt (no handler_error, the article not
+    failed)."""
+    ingestion = save(agent)
+    run()
+    ((version, *_),) = versions(saver)
+    resource = article_of(saver, ingestion)[0]
+    admin(saver, "UPDATE resources SET current_version_id = NULL, processing_state = 'partial' WHERE id = %s", resource)
+    queued_again(saver)
+    admin(saver, "UPDATE jobs SET attempt = max_attempts - 1 WHERE workspace_id = %s AND type = 'markdown'",
+          saver.account.workspace_id)  # fmt: skip
+    events: list[threading.Event] = []
+
+    def handled(claimed: jobs.Claimed, lost: threading.Event) -> worker.Outcome:
+        events.append(lost)
+        return markdowning.run(engine, claimed, lost)
+
+    handlers = {markdowning.MARKDOWN: worker.Handler(handled)}
+    with saver.db.admin() as holder, holder.transaction():
+        holder.execute("UPDATE content_versions SET status = 'rejected' WHERE id = %s", (version,))
+        conversion = behind(saver, holder, lambda: worker.cycle(engine, handlers, timedelta(seconds=30)))
+        events[0].set()  # the worker's own event: its heartbeat finds the lease lost
+    conversion.finish()
+    assert (job_of(saver)[:3], article_of(saver, ingestion)[1:3]) == (("running", 3, None), ("partial", None))
+
+
+OTHER_VERSION = """INSERT INTO content_versions(workspace_id, resource_id, canonical_ast, content_hash, source_hash,
+                                                parser_version, pipeline_version, status, author_kind)
+                   SELECT workspace_id, id, '{"language": "fr"}'::jsonb, repeat('0', 64), %s, %s, %s, %s, 'ai'
+                   FROM resources WHERE id = %s RETURNING id"""
+
+
+@pytest.mark.parametrize("status", ["validated", "rejected"])
+@pytest.mark.parametrize("differs", ["Markdown", "parser", "pipeline"])
+def test_a_version_of_other_markdown_parser_or_pipeline_is_neither_used_nor_in_the_way(
+    saver: Saver, agent: Agent, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch, differs: str, status: str
+) -> None:
+    """R2-F03: a version of the article that differs from the Markdown's in one of the three (its source hash, its
+    parser, its pipeline: an earlier parser's, say), validated or rejected, is not the version of this Markdown,
+    parser and pipeline: not used, and not in the way. The child converts the Markdown, and the version written is
+    made current; the other is left as it was."""
+    ingestion = save(agent)
+    run(converts_run=0)
+    resource = article_of(saver, ingestion)[0]
+    key = {
+        "Markdown": (hashlib.sha256(b"# other").hexdigest(), markdowning.PARSER_VERSION, markdowning.PIPELINE_VERSION),
+        "parser": (hashlib.sha256(MARKDOWN.encode()).hexdigest(), "markdown/1 markdown-it-py/0.0.1", "rules/1"),
+        "pipeline": (hashlib.sha256(MARKDOWN.encode()).hexdigest(), markdowning.PARSER_VERSION, "rules/0"),
+    }[differs]
+    with saver.db.admin() as su:
+        found = su.execute(OTHER_VERSION, (*key, status, resource)).fetchall()
+    assert len(found) == 1
+    ((other,),) = found
+    calls = counted(monkeypatch)
+    run()
+    assert (calls, job_of(saver)[:3]) == (["markdown"], ("succeeded", 1, None))
+    made = [row for row in versions(saver) if row[0] != other]
+    assert [(row[1], row[2], row[4], row[5], row[6]) for row in made] == [
+        ("ai", "validated", hashlib.sha256(MARKDOWN.encode()).hexdigest(), markdowning.PARSER_VERSION, "rules/1")
+    ]
+    assert article_of(saver, ingestion)[1:3] == ("ready", made[0][0])
+    left = saver.rows(
+        "SELECT status, source_hash, parser_version, pipeline_version FROM content_versions WHERE id = %s", other
+    )
+    assert left == [(status, *key)]
+
+
+def test_an_article_s_language_is_kept_when_its_version_has_none(
+    saver: Saver, agent: Agent, run: Callable[..., None]
+) -> None:
+    """R2-F05: the version's language empty (the Markdown says none), the article keeps the language it had."""
+    ingestion = save(agent)
+    run(converts_run=0)
+    resource = article_of(saver, ingestion)[0]
+    admin(saver, "UPDATE resources SET content_language = 'fr' WHERE id = %s", resource)
+    run()
+    ((version, *_),) = versions(saver)
+    ((language,),) = saver.rows("SELECT canonical_ast->>'language' FROM content_versions WHERE id = %s", version)
+    assert (language, article_of(saver, ingestion)[1:3], article_of(saver, ingestion)[5]) == (
+        "",
+        ("ready", version),
+        "fr",
+    )
+
+
+MARKDOWN_REFUSED = """CREATE OR REPLACE FUNCTION test_markdown_refused() RETURNS trigger LANGUAGE plpgsql
+                      AS $$ BEGIN RAISE EXCEPTION 'refused by the test'; END $$"""
+REFUSE_MARKDOWN = """CREATE TRIGGER test_markdown_refused BEFORE INSERT ON jobs FOR EACH ROW
+                     WHEN (NEW.type = 'markdown' AND NEW.workspace_id = '{workspace}'::uuid)
+                     EXECUTE FUNCTION test_markdown_refused()"""
+NO_MARKDOWN_REFUSAL = (
+    "DROP TRIGGER IF EXISTS test_markdown_refused ON jobs",
+    "DROP FUNCTION IF EXISTS test_markdown_refused()",
+)
+
+
+def test_the_article_and_its_markdown_job_are_made_in_one_transaction(
+    saver: Saver, agent: Agent, run: Callable[..., None]
+) -> None:
+    """R2-F04: ADR-066 point 1: the save's job makes the article and queues its markdown job in one transaction; the
+    database refusing the job (a fault for this test, in this workspace only, dropped whatever happens), the article
+    is not made either: no article without its job, which another worker could take as gone."""
+    with saver.db.admin() as su:
+        su.execute(MARKDOWN_REFUSED)
+        su.execute(REFUSE_MARKDOWN.format(workspace=uuid.UUID(str(saver.account.workspace_id))))
+    try:
+        save(agent)
+        run(converts_run=0)
+        made = saver.rows(
+            """SELECT (SELECT count(*) FROM resources WHERE workspace_id = %s AND source_kind = 'ai_generated'),
+                      (SELECT count(*) FROM jobs WHERE workspace_id = %s AND type = 'markdown')""",
+            saver.account.workspace_id,
+            saver.account.workspace_id,
+        )
+    finally:
+        with saver.db.admin() as su:
+            for statement in NO_MARKDOWN_REFUSAL:
+                su.execute(statement)
+    assert made == [(0, 0)]
+
+
+HELD = """SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid = l.relation
+          WHERE l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
+            AND c.relname IN ('resources', 'ingestions', 'content_versions') AND l.pid <> pg_backend_pid()"""
+
+
+def test_the_markdown_is_converted_outside_any_transaction(
+    saver: Saver, agent: Agent, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R2-F04: ADR-066 point 2: the child converts the Markdown outside any transaction: as it is started, no session
+    holds a lock on the tables the attempt read (a transaction still open would hold one on each it read)."""
+    save(agent)
+    run(converts_run=0)
+    held: list[int] = []
+    real = sandbox.run
+
+    def seen(entry: str, data: bytes, wall_s: float) -> Any:
+        with saver.db.admin() as su:
+            row = su.execute(HELD).fetchone()
+        held.append(-1 if row is None else int(row[0]))
+        return real(entry, data, wall_s)
+
+    monkeypatch.setattr(sandbox, "run", seen)
+    run()
+    assert (held, job_of(saver)[:3]) == ([0], ("succeeded", 1, None))

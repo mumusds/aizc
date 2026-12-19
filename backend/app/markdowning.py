@@ -29,7 +29,8 @@ Markdown kept in the save. The article's time is taken once its row is locked, w
 
 The lease lost (the `lost` event: the database may still hold it), nothing is written: the attempt is dropped whatever
 it came to (an error it raised too), and a write-back that sees it last, under the locks it waited for (the job's row
-the last of them), rolls back (ADR-058 point 4, as extracting's).
+the last of them), rolls back (ADR-058 point 4, as extracting's), as does one that raises once it is lost. Once the job
+is being failed (jobs.fail), only the database's lease fences it (ADR-058's cost).
 """
 
 import hashlib
@@ -209,15 +210,28 @@ def _written(same: dict[str, Any], made: dict[str, Any], report: dict[str, Any])
 
 
 def _kept(
-    ws: UUID, resource: UUID, version: Callable[[jobs.Writes], UUID], held: Callable[[jobs.Writes], None]
+    ws: UUID,
+    resource: UUID,
+    version: Callable[[jobs.Writes], UUID],
+    held: Callable[[jobs.Writes], None],
+    lost: threading.Event,
 ) -> jobs.WriteBack:
     """The version (`version` writes or finds it) made the article's current one, when it still wants its body
-    (wanted, read under its lock); the lease checked last (held)."""
+    (wanted, read under its lock); the lease checked last (held). Whatever it raises once the heartbeat has found the
+    lease lost is LeaseLost (R2-F01: an error the worker would write as handler_error, at the last attempt failing the
+    article, though the attempt's lease is gone); an unsafe role is raised as it is."""
 
     def write(w: jobs.Writes) -> None:
-        if wanted(w.execute(LOCK_RESOURCE, {"ws": ws, "id": resource}).one_or_none()):
-            w.execute(MAKE_CURRENT, {"ws": ws, "id": resource, "version": version(w)})
-        held(w)
+        try:
+            if wanted(w.execute(LOCK_RESOURCE, {"ws": ws, "id": resource}).one_or_none()):
+                w.execute(MAKE_CURRENT, {"ws": ws, "id": resource, "version": version(w)})
+            held(w)
+        except (jobs.LeaseLost, RuntimeRoleError):
+            raise
+        except Exception as error:
+            if lost.is_set():
+                raise jobs.LeaseLost(f"lease lost; the write-back raised {type(error).__name__}") from None
+            raise
 
     return write
 
@@ -256,7 +270,7 @@ def _attempt(engine: Engine, job: jobs.Claimed, lost: threading.Event) -> worker
     if there is not None:  # made before (docs/09 section 4): used as it is, or none is made
         if there.status != "validated":
             return worker.Fail(NOT_VALIDATED)
-        return worker.Done(write=_kept(ws, resource, lambda w: _validated(w, same), held))
+        return worker.Done(write=_kept(ws, resource, lambda w: _validated(w, same), held, lost))
     data = json.dumps({"title": str(generated.get("title") or ""), "markdown": markdown}).encode("utf-8")
     try:
         found = sandbox.run("markdown", data, WALL_S)
@@ -267,7 +281,7 @@ def _attempt(engine: Engine, job: jobs.Claimed, lost: threading.Event) -> worker
         made, report = document(found, generated.get("producer"), captured_at)
     except Invalid as wrong:
         return worker.Fail(wrong.code)
-    return worker.Done(write=_kept(ws, resource, _written(same, made, report), held))
+    return worker.Done(write=_kept(ws, resource, _written(same, made, report), held, lost))
 
 
 def handler(config: AppConfig, engine: Engine | None = None) -> worker.Handler:

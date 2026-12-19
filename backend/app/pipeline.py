@@ -44,7 +44,7 @@ from uuid import UUID
 from sqlalchemy import text
 from sqlalchemy.exc import DataError, IntegrityError
 
-from app import intent, jobs, links, markdowning, worker
+from app import intent, jobs, links, worker
 from app.ai import policy
 from app.detect import LIMITS, detect_secret, names_a_key
 
@@ -540,6 +540,11 @@ def _article(
             {"ws": ws, "article": resource, "source": source},
         )
     _source(w, ws, ingestion, raw, capture, item, resource, "succeeded")
+    # Imported here, not with the others: markdowning imports extracting, which imports this module (through
+    # structuring and ai.suggest too), so imported at the top it would run before this module defines what they use
+    # (R2-F02: `import app.pipeline` on its own failed).
+    from app import markdowning
+
     markdowning.queue(w, ws, ingestion, resource, str(raw["generated_content"]["markdown"]))  # its body (ADR-066)
     return resource
 
