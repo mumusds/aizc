@@ -964,3 +964,130 @@ fc3d17f72f0787eadf7b129b5f26dbc3fdd77c10545a5985da340a34647c903c  t007s11-r7/pos
 559f272101a609a6fe9ffcca0e228cbb94660bae1cdb3ac2c71c42fed2c189d0  t007s11-r7/probe-c77e7be6/table-rows-690000.out
 d0e93add837c307646e27da3cada9076a8f1c8ab047aff03c43be221bce79f1e  t007s11-r7/probe-c77e7be6/table-rows-690000.result
 ```
+
+## 审核第 7 轮：1 高 1 中 1 低；都成立，已修（2026-12-19）
+
+审核范围 `7945d9fd..a05c4517`，模型 gpt-6.3-astra，推理强度 xhigh（`reports/runtime/t007s11-r7/r7-review.json`，启动脚本 `t007s11-r7/t007s11-r7.sh`）。审核环境是 Python 3.14.4 与 markdown-it-py 3.0.0；我在锁定的 Python 3.12 与 4.3.0 上逐条复现。高、中级意见七轮依次是 5、6、3、4、3、4、2 条，本轮减少，继续审第 8 轮。第 8 轮是规则的上限，之后不论结果如何，都只对修复差异做一次收口复核。
+
+**R7-F01｜公式仍能拆开同一段里的 HTML 标签，属性里的图片语法成了真图片（高）。**
+- **核实：在锁定的 4.3.0 上复现（`t007s11-r8/repro-r7.py`，`repro-r7-a05c4517.out`）。** `路径 $HOME。<span title="US$，![图](https://e.org/p.png)">正文</span>`：属性里的 `$` 是合法的结束符，TeX 里没有 `</script` 或 `<!--`，`_math` 直接把它当作公式，不找原始 HTML（第 6 轮的 `_html_past` 只用在不成立的公式上）。标签的后半截被当 Markdown 读，渲染出真的 `<img>`，块是段落、图片、段落。`$$` 的写法同样如此，还多出一个数学块。
+- **修复（`54f2779a` 改 ADR-064 第 1 条，`45e7000c` 改代码）：** 每个候选的公式都先找原始 HTML：有一段从两个 `$`（或 `$$`）之间开始、越过结尾的 `$` 才结束的，这里没有公式，不论 TeX 是什么。文字到那段 HTML 开始的地方为止，HTML 照（1）整段是文字，结尾的 `$` 在它里面。在 TeX 里面结束的标签照旧是 TeX。
+- **修复以后（`repro-r7-45e7000c.out`）：** 两种写法都是一段照原样的文字，没有 `<img>`。
+- **用例：** `test_math_between_dollars_is_a_formula_its_tex_as_written` 加三种：
+  - 上面那段；
+  - 同样的标签在 `$$` 之间、后面还有 `$x$`（公式照常）；
+  - `$x <b>$ 后`：标签在结尾的 `$` 前面正好结束，仍是公式，TeX 是 `x <b>`。
+
+**R7-F02｜表体多出的格子，记号少计也能通过现有的界用例（中）。**
+- **核实：在锁定的版本上复现（同一脚本）。** `|a|\n|-|\n|x|x` 做出 22 个记号，`env["made"]` 也是 22。把多出格子的记号在内存里改成每格只计 1 个，只计到 20，界设为 21 时照样放行。现有精确计数的两篇都没有多出的格子，1000 格的用例只看过了 50 就拒绝，700000 格的那篇先碰到格数界。
+- **用例（`45e7000c`）：** `test_the_tokens_the_parser_makes_are_counted_up_to_their_bound` 加上这篇（22 个记号，一张表）：界等于 22 时照常转换，21 就拒绝，`env["made"]` 等于解析出的全部记号。
+
+**R7-F03｜接近格数界的表格，注释里的字数多写了一个（低）。**
+- **核实：成立。** 按表达式求值是 440041 字。
+- **修复（`45e7000c`）：** `tests/security/test_content_sandbox.py` 的注释改成 440,041，样本与断言不变。
+
+**解析的代价：** 现在每个公式都要找一次原始 HTML。`t007s11-r8/probe-formulas.py` 在进程里测了三种很多公式的段落（`probe-formulas-45e7000c.out`），都是线性的：
+- 50000 个像标签的 `$x<i title="a$ `，750008 字，0.22 秒；
+- 100000 个 `$a<b$ `，600008 字，0.43 秒；
+- 50000 个被拒的 `$a<!--b$ `，第一个注释到结尾的 `-->` 整段是文字，450008 字，0.04 秒。
+
+**修复以前（`t007s11-r8/before/`，脚本 `t007s11-r8/run-r8.sh`）：** 在 `a05c4517`（第 7 轮审到的代码，那个记录提交不改代码）的分离检出里，换上本轮的两个用例文件（`t007s11-r8/*.r7.py`，取自 `45e7000c`），2 个失败、300 个通过，都以断言失败，都是 R7-F01 的：
+- `a tag begun in a formula, ended past its closing dollar`；
+- `the tag between double dollars`。
+
+`$x <b>$ 后` 与 R7-F02 的 22 个记号在旧代码上就成立（用例的缺口），它们的作用由变异体说明。跑完两个文件改回，工作区干净。
+
+**修复以后（`t007s11-r8/postfix-45e7000c/`，分离检出，每步一个有内存上限的作用域，2026-12-19 10:24–10:26 UTC）：**
+- 两个用例文件 302 个通过；`tests/unit` 与 `tests/contract` 2116 个通过；
+- `mypy`（不带路径，145 个源文件）、`ruff check`、`ruff format --check`（147 个文件）通过；
+- manifest（288 个文件）、reference（413）、db（31）三档 PASS，`gen_docs.py --check` 一致，`check_contract_adr.py` 通过；
+- docs 档只有已知的 1 个失败（`test_checkpoints_and_agent_state`：分支的授权文件与现在的 main 不同，要先合入 main；与本片无关）；
+- 跑完工作区干净。
+
+**变异体（`t007s11-r8/judged-45e7000c/`，`t007s11-r8/mutants-judged.py`，2026-12-19 10:26–12:02 UTC）：** 照所有者 2026-12-18 的规则（只有断言失败算杀死），本片 14 个列表全部重判，共 136 个。未变异的一次 302 个全部通过；103 个以断言失败杀死，33 个改的是后来替换掉的旧代码，套不上（NOT_APPLIED），没有存活、出错或无法判定的。
+- 本轮列表（`mutants-t007s11-r7.py`）的 7 个都杀死：
+  - 不为公式找越过结尾 `$` 的 HTML：由 `a tag begun in a formula, ended past its closing dollar` 杀死；
+  - 在结尾 `$` 处结束的 HTML 也当作越过：由 `a tag ended at the closing dollar: TeX` 杀死；
+  - 多出的格子每格计 1 个、计 4 个：都由 `a row's cell past its header's` 杀死；
+  - 第 6 轮三个的移植（空白 TeX、结束脚本的字样、不找 HTML）：都杀死。
+- 比第 6 轮多出 4 个套不上的，都在本轮改写的那一行上。第 6 轮的三个已由本轮列表移植。第 4 轮的 `a formula not taken: its dollars open again` 以前没有移植，补在 `mutants-t007s11-r7-ports.py`（`judged-r7p-45e7000c/`，`mutants-judged-r7p.py`）：未变异的一次 302 个全部通过，它由 `a formula not read: its closing dollars open nothing` 以断言杀死。
+
+**合同（`54f2779a`）：**
+- ADR-064 第 1 条（3）：越过结尾 `$` 的原始 HTML 让任何公式都不成立，在 TeX 里面结束的标签是 TeX。
+- 验收：写进本轮的用例。
+- docs/29 第四十六批同步，并更新 MANIFEST。
+- 提交以前在工作区跑各档（`t007s11-r8/adr-checks/`，脚本 `adr-checks.sh`）：manifest（288 个文件）、reference（413）、design（50）、db（31）PASS，`gen_docs.py --check` 一致，`check_contract_adr.py` 通过；docs 档只有已知的 1 个失败。
+
+本轮手写的代码加 12 行、删 10 行，用例加 15 行、删 4 行（`git diff --numstat a05c4517..45e7000c`，不含 ADR、docs/29 与 MANIFEST）。
+
+各文件的 SHA-256（`reports/runtime/` 下）：
+
+```
+071d8138b587c7f3b2dd242f141920bdc23de55c91f13f6edb617679fbeba423  t007s11-r7/r7-review.json
+04898502100b615aba3d184194eee7ebf79399f59d34ee573c5be0f2f1047856  t007s11-r7/t007s11-r7.sh
+05d866d765f0ff3e8b524517767b07eda62dbc8e85837aa54949a6e4d831a97b  t007-mutants/mutants-t007s11-r7.py
+275d9e83d306b866757d568bfd7d6baee726ac96a226d7a82cfe96aa024ddd2d  t007-mutants/mutants-t007s11-r7-ports.py
+de5b62fb548a788d9320e1105654d102b13d7ebe408e2ee8ccad412bd8e416b4  t007s11-r8/adr-checks.sh
+6cf895d7f125d15103445a016996b4a6fb0b2fc4bb1ab01ca2e47978f413135b  t007s11-r8/adr-checks/contract-adr.out
+057f69c05c4399ae8939472923b02cb5664b9965c252789f3f3070a5022c0fcd  t007s11-r8/adr-checks/contract-adr.result
+504665eb87d21888925d2c351dda3e2d11ec3fb779e75eb0000c49b8b3482390  t007s11-r8/adr-checks/exits.txt
+0e5b7e4bf090d3151a1bf32abbf57a99214d0ae47241567021cd7b293440a877  t007s11-r8/adr-checks/gen-docs.out
+040563224eedfad2d7038fbb8d258e7ca299cc7e248058ec1331e4b454709bdf  t007s11-r8/adr-checks/gen-docs.result
+fe429fae659a5cc5b25112ddbe26b2f9f5ddf8f67e9ec750b630a61851e8ff2b  t007s11-r8/adr-checks/head.txt
+68cd24b7cfa586070d43cdf0f89e34b287886247c3b65ea17b444473c1d83d92  t007s11-r8/adr-checks/verify-db.out
+0b84bb1e3178947e406d8cf488b9975f79c776c0e53dedc44c2dd2359c13f02b  t007s11-r8/adr-checks/verify-db.result
+ef78be03ad47931711d228f42884c5bf64c94c5327f8a24256067b133b3aa2c7  t007s11-r8/adr-checks/verify-design.out
+c26781af9b73cb3da1dffeded9641ffa2f0101c78aed4b5d319514df4448b2dd  t007s11-r8/adr-checks/verify-design.result
+820bbfe1eaaa03764ca3a5c654bdbb0c5bc921c83dbb12abade43977b3ec4439  t007s11-r8/adr-checks/verify-docs.out
+4d4425701570bfc671bdb91a4250eadfa4c677d3c33246daba73689df3aaa799  t007s11-r8/adr-checks/verify-docs.result
+8604b60860d08f72ecd591c79c2f5a6ec7c041be9a77f196bfbf9148cc13598c  t007s11-r8/adr-checks/verify-manifest.out
+84c390de37472b39616c077ad17b0cedaf2df3b3478cce252cb41fc52c998d05  t007s11-r8/adr-checks/verify-manifest.result
+2ddc7694a6696e2f2ca25956dde77a1c4c2df8751218190aaef5ebe321087730  t007s11-r8/adr-checks/verify-reference.out
+f27b886ef59154db149bad08c86404e44634b47ba3a928ee7d0bdccf999cb12f  t007s11-r8/adr-checks/verify-reference.result
+d11c0975dbc09a3c730201f801013363d8b0bec123d4d74c65893869a8c1f5cb  t007s11-r8/before/exits.txt
+d8868c930642573c97250a62e26964e654307580ed6fad9ea9f0fcc70f96374e  t007s11-r8/before/head.txt
+364d123eea57c2c7dcdf59305dc23df481534fe13b5781d6101ebb982d52c82f  t007s11-r8/before/new-tests-old-code.out
+079723499b052ada6af3697d18f56ad383295a3a0bcc4d53a4a59f98c62f995f  t007s11-r8/before/new-tests-old-code.result
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  t007s11-r8/before/status-after.txt
+82a4a91ffc52b6dde2326fb9222559df6ddb1a69ba73dd569c3cef8b2d47883e  t007s11-r8/judged-45e7000c/exit.txt
+5ce9f8cf3c76a55a557693edfeeebb01fbbf6449764df59a279b88750dce7307  t007s11-r8/judged-45e7000c/mutants.log
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  t007s11-r8/judged-45e7000c/status-after.txt
+5191c2c5012d24f4ea872010bdaed03d5dc9359066bed931bf14c105ed93c37d  t007s11-r8/judged-r7p-45e7000c/mutants.log
+2831ffddc9a24f047228af3c71ff5e146d55143569e1cd9571650f4f32a10f99  t007s11-r8/mutants-judged-r7p.py
+20f53a90839e0a122684a7d671962aa17bb933e7e40e22953d304d3a99de7c92  t007s11-r8/mutants-judged.py
+6cf895d7f125d15103445a016996b4a6fb0b2fc4bb1ab01ca2e47978f413135b  t007s11-r8/postfix-45e7000c/contract-adr.out
+38ba73d2b1279add51c2a13954dfc693c9c9c8809f0e5299b9334ddc89d3aa78  t007s11-r8/postfix-45e7000c/contract-adr.result
+d904a1cefd495f6812e0e10db6f46f671d7e840473d274b8f02aef4824492953  t007s11-r8/postfix-45e7000c/exits.txt
+e65898e2baba2c4f040a1dd77e92e960c83c8dd19b461f5ee55dcb165bf49ab8  t007s11-r8/postfix-45e7000c/format.out
+7611022371fe02dd75ed92cc9c1993ae1317b0bd2cf566e919412bccadd41e5a  t007s11-r8/postfix-45e7000c/format.result
+0e5b7e4bf090d3151a1bf32abbf57a99214d0ae47241567021cd7b293440a877  t007s11-r8/postfix-45e7000c/gen-docs.out
+481a1ee8dd234e1e0fad1ae6a56915abd6e564a0a91e952d248b8e391a759ea7  t007s11-r8/postfix-45e7000c/gen-docs.result
+f7ef5a88b231b79269136e09face3d9495b471883f672d08e21cf6d0a6c27e1d  t007s11-r8/postfix-45e7000c/head.txt
+44c87c1dbb99f09198aa9ef2494752b85e61794ec703cc093bfc70f38a4858ad  t007s11-r8/postfix-45e7000c/mypy.out
+feb1c168ed919a3ff7e93ec01c175f0681cc7bff55d2b82f16657be65e6ff11b  t007s11-r8/postfix-45e7000c/mypy.result
+82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18  t007s11-r8/postfix-45e7000c/ruff.out
+83ce1c2c0de1b782e2a95b8eb4d62ad520a71b3ce9de81e782407b9a213c6fc8  t007s11-r8/postfix-45e7000c/ruff.result
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  t007s11-r8/postfix-45e7000c/status-after.txt
+ca9386d42d5a36c62a09e968aa5ad602d88c64970ac11ab21b093561f577b64a  t007s11-r8/postfix-45e7000c/two-files.out
+6d5773e12ec697c1310166041aeb5d6fb8da302e207b368599667ef7fcccdfe2  t007s11-r8/postfix-45e7000c/two-files.result
+2252a429b9754d9ba8f96208a2ad3554265ec6747dee7f6853bded81fc3d4c45  t007s11-r8/postfix-45e7000c/unit-contract.out
+c6ee70b6d5b6c1c65b6ae4fa314b8d293d54fa8f17e4cc3a254a3e38b8e70b5c  t007s11-r8/postfix-45e7000c/unit-contract.result
+68cd24b7cfa586070d43cdf0f89e34b287886247c3b65ea17b444473c1d83d92  t007s11-r8/postfix-45e7000c/verify-db.out
+c8f67a81c02782fda3b53f30745e1abd239303e01f0a242dd12e831bf693a196  t007s11-r8/postfix-45e7000c/verify-db.result
+bdbb9e20b10af92babab0dfe64a4bae406284dd194ff35b48a0c66d2eaac76d5  t007s11-r8/postfix-45e7000c/verify-docs.out
+5e3ef5dfd00b941ca3f83f46994c9564603f67e80711b4b15b8ae578db5e6d10  t007s11-r8/postfix-45e7000c/verify-docs.result
+8604b60860d08f72ecd591c79c2f5a6ec7c041be9a77f196bfbf9148cc13598c  t007s11-r8/postfix-45e7000c/verify-manifest.out
+7f0fbe79d9349b652f6e279a36bb4c1f43361cf078561b75550cd782b1158d3a  t007s11-r8/postfix-45e7000c/verify-manifest.result
+2ddc7694a6696e2f2ca25956dde77a1c4c2df8751218190aaef5ebe321087730  t007s11-r8/postfix-45e7000c/verify-reference.out
+2608b4b792643b0d42e9454771b5d8fad5ae692fa9119dc3d4543d957bacfd97  t007s11-r8/postfix-45e7000c/verify-reference.result
+8b17fdb7471b02b66fcd48a4f5773deac991d41c9ae7324ca3e287ac60f64a43  t007s11-r8/postfix.sh
+a2e528bc463283267aa2deab96891da057be310fccdb06e9006ca776d7879209  t007s11-r8/probe-formulas-45e7000c.out
+9b7453f81549f2449df52b5543257f121062ed01c615c691caba61664a4e40b7  t007s11-r8/probe-formulas.py
+2630741a642552524c03bf1cf22fcfe22011a90f4c4b6fad32fc9889beeef3ae  t007s11-r8/repro-r7-45e7000c.out
+7de6fe28bfb0fb54bf682c3a37db860547a63917621d65fc1a40d5ecad15bf00  t007s11-r8/repro-r7-a05c4517.out
+e825977add13e37b9f52ac33af873097ac283f2b9e2c5ea2df30e9c644ebb5d6  t007s11-r8/repro-r7.py
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  t007s11-r8/run-r8.out
+1525f98adbd05401d4544c5fcfdcd0fe8f5a77254f91c02cb742d43d5153752b  t007s11-r8/run-r8.sh
+1c30f201c0a261fde7e7090d275f9c61d23a3d549a1733321bda30772153d003  t007s11-r8/test_content_markdown.r7.py
+71ee1f10016cd471667f763499fe8e7216e2e55bb5aed5f79e5ceb68cab02969  t007s11-r8/test_content_sandbox.r7.py
+```
