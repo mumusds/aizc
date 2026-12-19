@@ -15,29 +15,43 @@ import pytest
 from conftest import TEST_ORIGIN, Account, Contract, LiveDatabase, bearer, browser, sign_in, writes
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from jsonschema import Draft202012Validator, FormatChecker
 from test_extract_job import ARTICLE, admin, resource, run
 from test_fetch import Site, reply
 from test_fetch_job import HTML, alone, config, dns, engine, link, saver, site, sites
 from test_ingestions_api import Saver
 
 from app.api import content as reading
+from app.content import canonical
 from app.db import create_db_engine
 
 __all__ = ["alone", "config", "dns", "engine", "run", "saver", "site", "sites"]  # fixtures
 SECOND = ARTICLE.replace("正文第一段。".encode(), "第二篇的正文。".encode())
-
-
-def content(saver: Saver, resource: Any, **query: str) -> httpx.Response:
-    return saver.page.get(f"/api/v1/resources/{resource}/content", params=query)
+SOME = "0b8f2c6e-1d4a-4c3b-9e7f-5a6b7c8d9e0f"
+# A UUID that Python's UUID would take but the contract's format does not: bare hex, braces, a urn: prefix.
+LOOSE = [SOME.replace("-", ""), "{" + SOME + "}", "urn:uuid:" + SOME]
 
 
 def as_a_browser_sees_it(saver: Saver) -> TestClient:
-    """The saver's session on a client that gets a server error as its 500, as a browser does (not raised here)."""
+    """The saver's session on a client that gets a server error as its 500, as a browser does (not raised here): a
+    read that fails in the server fails the test's assertions on its answer."""
     page = TestClient(
         saver.page.app, base_url=TEST_ORIGIN, headers=dict(saver.page.headers), raise_server_exceptions=False
     )
     page.cookies.update(saver.page.cookies)
     return page
+
+
+def content(saver: Saver, resource: Any, **query: str) -> httpx.Response:
+    return as_a_browser_sees_it(saver).get(f"/api/v1/resources/{resource}/content", params=query)
+
+
+def takes(contract: Contract, where: str, name: str, value: str) -> bool:
+    """Whether getContent's request may carry `value` in that parameter, as the contract declares it (its format
+    checked; a parameter the contract does not declare takes nothing)."""
+    _, _, op = contract.operations["getContent"]
+    schemas = [p["schema"] for p in op.get("parameters", []) if (p["in"], p["name"]) == (where, name)]
+    return bool(schemas) and Draft202012Validator(schemas[0], format_checker=FormatChecker()).is_valid(value)
 
 
 def saved(saver: Saver, site: Site, run: Callable[..., None], path: str, body: bytes, extracts_run: int) -> Any:
@@ -71,13 +85,22 @@ def another_version(
     changed["title"] = f"另一版 {n}"
     (paragraph,) = [block for block in changed["blocks"] if block["type"] == "paragraph"]
     paragraph["text"] = f"另一版的正文 {n}。"
+    was, paragraph["content_hash"] = paragraph["content_hash"], canonical.block_hash(paragraph)
+    assert paragraph["content_hash"] != was
+    canonical.checked(changed)  # as a version is written (ADR-054): its hashes its own
     with saver.db.admin() as su:
         row = su.execute(
             """INSERT INTO content_versions(workspace_id, resource_id, canonical_ast, content_hash, source_hash,
                                             parser_version, pipeline_version, status, author_kind)
-               SELECT workspace_id, id, %s::jsonb, repeat('d', 64), repeat('e', 64), %s, 'user/1', %s, 'user'
+               SELECT workspace_id, id, %s::jsonb, %s, repeat('e', 64), %s, 'user/1', %s, 'user'
                FROM resources WHERE id = %s RETURNING id""",
-            (json.dumps(changed, ensure_ascii=False), f"edit/{n}", status, resource),
+            (
+                json.dumps(changed, ensure_ascii=False),
+                canonical.document_hash(changed),
+                f"edit/{n}",
+                status,
+                resource,
+            ),
         ).fetchone()
     assert row is not None
     return row[0], changed
@@ -113,6 +136,34 @@ def test_a_version_asked_for_comes_back_whole_whatever_its_status(
     assert contract.check("getContent", asked) == kept
     assert content(saver, resource).json() == document  # the current one still
     assert content(saver, resource, version_id=str(current_of(saver, resource))).json() == document
+
+
+def test_a_version_kept_is_read_though_the_resource_points_at_none(
+    saver: Saver, site: Site, run: Callable[..., None], contract: Contract
+) -> None:
+    """ADR-069 point 1: a version asked for is read whether or not the resource points at a current one (a version is
+    kept with none current, as ADR-058 point 4 can leave it); with none asked for, it is the same 404."""
+    resource, document = made(saver, site, run)
+    kept = current_of(saver, resource)
+    admin(saver, "UPDATE resources SET current_version_id = NULL WHERE id = %s", resource)
+    asked = content(saver, resource, version_id=str(kept))
+    assert asked.status_code == 200, asked.text
+    assert asked.headers.get("cache-control") == "private, no-store"
+    assert contract.check("getContent", asked) == document
+    assert not_found(content(saver, resource), contract) == not_found(content(saver, uuid.uuid4()), contract)
+
+
+def test_an_id_in_capitals_is_the_contract_s_uuid_too(
+    saver: Saver, site: Site, run: Callable[..., None], contract: Contract
+) -> None:
+    """The contract's uuid format is the hyphenated form, in either case: the resource's id and its version's, in
+    capitals, read the version."""
+    resource, document = made(saver, site, run)
+    upper, version = str(resource).upper(), str(current_of(saver, resource)).upper()
+    assert takes(contract, "path", "id", upper) and takes(contract, "query", "version_id", version)
+    response = content(saver, upper, version_id=version)
+    assert response.status_code == 200, response.text
+    assert response.json() == document
 
 
 def test_with_none_asked_for_the_version_read_is_the_one_the_resource_points_at(
@@ -243,9 +294,11 @@ def test_none_but_the_caller_s_own_version_is_found_and_all_else_is_the_same_404
     ("path", "query", "field"),
     [
         ("not-a-uuid", {}, "path.id"),
+        *[(loose, {}, "path.id") for loose in LOOSE],
         (None, {"version_id": "v1"}, "query.version_id"),
+        *[(None, {"version_id": loose}, "query.version_id") for loose in LOOSE],
         (None, {"format": "html"}, "query.format"),
-        (None, {"versionId": "00000000-0000-4000-8000-000000000000"}, "query.versionId"),  # not read as none given
+        (None, {"versionId": SOME}, "query.versionId"),  # not read as none given
         (None, {"format": "ast", "version": "1"}, "query.version"),
     ],
 )
@@ -253,8 +306,10 @@ def test_a_request_the_contract_does_not_take_is_422(
     saver: Saver, site: Site, run: Callable[..., None], contract: Contract, path: str | None, query: dict[str, str],
     field: str,
 ) -> None:  # fmt: skip
+    probes = ([("path", "id", path)] if path else []) + [("query", name, value) for name, value in query.items()]
+    assert not all(takes(contract, *probe) for probe in probes)  # outside the contract, as its schema says
     resource, _ = made(saver, site, run)
-    response = as_a_browser_sees_it(saver).get(f"/api/v1/resources/{path or resource}/content", params=query)
+    response = content(saver, path or resource, **query)
     assert response.status_code == 422, response.text
     assert contract.check("getContent", response)["error"]["details"] == {"fields": [field]}
 
@@ -264,7 +319,8 @@ def test_markdown_is_a_422_not_kept_till_its_slice(
 ) -> None:
     """ADR-069 point 4: format=markdown, a later slice's, is a 422 for now; not cached, as it will be a 200 then."""
     resource, _ = made(saver, site, run)
-    response = as_a_browser_sees_it(saver).get(f"/api/v1/resources/{resource}/content", params={"format": "markdown"})
+    assert takes(contract, "query", "format", "markdown")  # the contract's: a later slice's
+    response = content(saver, resource, format="markdown")
     assert response.status_code == 422, response.text
     assert response.headers.get("cache-control") == "private, no-store"
     assert contract.check("getContent", response)["error"]["details"] == {"fields": ["query.format"]}
