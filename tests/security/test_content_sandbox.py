@@ -944,6 +944,21 @@ def test_markdown_whose_html_would_outgrow_the_child_is_refused_as_past_its_boun
     assert code == "AST_LIMIT_EXCEEDED"
 
 
+def test_markdown_whose_tables_would_outgrow_the_child_as_they_are_parsed_is_refused_as_past_its_bounds() -> None:
+    """R5-F02: 100 tables, each a 50-cell header and 500 rows of one pipe (129,100 characters), are 2.5 million cells
+    once the table rule fills each row in, 7.6 million tokens as they are parsed: past the child's memory before any
+    HTML is counted. They are refused as past the bounds (ADR-064 point 4) once the cells in all are past CELLS_MAX,
+    at the ninth table, not a crash. The child's code is the value."""
+    one = "|".join(f"h{n}" for n in range(50)) + "\n" + "|".join("-" * 50) + "\n" + "|\n" * 500 + "\n"
+    try:
+        sandbox.run("markdown", json.dumps({"title": "T", "markdown": one * 100}).encode())
+    except Failed as failed:
+        code = failed.code
+    else:
+        code = "converted"
+    assert code == "AST_LIMIT_EXCEEDED"
+
+
 def test_markdown_with_a_host_not_in_ascii_is_made_blocks_in_the_child() -> None:
     """markdown-it-py writes a link's host in punycode (its address) and an autolink's punycode host as Unicode (its
     text), each through codecs, whose punycode module is imported on its first lookup: the entry looks it up before the

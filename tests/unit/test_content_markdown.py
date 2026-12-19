@@ -425,6 +425,65 @@ def test_a_table_row_keeps_the_cells_past_its_header_s() -> None:
 
 
 @pytest.mark.parametrize(
+    ("markdown", "blocks"),
+    [
+        ('~~~md title="A|B"\n---|---\na*b*c|d\n~~~\n后文',
+         [("code", "---|---\na*b*c|d\n", {"raw_code": "---|---\na*b*c|d\n", "language": "md"}),
+          ("paragraph", "后文", {})]),
+        ("<!-- A|B\n---|---\n[示例](https://e.org/) | **文字**\n-->",
+         [("paragraph", "<!-- A|B ---|--- [示例](https://e.org/) | **文字** -->", {})]),
+        ("$$|x|\n-|-\na*b*c|$$", [("math", "|x|\n-|-\na*b*c|", {"notation": "tex"})]),
+        ("# A|B\n-|-", [("heading", "A|B", {"level": 1}), ("paragraph", "-|-", {})]),
+        ("> A|B\n-|-", [("quote", "", {}), ("paragraph", "A|B -|-", {})]),
+        ("- A|B\n-|-", [("list", "", {"ordered": False}), ("list_item", "A|B -|-", {})]),
+    ],
+    ids=["a code fence", "an HTML comment", "display math", "a heading", "a quote", "a list"],
+)  # fmt: skip
+def test_a_line_that_starts_another_block_is_no_table_s_header(
+    markdown: str, blocks: list[tuple[str, str, dict[str, Any]]]
+) -> None:
+    """R5-F01: GFM reads a table's header from a paragraph's line. A line that starts another block (a code fence, an
+    HTML block, display math, a heading, a quote, a list) is that block's, and a delimiter row after it is no table's:
+    a fence's lines stay its code as written, a comment stays text (no link in it), a formula's TeX stays as written."""
+    assert every(markdown) == blocks
+
+
+def test_tables_with_more_cells_in_all_than_an_answer_holds_are_refused_as_they_are_parsed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R5-F02: the table rule fills a short row with empty cells (up to 65536 a table), so a short document can be
+    made of more tokens than the child's memory holds before any of its HTML is counted. The cells of all the
+    document's tables, those filled in and those past the header's too, are counted as each table is parsed; past
+    CELLS_MAX, as many as an answer holds (a cell of a table of data is at least CELL_SKELETON bytes of it outside its
+    strings), the document is refused while it is parsed. Here 3 + 3 filled in, then 2 + 2 + 2 past the header's."""
+    from app.content import child
+
+    markdown = "a|b|c\n-|-|-\n|\n\n前|后\n-|-\n1|2|3|4"
+
+    def parsed() -> Any:
+        try:
+            tokens = converting.PARSER.parse(markdown, {})
+        except Invalid as refusal:
+            return f"refused: {refusal.code}"
+        return sum(token.type in ("th_open", "td_open") for token in tokens)
+
+    def outcome() -> Any:
+        found = answer(given(markdown))
+        return found if isinstance(found, str) else [block["text"] for block in found["blocks"]]
+
+    bound = converting.CELLS_MAX
+    monkeypatch.setattr(converting, "CELLS_MAX", 12)
+    at_the_bound = [parsed(), outcome()]
+    monkeypatch.setattr(converting, "CELLS_MAX", 11)
+    assert [bound, at_the_bound, parsed(), outcome()] == [
+        child.SKELETON_MAX // extract.CELL_SKELETON,
+        [12, ["a\tb\tc\n\t\t", "前\t后\n1\t2\t3\t4"]],
+        "refused: AST_LIMIT_EXCEEDED",
+        "refused: AST_LIMIT_EXCEEDED",
+    ]
+
+
+@pytest.mark.parametrize(
     ("markdown", "alt"),
     [("![`id` 不可为空](ref.png)", "id 不可为空"), ("![<!-- 唯一信息 -->](ref.png)", "<!-- 唯一信息 -->"),
      ("![<b>粗</b>字](ref.png)", "<b>粗</b>字"), ("![图 $x*y$ 与 `c`](ref.png)", "图 $x*y$ 与 c"),
@@ -479,15 +538,25 @@ def test_markdown_past_the_ast_s_bounds_is_refused(markdown: str) -> None:
         ("```\n<a&b> " + "x" * 100 + "\n```", ["<a&b> " + "x" * 100 + "\n"]),
         ("    <a&b> " + "x" * 100, ["<a&b> " + "x" * 100 + "\n"]),
         ("<div>\n" + "x" * 100 + "\n</div>", ["<div> " + "x" * 100 + " </div>"]),
+        ("中文𝄞" * 40, ["中文𝄞" * 40]),
+        ("a" * 100 + "\n\n" + "b" * 100, ["a" * 100, "b" * 100]),
     ],
-    ids=["inline tokens: a reference link", "a code fence", "an indented code block", "an HTML block"],
+    ids=[
+        "inline tokens: a reference link",
+        "a code fence",
+        "an indented code block",
+        "an HTML block",
+        "characters, not bytes: text outside the BMP",
+        "the whole document: two paragraphs, each within the bound",
+    ],
 )
 def test_markdown_whose_html_is_past_a_page_s_bound_is_refused(
     monkeypatch: pytest.MonkeyPatch, markdown: str, texts: list[str]
 ) -> None:
     """ADR-064 point 4 (R4-F04): the HTML is bounded as a fetched page is (fetch.MAX_BODY, in characters), counted as
     each token is rendered, inline or block, its own renderer's or markdown-it's: a reference link writes its address
-    each time it is used. At the bound the Markdown is converted; one character past it, refused."""
+    each time it is used. At the bound the Markdown is converted; one character past it, refused. Characters, not
+    UTF-8 bytes, and the whole document's, not each paragraph's (R5-F03)."""
     from app import fetch
 
     bound = converting.PAGE_MAX

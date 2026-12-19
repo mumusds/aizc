@@ -10,12 +10,15 @@ kept), an absolute http(s) one is. One set of rules makes blocks from HTML and f
 nothing in it becomes an element and no Markdown in it is parsed; a footnote's definition ([^label]: text, not
 CommonMark) is a paragraph of text, not the link reference CommonMark would read it as. Two more (review rounds 2
 and 3): TeX between dollars is a formula, its TeX as written (not read as Markdown, its spaces not folded), and
-display math (`$$` lines) is one block; a table row keeps the cells past its header's that the table rule drops.
+display math (`$$` lines) is one block; a table row keeps the cells past its header's that the table rule drops, and a
+table starts only where no other block does (review round 5: GFM reads a table's header from a paragraph's line; the
+table rule, first in the preset, took a fence's, an HTML block's or display math's first line for one).
 
 The parser skips what is nested deeper than its bound (maxNesting); a document with a token as deep as that bound less
-one is refused instead, AST_LIMIT_EXCEEDED, before anything could be skipped. So is one whose HTML would be longer than
-a fetched page may be (PAGE_MAX), as it is rendered. The input is {"title": str, "markdown":
-str} as UTF-8 JSON with each field once, each string whole (no lone surrogate); anything else is MARKDOWN_INPUT.
+one is refused instead, AST_LIMIT_EXCEEDED, before anything could be skipped. So is one whose tables have more cells in
+all than an answer can hold (CELLS_MAX), as they are parsed, and one whose HTML would be longer than a fetched page may
+be (PAGE_MAX), as it is rendered. The input is {"title": str, "markdown": str} as UTF-8 JSON with each field once, each
+string whole (no lone surrogate); anything else is MARKDOWN_INPUT.
 """
 
 import html
@@ -36,11 +39,16 @@ from markdown_it.utils import OptionsDict
 
 from app.content import extract
 from app.content.canonical import LIMIT, Invalid
+from app.content.child import SKELETON_MAX
 
 INPUT = "MARKDOWN_INPUT"
 FIELDS = frozenset({"title", "markdown"})
 MATH = "math_tex"  # a formula's token (_math)
 PAGE_MAX = 10 * 1024 * 1024  # the Markdown's HTML, in characters: a fetched page's bound once decoded (fetch.MAX_BODY)
+# All tables' cells in a document, those filled in for a short row too: no more than an answer holds, each cell of a
+# table of data at least CELL_SKELETON bytes of it outside its strings (extract, ADR-056 point 12; review round 5).
+CELLS_MAX = SKELETON_MAX // extract.CELL_SKELETON
+CELL_OPENS = frozenset({"th_open", "td_open"})
 SCRIPT_END = re.compile(r"</script|<!--", re.IGNORECASE)
 
 
@@ -143,7 +151,10 @@ def _cells(state: StateBlock, line: int) -> list[str]:
 
 def _table(state: StateBlock, start: int, end: int, silent: bool) -> bool:
     """A GFM table whose rows keep all their cells (R2-F04): the table rule drops a row's cells past the header's (GFM:
-    "the excess is ignored"), so their text was lost; here each is a cell of its own after the row's others."""
+    "the excess is ignored"), so their text was lost; here each is a cell of its own after the row's others. The
+    cells are counted across the document as each table is made: the rule fills a short row with empty cells, up to
+    65536 a table, so a short document can be made of more tokens than the child's memory holds, before any HTML is
+    counted (R5-F02); past CELLS_MAX, Invalid(LIMIT)."""
     first = len(state.tokens)
     if not table(state, start, end, silent):
         return False
@@ -161,6 +172,9 @@ def _table(state: StateBlock, start: int, end: int, silent: bool) -> bool:
             ]
             at = close + 3 * len(more)
         at += 1
+    state.env["cells"] = state.env.get("cells", 0) + sum(token.type in CELL_OPENS for token in tokens[first:])
+    if state.env["cells"] > CELLS_MAX:
+        raise Invalid(LIMIT)
     return True
 
 
@@ -224,7 +238,10 @@ class _Renderer(RendererHTML):
 
 PARSER = MarkdownIt("js-default", {"html": True}, renderer_cls=_Renderer)  # raw HTML recognised whole, as text
 PARSER.block.ruler.before("reference", "footnote_text", _footnote)
-PARSER.block.ruler.at("table", _table, {"alt": ["paragraph", "reference"]})
+# A table's header is a paragraph's line (GFM): tried after every block that starts on its own line (a fence, display
+# math, an HTML block, a heading, a list, a quote), not first as in the preset (R5-F01).
+PARSER.block.ruler.disable("table")
+PARSER.block.ruler.before("lheading", "gfm_table", _table, {"alt": ["paragraph", "reference"]})
 PARSER.block.ruler.before(
     "fence", "display_math", _display_math, {"alt": ["paragraph", "reference", "blockquote", "list"]}
 )
