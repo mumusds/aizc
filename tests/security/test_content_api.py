@@ -311,14 +311,18 @@ def written(saver: Saver, resource: Any) -> list[Any]:
     ]
 
 
-def test_a_read_writes_nothing(saver: Saver, site: Site, run: Callable[..., None], contract: Contract) -> None:
-    """ADR-069 point 3: no reading state, no revision, no version or audit event changed by a read; an article saved to
-    read later stays there, not done (D08: read_later_at and read_later_done_at)."""
-    resource, document = made(saver, site, run, later=True)
+@pytest.mark.parametrize("later", [False, True])
+def test_a_read_writes_nothing(
+    saver: Saver, site: Site, run: Callable[..., None], contract: Contract, later: bool
+) -> None:
+    """ADR-069 point 3: no reading state, no revision, no version or audit event changed by a read. An article saved
+    as it is stays out of read later; one saved to read later stays there, not done (D08: read_later_at and
+    read_later_done_at)."""
+    resource, document = made(saver, site, run, later=later)
     other, kept = another_version(saver, resource, document)
     before = written(saver, resource)
     row = before[0][0][0]
-    assert (row["read_state"], row["read_later_at"] is not None, row["read_later_done_at"]) == ("unread", True, None)
+    assert (row["read_state"], row["read_later_at"] is not None, row["read_later_done_at"]) == ("unread", later, None)
     for asked, expected in (({}, document), ({"version_id": str(other)}, kept)):
         assert read(contract, content(saver, resource, **asked)) == exactly(expected)
         assert written(saver, resource) == before
