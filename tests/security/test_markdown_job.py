@@ -879,12 +879,13 @@ def test_an_attempt_that_raised_once_the_lease_was_lost_writes_nothing(
     saver: Saver, agent: Agent, run: Callable[..., None], engine: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """R1-F01: the heartbeat finds the lease lost, and the attempt then raises (here the child cannot be started):
-    the worker writes nothing, not even at the job's last attempt (no handler_error, the article not failed)."""
+    the attempt is dropped (it returns Drop, not the error: the worker, too, would drop it, R3-F01), and the worker
+    writes nothing, not even at the job's last attempt (no handler_error, the article not failed)."""
     ingestion = save(agent)
     run(converts_run=0)
     admin(saver, "UPDATE jobs SET attempt = max_attempts - 1 WHERE workspace_id = %s AND type = 'markdown'",
           saver.account.workspace_id)  # fmt: skip
-    events: list[threading.Event] = []
+    events, returned = list[threading.Event](), list[str]()
 
     def unstartable(entry: str, data: bytes, wall_s: float) -> Any:
         events[0].set()  # the worker's own event: its heartbeat finds the lease lost
@@ -892,10 +893,13 @@ def test_an_attempt_that_raised_once_the_lease_was_lost_writes_nothing(
 
     def handled(claimed: jobs.Claimed, lost: threading.Event) -> worker.Outcome:
         events.append(lost)
-        return markdowning.run(engine, claimed, lost)
+        outcome = markdowning.run(engine, claimed, lost)
+        returned.append(type(outcome).__name__)  # an error raised instead is not recorded
+        return outcome
 
     monkeypatch.setattr(sandbox, "run", unstartable)
     assert worker.cycle(engine, {markdowning.MARKDOWN: worker.Handler(handled)}, timedelta(seconds=30))
+    assert returned == ["Drop"]
     assert job_of(saver)[:3] == ("running", 3, None)
     assert article_of(saver, ingestion)[1:3] == ("partial", None)
 
@@ -1232,8 +1236,8 @@ def test_a_save_rolled_back_after_its_markdown_job_was_queued_leaves_neither(
     monkeypatch.setattr(worker, "_before_commit", faulted_once)
     save(agent)
     run(converts_run=0)
-    ((state, error),) = saver.rows("SELECT state, error_code FROM jobs WHERE workspace_id = %s", ws)
-    assert (seen, saver.rows(made, ws, ws), state, error) == ([(0, 0)], [(0, 0)], "retry_wait", worker.HANDLER_ERROR)
+    left = saver.rows("SELECT state, error_code FROM jobs WHERE workspace_id = %s", ws)
+    assert (seen, saver.rows(made, ws, ws), left) == ([(0, 0)], [(0, 0)], [("retry_wait", worker.HANDLER_ERROR)])
 
 
 def test_two_saves_of_the_same_markdown_each_get_a_version_of_their_own(
@@ -1255,12 +1259,13 @@ def test_two_saves_of_the_same_markdown_each_get_a_version_of_their_own(
     made = []
     for ingestion in saved:
         resource, state, current, *_ = article_of(saver, ingestion)
-        (version,) = saver.rows(
-            """SELECT resource_id, canonical_ast->>'title', canonical_ast->'source'->>'author' FROM content_versions
-               WHERE id = %s""",
+        version = saver.rows(
+            """SELECT resource_id = %s, canonical_ast->>'title', canonical_ast->'source'->>'author'
+               FROM content_versions WHERE id = %s""",
+            resource,
             current,
         )
-        made.append((state, version[0] == resource, version[1:]))  # its own article's
+        made.append((state, version))  # its own article's
     assert jobs_left == [("succeeded", 1, None)] * 2
-    assert made == [("ready", True, ("第一篇", "a-model")), ("ready", True, ("第二篇", "b-model"))]
+    assert made == [("ready", [(True, "第一篇", "a-model")]), ("ready", [(True, "第二篇", "b-model")])]
     assert len(versions(saver)) == 2

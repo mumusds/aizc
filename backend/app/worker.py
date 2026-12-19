@@ -401,7 +401,7 @@ def _write_back(
                     log.warning("job %s: it raised %s again; its lease will run out", job.id, type(again).__name__)
                 return
             if lost.is_set():  # the lease may be someone else's: nothing written (R3-F01)
-                log.info("job %s: lease lost, %s dropped", job.id, type(exc).__name__)
+                log.info("job %s: lease lost, result dropped (it raised %s)", job.id, type(exc).__name__)
                 return
             # the handler, or its write-back (rolled back), or the database: record it if we can
             log.warning("job %s: handler raised %s", job.id, type(exc).__name__)
