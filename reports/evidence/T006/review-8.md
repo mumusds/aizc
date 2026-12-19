@@ -293,3 +293,57 @@
 | 修复后 `mutants-445b0bfc.log` | `054426a6068eb6a56ce10b01201a88f09393c386a8b0bbd65295277a5e6e2c1d` |
 
 数据：本轮高、中级 4 条（前两轮 6、4 条），误报 0 条，修复带进来的新问题 0 条。第 3 轮不少于第 2 轮，但第 2 轮少于第 1 轮，还没有连续两轮不减少，照第 5 条继续第 4 轮。
+
+### 第 4 轮（受审 `e02418d1`）：0 高 3 中 1 低，不通过
+
+审核者 Codex `gpt-6.3-astra`，推理 xhigh。`review.json` 的 SHA-256 是 `3808d804521400f626db340a980fc96595182da5c872c54069cad7eb5286c3ca`，`codex.log` 的是 `30fb2af29ae18615f37da859aa47536bc84f4a91ab960267fc89f2da69a2a08a`，副本都在 `reports/runtime/t006s8-port/r4-review/`。
+
+4 条逐条核实，都成立。
+
+| 编号 | 级别 | 意见 | 处理 |
+| --- | --- | --- | --- |
+| R4-01 | 中 | 回收站、`format=ast`、换了当前版本等成功的读只比较 JSON，不看状态码、`no-store` 与合同 | 已修复：所有成功的读都经同一个断言，依次看 200、`no-store`、合同的 `ContentDocument`，再比较整份文档。 |
+| R4-02 | 中 | 回复不是 JSON 时，`checked` 抛解码异常，不是断言 | 已修复：解不出 JSON 是断言失败，信息里带着正文。 |
+| R4-03 | 中 | 行级安全不起作用时的查询测试只测了不指定版本 | 已修复：不指定、指定当前版本、指定别的版本三种各一次，别的工作区都找不到，自己的找到对应的文档。 |
+| R4-04 | 低 | ADR-069 把建版本与切换版本的接口都归到 T027 | 已修复：`createContentVersion` 归 T007（R007），`listContentVersions`、`activateContentVersion` 归 T027（R027）。 |
+
+修复提交：
+- 合同 `e985fafe`：ADR-069 第 1 条与验收，`MANIFEST.json`。
+- 测试 `924ab81e`：`tests/security/test_content_api.py`，28 个用例。产品代码没有改。
+
+**检查**，都通过：
+- `e985fafe` 上的规格校验五档 PASS；
+- `924ab81e` 上 28 个用例通过（`-W error`）；
+- 不带路径的 mypy、ruff、format。
+
+**变异测试**，判定同上。本轮 5 个变异体：
+- 回收站里的读不带 `no-store`；
+- 给了 `format=ast` 的读不带 `no-store`；
+- 指定版本时回 202；
+- 正文不是 JSON；
+- 只在不指定版本时查询才写工作区。
+
+| 运行 | 结果 |
+| --- | --- |
+| 修复前：本轮名单单独跑，测试是 `e02418d1` 的（分离的检出） | 3 个存活，1 个 INCONCLUSIVE（正文不是 JSON：JSONDecodeError），1 个杀死（回 202：指定版本的用例原来就看状态码）。三条中级意见都由此得到证实。 |
+| 修复后：`924ab81e` 上 15 + 11 + 5 + 5 + 5，共 41 个 | 全部因断言失败被杀死 |
+
+| 文件 | SHA-256 |
+| --- | --- |
+| `r4-tests.out` | `5b203decbc85e65199af7c6857a6bb236970a8da38f446a112022b55569b3a1b` |
+| `r4-lint-mypy.out` | `4c4a665426bd7e2c31c03fe0525ff1f36866379468f399322f0e59d63cd7d4f7` |
+| `r4-lint-ruff.out` | `82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18` |
+| `r4-lint-format.out` | `964318833f36fc4b46ef2579d502bee6dacc9e35a11a75f619e781887df03cb9` |
+| `r4-adr-verify-manifest.out` | `8604b60860d08f72ecd591c79c2f5a6ec7c041be9a77f196bfbf9148cc13598c` |
+| `r4-adr-verify-docs.out` | `0aa261690da33fdfb63735e4d384b5641f4e3140d80122e36409003676c07f38` |
+| `r4-adr-verify-reference.out` | `2ddc7694a6696e2f2ca25956dde77a1c4c2df8751218190aaef5ebe321087730` |
+| `r4-adr-verify-design.out` | `ef78be03ad47931711d228f42884c5bf64c94c5327f8a24256067b133b3aa2c7` |
+| `r4-adr-verify-db.out` | `68cd24b7cfa586070d43cdf0f89e34b287886247c3b65ea17b444473c1d83d92` |
+| 名单 `mutants-t006s8-r4.py` | `092afbab04f4ce9cea5a4f426f05271a2534f85fd41084207f847c56cfe53114` |
+| 运行脚本 `mutants-judged-6.py` | `815d7b7189fa7e627180b6d0fe2738045e1303c4976b3e4fda1b4cb4015389b8` |
+| 修复前 `mutants-r4-before-e02418d1.log` | `dc3de0a3d1d6820224e43cd9a3399977e68096fbc8f887e2537d86f6c41342f2` |
+| 修复后 `mutants-924ab81e.log` | `2b263479d37a21820ef0d06b0c6cb15eff4f115aae64c1bc4a50d96a4acf80ea` |
+
+数据：本轮高、中级 3 条（前三轮 6、4、4 条），误报 0 条，修复带进来的新问题 0 条。
+
+**后续待办**（第 4 轮的 follow_ups）：R006 的发布证明门禁是 G3，本片的测试在 `tests/security`，由 G6 执行。R006 完成时（图片归档等其余部分），要确认 G3 的集成证据也覆盖原站失效以后读正文。
