@@ -124,3 +124,71 @@
 - markdown-export 对 `content.py` 的改动在 main 的版本上重做。
 
 ## 审核
+
+### 第 1 轮（受审 `72c8ebd2`，相对 main `429d7e3e`）：0 高 6 中 1 低，不通过
+
+审核者 Codex `gpt-6.3-astra`，推理 xhigh（见 `codex.log`）。`review.json` 的 SHA-256 是 `4ab9d016a6502f1874df75abc89a6044f71a189a92b0d41dd5c7174b28542612`，`codex.log` 的是 `d7f634dc349837a02f66fc338dfb4b03dfe0b687c3003c067bf6cd01b16b12af`，副本都在 `reports/runtime/t006s8-port/r1-review/`。
+
+6 条中级意见逐条核实，都成立，没有误报。
+
+| 编号 | 级别 | 意见 | 处理 |
+| --- | --- | --- | --- |
+| R1-01 | 中 | 合同以外的查询参数被忽略：拼成 `versionId` 时回当前版本 | 已修复。查询参数是禁止多余字段的模型（`ContentQuery`），这时回 422，字段 `query.<参数名>`。ADR-069 第 1 条写明（docs/07 第 7 节）。 |
+| R1-02 | 中 | 接口自己回的 404 没有 `no-store` | 已修复。404 与 `format=markdown` 的 422 都带 `Cache-Control: private, no-store`，ADR-069 第 2 条写明（同 ADR-051 第 3 条）。 |
+| R1-03 | 中 | 把“查询不写工作区”判为等价，第 1 条的另一道没有测试 | 已修复：在行级安全不起作用的连接（数据库管理员）上直接执行查询，别的工作区找不到、自己的找到。这个变异体进了本轮名单。 |
+| R1-04 | 中 | 相同的 404 只比较了错误码 | 已修复：照 getAsset 的测试，去掉追踪号以后比较整个错误对象，并看缓存头。 |
+| R1-05 | 中 | 指定版本只测了 `candidate`、只比较标题；默认读分不出当前指针与“第一个已核对的” | 已修复：<br>- 指定版本：`candidate`、`validated`、`rejected` 各一次，标题与块都与当前版本不同，整份比较；<br>- 默认读：当前指针指向三个已核对版本中间的那个，读到的就是它。 |
+| R1-06 | 中 | “读不写任何东西”没有测试 | 已修复：两次读以后，资源整行、它的正文版本与工作区的审计事件都不变。 |
+| R1-07 | 低 | “不写任何东西”与会话的最近使用时间更新不符 | 已修复：第 3 条写明不改资源、正文版本、审计事件，会话时间照 ADR-016 更新。 |
+
+修复提交：
+- 合同 `37445b2d`：ADR-069 第 1–3 条与验收，docs/29，`MANIFEST.json`。
+- 实现与测试 `c62ed10c`：`backend/app/api/content.py`、`tests/security/test_content_api.py`（16 个用例）。
+
+**修复前后的复现。** 新测试先在没改的代码上跑，4 个失败：
+- 相同的 404 那一个用例（缺 `no-store`）；
+- `versionId` 与 `version` 两个参数化用例（回了 200）；
+- markdown 的 422（缺 `no-store`）。
+
+其余新测试本来就通过，它们补的是测试缺口。修复以后 16 个通过。
+
+**检查**，都通过：
+- `37445b2d` 上的规格校验五档 PASS；`gen_docs.py --check` 退出码 0。
+- `c62ed10c` 上：
+  - 不带路径的 mypy、ruff、format；
+  - `tests/unit` 与 `tests/contract` 1936 个。
+- 生成的 OpenAPI 里 `getContent` 的查询参数仍是 `version_id` 与 `format`。
+
+**变异测试**，`c62ed10c`，判定同上：
+- 原片 15 个（第三份名单，只是“markdown 当成 ast”“version_id 收任何文字”“找不到时回 403”的锚点随代码移动）；
+- 本轮 11 个：
+  - 合同以外的参数被忽略；
+  - 404 缓存；markdown 的 422 缓存；
+  - 查询不写工作区；
+  - 默认读第一个已核对的版本；默认读最新的已核对版本；
+  - 不读 `rejected`；
+  - 指定版本配上当前版本的块；
+  - 读时标为在读；读时修订号加一；
+  - 404 说出是哪一种。
+
+26 个全部因断言失败被杀死。
+
+| 文件 | SHA-256 |
+| --- | --- |
+| `r1-repro-before.out` | `15fa59538496ecb42269b81492f22244e8e956fb01c1dd43bed98c50e5acd815` |
+| `r1-repro-after.out` | `53c812cb2d626f682b51916bf64d9c8019a16d175c0b08180c80802f757044a5` |
+| `r1-unit-contract.out` | `5b9615225bbf7bc8c820499d061fcd7a36c66a775d176a79eea8920adc0df557` |
+| `r1-lint-mypy.out` | `4c4a665426bd7e2c31c03fe0525ff1f36866379468f399322f0e59d63cd7d4f7` |
+| `r1-lint-ruff.out` | `82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18` |
+| `r1-lint-format.out` | `964318833f36fc4b46ef2579d502bee6dacc9e35a11a75f619e781887df03cb9` |
+| `r1-adr-verify-manifest.out` | `8604b60860d08f72ecd591c79c2f5a6ec7c041be9a77f196bfbf9148cc13598c` |
+| `r1-adr-verify-docs.out` | `0aa261690da33fdfb63735e4d384b5641f4e3140d80122e36409003676c07f38` |
+| `r1-adr-verify-reference.out` | `2ddc7694a6696e2f2ca25956dde77a1c4c2df8751218190aaef5ebe321087730` |
+| `r1-adr-verify-design.out` | `ef78be03ad47931711d228f42884c5bf64c94c5327f8a24256067b133b3aa2c7` |
+| `r1-adr-verify-db.out` | `68cd24b7cfa586070d43cdf0f89e34b287886247c3b65ea17b444473c1d83d92` |
+| 名单 `mutants-t006s8-port-3.py` | `1ef9a3196eff1525d9e682b08c019b2021891677226bc9fd436af3e7bd2e5979` |
+| 名单 `mutants-t006s8-r1.py` | `e186c9c7376e7c3a3ac65d7b922e7b1a5b5421934a907ec25b93d37d9c56eafd` |
+| 运行脚本 `mutants-judged-3.py` | `8b6902dda96f640ae77d082c8209ad99154132cb070c247ed02b842276ba8e55` |
+| 日志 `mutants-c62ed10c.log` | `e9df573f62ce3a09d970534aecf434bfcf0449b912100fcc9765bde9340edb23` |
+
+数据：本轮高、中级 6 条，误报 0 条，修复带进来的新问题 0 条。
