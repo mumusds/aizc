@@ -364,6 +364,8 @@ def math(start: int, end: int, tex: str) -> dict[str, Any]:
          [("paragraph", "路径 $HOME。<!-- 标价为 US$，![示意图](https://e.org/p.png) --> 后", {})]),
         ("$$a <!-- b $$ ![图](https://e.org/p.png) --> 与 $x$",
          [("paragraph", "$$a <!-- b $$ ![图](https://e.org/p.png) --> 与 x", {"marks": [math(46, 47, "x")]})]),
+        ("$a <b <!-- c$ ![图](https://e.org/p.png) --> 后",
+         [("paragraph", "$a <b <!-- c$ ![图](https://e.org/p.png) --> 后", {})]),
         ("$$\n- a\n\n$$",
          [("paragraph", "$$", {}), ("list", "", {"ordered": False}), ("list_item", "a", {}), ("paragraph", "$$", {})]),
     ],
@@ -379,6 +381,7 @@ def math(start: int, end: int, tex: str) -> dict[str, Any]:
          "a closing dollar after an escaped backslash", "blank TeX", "what would end the script",
          "a comment begun in what is no formula, ended past its closing dollar",
          "the same between double dollars",
+         "a tag not ended before the comment",
          "a blank line: no display math"],
 )  # fmt: skip
 def test_math_between_dollars_is_a_formula_its_tex_as_written(
