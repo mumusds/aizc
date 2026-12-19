@@ -242,8 +242,10 @@ def test_0002_leaves_a_markdown_job_already_there_as_it_is(
     saver: Saver, agent: Agent, run: Callable[..., None], engine: Engine, live_db: LiveDatabase, state: str
 ) -> None:
     """R1-F03: the job queued, waiting to be tried again, or running under a lease: each of its columns as it was;
-    another article of the workspace that M1 left without its job is queued all the same (R3-F03), and what 0002 says
-    it queued is that one (a refusal of the first job's key would be no count)."""
+    another article of the workspace that M1 left without its job is queued all the same (R3-F03), and it is the one
+    new job of this workspace (a refusal of the first job's key would be no count). What 0002 says it queued is what
+    it added in all workspaces: the session's database may hold another test's article M1 left without its job, so
+    that count is not taken as 1 (closing check C-F01)."""
     waiting_save, waiting = m1_save(agent, run, markdown="# 另一篇")
     save(agent)
     run(converts_run=0)
@@ -263,9 +265,8 @@ def test_0002_leaves_a_markdown_job_already_there_as_it_is(
     after = whole_jobs(saver)
     kept = [job for job in after if job[0]["id"] in {there[0]["id"] for there in before}]
     new = [job[0]["dedupe_key"] for job in after if job not in kept]
-    assert (count, everywhere(saver) - counted, kept, new) == (
-        1,
-        1,
+    assert (count, kept, new) == (
+        everywhere(saver) - counted,
         before,
         [markdowning.markdown_key(waiting, "# 另一篇")],
     )
