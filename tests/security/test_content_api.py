@@ -28,6 +28,8 @@ from app.db import create_db_engine
 __all__ = ["alone", "config", "dns", "engine", "run", "saver", "site", "sites"]  # fixtures
 SECOND = ARTICLE.replace("正文第一段。".encode(), "第二篇的正文。".encode())
 EMPTY = '<html lang="zh-CN"><head><title>空的页</title></head><body></body></html>'.encode()
+# An article with a call to follow (extract.PROMO): its paragraph kept, folded (attrs.folded true).
+FOLDED = ARTICLE.replace(b"<pre>", "<p>欢迎关注我们。</p><pre>".encode())
 SOME = "0b8f2c6e-1d4a-4c3b-9e7f-5a6b7c8d9e0f"
 # A UUID that Python's UUID would take but the contract's format does not: bare hex, braces, a urn: prefix.
 LOOSE = [SOME.replace("-", ""), "{" + SOME + "}", "urn:uuid:" + SOME]
@@ -63,11 +65,18 @@ def checked(contract: Contract, response: httpx.Response) -> Any:
     return body
 
 
-def read(contract: Contract, response: httpx.Response) -> Any:
-    """A read that succeeded (ADR-069 point 2): 200, not cached, the contract's ContentDocument; the document."""
+def exactly(value: Any) -> str:
+    """A JSON value as text, its keys sorted: equal only where every value is, of the same JSON type too (Python's ==
+    takes 1 for 1.0 and true for 1)."""
+    return json.dumps(value, ensure_ascii=False, sort_keys=True)
+
+
+def read(contract: Contract, response: httpx.Response) -> str:
+    """A read that succeeded (ADR-069 point 2): 200, not cached, the contract's ContentDocument; the document, as
+    `exactly` writes it."""
     assert response.status_code == 200, response.text
     assert response.headers.get("cache-control") == "private, no-store"
-    return checked(contract, response)
+    return exactly(checked(contract, response))
 
 
 def takes(contract: Contract, where: str, name: str, value: str) -> bool:
@@ -130,6 +139,17 @@ def another_version(
     return row[0], changed
 
 
+def token(saver: Saver, scopes: list[str]) -> dict[str, str]:
+    """An access token of the saver's with those scopes: its Authorization header."""
+    issued = saver.page.post(
+        "/api/v1/tokens",
+        json={"name": "reader", "scopes": scopes, "expires_at": "2099-01-01T00:00:00Z"},
+        headers=writes(saver.csrf),
+    )
+    assert issued.status_code == 201, issued.text
+    return bearer(issued.json()["token"])
+
+
 def current_of(saver: Saver, resource: Any) -> Any:
     ((current,),) = saver.rows("SELECT current_version_id FROM resources WHERE id = %s", resource)
     return current
@@ -139,8 +159,8 @@ def test_the_current_version_comes_back_as_the_document_it_holds(
     saver: Saver, site: Site, run: Callable[..., None], contract: Contract
 ) -> None:
     resource, document = made(saver, site, run)
-    assert read(contract, content(saver, resource)) == document
-    assert read(contract, content(saver, resource, format="ast")) == document
+    assert read(contract, content(saver, resource)) == exactly(document)
+    assert read(contract, content(saver, resource, format="ast")) == exactly(document)
 
 
 def test_the_archived_body_is_read_once_the_site_is_gone(
@@ -151,7 +171,7 @@ def test_the_archived_body_is_read_once_the_site_is_gone(
     resource, document = made(saver, site, run)
     site.routes["/a"] = reply(404)
     asked = list(site.requests)
-    assert read(contract, content(saver, resource)) == document
+    assert read(contract, content(saver, resource)) == exactly(document)
     assert site.requests == asked
 
 
@@ -162,7 +182,7 @@ def test_a_document_with_blocks_inside_blocks_comes_back_whole(
     resource, document = made(saver, site, run, "/n", PICTURED)
     (quote,) = [block for block in document["blocks"] if block["type"] == "quote"]
     assert [child["type"] for child in quote["children"]] == ["paragraph", "image"]
-    assert read(contract, content(saver, resource)) == document
+    assert read(contract, content(saver, resource)) == exactly(document)
 
 
 def test_a_version_with_no_blocks_is_read_not_taken_for_none(
@@ -172,7 +192,20 @@ def test_a_version_with_no_blocks_is_read_not_taken_for_none(
     of a resource with no version yet."""
     resource, document = made(saver, site, run, "/e", EMPTY)
     assert document["blocks"] == []
-    assert read(contract, content(saver, resource)) == document
+    assert read(contract, content(saver, resource)) == exactly(document)
+
+
+def test_the_document_comes_back_with_each_value_of_its_json_type(
+    saver: Saver, site: Site, run: Callable[..., None], contract: Contract
+) -> None:
+    """ADR-069 point 2: the document as the version holds it, each value of its JSON type: a heading's level an
+    integer (ADR-054 point 2 refuses 1.0), a folded paragraph's attrs.folded true (not 1)."""
+    resource, document = made(saver, site, run, "/f", FOLDED)
+    blocks = list(canonical.walk(document["blocks"]))
+    assert [type(block["attrs"]["level"]) for block in blocks if block["type"] == "heading"] == [int]
+    folded = [block for block in blocks if "folded" in block["attrs"]]
+    assert [(block["text"], block["attrs"]["folded"] is True) for block in folded] == [("欢迎关注我们。", True)]
+    assert read(contract, content(saver, resource)) == exactly(document)
 
 
 @pytest.mark.parametrize("status", ["candidate", "validated", "rejected"])
@@ -182,10 +215,12 @@ def test_a_version_asked_for_comes_back_whole_whatever_its_status(
     resource, document = made(saver, site, run)
     other, kept = another_version(saver, resource, document, status)
     assert kept["title"] != document["title"] and kept["blocks"] != document["blocks"]
-    assert read(contract, content(saver, resource, version_id=str(other))) == kept
-    assert read(contract, content(saver, resource, version_id=str(other), format="ast")) == kept  # as docs/07 asks it
-    assert read(contract, content(saver, resource)) == document  # the current one still
-    assert read(contract, content(saver, resource, version_id=str(current_of(saver, resource)))) == document
+    assert read(contract, content(saver, resource, version_id=str(other))) == exactly(kept)
+    assert read(contract, content(saver, resource, version_id=str(other), format="ast")) == exactly(
+        kept
+    )  # as docs/07 asks it
+    assert read(contract, content(saver, resource)) == exactly(document)  # the current one still
+    assert read(contract, content(saver, resource, version_id=str(current_of(saver, resource)))) == exactly(document)
 
 
 @pytest.mark.parametrize("status", ["candidate", "rejected"])
@@ -207,7 +242,7 @@ def test_a_version_kept_by_a_failed_extraction_is_read_when_asked_for(
     assert saver.rows("SELECT processing_state, current_version_id FROM resources WHERE id = %s", resource) == [
         ("failed", None)
     ]
-    assert read(contract, content(saver, resource, version_id=str(kept))) == document
+    assert read(contract, content(saver, resource, version_id=str(kept))) == exactly(document)
     assert not_found(content(saver, resource), contract) == not_found(content(saver, uuid.uuid4()), contract)
 
 
@@ -219,18 +254,25 @@ def test_an_id_in_capitals_is_the_contract_s_uuid_too(
     resource, document = made(saver, site, run)
     upper, version = str(resource).upper(), str(current_of(saver, resource)).upper()
     assert takes(contract, "path", "id", upper) and takes(contract, "query", "version_id", version)
-    assert read(contract, content(saver, upper, version_id=version)) == document
+    assert read(contract, content(saver, upper, version_id=version)) == exactly(document)
 
 
-def test_with_none_asked_for_the_version_read_is_the_one_the_resource_points_at(
+def test_among_several_versions_each_asked_for_is_that_one_and_with_none_the_one_pointed_at(
     saver: Saver, site: Site, run: Callable[..., None], contract: Contract
 ) -> None:
-    """The current version, as resources.current_version_id says: not the first validated one, nor the latest."""
+    """ADR-069 point 1 among three versions: none asked for, the current one, as resources.current_version_id says
+    (the middle one: not the first validated one, nor the latest); each asked for by its id, that one, whole; an id of
+    no version of it, the same 404 as for no resource."""
     resource, document = made(saver, site, run)
+    first = current_of(saver, resource)
     middle, kept = another_version(saver, resource, document, "validated", 1)
-    another_version(saver, resource, document, "validated", 2)  # the latest
+    latest, last = another_version(saver, resource, document, "validated", 2)
     admin(saver, "UPDATE resources SET current_version_id = %s WHERE id = %s", middle, resource)
-    assert read(contract, content(saver, resource)) == kept
+    assert read(contract, content(saver, resource)) == exactly(kept)
+    for version, expected in ((first, document), (middle, kept), (latest, last)):
+        assert read(contract, content(saver, resource, version_id=str(version))) == exactly(expected)
+    none = not_found(content(saver, resource, version_id=str(uuid.uuid4())), contract)
+    assert none == not_found(content(saver, uuid.uuid4()), contract)
 
 
 def written(saver: Saver, resource: Any) -> list[Any]:
@@ -250,8 +292,8 @@ def test_a_read_writes_nothing(saver: Saver, site: Site, run: Callable[..., None
     other, kept = another_version(saver, resource, document)
     before = written(saver, resource)
     assert before[0][0][0]["read_state"] == "unread"
-    assert read(contract, content(saver, resource)) == document
-    assert read(contract, content(saver, resource, version_id=str(other))) == kept
+    assert read(contract, content(saver, resource)) == exactly(document)
+    assert read(contract, content(saver, resource, version_id=str(other))) == exactly(kept)
     assert written(saver, resource) == before
 
 
@@ -289,7 +331,7 @@ def test_a_resource_in_the_trash_reads_as_any_other(
 ) -> None:
     resource, document = made(saver, site, run)
     admin(saver, "UPDATE resources SET library_state = 'deleted', deleted_at = now() WHERE id = %s", resource)
-    assert read(contract, content(saver, resource)) == document
+    assert read(contract, content(saver, resource)) == exactly(document)
 
 
 def test_a_token_reads_it_with_resource_read_only(
@@ -297,19 +339,9 @@ def test_a_token_reads_it_with_resource_read_only(
 ) -> None:
     resource, document = made(saver, site, run)
     path = f"/api/v1/resources/{resource}/content"
-
-    def token(scopes: list[str]) -> dict[str, str]:
-        issued = saver.page.post(
-            "/api/v1/tokens",
-            json={"name": "reader", "scopes": scopes, "expires_at": "2099-01-01T00:00:00Z"},
-            headers=writes(saver.csrf),
-        )
-        assert issued.status_code == 201, issued.text
-        return bearer(issued.json()["token"])
-
     stranger = as_a_browser_sees_it(browser(live_app))  # no cookie of the saver's
-    assert read(contract, stranger.get(path, headers=token(["resource:read"]))) == document
-    refused = stranger.get(path, headers=token(["ingest:write", "resource:write"]))
+    assert read(contract, stranger.get(path, headers=token(saver, ["resource:read"]))) == exactly(document)
+    refused = stranger.get(path, headers=token(saver, ["ingest:write", "resource:write"]))
     assert refused.status_code == 403, refused.text
     assert checked(contract, refused)["error"]["code"] == "insufficient_scope"
     nobody = stranger.get(path)
@@ -353,7 +385,7 @@ def test_none_but_the_caller_s_own_version_is_found_and_all_else_is_the_same_404
     ]
     assert errors == [errors[0]] * 6  # the same reply, saying nothing of which
     assert errors[0]["code"] == "not_found"
-    assert read(contract, content(saver, resource)) == document
+    assert read(contract, content(saver, resource)) == exactly(document)
 
 
 @pytest.mark.parametrize(
@@ -381,15 +413,21 @@ def test_a_request_the_contract_does_not_take_is_422(
 
 
 @pytest.mark.parametrize("version", [False, True])
+@pytest.mark.parametrize("who", ["a session", "a token"])
 def test_markdown_is_a_422_not_kept_till_its_slice(
-    saver: Saver, site: Site, run: Callable[..., None], contract: Contract, version: bool
+    saver: Saver, site: Site, run: Callable[..., None], live_app: FastAPI, contract: Contract, who: str, version: bool
 ) -> None:
-    """ADR-069 point 4: format=markdown, a later slice's, is a 422 for now, with a version asked for too; not cached,
-    as it will be a 200 then."""
+    """ADR-069 point 4 and its cost: format=markdown, a later slice's, is a 422 for now, to a session and to a token
+    with resource:read alike, with a version asked for too; not cached, as it will be a 200 then."""
     resource, _ = made(saver, site, run)
     assert takes(contract, "query", "format", "markdown")  # the contract's: a later slice's
-    asked = {"version_id": str(current_of(saver, resource))} if version else {}
-    response = content(saver, resource, format="markdown", **asked)
+    asked = {"format": "markdown"} | ({"version_id": str(current_of(saver, resource))} if version else {})
+    if who == "a session":
+        response = content(saver, resource, **asked)
+    else:  # no cookie of the saver's
+        stranger = as_a_browser_sees_it(browser(live_app))
+        path = f"/api/v1/resources/{resource}/content"
+        response = stranger.get(path, params=asked, headers=token(saver, ["resource:read"]))
     assert response.status_code == 422, response.text
     assert response.headers.get("cache-control") == "private, no-store"
     assert checked(contract, response)["error"]["details"] == {"fields": ["query.format"]}
