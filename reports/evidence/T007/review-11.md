@@ -1192,3 +1192,20 @@ e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  t007s11-r9/run
 f9ba1bbee6c6e9bcf84b47df873566a00239a4603ad719867d38ca5ce78c4dba  t007s11-r9/run-r9.sh
 b1bbd07789a9597114c3809fcd504ae96df33908cc3e0e684496fa8c395b2c6c  t007s11-r9/test_content_markdown.r8.py
 ```
+
+## 收口复核：通过（2026-12-19）
+
+第 8 轮是规则的上限，只对它的修复差异做一次收口复核：范围 `7bdc8a43..4e36c1fa`（合同 `32fb2f77`、用例 `7d152df6`、审核记录 `4e36c1fa`），模型 gpt-6.3-astra，推理强度 xhigh（`reports/runtime/t007s11-r9/closing-review.json`，启动脚本 `t007s11-r9/t007s11-closing.sh`）。结论 `pass`：0 高 0 中 0 低，没有附带建议。复核说 R8-F01、R8-F02 新加的断言都能识别审核点名的回归，ADR-064 的验收与用例一致，MANIFEST 的摘要相符，修复范围内没有新的高、中级缺陷；没有核验的是 `reports/runtime` 下的原始证据、锁定环境里的复跑与这段差异以外的代码。
+
+第 11 片的审核到此结束。它与第 7–10、12–14 片一起，等第 6 片的结论以后合进交付分支，最终版合入第 12–14 片以后再做回归。
+
+各文件的 SHA-256（`reports/runtime/` 下）：
+
+```
+40cf3e417856e901d1728e2971b5fdb1500bf3bbb25a3d6c82f26a70fc7aa668  t007s11-r9/closing-review.json
+ef7da8d16d1d93f305d9182851d6a84c28636d59e5a9b8a49e579cda000030f5  t007s11-r9/closing-prompt.md
+3205a5293a6bd48d135a4e5f91780a771b78948b6184b1f37d2827eac0f80e7a  t007s11-r9/closing-codex.log
+36d9784059ca9391e70e4821fdd31d9f916ce1b5f7232229f082d5d64cbe9f28  t007s11-r9/closing-meta.txt
+29ee8ea7624774debe63e7efe4fc68875d7379dec3e7a1d54cba103e2d1b0307  t007s11-r9/t007s11-closing.sh
+83461db30017bf485d00860ddf8f0be1feb995f5a893cbd80a52ce35d8ce4b60  t007s11-r9/review-closing.out
+```
