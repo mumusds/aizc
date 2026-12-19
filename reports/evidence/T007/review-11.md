@@ -484,7 +484,7 @@ ea31c234ebaab1562aa2dc8f4d348875e3edba755315a33bd9a44d4f33260fb0  t007s11-r3/mut
 **R4-F03｜图片替代文字里的公式，连续空白被折叠（中，规格争议）。**
 
 - **核实：成立。** ADR-064 写的是替代文字里的公式“照 Markdown 原样”，但替代文字整段照 ADR-056 折叠空白。图片没有公式的标记，没有地方存照写的 TeX。
-- **处理：** 这是 ADR-056 对替代文字的一般规则。ADR-064 第 1 条与代价改为写明：替代文字照网页的规则折叠空白，里面的公式也一样。替代文字的用例加一种：`$\verb!a  b!$` 成为 `$\verb!a b!$`。
+- **处理：** 这是 ADR-056 对替代文字的一般规则。ADR-064 的代价与验收改为写明：替代文字照网页的规则折叠空白，里面的公式也一样（第 5 轮 R5-F04 指出这里原先写成“第 1 条与代价”：第 1 条的那句没有改，已改正）。替代文字的用例加一种：`$\verb!a  b!$` 成为 `$\verb!a b!$`。
 
 **R4-F04｜重复引用一个长地址，渲染出的 HTML 在回答的界之前就超出子进程的内存（中）。**
 
@@ -567,4 +567,220 @@ e65898e2baba2c4f040a1dd77e92e960c83c8dd19b461f5ee55dcb165bf49ab8  t007s11-r4/pos
 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  t007s11-r4/postfix-22fba176/status-after.txt
 82a4a91ffc52b6dde2326fb9222559df6ddb1a69ba73dd569c3cef8b2d47883e  t007s11-r4/judged-22fba176/exit.txt
 55768b7385d1f9ea80863342bbb5deeabef55cffed3e43ef537f97bddeb970d0  t007s11-r4/judged-22fba176/mutants.log
+```
+
+## 审核第 5 轮：1 高 2 中 1 低；都成立，已修（2026-12-19）
+
+审核范围 `7945d9fd..ab014e80`，模型 gpt-6.3-astra，推理强度 xhigh（`reports/runtime/t007s11-r5/r5-review.json`，启动脚本 `t007s11-r5/t007s11-r5.sh`）。审核环境是 Python 3.14.4 与 markdown-it-py 3.0.0；我在锁定的 Python 3.12 与 4.3.0 上逐条复现。高、中级意见五轮依次是 5、6、3、4、3 条：本轮比上一轮少，继续审。
+
+**R5-F01｜表格规则抢在代码围栏、HTML 注释与行间公式之前（高）。**
+
+- **核实：在锁定的 4.3.0 上复现。** `js-default` 预设里表格规则排在所有块规则的第一个（`table`、`code`、`display_math`、`fence`、`blockquote`、`hr`、`list`……`html_block`、`heading`）。第一行带 `|`、下一行是分隔行时：
+  - `~~~md title="A|B"` 开头的围栏被读成表头，围栏里的 `a*b*c` 当 Markdown 读（星号成了强调），结束的 `~~~` 反而开了一个新围栏，把后文变成代码；
+  - `<!-- A|B` 开头的注释被读成表格，里面的链接与粗体被解析；
+  - `$$|x|` 开头的公式段被读成表格，公式没有了。
+  - 用反引号的围栏没有这个问题（表格的分隔行不会以反引号开头，但表头可以是 `~~~` 那一行）。
+- **修复（`9a1c56a4` 改 ADR-064 第 1 条，`1dbcb957` 改代码）：** 表头照 GFM 是段落的一行。预设的表格规则关掉，同一个 `_table` 以 `gfm_table` 的名字排在 `lheading` 之前，也就是在代码、公式段、围栏、引用、分隔线、列表、脚注、链接引用、HTML 块、标题之后：以这些块开头的行归那个块。表格照旧可以结束它前面的段落（它仍是段落的结束规则之一）；表体的行遇到以别的块开头的行就结束（上游的规则，没有改）。
+- **随之改变的读法（写进 ADR-064 的代价）：** 标题、引用、列表的第一行带 `|`、下一行是分隔行时，以前是表格，现在照 GFM 是标题、引用、列表。
+
+**R5-F02｜表格补齐的空格子在解析时就耗尽子进程的内存，等不到渲染时的计数（中）。**
+
+- **核实：在锁定的版本上成立。** 上游的表格规则把每一行补齐到表头的格数（每张表最多补 65536 格）。50 列的表头下 500 行只写一个 `|`，一张表 1291 字：
+  - 只解析：10 张（12910 字）761580 个记号，峰值 288 MB；40 张（51640 字）3046320 个记号，峰值 1050 MB；
+  - 经子进程：40 张在 60 秒后回 `PARSER_CRASHED`，不是约定的拒绝。
+- **修复（`9a1c56a4` 改 ADR-064 第 4 条，`1dbcb957` 改代码）：** `_table` 每做完一张表，把它的格子（表头的、补上的、一行比表头多出的）加进全篇的计数（`state.env`），超过 `CELLS_MAX` 就整篇拒绝，`AST_LIMIT_EXCEEDED`。`CELLS_MAX` 是一份回答装得下的格数：数据表格的每一格在回答里字符串以外至少占 `extract.CELL_SKELETON`（19）字节，回答字符串以外至多 `SKELETON_MAX`（4 MiB），4194304 // 19 = 220752。排版用的表格（有一格超过 1000 字）的格子不进回答，本来不受这个界，现在同样受（写进代价）。
+- **修复以后经子进程实测（`1dbcb957`，探针不入库，每次一个 3 GiB 上限的作用域）：**
+  - 界内：8 张稀疏的表（200400 格）6.4 秒、子进程峰值 332 MB；一张 10 列 22000 行、每格一个字的表（220010 格）8.7 秒、462 MB；都由清洗的回答界拒绝（`AST_LIMIT_EXCEEDED`）。
+  - 界外：9 张、40 张稀疏的表，22075 行、22100 行的表，都在解析时拒绝，约 1 秒，259–276 MB。
+  - 最重的组合：1500000 字（接口的上限）的 `*a* ` 不带表格 713 MB；22000 行的表加 1050000 字的 `*a* ` 894 MB；都回 `AST_LIMIT_EXCEEDED`，不是崩溃。
+  - 同一批探针里，22000 行的表加 1050000 字的空列表项（`-`）在子进程里崩溃（`PARSER_CRASHED`，峰值 984 MB）：见下一节。
+
+**R5-F03｜页面的界的用例测不出按字节计与每段清零（中）。**
+
+- **核实：成立。** 四种文档都是 ASCII，每篇只有一个主要的块。
+- **用例（`1dbcb957`）：** `test_markdown_whose_html_is_past_a_page_s_bound_is_refused` 加两种：基本平面以外的字（`中文𝄞` 40 次，HTML 128 字、408 字节），两段各在界内、合起来过界（各 100 字）。对应的变异体（按 UTF-8 字节计、每段清零）见下。
+
+**R5-F04｜审核记录误述了 R4-F03 改的 ADR 位置（低）。**
+
+- **核实：成立。** 比较 `f7402575` 与 `9fc5ba46`，第 1 条里替代文字那句没有改，改的是代价与验收。
+- **修复：** 第 4 轮记录里那一行就地改正，注明是本轮改的。
+
+**第 5 轮修复以后自测发现：记号太多的文档在解析时就用完子进程的内存（按中级处理，本轮一并修）。**
+
+- **发现与复现：** 上面的探针（`t007s11-r6/postfix-1dbcb957/probe-empty-items-with-a-table.out`）：22000 行的表加 1050000 字的空列表项回 `PARSER_CRASHED`。在 `1dbcb957` 上分步测（`t007s11-r6b/steps.sh`、`probe-steps.py`：同一份文档在本进程里，不经子进程；`steps2-1dbcb957/`）：解析出 1974050 个记号（连子记号），峰值 701 MB，渲染以后 772 MB：内存主要花在解析器的记号上（每个三百多字节）。同类的还有每行 98 个 `>` 的空引用：150 万字是 2940000 个记号，只解析就 964 MB（ADR-064 写的 966 MB 是第一次手测的，没有留下输出），经子进程 `PARSER_CRASHED`（`t007s11-r6b/before/tokens-quotes.out`）；30 万字经子进程照常转换，空的引用不成为块，回答 0 块，子进程峰值 511 MB。这是第 5 轮 R5-F02 同一类问题（解析时就超过内存，等不到别的界），本片一开始就有，不是第 5 轮的修复带来的。
+- **修复（`f9ce67e4` 改 ADR-064 第 4 条与代价、验收，`c77e7be6` 改代码）：** 解析器做出的记号（块的、行内的、图片说明里的）全篇合计不超过 `TOKENS_MAX`（1000000），边做边计：每个块开始以前（块的规则最前面加一条只计数的规则）；每次分块（文档、每个引用、每个列表项：空的列表项里一条块的规则也不试，所以在分块的入口也计）；行内的每一步以前；图片说明另外解析进它自己的列表，解析期间把它前面的文字的记号算进去，做完把它的记号加上；全部做完以后再核对一次（精确到最后一个）。超过就整篇拒绝，`AST_LIMIT_EXCEEDED`。本仓库的 Markdown 文档每 2（格子短的表格多）到 22 个字一个记号（`docs/24` 2.1、`docs/26` 12.2），150 万字至多七十几万个。代价写明：记号的界按解析器的内存定，极密的文档在字数上限以内也可能被拒绝。
+- **修复以后经子进程实测（探针 `t007s11-r6b/probe-tokens.py`、`probe-near.py`）：** （`t007s11-r6b/postfix-c77e7be6/`，每次一个 3 GiB 上限的作用域）
+  - 过界的（150 万字上下）都回 `AST_LIMIT_EXCEEDED`，2 到 3 秒，子进程峰值 352–452 MB：每行 98 个 `>` 的空引用 352 MB；22000 行的表加 1050000 字的空列表项 435 MB；只有空列表项 452 MB；单字强调 378 MB；表格加紧挨着的强调 362 MB，加说明里有强调的图片 371 MB。
+  - 贴着界的（`probe-near.py`：表格以外的部分重复到解析器做出至多 1000000 个记号，探针在本进程里再数一遍）：表格加列表、链接、空列表项、紧挨的强调、图片，只有链接、列表、空列表项，八种都过得了记号的界，再由后面的界（块数、正文长度或回答的界）拒绝，`AST_LIMIT_EXCEEDED`，7 到 12 秒，子进程峰值 387–673 MB（最重的是 499999 个空列表项，1000000 个记号），都在子进程 1 GiB 的地址空间以内。
+  - 第 5 轮的探针在这个提交上重跑（`r5-*.out`）：上面那篇崩溃的文档现在 435 MB 拒绝；其余与第 5 轮修复以后相同的拒绝，峰值都不超过 514 MB。
+
+**新用例（`1dbcb957`）：**
+- `test_a_line_that_starts_another_block_is_no_table_s_header`：围栏、HTML 注释、公式段、标题、引用、列表，各接一行分隔行，块照原样（围栏的字、注释、TeX 照写）。
+- `test_tables_with_more_cells_in_all_than_an_answer_holds_are_refused_as_they_are_parsed`：`CELLS_MAX` 等于 `SKELETON_MAX // CELL_SKELETON`；两张表合计 12 格（3 加补上的 3，2 加 2 加多出的 2）：界为 12 时解析出 12 格、照常转换，界为 11 时解析就拒绝、转换也拒绝。
+- `test_markdown_whose_tables_would_outgrow_the_child_as_they_are_parsed_is_refused_as_past_its_bounds`（子进程）：100 张 50 列、500 行只有一个 `|` 的表（129100 字）回 `AST_LIMIT_EXCEEDED`。
+- 页面的界的两种（R5-F03）。
+
+**记号的界的用例（`c77e7be6`）：**
+- `test_the_tokens_the_parser_makes_are_counted_up_to_their_bound`：`TOKENS_MAX` 是 1000000；一篇有标题、强调、链接、图片说明里套图片、带空项的列表、引用里的引用、表格、最后一段的文档，逐个数解析出的全部记号（连子记号的子记号）共 82 个：界为 82 时照常转换（七个块），界为 81 时拒绝。
+- `test_the_tokens_are_counted_as_they_are_made`（界设为 50，只跑解析器的分块或行内一步，记号收进用例自己的列表）：1000 个空标题、1000 个空列表项、100 行 98 个 `>`、1000 个单字强调，以及 40 来个记号的文字后面跟一张说明里有 20 个记号的图片（各自都不过界，图片在最后），都在过界几个记号以内拒绝（列表里至多 53 个），不是做完以后才拒绝。
+- `test_markdown_of_more_tokens_than_the_child_holds_is_refused_as_past_its_bounds`（子进程）：每行 98 个 `>` 的 150 万字、接近格数界的表格加 525000 个空列表项，都回 `AST_LIMIT_EXCEEDED`。
+
+**修复以前（`t007s11-r6/before/`，脚本 `t007s11-r6/run-r6.sh`）：** 在 `ab014e80`（第 5 轮审到的代码）的分离检出里，换上本轮的两个用例文件（`t007s11-r6/*.r5.py`，取自 `1dbcb957`），8 个失败、270 个通过：
+- 以别的块开头的行不成为表头的 6 种都以断言失败（R5-F01）；
+- 经子进程的 100 张稀疏表格回 `PARSER_CRASHED`（断言失败，R5-F02）；
+- 格数界的单元用例因为还没有 `CELLS_MAX` 而 `AttributeError`。
+页面的界的两种新文档（R5-F03）在旧代码上照样通过：旧代码本来就按字数、按全篇计，它们补上用例，不是修复。跑完把两个文件改回，工作区干净。同一检出里的探针（`before/probe-*.out`）：只解析 10 张稀疏表格 761580 个记号、峰值 289 MB，40 张 3046320 个、1049 MB；40 张经子进程 60.0 秒后 `PARSER_CRASHED`（子进程峰值 985 MB）。
+
+**记号的界，修复以前（`t007s11-r6b/before/`，脚本 `t007s11-r6b/run-r6b.sh`）：** 在 `1dbcb957`（第 5 轮的修复）的分离检出里换上记号的界的两个用例文件（`t007s11-r6b/*.r5b.py`，取自 `c77e7be6`），8 个失败、278 个通过：
+- 两个单元用例（6 个参数）因为还没有 `TOKENS_MAX` 而 `AttributeError`；
+- 经子进程的两篇（每行 98 个 `>` 的 150 万字，表格加 525000 个空列表项）以断言失败：回的是 `PARSER_CRASHED`，不是 `AST_LIMIT_EXCEEDED`。
+跑完两个文件改回，工作区干净。同一检出里的探针：150 万字的空引用 9.0 秒后 `PARSER_CRASHED`（子进程峰值 986 MB），表格加空列表项 15.5 秒后 `PARSER_CRASHED`（984 MB）。
+
+**修复以后（`t007s11-r6/postfix-1dbcb957/`，分离检出，每步一个有内存上限的作用域，2026-12-19 02:55–02:58 UTC）：**
+- 两个用例文件 278 个通过；`tests/unit` 与 `tests/contract` 2098 个通过；
+- `mypy`（不带路径，145 个源文件）、`ruff check`、`ruff format --check` 通过；
+- manifest（288 个文件）、reference（413）、db（31）三档 PASS，`gen_docs.py --check` 一致，`check_contract_adr.py` 通过；
+- docs 档只有已知的 1 个失败（`test_checkpoints_and_agent_state`：分支的授权文件与现在的 main 不同，要先合入 main；与本片无关）；
+- 跑完工作区干净；上面的探针也在这个检出里跑（`postfix-1dbcb957/probe-*.out`）。
+
+**记号的界，修复以后（`t007s11-r6b/postfix-c77e7be6/`，同样的分离检出与作用域，2026-12-19 04:03–04:05 UTC）：**
+- 两个用例文件 286 个通过；`tests/unit` 与 `tests/contract` 2104 个通过；
+- `mypy`（145 个源文件）、`ruff check`、`ruff format --check`（147 个文件）通过；
+- manifest（288 个文件）、reference（413）、db（31）三档 PASS，`gen_docs.py --check` 一致，`check_contract_adr.py` 通过；
+- docs 档只有上面那个已知的失败；
+- 跑完与探针跑完，工作区都干净。
+
+**变异体（照所有者 2026-12-18 的判定：用例全部跑完、至少一个以断言失败才算杀死）：**
+- **在 `1dbcb957` 上整套重判（`t007s11-r6/judged-1dbcb957/`，`mutants-judged-r6.py`）：** 本片、合并、第 1–4 轮、各轮的移植与本轮的 16 个（`mutants-t007s11-r5.py`）和 1 个移植（`mutants-t007s11-r5-ports.py`：第 2 轮“多出的格子丢掉”照本轮改写的注册移植），共 98 个。82 个以断言杀死，每次 278 个用例都跑完；15 个不适用（14 个与上一轮相同，另 1 个是第 2 轮那个，移植在本轮的列表里，杀死）；1 个无效。
+- **无效的那个是变异体写错了：** “表格排在公式段之前”把表格的规则放到 `display_math` 之前，可 `display_math` 是后面才注册的，模块导入就失败，一个用例也没跑。改写成放到 `code` 之前（也就在公式段之前，`t007-mutants/mutants-t007s11-r5-ports2.py`），在下面的记号的界的那次运行里判。
+- **记号的界（`t007s11-r6b/judged-c77e7be6/`，`t007s11-r6b/mutants-judged.py`）：** 第 5 轮的 15 个（“表格排在公式段之前”以改写的代替）、它的 1 个移植、改写的 1 个（`t007-mutants/mutants-t007s11-r5-ports2.py`）与记号的界的 10 个（`t007-mutants/mutants-t007s11-r5b.py`），共 27 个，每次跑两个用例文件（286 个）。26 个以断言杀死（改写的“表格排在公式段之前”也杀死），每次 286 个用例都跑完；1 个无效。
+- **无效的那个又是变异体写错了：** “图片说明做完不计”删掉的是一个 `if` 下唯一的一行，模块编译失败，一个用例也没跑。改写成把那一行换成 `pass`（`t007-mutants/mutants-t007s11-r5b2.py`），单独判（`t007s11-r6b/mutants-judged-b2.py`，`judged-b2-c77e7be6/`）：以断言杀死（`test_the_tokens_the_parser_makes_are_counted_up_to_their_bound`），286 个用例都跑完。两次跑完工作区都干净。
+
+本轮手写的代码加 99 行、删 6 行，用例加 192 行、删 2 行（`git diff --numstat ab014e80..c77e7be6`，第 5 轮的修复连同记号的界，不含 ADR 与 MANIFEST）。
+
+各文件的 SHA-256（`reports/runtime/` 下）：
+
+```
+62dad65ba58f529dd31d71d6f7fbf9c817e7f84e47653cf4ebcab2facbdc7335  t007-mutants/mutants-t007s11-r5-ports.py
+e6e05975b6cfa7bccd766055305cf8da05b353b1331f3033b744d7f763e6f327  t007-mutants/mutants-t007s11-r5-ports2.py
+f29fa0a2718e87e0103b640bccb2be9bc839b9f082aec8cf50c5777b107c691d  t007-mutants/mutants-t007s11-r5.py
+d3b4f8f3d3a3f1d84b4a15e2d68a63bc891ff908dbe55ec13230efc267ce07d1  t007-mutants/mutants-t007s11-r5b.py
+53f47f64114092acfee3eecaf8674a73f20189b464ae7a406f25507b9bc1d33b  t007-mutants/mutants-t007s11-r5b2.py
+0aabcb7e366307cb19f3389d6e169ec0824dec1ec8b0cc6234b29b06cb190d3f  t007s11-r5/r5-review.json
+541ab08c97162ace04d97ad73305949dc258b4dae13f90c7f54a8821d6b63bc4  t007s11-r5/t007s11-r5.sh
+8db51942917781e79665f223665233237bb69a9f1aa671362f65a2c7f9249706  t007s11-r6/mutants-judged-r6.py
+313594faf1967d8013f396f61847f1ee11fb0323292af5171351baa795fe897b  t007s11-r6/postfix.sh
+b5b1112838be69c831c83cd4b72db271ff794f772c25ee3bb5f6293b534861ad  t007s11-r6/probe-r5.py
+9c6bcfa967ff6e3d4ee79f1374b0b7e96de43f9ace6efee8465060f492aa6664  t007s11-r6/probes.sh
+00feb774f00299d6645ceeab46e6dc98ca4952b0492024e50ffe1d237487e58b  t007s11-r6/run-r6.sh
+29319ef106c0a4cb94aa51e26a587c80982a0fca4d0bbf508b28aa860d5c6bec  t007s11-r6/test_content_markdown.r5.py
+fa3d61f0dc854cc0ef02bfbcc8b61e65b5d142bb205b2525ae8b2a473f48c274  t007s11-r6/test_content_sandbox.r5.py
+3141eb79e0a3b886577a198c693f03f336a0c705dbeb0347199a3842da3b926e  t007s11-r6b/after-chain.sh
+4a209c17c7d6643c03220aeab974bf60c1b77c7dfa29dfda07f681aaf18e6d44  t007s11-r6b/mutants-judged-b2.py
+60452ff6b78a5b67a25829a10e53294f378660ffbe4f62526e9ce7b47614539c  t007s11-r6b/mutants-judged.py
+39d53b46e41478a2265e5fd955dc9a44a7860cc96b75b0707292d108b731b4ce  t007s11-r6b/postfix.sh
+faeb76db2860a9184114a1187d5fcdc37ab2e1dafc16ac7684851f541a998ce7  t007s11-r6b/probe-near.py
+bd1b6ee1bcbbf069d32378c44a151503f848d66a497982fe637a52d2d00c87b8  t007s11-r6b/probe-steps.py
+067d8a5a0ccdb03c05ac681c31f50572ba3388426157f048d90b46c48842a2ad  t007s11-r6b/probe-tokens.py
+d04b278f3b3153955f15d37a8fde0c126a17dc4e887c8f8923163df7d8f75031  t007s11-r6b/probes.sh
+ba0e101a3819979944802cb0d55ee6e2f8a66460712763f6634244d549ee5aa5  t007s11-r6b/run-r6b.sh
+39e2b3d8b7b90e13e5a722036b7e50d193919df2053c272e4eabf216df06efa7  t007s11-r6b/steps.sh
+db453240891c74afdd09939db636ada449780353121bc17beaeae64d77bc86fd  t007s11-r6b/test_content_markdown.r5b.py
+391f3df92e24ce178584cc83611a9949d7543a34a62849e58fb921eed839c2a7  t007s11-r6b/test_content_sandbox.r5b.py
+d1896fc1e187666289ba65440b7332089d44806956848009ba794d2ad77ebfed  t007s11-r6/before/exits.txt
+f547ca97023fa4e9fd1f0bb0b6cf028b649bc884bddc18e2ab3b3ad3df71cef5  t007s11-r6/before/head.txt
+abf34697a702ea07d6f20938c1950662e7109fbc7b1830a197bd1711d5386b0f  t007s11-r6/before/new-tests-old-code.out
+d8aa36bd87bccdf60a1bd68499fc3af0b58e258241c139f8eff839e63c4172c2  t007s11-r6/before/probe-parse-10.out
+419cba805df085502d5d127dce0654041ace5c5327e7a99c54d815c78e273e3a  t007s11-r6/before/probe-parse-40.out
+97a8564000a2689a2d3297c8c1e7246338d08e6511fb431f986b591a13fa4564  t007s11-r6/before/probe-sparse-40.out
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  t007s11-r6/before/status-after.txt
+f635beaa09e64ff7c5da0ea6fc78a8e0aa9d03d53b79b7f0dff79e28ca723eb5  t007s11-r6/judged-1dbcb957/exit.txt
+6f16c78170eb124d2632e8ec6a0c143903748764e0927d3d3866eb247a9860b3  t007s11-r6/judged-1dbcb957/mutants.log
+6cf895d7f125d15103445a016996b4a6fb0b2fc4bb1ab01ca2e47978f413135b  t007s11-r6/postfix-1dbcb957/contract-adr.out
+ebbf0188ff41fca3b8bac343117ddc582e14dfd9877be602118b9d858036a9d4  t007s11-r6/postfix-1dbcb957/exits.txt
+e65898e2baba2c4f040a1dd77e92e960c83c8dd19b461f5ee55dcb165bf49ab8  t007s11-r6/postfix-1dbcb957/format.out
+0e5b7e4bf090d3151a1bf32abbf57a99214d0ae47241567021cd7b293440a877  t007s11-r6/postfix-1dbcb957/gen-docs.out
+34d0c122bda3ef3cd6bc7e25c3a7b08c383fc80ba12f5f492ed41a9e7127c7ed  t007s11-r6/postfix-1dbcb957/head.txt
+44c87c1dbb99f09198aa9ef2494752b85e61794ec703cc093bfc70f38a4858ad  t007s11-r6/postfix-1dbcb957/mypy.out
+bc69965713f90bc68012fc4682738b6178ada98ac5e8c04722833027acf38166  t007s11-r6/postfix-1dbcb957/probe-dense-22000.out
+58de971b8dc2bc43cc7015af4ea8ae74983086564b52c62be7be217e91de8939  t007s11-r6/postfix-1dbcb957/probe-dense-22075.out
+071437ae9f8ca443cf88f38e019aed7ec372814d1d4ee4b37451629e40a7133e  t007s11-r6/postfix-1dbcb957/probe-emphasis-alone.out
+b8d402f771a52a5f958b58a9f05815c556188b05506da4517da807a545b8c772  t007s11-r6/postfix-1dbcb957/probe-emphasis-with-a-table.out
+ff65ca6497e7ae0ef49133c46484f23756071d8252af62f8a826e4661b384cec  t007s11-r6/postfix-1dbcb957/probe-empty-items-alone.out
+f31a1f38951d9b6521f11530bdb7ab25c8019d2c559c5f868c0cbc7f5f55bd8d  t007s11-r6/postfix-1dbcb957/probe-empty-items-with-a-table.out
+b8f27939726803ed1ce609f90dd5928396dc54a83d9045017405b76c76383c56  t007s11-r6/postfix-1dbcb957/probe-link-alone.out
+7642f7d9a7431b201c26f2f902aa2c4ca324fc71a667cc13f8ee02c829a2efee  t007s11-r6/postfix-1dbcb957/probe-link-with-a-table.out
+b894521891e65024db7fed9cba986af50f3a925cbfee6523617bb380cf39b199  t007s11-r6/postfix-1dbcb957/probe-list-alone.out
+d2d0b8494fd6e74b47d20d58f4f2a12157465858243a2b87b089fb566b98291c  t007s11-r6/postfix-1dbcb957/probe-list-with-a-table.out
+6689ee3616adedf4bf66381fb0e375cc7edb4123a204de043eae83d63ff8b7a5  t007s11-r6/postfix-1dbcb957/probe-parse-40.out
+e54e2c82f0e79793089a2ff616eed2f1bb346fb2b065fbe87ba3c83460d36327  t007s11-r6/postfix-1dbcb957/probe-sparse-40.out
+7ef2ed682326afce957388b71e0148dcf994d248b544a43322bf36f14760a0f0  t007s11-r6/postfix-1dbcb957/probe-sparse-8.out
+67e9298512613ebb68d4b66dd5e01f8e69daf4faee71be16211cd9c124190079  t007s11-r6/postfix-1dbcb957/probe-sparse-9.out
+82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18  t007s11-r6/postfix-1dbcb957/ruff.out
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  t007s11-r6/postfix-1dbcb957/status-after-probes.txt
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  t007s11-r6/postfix-1dbcb957/status-after.txt
+b9545becbf09f99ccf8cfefaae05b58dc3acad0f29b4f7d501d809c72edbd0fa  t007s11-r6/postfix-1dbcb957/two-files.out
+bff818fccbb80ac27cd5d600bf6829080d65050c200d5a06da4f6e1dc7e70685  t007s11-r6/postfix-1dbcb957/unit-contract.out
+68cd24b7cfa586070d43cdf0f89e34b287886247c3b65ea17b444473c1d83d92  t007s11-r6/postfix-1dbcb957/verify-db.out
+d1c90be81ca720282f44d4f7de1edb15a7d9f212a5810ed1cc6da16e75aa2a05  t007s11-r6/postfix-1dbcb957/verify-docs.out
+8604b60860d08f72ecd591c79c2f5a6ec7c041be9a77f196bfbf9148cc13598c  t007s11-r6/postfix-1dbcb957/verify-manifest.out
+2ddc7694a6696e2f2ca25956dde77a1c4c2df8751218190aaef5ebe321087730  t007s11-r6/postfix-1dbcb957/verify-reference.out
+0aba9163c75353b6fd71a6fdab4224374d29d4bb10d295d1470bd25b2cfa1036  t007s11-r6b/before/exits.txt
+a2425c6611f69e2a64cabff4c98d860a04cf6c1b29860c25f0f49d07277421cd  t007s11-r6b/before/head.txt
+d2bc8ec756583f3592dac48674ef521023c9f53459db887a0ea45b9d8a828301  t007s11-r6b/before/new-tests-old-code.out
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  t007s11-r6b/before/status-after.txt
+ccc7106fb9fc03524b83f8d1a2b7e8d4967b9f98dc3b41aae09d45278bde0418  t007s11-r6b/before/tokens-empty-items-with-a-table.out
+01343a9b89bfce7144efff58683ac9b5e5df200b94722f0c2403ca44adafa488  t007s11-r6b/before/tokens-quotes.out
+c9deb1273d57d8cf936608496fe7c03d0b416f2b15b4015110047ba647472356  t007s11-r6b/judged-b2-c77e7be6/mutants.log
+f635beaa09e64ff7c5da0ea6fc78a8e0aa9d03d53b79b7f0dff79e28ca723eb5  t007s11-r6b/judged-c77e7be6/exit.txt
+e02f37b811dda912ea3c4505a9ba46b209c8b4a1f989c2c44b46e617352a2907  t007s11-r6b/judged-c77e7be6/mutants.log
+6cf895d7f125d15103445a016996b4a6fb0b2fc4bb1ab01ca2e47978f413135b  t007s11-r6b/postfix-c77e7be6/contract-adr.out
+9466895fde3829851c02abb88d6c4ce69fd33630a8268624b66f8dbfb351c8bc  t007s11-r6b/postfix-c77e7be6/exits.txt
+e65898e2baba2c4f040a1dd77e92e960c83c8dd19b461f5ee55dcb165bf49ab8  t007s11-r6b/postfix-c77e7be6/format.out
+0e5b7e4bf090d3151a1bf32abbf57a99214d0ae47241567021cd7b293440a877  t007s11-r6b/postfix-c77e7be6/gen-docs.out
+b2a19f00b249dbfcbd7217ea49100265221ae668a7a92bb416f082055541ed8d  t007s11-r6b/postfix-c77e7be6/head.txt
+44c87c1dbb99f09198aa9ef2494752b85e61794ec703cc093bfc70f38a4858ad  t007s11-r6b/postfix-c77e7be6/mypy.out
+3e8ac02fdddfbb2ce8fdc7e042772caa04e57eedd24ae29013eca8e414a19302  t007s11-r6b/postfix-c77e7be6/near-empty-items-with-a-table.out
+722b0b0018de681047e1815da33c9a0cdd4798e5d60e0f29db650ab18f8c5030  t007s11-r6b/postfix-c77e7be6/near-empty-items.out
+4c84214455d8aec61e5ce50331ecfe3a02036e50d26fc2afbf451f15bfec3711  t007s11-r6b/postfix-c77e7be6/near-image-with-a-table.out
+22574d604ea805d9274ad2aad4c0fcd23015689a0d91b10de72ff70bb52d465b  t007s11-r6b/postfix-c77e7be6/near-link-with-a-table.out
+4f5e182eae801356b8c6ebf238c957c960997b0e151578a602498bfa306f94e0  t007s11-r6b/postfix-c77e7be6/near-link.out
+0148f194192e38c8fbe9e89f3536bc0ec8775c24a18506a467ea98813b1e2b5b  t007s11-r6b/postfix-c77e7be6/near-list-with-a-table.out
+e07f7b45acf50bbb82454ddcade854cbda77a139e9f13a1cdd6a47f0383753cb  t007s11-r6b/postfix-c77e7be6/near-list.out
+86e5a8c8c17843f9fa6b84a26598a57334f2ca9d7f5d955c4f6b54a6b341a6ce  t007s11-r6b/postfix-c77e7be6/near-tight-emphasis-with-a-table.out
+a5cc854b4ebfda96a8c9c757ccad6105ea1495afe696ff4b073056c527e4f2e4  t007s11-r6b/postfix-c77e7be6/r5-dense-22000.out
+846768d3a3e2630d4743373a511aec85456efd6867d421473a963cc42bfc7010  t007s11-r6b/postfix-c77e7be6/r5-dense-22075.out
+0bd1442f1f63a7422129ce6f7d26eb9b1da44394e2929e1b474f0c489426fe79  t007s11-r6b/postfix-c77e7be6/r5-emphasis-alone.out
+34ed826ec596d3c69abe7388ca28b1f06a917b16cba4b0c152e57158fdb66d2b  t007s11-r6b/postfix-c77e7be6/r5-emphasis-with-a-table.out
+c40dfaf96584fe616b238f2d151662a6b19d39fb4024eefcdefabb21101b1b7c  t007s11-r6b/postfix-c77e7be6/r5-empty-items-alone.out
+823ce684dafa389cd10074baf3aa915b6766fb385be9dfd464a329ca3d48a1b9  t007s11-r6b/postfix-c77e7be6/r5-empty-items-with-a-table.out
+4ef4e9ec340e3e542dddd99905c41e46a8de25a7a7fd020f05d4a1bac316365e  t007s11-r6b/postfix-c77e7be6/r5-link-alone.out
+95997e43554a0642abb347f1c598222c07e4de44d854445a00d7804ec76e3aec  t007s11-r6b/postfix-c77e7be6/r5-link-with-a-table.out
+c593f05ec3407027d257e514f42a61a2d6b2ba26348c78661b799610f19fb33c  t007s11-r6b/postfix-c77e7be6/r5-list-alone.out
+146e4e524994a3289b66e090353b71e6e5b0cdabd2fa5efa5c2e6f570f683e32  t007s11-r6b/postfix-c77e7be6/r5-list-with-a-table.out
+6689ee3616adedf4bf66381fb0e375cc7edb4123a204de043eae83d63ff8b7a5  t007s11-r6b/postfix-c77e7be6/r5-parse-40.out
+631a86e5eefcdf960b1bf6db1ea7fcfc1c83747efd8833037ee8da3eebb98044  t007s11-r6b/postfix-c77e7be6/r5-sparse-40.out
+7ef2ed682326afce957388b71e0148dcf994d248b544a43322bf36f14760a0f0  t007s11-r6b/postfix-c77e7be6/r5-sparse-8.out
+6c2bdfefb44319137a6afccd985bcc833a17d5e9db2f9fb3a5eaf50974625b9d  t007s11-r6b/postfix-c77e7be6/r5-sparse-9.out
+82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18  t007s11-r6b/postfix-c77e7be6/ruff.out
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  t007s11-r6b/postfix-c77e7be6/status-after-probes.txt
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  t007s11-r6b/postfix-c77e7be6/status-after.txt
+26d8f854f58959e069543dbd9e679dee1d74358536d3ede13e732b2a27f9788f  t007s11-r6b/postfix-c77e7be6/tokens-emphasis.out
+14847aafb19e9527cbe508f37928459b40dde2bf482e7a3d72bb6dc3b954be77  t007s11-r6b/postfix-c77e7be6/tokens-empty-items-with-a-table.out
+d52b7ab49c340ba3da5c10d965ff5ff691debee5d74c2315a6f72ea77004379e  t007s11-r6b/postfix-c77e7be6/tokens-empty-items.out
+9bdc1ead271d289a7b8978a761f9e882f474fe1fc494039000ce8d88e56cf8f5  t007s11-r6b/postfix-c77e7be6/tokens-image-with-a-table.out
+bd5ba64241f8442b423578d4489cec13fa0bf51baf0dfa904067b02ccbbe7d0e  t007s11-r6b/postfix-c77e7be6/tokens-quotes.out
+3421f71d62d8c2bced691940f0a102f87ab6297fb8f2723ab99bae5c7965d6ec  t007s11-r6b/postfix-c77e7be6/tokens-tight-emphasis-with-a-table.out
+ca3152de4c9849ded90320e79d143189976ff03123ab7a86dda2afc5ba464033  t007s11-r6b/postfix-c77e7be6/two-files.out
+63896896b7c032ec10ff5185da2bb92d5ee2b3c2391a6b1c368f74b3da53a32a  t007s11-r6b/postfix-c77e7be6/unit-contract.out
+68cd24b7cfa586070d43cdf0f89e34b287886247c3b65ea17b444473c1d83d92  t007s11-r6b/postfix-c77e7be6/verify-db.out
+aa27e6fb12991792441d706b34c93622df96b7d5dd2ea6a50a0af3410822f380  t007s11-r6b/postfix-c77e7be6/verify-docs.out
+8604b60860d08f72ecd591c79c2f5a6ec7c041be9a77f196bfbf9148cc13598c  t007s11-r6b/postfix-c77e7be6/verify-manifest.out
+2ddc7694a6696e2f2ca25956dde77a1c4c2df8751218190aaef5ebe321087730  t007s11-r6b/postfix-c77e7be6/verify-reference.out
+d47a0562d5e8ca8a60c5d1ea8c6ba706507102e8889f2e416441d7526d703252  t007s11-r6b/steps2-1dbcb957/child-quotes-300000.out
+fb4d5bab25295c85ceb07112a26033f8b2db7277d56101bcfa3803e9b14849cb  t007s11-r6b/steps2-1dbcb957/exits.txt
+7cebdffd8ef733892f3abe56276e716622058fc10bdf2576218a2fb938e59a7d  t007s11-r6b/steps2-1dbcb957/head.txt
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  t007s11-r6b/steps2-1dbcb957/status-after.txt
+b23bbad9e25778769ded1b3d72fc724c1d6a459c1fbb609ce810a791f17c9a77  t007s11-r6b/steps2-1dbcb957/steps-empty-items-with-a-table.out
+c3975cd7375579d7907f1b6b28e8afe9b3652a950c29fd51d91b275ac1978dc6  t007s11-r6b/steps2-1dbcb957/steps-quotes.out
 ```
