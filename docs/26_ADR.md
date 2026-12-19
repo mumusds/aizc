@@ -2276,23 +2276,31 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
    - 改约束要表的所有者（迁移角色）；运行中的 worker 拿不到迁移角色的凭据（docs/21）。两件事放进同一个迁移，升级时执行一次 `migrate` 就都做完。
 3. **冻结的写法。** 迁移里的任务类型与去重键照 ADR-066 写出，不从 `app.markdowning` 读：迁移保持写成时的样子。测试核对两者一致。
 4. `schema_metadata` 仍是 `0001`（表结构与合同的 `001_initial.sql` 相同）；Alembic 的版本到 `0002`。不改接口、表、列、命令、枚举值。
+5. **升级顺序：先停 worker。** 补排只扫一次。docs/21 第 8 节原先的顺序是先 `migrate`、再重启，旧代码跑到重启完成为止；可生成文章是旧 worker 的存入任务建的，它不排 `markdown` 任务，迁移提交以后、重启以前它建的文章就永远没有任务。所以升级到 0002（以及以后任何回填旧代码还会写的行的迁移）时：
+   - 先停掉所有旧 worker，等它们退出（正在跑的任务做完，或租约过期以后交给新 worker 重做）；
+   - 再执行 `migrate`；
+   - 再启动新的 worker，重启 api。
+   api 不必先停：它只收下存入、排存入任务，这些任务由新的 worker 运行，建文章时照 ADR-066 排 `markdown` 任务。docs/21 第 8 节照此改写。
 
 **代价。**
 - 补排的任务在迁移的事务里写进 `jobs`，大库上这一步与生成文章的数量成正比（每篇一行，M1 的试用库很小）。
 - 迁移不可回退（同 0001）：要回退就从迁移以前的备份恢复。
+- 升级期间 worker 停一会儿：这期间收下的存入排着队，新的 worker 起来以后再做。不照第 5 条的顺序升级（先 `migrate`、旧 worker 还在跑），迁移以后旧 worker 建的生成文章不会有任务，要再执行一次补排（第 1 条第二步）才有。
 
 **验收。** `tests/security/test_migration_0002.py`：
-- M1 那样的生成文章（建好、`partial`、没有任务）排上一个任务，载荷与去重键与 ADR-066 的相同；两个工作区里的都排上，报的个数与所有工作区里新增的任务数相同；
-- 就绪的、失败的、不是 `ai_generated` 的、不是文章的、已有版本的、存入里没有 Markdown 的，都不排；
-- 回收站里的照样排；已经有任务的不动；
+- M1 那样的生成文章（建好、`partial`、没有任务）排上一个任务，载荷与去重键与 ADR-066 的相同；一个工作区里的两篇、另一个工作区里的一篇都排上，报的个数与所有工作区里新增的任务数相同；
+- 就绪的、失败的、不是 `ai_generated` 的、不是文章的、已有版本的、存入里没有 Markdown 的、Markdown 是数字或对象的，都不排；
+- 回收站里的照样排；已经有任务的不动（排着的、等重试的、正在跑的，各列照旧，报的个数为 0）；
+- 迁移时还排着队的存入（worker 停着时收下的），由新的 worker 建文章、排任务，文章 `ready`；
 - 重跑在任何工作区都不再排；
 - 任务运行以后文章 `ready`，版本作者为 `ai`；
 - 排完以后同一个事务里不再停在哪个工作区（`app.workspace_id` 为空）；
 - 照 M1 改回约束的库写不进 `ai`，执行第一步以后写得进（整个在回滚的事务里）；
-- 照 `techvault migrate` 的做法（Alembic、一个事务、迁移角色）把测试库退回 `0001` 与 M1 的约束再升级：约束与 ADR-065 的相同，文章排上任务，版本到 `0002`；之后不论成败，测试库复原。
+- 照 `techvault migrate` 的做法（Alembic、一个事务、迁移角色）把测试库退回 `0001` 与 M1 的约束再升级：约束与 ADR-065 的相同，文章排上任务，版本到 `0002`；之后不论成败，测试库复原；
+- 同样退回以后，第二步在后一个工作区被数据库拒绝：整个迁移回滚，另开连接看到约束仍是 M1 的、版本仍是 `0001`、前面的工作区没有新任务；去掉故障再升级就成。
 
 `tests/integration/test_runtime_role.py`：迁移到 `0002`，再跑不变。
 
 变更测试：去掉上面每一条规则，都有测试失败。
 
-**影响的文件。** `backend/app/migrations/versions/v0002_generated_versions.py`（新）、`tests/security/test_migration_0002.py`（新）、`tests/integration/test_runtime_role.py`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。
+**影响的文件。** `backend/app/migrations/versions/v0002_generated_versions.py`（新）、`tests/security/test_migration_0002.py`（新）、`tests/integration/test_runtime_role.py`、`docs/21_DEPLOYMENT.md`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。
