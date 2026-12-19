@@ -549,3 +549,21 @@ follow_ups（没有验收依据的新建议，记进后续待办）：
 | 运行脚本 `mutants-judged-11.py` | `8638ceda6d4abb7361a067d58e0ec5e5d2592d2510b319c821d6141e603d5054` |
 | 修复前 `mutants-fix1-before-020a44bf.log` | `afeb914f71b1b63e7e6e817ea9094969ed8c159ebd8ca897395d3306b16e934a` |
 | 修复后 `mutants-a0a5a844.log` | `fd0e531947f255a43b9fe905008985dc88b8c0cfa9d5fc71ed1e2506f2bc811e` |
+
+### 修复单元第 1 轮（受审 `020a44bf..c0e03368`）：0 高 0 中 0 低，通过
+
+审核者 Codex `gpt-6.3-astra`，推理 xhigh。`review.json` 的 SHA-256 是 `6d93d5b785ac73f8e440c91937e821c8b8890f4079f03766d46ee650274eeb0a`，`codex.log` 的是 `f4819795944831262d66a9b1d2be9bbf578cd5ccc9f686f17f38b7297e2516b8`，副本都在 `reports/runtime/t006s8-port/fix-r1-review/`。运行脚本 `fix-r1.sh` 的 SHA-256 是 `8cfa2616acfceeab20fe49cfbdbaea1753df08ab7822ac36b3749ade09432795`。
+
+结论：R7-C01 已修复。两种文章每读一次都核对 `resources` 的整行，两个只改普通文章的变异体都会让断言失败。没有新的高、中级问题，没有低级问题要统一修改。本片的 BLOCKED 由此解除，`.ai/state.json` 里的这一条 blocker 一并撤下。
+
+数据：修复单元审 1 轮，高、中级 0 条；误报 0 条，修复带进来的新问题 0 条。
+
+**后续待办**（本片全部 follow_ups，都没有验收依据，不在本片修）：
+- R006 的门禁是 G3，本片的用例在 `tests/security`，由 G6 跑；R006 完成时确认 G3 的集成证据覆盖原站失效后读正文。
+- Markdown 导出交付时，换掉本片 `format=markdown` 是 422 的验收（ADR-069 第 4 条）。
+- 合同没有规定同名的查询参数重复出现时怎么处理（`version_id`、`format` 各给两次），以后统一定。
+- 令牌读指定版本只用了一个不是当前的版本，三个版本的选择用的是会话。
+- 指定版本时 `source.url` 仍与当前版本相同（采集时间与语言已不同）。
+- `written()` 比较版本快照用的是 Python 的 `==`，`canonical_ast` 里值的 JSON 类型变了看不出；以后改成 `exactly()` 那样按类型比较。
+
+最终候选是本记录的提交。全部门禁在它上面跑，结果写在 PR 的描述里，不再为此另加证据提交。
