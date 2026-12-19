@@ -16,7 +16,7 @@ from conftest import TEST_ORIGIN, Account, Contract, LiveDatabase, bearer, brows
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from jsonschema import Draft202012Validator, FormatChecker
-from test_extract_job import ARTICLE, admin, resource, run
+from test_extract_job import ARTICLE, admin, jobs_of, resource, run
 from test_fetch import Site, reply
 from test_fetch_job import HTML, alone, config, dns, engine, link, saver, site, sites
 from test_ingestions_api import Saver
@@ -32,18 +32,31 @@ SOME = "0b8f2c6e-1d4a-4c3b-9e7f-5a6b7c8d9e0f"
 LOOSE = [SOME.replace("-", ""), "{" + SOME + "}", "urn:uuid:" + SOME]
 
 
-def as_a_browser_sees_it(saver: Saver) -> TestClient:
-    """The saver's session on a client that gets a server error as its 500, as a browser does (not raised here): a
-    read that fails in the server fails the test's assertions on its answer."""
-    page = TestClient(
-        saver.page.app, base_url=TEST_ORIGIN, headers=dict(saver.page.headers), raise_server_exceptions=False
-    )
-    page.cookies.update(saver.page.cookies)
+def as_a_browser_sees_it(client: TestClient) -> TestClient:
+    """The client's session (if any) on a client that gets a server error as its 500, as a browser does (not raised
+    here): a read that fails in the server fails the test's assertions on its answer."""
+    page = TestClient(client.app, base_url=TEST_ORIGIN, headers=dict(client.headers), raise_server_exceptions=False)
+    page.cookies.update(client.cookies)
     return page
 
 
 def content(saver: Saver, resource: Any, **query: str) -> httpx.Response:
-    return as_a_browser_sees_it(saver).get(f"/api/v1/resources/{resource}/content", params=query)
+    return as_a_browser_sees_it(saver.page).get(f"/api/v1/resources/{resource}/content", params=query)
+
+
+def checked(contract: Contract, response: httpx.Response) -> Any:
+    """getContent's answer, checked against the contract by assertions alone: its status declared (or the default),
+    its body JSON and of the schema declared for it (the schema's errors, if any, are the assertion's message)."""
+    _, _, op = contract.operations["getContent"]
+    declared = op["responses"].get(str(response.status_code)) or op["responses"]["default"]
+    ref = declared["content"]["application/json"]["schema"]["$ref"]
+    assert response.headers.get("content-type") == "application/json", response.text
+    body = response.json()
+    problems = [
+        error.message for error in contract.validator({"$ref": "urn:techvault:openapi" + ref}).iter_errors(body)
+    ]
+    assert problems == [], problems
+    return body
 
 
 def takes(contract: Contract, where: str, name: str, value: str) -> bool:
@@ -92,12 +105,12 @@ def another_version(
         row = su.execute(
             """INSERT INTO content_versions(workspace_id, resource_id, canonical_ast, content_hash, source_hash,
                                             parser_version, pipeline_version, status, author_kind)
-               SELECT workspace_id, id, %s::jsonb, %s, repeat('e', 64), %s, 'user/1', %s, 'user'
+               SELECT workspace_id, id, %s::jsonb, %s, %s, 'edit/1', 'user/1', %s, 'user'
                FROM resources WHERE id = %s RETURNING id""",
             (
                 json.dumps(changed, ensure_ascii=False),
                 canonical.document_hash(changed),
-                f"edit/{n}",
+                canonical.document_hash(changed),  # an edit's source: the hash of the document edited in (docs/06)
                 status,
                 resource,
             ),
@@ -119,8 +132,22 @@ def test_the_current_version_comes_back_as_the_document_it_holds(
     assert response.status_code == 200, response.text
     assert response.headers.get("content-type") == "application/json"
     assert response.headers.get("cache-control") == "private, no-store"
-    assert contract.check("getContent", response) == document
+    assert checked(contract, response) == document
     assert content(saver, resource, format="ast").json() == document
+
+
+def test_the_archived_body_is_read_once_the_site_is_gone(
+    saver: Saver, site: Site, run: Callable[..., None], contract: Contract
+) -> None:
+    """T006's acceptance (R006): the body archived is read after the original site fails (the local site's article
+    now a 404); the read asks the site for nothing."""
+    resource, document = made(saver, site, run)
+    site.routes["/a"] = reply(404)
+    asked = list(site.requests)
+    response = content(saver, resource)
+    assert response.status_code == 200, response.text
+    assert checked(contract, response) == document
+    assert site.requests == asked
 
 
 @pytest.mark.parametrize("status", ["candidate", "validated", "rejected"])
@@ -133,23 +160,34 @@ def test_a_version_asked_for_comes_back_whole_whatever_its_status(
     asked = content(saver, resource, version_id=str(other))
     assert asked.status_code == 200, asked.text
     assert asked.headers.get("cache-control") == "private, no-store"
-    assert contract.check("getContent", asked) == kept
+    assert checked(contract, asked) == kept
     assert content(saver, resource).json() == document  # the current one still
     assert content(saver, resource, version_id=str(current_of(saver, resource))).json() == document
 
 
-def test_a_version_kept_is_read_though_the_resource_points_at_none(
-    saver: Saver, site: Site, run: Callable[..., None], contract: Contract
+@pytest.mark.parametrize("status", ["candidate", "rejected"])
+def test_a_version_kept_by_a_failed_extraction_is_read_when_asked_for(
+    saver: Saver, site: Site, run: Callable[..., None], contract: Contract, status: str
 ) -> None:
-    """ADR-069 point 1: a version asked for is read whether or not the resource points at a current one (a version is
-    kept with none current, as ADR-058 point 4 can leave it); with none asked for, it is the same 404."""
+    """ADR-069 point 1 for a resource ADR-058 point 4 leaves failed with no current version: its version, not
+    validated, held the key a new one would take, so the extraction run again failed (as
+    test_extract_job.test_a_version_there_that_is_not_validated_is_not_made_current). Asked for, the version is read
+    whole; with none asked for, it is the same 404."""
     resource, document = made(saver, site, run)
     kept = current_of(saver, resource)
-    admin(saver, "UPDATE resources SET current_version_id = NULL WHERE id = %s", resource)
+    ((job, *_),) = jobs_of(saver)
+    admin(saver, "UPDATE resources SET current_version_id = NULL, processing_state = 'partial' WHERE id = %s", resource)
+    admin(saver, "UPDATE content_versions SET status = %s WHERE id = %s", status, kept)
+    admin(saver, "UPDATE jobs SET state = 'queued', next_run_at = now() WHERE id = %s", job)
+    run(extracts_run=1)
+    assert [row[1:4] for row in jobs_of(saver)] == [("failed", 2, "version_not_validated")]
+    assert saver.rows("SELECT processing_state, current_version_id FROM resources WHERE id = %s", resource) == [
+        ("failed", None)
+    ]
     asked = content(saver, resource, version_id=str(kept))
     assert asked.status_code == 200, asked.text
     assert asked.headers.get("cache-control") == "private, no-store"
-    assert contract.check("getContent", asked) == document
+    assert checked(contract, asked) == document
     assert not_found(content(saver, resource), contract) == not_found(content(saver, uuid.uuid4()), contract)
 
 
@@ -227,7 +265,7 @@ def test_a_resource_in_the_trash_reads_as_any_other(saver: Saver, site: Site, ru
 
 
 def test_a_token_reads_it_with_resource_read_only(
-    saver: Saver, site: Site, run: Callable[..., None], live_app: FastAPI
+    saver: Saver, site: Site, run: Callable[..., None], live_app: FastAPI, contract: Contract
 ) -> None:
     resource, document = made(saver, site, run)
     path = f"/api/v1/resources/{resource}/content"
@@ -241,14 +279,17 @@ def test_a_token_reads_it_with_resource_read_only(
         assert issued.status_code == 201, issued.text
         return bearer(issued.json()["token"])
 
-    stranger = browser(live_app)  # no cookie of the saver's
-    assert stranger.get(path, headers=token(["resource:read"])).json() == document
+    stranger = as_a_browser_sees_it(browser(live_app))  # no cookie of the saver's
+    read = stranger.get(path, headers=token(["resource:read"]))
+    assert read.status_code == 200, read.text
+    assert read.headers.get("cache-control") == "private, no-store"
+    assert checked(contract, read) == document
     refused = stranger.get(path, headers=token(["ingest:write", "resource:write"]))
     assert refused.status_code == 403, refused.text
-    assert refused.json()["error"]["code"] == "insufficient_scope"
+    assert checked(contract, refused)["error"]["code"] == "insufficient_scope"
     nobody = stranger.get(path)
     assert nobody.status_code == 401, nobody.text
-    assert nobody.json()["error"]["code"] == "unauthenticated"
+    assert checked(contract, nobody)["error"]["code"] == "unauthenticated"
 
 
 def not_found(response: httpx.Response, contract: Contract) -> dict[str, Any]:
@@ -256,7 +297,7 @@ def not_found(response: httpx.Response, contract: Contract) -> dict[str, Any]:
     error without the trace id, which differs from one request to the next."""
     assert response.status_code == 404, response.text
     assert response.headers.get("cache-control") == "private, no-store"
-    error = dict(contract.check("getContent", response)["error"])
+    error = dict(checked(contract, response)["error"])
     error.pop("trace_id")
     return error
 
@@ -311,7 +352,7 @@ def test_a_request_the_contract_does_not_take_is_422(
     resource, _ = made(saver, site, run)
     response = content(saver, path or resource, **query)
     assert response.status_code == 422, response.text
-    assert contract.check("getContent", response)["error"]["details"] == {"fields": [field]}
+    assert checked(contract, response)["error"]["details"] == {"fields": [field]}
 
 
 def test_markdown_is_a_422_not_kept_till_its_slice(
@@ -323,4 +364,4 @@ def test_markdown_is_a_422_not_kept_till_its_slice(
     response = content(saver, resource, format="markdown")
     assert response.status_code == 422, response.text
     assert response.headers.get("cache-control") == "private, no-store"
-    assert contract.check("getContent", response)["error"]["details"] == {"fields": ["query.format"]}
+    assert checked(contract, response)["error"]["details"] == {"fields": ["query.format"]}

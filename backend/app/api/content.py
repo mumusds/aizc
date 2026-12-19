@@ -1,4 +1,4 @@
-"""getContent (docs/07 sections 2 and 3, ADR-069): a resource's content version, as its Canonical AST.
+"""getContent (docs/07 section 4, ADR-069): a resource's content version, as its Canonical AST.
 
 A session, or an access token with resource:read, reads a version of a resource of its own workspace: the one asked
 for (`version_id`, whatever its status: a version kept is the resource's history), else the resource's current one.
