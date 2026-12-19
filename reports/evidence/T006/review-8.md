@@ -237,3 +237,59 @@
 | 修复后 `mutants-de418b40.log` | `95b2c0da17b94093986c666001d83179bdaa941a36b8b3831085e48c233768dc` |
 
 数据：本轮高、中级 4 条（上一轮 6 条），误报 0 条，修复带进来的新问题 0 条。
+
+### 第 3 轮（受审 `fe3e8cb4`）：0 高 4 中 2 低，不通过
+
+审核者 Codex `gpt-6.3-astra`，推理 xhigh。`review.json` 的 SHA-256 是 `b2de1b1330fd60d0223aa79915e770e31066d1431d997ef1cb17415bab8d1822`，`codex.log` 的是 `5bad27704751f89d71e2aae33d53d2b8d4f9a1bf29fde4d2aab491140c6066d4`，副本都在 `reports/runtime/t006s8-port/r3-review/`。
+
+6 条逐条核实，都成立。
+
+| 编号 | 级别 | 意见 | 处理 |
+| --- | --- | --- | --- |
+| R3-01 | 中 | 成功读的资源都是 `ready`，查询只读 `ready` 的看不出；ADR-058 第 4 条会留下抽取失败、`failed`、没有当前版本、版本未核对的资源 | 已修复：照抽取任务的测试做出这样的资源（`candidate`、`rejected` 各一次），确认任务 `version_not_validated` 失败、资源 `failed`、没有当前版本。指定版本整份读到；不指定是相同的 404。 |
+| R3-02 | 中 | 没有测原站失效以后照样读到归档正文（T006 的验收，用本地受控站点模拟失效） | 已修复：抽取以后把站点的文章改回 404，读到整份文档，站点没有收到新的请求。 |
+| R3-03 | 中 | 令牌读用的客户端会把服务端错误抛进测试，令牌读成功时也不看状态码与头 | 已修复：<br>- 令牌也经“把服务端错误当作 500 回给它”的客户端读；<br>- 200 先看状态码、`no-store` 与整份文档；<br>- 401、403 按合同核对。<br>第 2 轮记录说“所有的读”都走这种客户端，当时漏了令牌这一个用例，本轮补上。 |
+| R3-04 | 中 | 回复违反合同的 schema 时，`contract.check` 抛 jsonschema 的异常，不是断言失败 | 已修复：本文件的 `checked` 先看媒体类型，再把 schema 的错误收集起来断言为空，错误写进断言的信息。所有回复都用它核对。 |
+| R3-05 | 低 | 人工编辑的版本的来源哈希是固定的 64 个 `e` | 已修复：来源哈希取编辑进来的文档的规范哈希（docs/06）。 |
+| R3-06 | 低 | 引用的条款号不对 | 已修复：ADR-069 背景改为 ADR-051 第 6 条；`content.py` 改为 docs/07 第 4 节。 |
+
+修复提交：
+- 合同 `6d8f92f6`：ADR-069 背景的引用与验收，`MANIFEST.json`。
+- 测试与文档字符串 `445b0bfc`：`tests/security/test_content_api.py`（26 个用例）、`backend/app/api/content.py` 的模块说明。产品代码没有改。
+
+**检查**，都通过：
+- `6d8f92f6` 上的规格校验五档 PASS；
+- `445b0bfc` 上 26 个用例通过（`-W error`）；
+- 不带路径的 mypy、ruff、format。
+
+**变异测试**，判定同上。本轮 5 个变异体：
+- 只读 `ready` 的资源；
+- 读时再去原站；
+- 原站答 200 时才回正文；
+- 令牌读不带 `no-store`；
+- 404 缺合同要求的 `details`。
+
+去原站的两个变异体请求本地受控站点，不经代理（`trust_env=False`）。
+
+| 运行 | 结果 |
+| --- | --- |
+| 修复前：本轮名单单独跑，测试是 `fe3e8cb4` 的（分离的检出） | 4 个存活，1 个 INCONCLUSIVE（缺 `details`：jsonschema 抛 ValidationError）。四条意见都由此得到证实。 |
+| 修复后：`445b0bfc` 上 15 + 11 + 5 + 5，共 36 个 | 全部因断言失败被杀死 |
+
+| 文件 | SHA-256 |
+| --- | --- |
+| `r3-tests.out` | `5bcb5ae9c4ec8680da3e18138931f746d3618ecdec336b6ed6b67694dd871703` |
+| `r3-lint-mypy.out` | `4c4a665426bd7e2c31c03fe0525ff1f36866379468f399322f0e59d63cd7d4f7` |
+| `r3-lint-ruff.out` | `82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18` |
+| `r3-lint-format.out` | `964318833f36fc4b46ef2579d502bee6dacc9e35a11a75f619e781887df03cb9` |
+| `r3-adr-verify-manifest.out` | `8604b60860d08f72ecd591c79c2f5a6ec7c041be9a77f196bfbf9148cc13598c` |
+| `r3-adr-verify-docs.out` | `0aa261690da33fdfb63735e4d384b5641f4e3140d80122e36409003676c07f38` |
+| `r3-adr-verify-reference.out` | `2ddc7694a6696e2f2ca25956dde77a1c4c2df8751218190aaef5ebe321087730` |
+| `r3-adr-verify-design.out` | `ef78be03ad47931711d228f42884c5bf64c94c5327f8a24256067b133b3aa2c7` |
+| `r3-adr-verify-db.out` | `68cd24b7cfa586070d43cdf0f89e34b287886247c3b65ea17b444473c1d83d92` |
+| 名单 `mutants-t006s8-r3.py` | `f07b6ab69cc128e5142738848cd95b8c9c7d4e87e729a4761377405b28f39a4b` |
+| 运行脚本 `mutants-judged-5.py` | `9b356227d1595ea55f6285c255b34577b7b6730a588c25e6e8ca6c18352b0229` |
+| 修复前 `mutants-r3-before-fe3e8cb4.log` | `f78602703763ff8d8d387964bcfd09730dd83795cef98a406fc8a5b8aec1d674` |
+| 修复后 `mutants-445b0bfc.log` | `054426a6068eb6a56ce10b01201a88f09393c386a8b0bbd65295277a5e6e2c1d` |
+
+数据：本轮高、中级 4 条（前两轮 6、4 条），误报 0 条，修复带进来的新问题 0 条。第 3 轮不少于第 2 轮，但第 2 轮少于第 1 轮，还没有连续两轮不减少，照第 5 条继续第 4 轮。
