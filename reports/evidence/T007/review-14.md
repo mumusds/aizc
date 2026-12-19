@@ -339,3 +339,56 @@ e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  t007s14-r4/old
 - **要做的修改（合同）：** 改为存入与没做完的项也记为失败，使用者可以重试这个任务（`retryJob`，一个任务一共至多做 12 次），管理员也可以重试；任务行按保留期清理以后才只能重新存一次。
 
 按所有者的 D4，这两条在独立的修复单元里修（`agent/T007-markdown-backfill-fix`，从本记录的提交开出）：先写失败的复现，再修，独立审核；本片原来的意见、记录与修复历史都保留。
+
+## 修复单元：收口复核的两条中级（`agent/T007-markdown-backfill-fix`，2026-12-19）
+
+照所有者的 D4：从记为 BLOCKED 的提交 `2714072d` 开出，只修收口复核核实成立的两条，先有失败的复现，再修，独立审核；上面的意见、记录与修复历史不动。
+
+**C-F02（合同，`725e2f6a`）：** ADR-067 第 5 条改为：最后一次尝试被强行停下而失败的存入任务照 ADR-040 补救，使用者可以重试它（`retryJob`，一个任务一共至多做 12 次），管理员也可以重试；任务行按保留期清理以后才只能重新存一次（照原来的幂等键再存只回原来的回执）；不是要重新存入。docs/21 第 8 节第 1 步、docs/29 第四十九批照此改；`MANIFEST.json` 重新生成。manifest（288 个文件）、reference（413）、design（50）、db（32）四档 PASS，docs 档只有已知的 1 个失败（`test_checkpoints_and_agent_state`），`gen_docs.py --check` 一致，`check_contract_adr.py` 通过。
+
+**C-F01（用例，`3bcd185a`）：** “已有的任务不动”的用例不再把 0002 报的个数与全库新增的个数写死为 1：0002 报的个数等于全库新增的个数，本工作区的新任务恰好是等着的那篇的（去重键），已有的任务整行照旧；说明里写明会话共用的库可能有别的用例留下的、M1 那样没有任务的文章。
+
+**修复以前（`t007s14-closing/repro-06af0b41/`，脚本 `t007s14-closing/repro.sh`）：** 直接调用 `mend_authors()` 的用例先跑，“已有的任务不动”的第一种 `[queued]` 以断言失败（`(2, 2, …) == (1, 1, …)`），后两种通过；整份文件倒序（`reversed-06af0b41/`）11 个都通过。
+
+**修复以后（`3bcd185a`，2026-12-19 05:58–06:05 UTC，脚本 `t007s14-fix/run-fix.sh`）：**
+- 同样的顺序（`t007s14-closing/repro-3bcd185a/`）：直接调用的用例先跑，“已有的任务不动”的三种都通过；整份文件倒序 11 个通过。
+- `t007s14-fix/fix-check-3bcd185a/`（`t007s14-fix/fix-check.sh`，与第 3 轮以后的检查相同）：迁移、运行时角色与数据库验收的用例 51 个通过；`mypy`（149 个源文件）、`ruff check`、`ruff format --check` 通过；manifest、db 两档 PASS，docs 档只有已知的那个失败，`gen_docs.py --check` 一致，`check_contract_adr.py` 通过；变异体（`t007s14-r4/mutants-judged.py`，与上一节相同的 38 个）未变异 11 个通过，38 个都以断言杀死，每次 11 个用例都跑完；跑完工作区干净。
+
+本单元没有改产品代码；用例加 6 行、删 5 行，ADR、docs/21、docs/29 各改 1 行，`MANIFEST.json` 8 行（`git diff --numstat 2714072d..3bcd185a`）。
+
+各文件的 SHA-256（`reports/runtime/` 下）：
+
+```
+efa323c09d86eff52053ea08dbcad0577476f15beb50188ce0af13cd0e6b2ba6  t007s14-closing/closing-review.json
+cb5ce9aa3a6e7ed62f78ef1f77f8702fae8a3d26718139373e4213d95b0057d0  t007s14-closing/closing-codex.log
+94f27dbe6d50e5822e7e214df4d6ac58c70bdba24f6d70c228c89b28967cb356  t007s14-r4/t007s14-closing.sh
+415a4dd3e4255b68b44599fa17275cdfddb4c69c0ddfbe99c9ea27ebaa3b2a65  t007s14-closing/repro.sh
+fdbaf07260744fb9ce310decdcc403a9cf695d6e221134f344527ea39295fc98  t007s14-closing/repro-06af0b41/head.txt
+a42ed8d4e6f16c7d3fee89fe47ac1c2da414cdf752e7adf9c5b24ee78e52178e  t007s14-closing/repro-06af0b41/leftover-first.out
+7ceb45e11711b9d30c6badc6288fecdff10988f2360fc9add1e2e0efbedf0266  t007s14-closing/repro-06af0b41/reversed.out
+dbd3c8ed30c530ea15c0525a04f6c202fdcb1d38e04bfa1042fd6b33d5308169  t007s14-closing/repro-06af0b41/exits.txt
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  t007s14-closing/repro-06af0b41/status-after.txt
+0c83e9a832bae05f0fc939501843be0b29ef12a6b78d34a873f2d56dfe6d1554  t007s14-closing/reversed-06af0b41/head.txt
+96f7aa767dc6427f7cb4d68b33e62514f8a541aacfda49496467889098b0171c  t007s14-closing/reversed-06af0b41/reversed.txt
+1fd04400d68ea6f9d72f9c90a04fc9f78e8662e6aabe1c7ad243fde6cefbf598  t007s14-closing/reversed-06af0b41/reversed.out
+7054f3400466346832a2f6dbf9144ce0d38a2220896e01292b9baa00cb53d7ad  t007s14-closing/reversed-06af0b41/exits.txt
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  t007s14-closing/reversed-06af0b41/status-after.txt
+4e22f5c9511bf83e6678363d4cf8076bc0f786d79e69fb0400cf869ccd85817a  t007s14-closing/repro-3bcd185a/head.txt
+a5f36e557b9adf2bc070fd95c952cb091e1945ff1fee5406dad2408b0ac92a2d  t007s14-closing/repro-3bcd185a/leftover-first.out
+96f7aa767dc6427f7cb4d68b33e62514f8a541aacfda49496467889098b0171c  t007s14-closing/repro-3bcd185a/reversed.txt
+d0066ecf20cd09d074b80afb9eba807a6a34c929436589ee34b0b878889083a8  t007s14-closing/repro-3bcd185a/reversed.out
+f083212c9e65ec1de1238c6a8aca3d7608a39b43a2086824b13ef22c589f8e32  t007s14-closing/repro-3bcd185a/exits.txt
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  t007s14-closing/repro-3bcd185a/status-after.txt
+504b282803d9632f0a09991c9d1b8b090eda7b7ee100ef15b5cb866112540cd6  t007s14-fix/run-fix.sh
+1651b033042b4e4de11f74d88fe3df35c910dcf2c01939a12102b0d1b11d6ad2  t007s14-fix/fix-check.sh
+a14bf828088eac65589b9f7066c67b4c06bb5c9c3ab1301d969a3ba9b6509c7f  t007s14-r4/mutants-judged.py
+d4e15eba9748d72cc7e5b8b211e028d47361483a1cb3556a4a5166bfe6606636  t007s14-fix/fix-check-3bcd185a/head.txt
+431ea822f02c314cc20b04ab5fb2464b1fa7d3ea5cc55be6aef32fc35360b70e  t007s14-fix/fix-check-3bcd185a/exits.txt
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  t007s14-fix/fix-check-3bcd185a/status-after.txt
+16d64c7dfe68cedbc92a43a9f72e966db9088b7c18279733716d4745a02d7fd6  t007s14-fix/fix-check-3bcd185a/mutants.log
+b53e4a774574873de8c7c0175e452e50a148ebc3a601698c4b1d3a7e9a0a296b  t007s14-fix/fix-check-3bcd185a/migration-and-db-tests.out
+e0882189711bb25ec70ba990a19f0fd4a9bc195cd7cd2484ec95ec37251d583c  t007s14-fix/fix-check-3bcd185a/mypy.out
+5ff4096a9169403553528fff86ff2497313a1b7331edbcfbd107f04edcd2da90  t007s14-fix/fix-check-3bcd185a/verify-docs.out
+dba3389b63372bdea9134b06daa01c13a4c8077d0121fee6374390d8ef502cee  t007s14-fix/fix-check-3bcd185a/verify-db.out
+8604b60860d08f72ecd591c79c2f5a6ec7c041be9a77f196bfbf9148cc13598c  t007s14-fix/fix-check-3bcd185a/verify-manifest.out
+```
