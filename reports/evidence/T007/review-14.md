@@ -392,3 +392,30 @@ e0882189711bb25ec70ba990a19f0fd4a9bc195cd7cd2484ec95ec37251d583c  t007s14-fix/fi
 dba3389b63372bdea9134b06daa01c13a4c8077d0121fee6374390d8ef502cee  t007s14-fix/fix-check-3bcd185a/verify-db.out
 8604b60860d08f72ecd591c79c2f5a6ec7c041be9a77f196bfbf9148cc13598c  t007s14-fix/fix-check-3bcd185a/verify-manifest.out
 ```
+
+### 修复单元第 1 轮：通过（0 高 0 中 1 低，2026-12-19）
+
+审核范围 `2714072d..90343db9`，模型 gpt-6.3-astra，推理强度 xhigh（`reports/runtime/t007s14-fix/r1-review.json`，启动脚本 `t007s14-fix/review-r1.sh`）。没有高、中级意见，本修复单元通过；本片的 BLOCKED 由它解决。
+
+- **R1-F01（低）：** 记录写了 C-F02 的合同改动经 reference、design 两档 PASS，可那两档的输出没有留在 `reports/runtime`、没有 SHA-256（当时输出写在会话的临时目录）。**修改：** 在受审提交以后的 `0dc62af2` 上重跑迁移的用例与五档（`t007s14-fix/verify.sh`，`verify-0dc62af2/`，2026-12-19 06:10–06:12 UTC）：用例 11 个通过；manifest（288 个文件）、reference（413）、design（50）、db（32）PASS，docs 档只有已知的 1 个失败（`test_checkpoints_and_agent_state`），`gen_docs.py --check` 一致，`check_contract_adr.py` 通过；跑完工作区干净。上一节说的四档 PASS 以这次留下的输出为准。
+- **后续建议（采纳）：** ADR-067 验收里“报的个数为 1”是 C-F01 改掉的那个期望，`0dc62af2` 改为：等着的那篇的任务是这个工作区唯一新增的任务，报的个数与全库新增的任务数相同（`MANIFEST.json` 随之重新生成）。只改验收的文字，与 `3bcd185a` 的用例一致。
+
+各文件的 SHA-256（`reports/runtime/` 下）：
+
+```
+17b8e79772145b4141213a4149a7962d11876306380e526311e0f7b959be871c  t007s14-fix/review-r1.sh
+eb78615a051703780f30da5c026eb4816cad0c6d4698c6024ef9a7aad9f3c363  t007s14-fix/r1-review.json
+3acec7a80c7c2db176553c6c36058190dfdc79b88cb02142f4ae4031c9735c35  t007s14-fix/r1-codex.log
+a8b7c9dbeabc00ec7f5df2e7d25a32cb4efa3815f5d2a938ef84f207a63b3100  t007s14-fix/verify.sh
+aa3d17b2172640bbb29e78e32556f414fee57bd17d11ac6e168251c6ba908883  t007s14-fix/verify-0dc62af2/head.txt
+54741506e9cc80b18888756925a73dc5052568157e883a13f614a7a4a481cf63  t007s14-fix/verify-0dc62af2/exits.txt
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  t007s14-fix/verify-0dc62af2/status-after.txt
+66093ac250fbfe65092b7992d7ebf14ecbdaa8668d7f66d1fba89e1ef23e10f3  t007s14-fix/verify-0dc62af2/migration-tests.out
+8604b60860d08f72ecd591c79c2f5a6ec7c041be9a77f196bfbf9148cc13598c  t007s14-fix/verify-0dc62af2/verify-manifest.out
+354611fcd8c07c6a2bde8738a328538b16daa79bdac96c3461aaca3961e17b69  t007s14-fix/verify-0dc62af2/verify-docs.out
+2ddc7694a6696e2f2ca25956dde77a1c4c2df8751218190aaef5ebe321087730  t007s14-fix/verify-0dc62af2/verify-reference.out
+ef78be03ad47931711d228f42884c5bf64c94c5327f8a24256067b133b3aa2c7  t007s14-fix/verify-0dc62af2/verify-design.out
+dba3389b63372bdea9134b06daa01c13a4c8077d0121fee6374390d8ef502cee  t007s14-fix/verify-0dc62af2/verify-db.out
+0e5b7e4bf090d3151a1bf32abbf57a99214d0ae47241567021cd7b293440a877  t007s14-fix/verify-0dc62af2/gen-docs.out
+6cf895d7f125d15103445a016996b4a6fb0b2fc4bb1ab01ca2e47978f413135b  t007s14-fix/verify-0dc62af2/contract-adr.out
+```
