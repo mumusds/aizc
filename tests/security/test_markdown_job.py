@@ -3,6 +3,7 @@ job, which makes the article's first content version from the Markdown its save 
 article ready; a run again makes no second version; an article that no longer wants its body is left alone; a
 conversion that fails leaves the article failed, its Markdown kept."""
 
+import copy
 import hashlib
 import json
 import threading
@@ -425,6 +426,63 @@ def test_the_markdown_is_taken_as_it_was_written(
         "returned",
         content_hash,
     )  # the code as written, in its text and its raw_code; two spaces at a text line's end are a hard break
+
+
+NESTED = (
+    "> 引用的第一段\n>\n> - 引用里的列表项\n\n"
+    "- 第一项\n\n  第一项的第二段\n\n"
+    "- 第二项\n\n  ```py\n  列表里的代码  \n  ```\n\n"
+    "顶层的段落\n"
+)
+NESTED_TREE = [
+    ("quote", "", {}, [
+        ("paragraph", "引用的第一段", {}, []),
+        ("list", "", {"ordered": False}, [("list_item", "引用里的列表项", {}, [])]),
+    ]),
+    ("list", "", {"ordered": False}, [
+        ("list_item", "", {}, [("paragraph", "第一项", {}, []), ("paragraph", "第一项的第二段", {}, [])]),
+        ("list_item", "", {}, [
+            ("paragraph", "第二项", {}, []),
+            ("code", "列表里的代码  \n", {"language": "py", "raw_code": "列表里的代码  \n"}, []),
+        ]),
+    ]),
+    ("paragraph", "顶层的段落", {}, []),
+]  # fmt: skip
+
+
+def tree(blocks: list[dict[str, Any]]) -> list[tuple[Any, ...]]:
+    return [(block["type"], block["text"], block["attrs"], tree(block["children"])) for block in blocks]
+
+
+def test_quotes_and_lists_are_written_whole(
+    saver: Saver, agent: Agent, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R6-F03: ADR-064 point 3, ADR-066 point 2: a quote and lists, with the paragraphs, the list and the code in
+    them, are written into the version whole, as the child answered them: every block, every field of it, in order,
+    at every depth; the document read back checked whole, its hash the version's."""
+    save(agent, title=" ", markdown=NESTED)
+    run(converts_run=0)
+    answered, real = list[Any](), sandbox.run
+
+    def recorded(entry: str, data: bytes, wall_s: float) -> Any:
+        found = real(entry, data, wall_s)
+        answered.append(copy.deepcopy(found["blocks"]))  # as the child answered, before the stage reads it
+        return found
+
+    monkeypatch.setattr(sandbox, "run", recorded)
+    run()
+    made = versions(saver)
+    assert len(made) == 1
+    document, content_hash = made[0][7], made[0][8]
+    assert (document["title"], tree(document["blocks"]), answered) == (
+        "引用的第一段",
+        NESTED_TREE,
+        [document["blocks"]],
+    )
+    assert (came_to(lambda: canonical.checked(document)), canonical.document_hash(document)) == (
+        "returned",
+        content_hash,
+    )
 
 
 @pytest.mark.parametrize(
@@ -863,12 +921,14 @@ def test_a_version_there_that_is_not_validated_is_not_made_current(
     assert article_of(saver, ingestion)[1:3] == ("failed", None)
 
 
+@pytest.mark.parametrize("status", ["candidate", "rejected"])
 def test_a_version_not_validated_written_meanwhile_is_not_made_current(
-    saver: Saver, agent: Agent, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+    saver: Saver, agent: Agent, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch, status: str
 ) -> None:
     """R1-F02: while the child ran, the version of the same Markdown, parser and pipeline was written, not validated:
     the write-back finds it under its row's lock and does not make it current; the attempt is tried again
-    (handler_error), and the next fails the job (version_not_validated) with no child."""
+    (handler_error), and the next fails the job (version_not_validated) with no child. R6-F02: a candidate as a
+    rejected one, its status left as it was."""
     ingestion = save(agent)
     run(converts_run=0)
     resource = article_of(saver, ingestion)[0]
@@ -876,7 +936,7 @@ def test_a_version_not_validated_written_meanwhile_is_not_made_current(
 
     def meanwhile(entry: str, data: bytes, wall_s: float) -> Any:
         found = real(entry, data, wall_s)
-        rejected_version(saver, resource, "rejected")
+        rejected_version(saver, resource, status)
         return found
 
     monkeypatch.setattr(sandbox, "run", meanwhile)
@@ -887,7 +947,7 @@ def test_a_version_not_validated_written_meanwhile_is_not_made_current(
     due_now(saver)
     run(converts_run=1)
     assert job_of(saver)[:3] == ("failed", 2, "version_not_validated")
-    assert article_of(saver, ingestion)[1:3] == ("failed", None)
+    assert (article_of(saver, ingestion)[1:3], [row[2] for row in versions(saver)]) == (("failed", None), [status])
 
 
 def test_a_version_written_meanwhile_is_used(
@@ -914,11 +974,15 @@ def test_a_version_written_meanwhile_is_used(
     assert article_of(saver, ingestion)[1:4] + article_of(saver, ingestion)[5:] == ("ready", there, revision + 1, "en")
 
 
-def test_a_version_used_is_read_under_its_row_s_lock(saver: Saver, agent: Agent, run: Callable[..., None]) -> None:
+@pytest.mark.parametrize("status", ["candidate", "rejected"])
+def test_a_version_used_is_read_under_its_row_s_lock(
+    saver: Saver, agent: Agent, run: Callable[..., None], status: str
+) -> None:
     """R1-F02: the version there is made current under its row's lock (FOR SHARE): another transaction that holds
     the row and rejects the version is waited for, and the write-back reads it as committed: it is not made current,
     the attempt is tried again (handler_error) and the next fails the job (version_not_validated). Read without the
-    lock, the write-back would not wait, and would make the rejected version current."""
+    lock, the write-back would not wait, and would make the rejected version current. R6-F02: one made a candidate
+    again the same way."""
     ingestion = save(agent)
     run()
     ((version, *_),) = versions(saver)
@@ -926,7 +990,7 @@ def test_a_version_used_is_read_under_its_row_s_lock(saver: Saver, agent: Agent,
     admin(saver, "UPDATE resources SET current_version_id = NULL, processing_state = 'partial' WHERE id = %s", resource)
     queued_again(saver)
     with saver.db.admin() as holder, holder.transaction():
-        holder.execute("UPDATE content_versions SET status = 'rejected' WHERE id = %s", (version,))
+        holder.execute("UPDATE content_versions SET status = %s WHERE id = %s", (status, version))
         conversion = behind(saver, holder, lambda: run(converts_run=1))
     conversion.finish()
     assert job_of(saver)[:3] == ("retry_wait", 2, "handler_error")
@@ -934,7 +998,7 @@ def test_a_version_used_is_read_under_its_row_s_lock(saver: Saver, agent: Agent,
     due_now(saver)
     run(converts_run=1)
     assert job_of(saver)[:3] == ("failed", 3, "version_not_validated")
-    assert [(row[0], row[2]) for row in versions(saver)] == [(version, "rejected")]
+    assert [(row[0], row[2]) for row in versions(saver)] == [(version, status)]
     assert article_of(saver, ingestion)[1:3] == ("failed", None)
 
 
@@ -1291,6 +1355,51 @@ def test_a_last_attempt_whose_write_back_raised_once_the_lease_was_lost_is_left_
         conversion.finish()
         assert ended == [("LeaseLost", "57014"), ([(True,)], False)]
     assert (job_of(saver)[:3], whole(saver, resource)) == (("running", 3, None), left)
+
+
+LAST_STATEMENTS = {
+    "the transaction's id read again": ("SELECT pg_current_xact_id()::text", 2),
+    "the job marked succeeded": ("UPDATE jobs SET state = 'succeeded'", 1),
+}
+
+
+@pytest.mark.parametrize("comes_to", ["a version", "no version"])
+@pytest.mark.parametrize("when", list(LAST_STATEMENTS))
+def test_a_lease_lost_once_the_write_back_s_last_check_is_done_writes_nothing(
+    saver: Saver, agent: Agent, run: Callable[..., None], engine: Engine, when: str, comes_to: str
+) -> None:
+    """R6-F01: ADR-066 point 2: the write-back's own last check is done (the job's row taken, the lease looked at),
+    and the heartbeat finds the lease lost (the database still holds it) as the job's own statements run after it:
+    the transaction's id read again, or the job marked succeeded. The worker looks at the heartbeat once more, after
+    the job is marked succeeded and before the commit: the write-back rolls back, the job left running with no error
+    code, the versions and the article's whole row as they were; the attempt with nothing to write (the article no
+    longer a generated one) too."""
+    ingestion = save(agent)
+    run(converts_run=0)
+    resource = article_of(saver, ingestion)[0]
+    if comes_to == "no version":
+        no_longer_generated(saver, resource)
+    before = (versions(saver), whole(saver, resource))
+    fragment, nth = LAST_STATEMENTS[when]
+    events, ran = list[threading.Event](), list[str]()
+
+    def handled(claimed: jobs.Claimed, lost: threading.Event) -> worker.Outcome:
+        events.append(lost)
+        return markdowning.run(engine, claimed, lost)
+
+    def statement(conn: Any, cursor: Any, statement: str, parameters: Any, context: Any, executemany: bool) -> None:
+        if events and fragment in statement:
+            ran.append(when)
+            if len(ran) == nth:
+                events[0].set()  # the worker's own event: its heartbeat finds the lease lost once this has run
+
+    event.listen(engine, "after_cursor_execute", statement)
+    try:
+        worker.cycle(engine, {markdowning.MARKDOWN: worker.Handler(handled)}, timedelta(seconds=30))
+    finally:
+        event.remove(engine, "after_cursor_execute", statement)
+    assert (ran, job_of(saver)[:3]) == ([when] * nth, ("running", 1, None))
+    assert (versions(saver), whole(saver, resource)) == before
 
 
 OTHER_VERSION = """INSERT INTO content_versions(workspace_id, resource_id, canonical_ast, content_hash, source_hash,
