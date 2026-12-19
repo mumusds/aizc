@@ -208,23 +208,49 @@ def test_with_no_producer_the_version_has_no_author(
         (" ", "正文\n\n## 第一个标题", "第一个标题"),
         (" ", "```\n\n  第一行  \n第二行\n```", "第一行"),
         (" ", "***\n\n![](a.png)\n\n  第二块的字  ", "第二块的字"),
+        (" ", "> 引用里的第一行\n\n顶层的段落", "引用里的第一行"),
+        (" ", "- 列表里的第一项\n\n顶层的段落", "列表里的第一项"),
     ],
     ids=[
         "the title given, collapsed",
         "else the first heading",
         "else the first line of the first text",
         "else that of the first block with text",
+        "a block in a quote before a top-level one",
+        "an item of a list before a top-level block",
     ],
 )
 def test_the_version_s_title(
     saver: Saver, agent: Agent, run: Callable[..., None], given: str, markdown: str, title: str
 ) -> None:
+    """ADR-066 point 2: the save's title, else the first line of the first block with text, in document order: one
+    in a quote or a list before a top-level block with text too (R5-F04)."""
     save(agent, title=given, markdown=markdown)
     run()
     made = saver.rows(
         "SELECT canonical_ast->>'title' FROM content_versions WHERE workspace_id = %s", saver.account.workspace_id
     )
     assert made == [(title,)]  # one version, its title: no version at all fails this assertion too
+
+
+def test_the_version_takes_the_save_s_title_not_the_article_s_as_edited(
+    saver: Saver, agent: Agent, run: Callable[..., None]
+) -> None:
+    """R5-F04: ADR-066 point 2: the version's title is the save's, as the child is given it: the article retitled
+    after the save and before its conversion, its first version has the save's title, and the article keeps its own."""
+    ingestion = save(agent, title="存入时的标题")
+    run(converts_run=0)
+    resource = article_of(saver, ingestion)[0]
+    admin(saver, "UPDATE resources SET title = '后来改的标题' WHERE id = %s", resource)
+    run()
+    made = saver.rows(
+        "SELECT canonical_ast->>'title' FROM content_versions WHERE workspace_id = %s", saver.account.workspace_id
+    )
+    assert (made, article_of(saver, ingestion)[1], article_of(saver, ingestion)[4]) == (
+        [("存入时的标题",)],
+        "ready",
+        "后来改的标题",
+    )
 
 
 def test_a_run_again_makes_no_second_version(
@@ -354,8 +380,10 @@ def test_the_conversion_changes_only_the_article_s_body(
     )
 
 
-# Leading indentation (an indented code block), spaces at a line's end, CRLF and a last newline (R4-F04).
-AS_WRITTEN = "    缩进的代码\r\n\r\n正文行尾有空格  \r\n第二行\r\n"
+# Leading indentation (an indented code block, its code indented within it too), spaces at a line's end (in the code
+# and in the text), a blank line inside the code, CRLF and a last newline (R4-F04, R5-F02).
+AS_WRITTEN = "    def 函数():  \r\n        return 1\r\n\r\n    # 空行以后\r\n\r\n正文行尾有空格  \r\n第二行\r\n"
+CODE = "def 函数():  \n    return 1\n\n# 空行以后\n"  # the code as written (the parser reads CRLF as a line end)
 
 
 def test_the_markdown_is_taken_as_it_was_written(
@@ -363,7 +391,10 @@ def test_the_markdown_is_taken_as_it_was_written(
 ) -> None:
     """R4-F04: ADR-039, ADR-066 points 1 and 2: the Markdown as written is the original: its SHA-256 (of the string as
     saved, nothing trimmed or folded) is in the job's dedupe key and the version's source hash, the child is given it
-    as it is, the save keeps it as it is, and its indented code is code, as written."""
+    as it is, the save keeps it as it is, and its indented code is code, as written. R5-F02: D11, ADR-064 point 3: the
+    code's own indentation, the spaces at its lines' ends and its blank line kept, in the block's text and its
+    raw_code (what docs/36 section 5 copies); one version, its document as written read back checked whole, its hash
+    the version's."""
     ingestion = save(agent, markdown=AS_WRITTEN)
     run(converts_run=0)
     resource = article_of(saver, ingestion)[0]
@@ -376,14 +407,24 @@ def test_the_markdown_is_taken_as_it_was_written(
     monkeypatch.setattr(sandbox, "run", recorded)
     run()
     digest = hashlib.sha256(AS_WRITTEN.encode("utf-8")).hexdigest()
-    ((source, made),) = [(row[4], row[7]) for row in versions(saver)]
+    made = versions(saver)
     kept = saver.rows("SELECT raw_payload #>> '{generated_content,markdown}' FROM ingestions WHERE id = %s", ingestion)
-    assert (job_of(saver)[6], source, given, kept) == (f"markdown:{resource}:{digest}:1", digest, [AS_WRITTEN],
-                                                       [(AS_WRITTEN,)])  # fmt: skip
-    assert [(block["type"], block["text"]) for block in made["blocks"]] == [
-        ("code", "缩进的代码\n"),
-        ("paragraph", "正文行尾有空格\n第二行"),
-    ]  # the code as written (the parser reads CRLF as a line end); two spaces at a line's end are a hard break
+    assert (job_of(saver)[6], [row[4] for row in made], given, kept) == (
+        f"markdown:{resource}:{digest}:1",
+        [digest],  # one version, of the Markdown as written
+        [AS_WRITTEN],
+        [(AS_WRITTEN,)],
+    )
+    document, content_hash = made[0][7], made[0][8]
+    assert (
+        [(block["type"], block["text"], block["attrs"]) for block in document["blocks"]],
+        came_to(lambda: canonical.checked(document)),
+        canonical.document_hash(document),
+    ) == (
+        [("code", CODE, {"raw_code": CODE}), ("paragraph", "正文行尾有空格\n第二行", {})],
+        "returned",
+        content_hash,
+    )  # the code as written, in its text and its raw_code; two spaces at a text line's end are a hard break
 
 
 @pytest.mark.parametrize(
@@ -487,13 +528,27 @@ def test_a_child_s_failure_other_than_its_time_fails_the_job_at_once(
 def test_a_child_out_of_time_is_tried_again_then_fails(
     saver: Saver, agent: Agent, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """ADR-066 point 4: PARSER_TIMEOUT is tried again after the job's backoff (R5-F05: 30 s after the first attempt,
+    60 s after the second, jobs.backoff; no wait of the handler's own), the article partial with no version meanwhile;
+    the third attempt fails the job and the article."""
     ingestion = save(agent)
+    run(converts_run=0)
     monkeypatch.setattr(markdowning, "WALL_S", 0.001)
-    run()
-    assert job_of(saver)[:3] == ("retry_wait", 1, "PARSER_TIMEOUT")
+    waited = []
     for _ in range(2):
+        run(converts_run=1)
+        ((state, attempt, code, wait),) = saver.rows(
+            """SELECT state, attempt, error_code, EXTRACT(EPOCH FROM next_run_at - updated_at) FROM jobs
+               WHERE workspace_id = %s AND type = 'markdown'""",
+            saver.account.workspace_id,
+        )
+        waited.append((state, attempt, code, round(float(wait)), article_of(saver, ingestion)[1:3], versions(saver)))
         due_now(saver)
-        run()
+    assert waited == [
+        ("retry_wait", 1, "PARSER_TIMEOUT", 30, ("partial", None), []),
+        ("retry_wait", 2, "PARSER_TIMEOUT", 60, ("partial", None), []),
+    ]
+    run(converts_run=1)
     failed_for_good(saver, ingestion, "PARSER_TIMEOUT", attempts=3)
 
 
@@ -502,8 +557,13 @@ def test_an_administrator_s_retry_of_a_failed_conversion_makes_the_article_ready
 ) -> None:
     """R1-F12: the conversion failed for good (the article failed), refreshResource does not convert it again (a
     generated article has no page to read again: 409), and an administrator's retry does: the article ready, one
-    version, the Markdown and the receipt as they were."""
+    version, the Markdown and the receipt as they were. R5-F03: ADR-066 point 1: the receipt as the save left it
+    (completed, its item succeeded), taken before the conversion: the same once it failed for good, once retried, and
+    once it succeeded."""
     ingestion = save(agent)
+    run(converts_run=0)
+    receipt = saver.status(ingestion)
+    assert (receipt["status"], [item["status"] for item in receipt["items"]]) == ("completed", ["succeeded"])
     wall = markdowning.WALL_S
     monkeypatch.setattr(markdowning, "WALL_S", 0.001)
     run()
@@ -513,13 +573,13 @@ def test_an_administrator_s_retry_of_a_failed_conversion_makes_the_article_ready
     failed_for_good(saver, ingestion, "PARSER_TIMEOUT", attempts=3)
     monkeypatch.setattr(markdowning, "WALL_S", wall)
     resource = article_of(saver, ingestion)[0]
-    receipt = saver.status(ingestion)
-    assert refresh(saver, resource).status_code == 409
+    assert (refresh(saver, resource).status_code, saver.status(ingestion)) == (409, receipt)
     assert job_of(saver)[:3] == ("failed", 3, "PARSER_TIMEOUT")
     ((job,),) = saver.rows(
         "SELECT id FROM jobs WHERE workspace_id = %s AND type = 'markdown'", saver.account.workspace_id
     )
     admin_job(saver, job, "retry")
+    assert (job_of(saver)[0], saver.status(ingestion)) == ("queued", receipt)
     run()
     assert job_of(saver)[0] == "succeeded"
     assert [row[1:3] for row in versions(saver)] == [("ai", "validated")]
@@ -911,6 +971,14 @@ def test_a_lease_lost_while_the_child_failed_writes_nothing(
     assert (versions(saver), article_of(saver, ingestion)[1:3]) == ([], ("partial", None))
 
 
+# R5-F01: each read of the attempt, by a part of its statement's SQL (markdowning's READ, SAVE and SAME_VERSION).
+READS = {
+    "reading the article": "SELECT type, source_kind, current_version_id FROM resources",
+    "reading the save": "raw_payload -> 'generated_content' AS generated",
+    "using the version there": "SELECT id, status FROM content_versions",
+}
+
+
 @pytest.mark.parametrize("where", ["reading the article", "reading the save", "using the version there", "checking"])
 def test_a_lease_lost_anywhere_in_the_attempt_writes_nothing(
     saver: Saver,
@@ -922,7 +990,9 @@ def test_a_lease_lost_anywhere_in_the_attempt_writes_nothing(
 ) -> None:
     """R1-F01: the heartbeat finds the lease lost (the database may still hold it) as the attempt reads the article
     (one that no longer wants its body), reads the save (with no Markdown), finds the version there, or checks the
-    child's answer: the attempt is dropped, whatever it came to."""
+    child's answer: the attempt is dropped, whatever it came to. R5-F01: each read's statement seen run first, the
+    lease found lost once it has (the engine's own after_cursor_execute event): an attempt that looked at the lease
+    only before its reads would return what it read."""
     ingestion = save(agent)
     run(converts_run=0)
     resource = article_of(saver, ingestion)[0]
@@ -944,18 +1014,22 @@ def test_a_lease_lost_anywhere_in_the_attempt_writes_nothing(
             return real_document(found, producer, captured_at)
 
         monkeypatch.setattr(markdowning, "document", document)
-    else:
-        real_scope = markdowning._scope
+    seen: list[str] = []
 
-        def scope(conn: Any, ws: Any) -> None:
-            lost.set()  # as the attempt begins to read
-            real_scope(conn, ws)
+    def read(conn: Any, cursor: Any, statement: str, parameters: Any, context: Any, executemany: bool) -> None:
+        if where in READS and READS[where] in statement:
+            seen.append(where)
+            lost.set()  # once the attempt has read it
 
-        monkeypatch.setattr(markdowning, "_scope", scope)
     before = (versions(saver), whole(saver, resource))
     claimed = jobs.claim(engine, saver.account.workspace_id, [markdowning.MARKDOWN])
     assert claimed is not None
-    assert type(markdowning.run(engine, claimed, lost)).__name__ == "Drop"
+    event.listen(engine, "after_cursor_execute", read)
+    try:
+        came = type(markdowning.run(engine, claimed, lost)).__name__
+    finally:
+        event.remove(engine, "after_cursor_execute", read)
+    assert (came, seen) == ("Drop", [where] if where in READS else [])
     assert (versions(saver), whole(saver, resource)) == before
 
 
