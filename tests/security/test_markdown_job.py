@@ -395,15 +395,18 @@ def test_the_markdown_is_taken_as_it_was_written(
     as it is, the save keeps it as it is, and its indented code is code, as written. R5-F02: D11, ADR-064 point 3: the
     code's own indentation, the spaces at its lines' ends and its blank line kept, in the block's text and its
     raw_code (what docs/36 section 5 copies); one version, its document as written read back checked whole, its hash
-    the version's."""
+    the version's. R8-F03: the blocks read back are first compared whole with the child's answer, and the document
+    checked, before any field is read (as R7-F04 has it): a field missing is an assertion's failure, not a KeyError."""
     ingestion = save(agent, markdown=AS_WRITTEN)
     run(converts_run=0)
     resource = article_of(saver, ingestion)[0]
-    given, real = list[str](), sandbox.run
+    given, answered, real = list[str](), list[Any](), sandbox.run
 
     def recorded(entry: str, data: bytes, wall_s: float) -> Any:
         given.append(json.loads(data)["markdown"])
-        return real(entry, data, wall_s)
+        found = real(entry, data, wall_s)
+        answered.append(copy.deepcopy(found["blocks"]))  # as the child answered, before the stage reads it
+        return found
 
     monkeypatch.setattr(sandbox, "run", recorded)
     run()
@@ -417,14 +420,14 @@ def test_the_markdown_is_taken_as_it_was_written(
         [(AS_WRITTEN,)],
     )
     document, content_hash = made[0][7], made[0][8]
+    assert answered == [document.get("blocks")]
+    assert came_to(lambda: canonical.checked(document)) == "returned"
     assert (
-        [(block["type"], block["text"], block["attrs"]) for block in document["blocks"]],
-        came_to(lambda: canonical.checked(document)),
         canonical.document_hash(document),
+        [(block["type"], block["text"], block["attrs"]) for block in document["blocks"]],
     ) == (
-        [("code", CODE, {"raw_code": CODE}), ("paragraph", "正文行尾有空格\n第二行", {})],
-        "returned",
         content_hash,
+        [("code", CODE, {"raw_code": CODE}), ("paragraph", "正文行尾有空格\n第二行", {})],
     )  # the code as written, in its text and its raw_code; two spaces at a text line's end are a hard break
 
 
@@ -449,6 +452,23 @@ NESTED_TREE = [
     ("paragraph", "顶层的段落", {}, []),
 ]  # fmt: skip
 TABLE = "表格以前的段落\n\n| 名称 | 说明 |\n| --- | --- |\n| 甲 |  |\n| 乙 | 第二行的说明 |\n\n表格以后的段落\n"
+PICTURED_AND_LINKED = (
+    "图片以前，见[文档](https://e.org/doc)与 `代码`。\n\n"
+    "![顶层的图](https://e.org/a.png)\n\n"
+    "> 引文\n>\n> ![引用里的图](https://e.org/b.png)\n"
+)
+PICTURED_AND_LINKED_TREE: list[tuple[Any, ...]] = [
+    ("paragraph", "图片以前，见文档与 代码。", {"marks": [
+        {"type": "link", "start": 6, "end": 8, "href": "https://e.org/doc"},
+        {"type": "code", "start": 10, "end": 12},
+    ]}, []),
+    ("image", "", {"src": "https://e.org/a.png", "alt": "顶层的图", "image_state": "missing", "artifact_id": None}, []),
+    ("quote", "", {}, [
+        ("paragraph", "引文", {}, []),
+        ("image", "", {"src": "https://e.org/b.png", "alt": "引用里的图", "image_state": "missing",
+                       "artifact_id": None}, []),
+    ]),
+]  # fmt: skip
 TABLE_TREE: list[tuple[Any, ...]] = [
     ("paragraph", "表格以前的段落", {}, []),
     ("table", "名称\t说明\n甲\t\n乙\t第二行的说明", {"cells": [
@@ -466,8 +486,12 @@ def tree(blocks: list[dict[str, Any]]) -> list[tuple[Any, ...]]:
 
 @pytest.mark.parametrize(
     ("markdown", "title", "blocks"),
-    [(NESTED, "引用的第一段", NESTED_TREE), (TABLE, "表格以前的段落", TABLE_TREE)],
-    ids=["quotes and lists", "a table"],
+    [
+        (NESTED, "引用的第一段", NESTED_TREE),
+        (TABLE, "表格以前的段落", TABLE_TREE),
+        (PICTURED_AND_LINKED, "图片以前，见文档与 代码。", PICTURED_AND_LINKED_TREE),
+    ],
+    ids=["quotes and lists", "a table", "images and inline marks"],
 )
 def test_the_blocks_are_written_whole(
     saver: Saver,
@@ -481,7 +505,9 @@ def test_the_blocks_are_written_whole(
     """R6-F03: ADR-064 point 3, ADR-066 point 2: a quote and lists, with the paragraphs, the list and the code in
     them, are written into the version whole, as the child answered them: every block, every field of it, in order,
     at every depth; the document read back checked whole, its hash the version's. R7-F05: so is a table with its
-    header and an empty cell, between two paragraphs (ADR-057 point 3: its text and its cells). R7-F04: the blocks read
+    header and an empty cell, between two paragraphs (ADR-057 point 3: its text and its cells). R8-F02: so are images,
+    at the top level and in a quote (their address, alt text, state and no artifact), and a paragraph's marks (a
+    link with its address, inline code: their offsets). R7-F04: the blocks read
     back are first compared whole with the child's answer, and the document checked, before any field is read: a
     field missing is an assertion's failure, not a KeyError."""
     save(agent, title=" ", markdown=markdown)
@@ -1430,21 +1456,29 @@ def test_a_lease_lost_once_the_write_back_s_last_check_is_done_writes_nothing(
 ENDS_MARKED = "test_ends_marked"
 
 
+ENDING: list[Callable[[], None]] = []  # what a test does once the record of an end is written
+
+
 def end_marked(w: jobs.Writes, ws: uuid.UUID, job_id: uuid.UUID, payload: Any, end: str) -> None:
     """The type's record of how its job ended, in the database: a job of the type keyed by the one that ended."""
     jobs.enqueue(w, ws, ENDS_MARKED, {}, dedupe_key=f"ended-{job_id}")
+    for then in ENDING:
+        then()
 
 
 jobs.register(jobs.JobType(ENDS_MARKED, {}, ends=lambda *_: None, ended=end_marked))
 
 
+@pytest.mark.parametrize("when", ["the job marked succeeded", "its end recorded"])
 def test_a_success_with_nothing_to_write_is_rolled_back_with_its_record_once_the_lease_is_lost(
-    saver: Saver, engine: Engine
+    saver: Saver, engine: Engine, when: str
 ) -> None:
     """R7-F01: ADR-066 point 2 (R6-F01), for every job's success: one with no write-back of its own (worker.Done(), as
     an AI probe's), of a type that records how its jobs end (`ended`, in the transaction that ends the job). The
     heartbeat finds the lease lost once the job is marked succeeded: the worker's last look, right before the commit,
-    rolls it all back, the type's record of the end too; the job left running with no error code."""
+    rolls it all back, the type's record of the end too; the job left running with no error code. R8-F01: or once the
+    record of the end is written (its insert returned): the last look comes after it, right before the commit, so it
+    is rolled back with the job."""
     ws = saver.account.workspace_id
     with engine.begin() as conn:
         conn.execute(text("SELECT set_config('app.workspace_id', :ws, true)"), {"ws": str(ws)})
@@ -1456,11 +1490,17 @@ def test_a_success_with_nothing_to_write_is_rolled_back_with_its_record_once_the
         return worker.Done()
 
     def statement(conn: Any, cursor: Any, statement: str, parameters: Any, context: Any, executemany: bool) -> None:
-        if events and "UPDATE jobs SET state = 'succeeded'" in statement:
-            ran.append("the job marked succeeded")
+        if when == "the job marked succeeded" and events and "UPDATE jobs SET state = 'succeeded'" in statement:
+            ran.append(when)
             events[0].set()  # the worker's own event: its heartbeat finds the lease lost once this has run
 
+    def recorded() -> None:
+        if when == "its end recorded" and events:
+            ran.append(when)
+            events[0].set()  # once the record's insert has returned
+
     event.listen(engine, "after_cursor_execute", statement)
+    ENDING.append(recorded)
     try:
         worker.cycle(engine, {ENDS_MARKED: worker.Handler(handled)}, timedelta(seconds=30))
         found = saver.rows(
@@ -1469,10 +1509,11 @@ def test_a_success_with_nothing_to_write_is_rolled_back_with_its_record_once_the
             ENDS_MARKED,
         )
     finally:
+        ENDING.remove(recorded)
         event.remove(engine, "after_cursor_execute", statement)
         admin(saver, "UPDATE jobs SET state = 'cancelled', lease_token = NULL, lease_expires_at = NULL"
               " WHERE workspace_id = %s AND type = %s AND state = 'running'", ws, ENDS_MARKED)  # fmt: skip
-    assert (ran, found) == (["the job marked succeeded"], [("to end", "running", 1, None)])
+    assert (ran, found) == ([when], [("to end", "running", 1, None)])
 
 
 OTHER_VERSION = """INSERT INTO content_versions(workspace_id, resource_id, canonical_ast, content_hash, source_hash,
