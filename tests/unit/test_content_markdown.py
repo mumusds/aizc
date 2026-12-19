@@ -373,6 +373,8 @@ def math(start: int, end: int, tex: str) -> dict[str, Any]:
          [("paragraph", '路径 $$HOME。<span title="US$$，![图](https://e.org/p.png)">正文</span> 与 x',
            {"marks": [math(67, 68, "x")]})]),
         ("$x <b>$ 后", [("paragraph", "x <b> 后", {"marks": [math(0, 5, "x <b>")]})]),
+        ('路径 $HOME。<b>标题</b><span title="US$，![图](https://e.org/p.png)">后',
+         [("paragraph", '路径 $HOME。<b>标题</b><span title="US$，![图](https://e.org/p.png)">后', {})]),
         ("$$\n- a\n\n$$",
          [("paragraph", "$$", {}), ("list", "", {"ordered": False}), ("list_item", "a", {}), ("paragraph", "$$", {})]),
     ],
@@ -391,6 +393,7 @@ def math(start: int, end: int, tex: str) -> dict[str, Any]:
          "a tag not ended before the comment", "a comment ended within what is no formula",
          "a tag begun in a formula, ended past its closing dollar", "the tag between double dollars",
          "a tag ended at the closing dollar: TeX",
+         "a whole tag in the TeX, then one ended past its closing dollar",
          "a blank line: no display math"],
 )  # fmt: skip
 def test_math_between_dollars_is_a_formula_its_tex_as_written(
@@ -471,15 +474,15 @@ def test_a_line_that_starts_another_block_is_no_table_s_header(
 
 
 @pytest.mark.parametrize(
-    ("markdown", "texts"),
+    ("markdown", "texts", "held"),
     [
-        ("a|b|c\n-|-|-\n|\n\n前|后\n-|-\n1|2|3|4", ["a\tb\tc\n\t\t", "前\t后\n1\t2\t3\t4"]),
-        ("前|后\n-|-\n1|2|3|4\n\na|b|c|d|e|f\n-|-|-|-|-|-", ["前\t后\n1\t2\t3\t4", "a\tb\tc\td\te\tf"]),
+        ("a|b|c\n-|-|-\n|\n\n前|后\n-|-\n1|2|3|4", ["a\tb\tc\n\t\t", "前\t后\n1\t2\t3\t4"], 10),
+        ("前|后\n-|-\n1|2|3|4\n\na|b|c|d|e|f\n-|-|-|-|-|-", ["前\t后\n1\t2\t3\t4", "a\tb\tc\td\te\tf"], 12),
     ],
     ids=["the last cell one past its row's header's", "the last cell a header's, its table of no rows"],
 )
 def test_tables_with_more_cells_in_all_than_an_answer_holds_are_refused_as_they_are_parsed(
-    monkeypatch: pytest.MonkeyPatch, markdown: str, texts: list[str]
+    monkeypatch: pytest.MonkeyPatch, markdown: str, texts: list[str], held: int
 ) -> None:
     """R5-F02: the table rule fills a short row with empty cells (up to 65536 a table), so a short document can be
     made of more tokens than the child's memory holds before any of its HTML is counted. The cells of all the
@@ -487,7 +490,10 @@ def test_tables_with_more_cells_in_all_than_an_answer_holds_are_refused_as_they_
     CELLS_MAX, as many as an answer holds (a cell of a table of data is at least CELL_SKELETON bytes of it outside its
     strings), the document is refused while it is parsed. Here twelve cells in two tables, the one past the bound
     either one past its row's header's (counted before the row's are added; 3 + 3 filled in before, 2 + 2 + 2 past the
-    header's) or one of a header (counted once its table is made: a table of no rows has no row to count it at)."""
+    header's) or one of a header (counted once its table is made: a table of no rows has no row to count it at).
+    R8-F02: the block step run alone into a list of the test's own holds what was made when it refused: a row's cells
+    past its header's are refused before they are added (10 held, the row's 2 not among them); a table's own, once
+    the table rule has made them (12)."""
     from app.content import child
 
     def parsed() -> Any:
@@ -501,14 +507,23 @@ def test_tables_with_more_cells_in_all_than_an_answer_holds_are_refused_as_they_
         found = answer(given(markdown))
         return found if isinstance(found, str) else [block["text"] for block in found["blocks"]]
 
+    def made_when_refused() -> Any:
+        tokens: list[Any] = []
+        try:
+            converting.PARSER.block.parse(markdown, converting.PARSER, {}, tokens)
+        except Invalid:
+            return sum(token.type in ("th_open", "td_open") for token in tokens)
+        return "all made"
+
     bound = converting.CELLS_MAX
     monkeypatch.setattr(converting, "CELLS_MAX", 12)
     at_the_bound = [parsed(), outcome()]
     monkeypatch.setattr(converting, "CELLS_MAX", 11)
-    assert [bound, at_the_bound, parsed(), outcome()] == [
+    assert [bound, at_the_bound, parsed(), made_when_refused(), outcome()] == [
         child.SKELETON_MAX // extract.CELL_SKELETON,
         [12, texts],
         "refused: AST_LIMIT_EXCEEDED",
+        held,
         "refused: AST_LIMIT_EXCEEDED",
     ]
 
