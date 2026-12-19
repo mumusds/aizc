@@ -122,10 +122,14 @@ def made(
 def another_version(
     saver: Saver, resource: Any, document: dict[str, Any], status: str = "candidate", n: int = 1
 ) -> tuple[Any, dict[str, Any]]:
-    """Another version of the resource, not its current one, of the status given: the document with another title and
-    another paragraph (still the contract's ContentDocument). Its id, its document."""
+    """Another version of the resource, not its current one, of the status given: the document with another title,
+    another paragraph, another language and another time taken (still the contract's ContentDocument), so a read that
+    mixes in anything of another version's fails. Its id, its document."""
     changed = copy.deepcopy(document)
     changed["title"] = f"另一版 {n}"
+    changed["language"] = "en"
+    changed["source"]["captured_at"] = f"2026-11-0{n}T08:00:00Z"
+    assert changed["language"] != document["language"] and changed["source"] != document["source"]
     (paragraph,) = [block for block in changed["blocks"] if block["type"] == "paragraph"]
     paragraph["text"] = f"另一版的正文 {n}。"
     was, paragraph["content_hash"] = paragraph["content_hash"], canonical.block_hash(paragraph)
