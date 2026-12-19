@@ -15,7 +15,7 @@ from typing import Any
 
 import pytest
 from fastapi import FastAPI
-from sqlalchemy import Connection, Engine, event
+from sqlalchemy import Connection, Engine, event, text
 from test_cancel_retry_api import Background, behind, blockers, waiting
 from test_fetch_job import admin_job, alone, config, dns, engine, saver, site, sites
 from test_generated_content_api import MARKDOWN, TITLE, Agent, accepted, add_resource, article
@@ -448,19 +448,43 @@ NESTED_TREE = [
     ]),
     ("paragraph", "顶层的段落", {}, []),
 ]  # fmt: skip
+TABLE = "表格以前的段落\n\n| 名称 | 说明 |\n| --- | --- |\n| 甲 |  |\n| 乙 | 第二行的说明 |\n\n表格以后的段落\n"
+TABLE_TREE: list[tuple[Any, ...]] = [
+    ("paragraph", "表格以前的段落", {}, []),
+    ("table", "名称\t说明\n甲\t\n乙\t第二行的说明", {"cells": [
+        [{"header": True, "text": "名称"}, {"header": True, "text": "说明"}],
+        [{"header": False, "text": "甲"}, {"header": False, "text": ""}],
+        [{"header": False, "text": "乙"}, {"header": False, "text": "第二行的说明"}],
+    ]}, []),
+    ("paragraph", "表格以后的段落", {}, []),
+]  # fmt: skip
 
 
 def tree(blocks: list[dict[str, Any]]) -> list[tuple[Any, ...]]:
     return [(block["type"], block["text"], block["attrs"], tree(block["children"])) for block in blocks]
 
 
-def test_quotes_and_lists_are_written_whole(
-    saver: Saver, agent: Agent, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("markdown", "title", "blocks"),
+    [(NESTED, "引用的第一段", NESTED_TREE), (TABLE, "表格以前的段落", TABLE_TREE)],
+    ids=["quotes and lists", "a table"],
+)
+def test_the_blocks_are_written_whole(
+    saver: Saver,
+    agent: Agent,
+    run: Callable[..., None],
+    monkeypatch: pytest.MonkeyPatch,
+    markdown: str,
+    title: str,
+    blocks: list[tuple[Any, ...]],
 ) -> None:
     """R6-F03: ADR-064 point 3, ADR-066 point 2: a quote and lists, with the paragraphs, the list and the code in
     them, are written into the version whole, as the child answered them: every block, every field of it, in order,
-    at every depth; the document read back checked whole, its hash the version's."""
-    save(agent, title=" ", markdown=NESTED)
+    at every depth; the document read back checked whole, its hash the version's. R7-F05: so is a table with its
+    header and an empty cell, between two paragraphs (ADR-057 point 3: its text and its cells). R7-F04: the blocks read
+    back are first compared whole with the child's answer, and the document checked, before any field is read: a
+    field missing is an assertion's failure, not a KeyError."""
+    save(agent, title=" ", markdown=markdown)
     run(converts_run=0)
     answered, real = list[Any](), sandbox.run
 
@@ -474,14 +498,12 @@ def test_quotes_and_lists_are_written_whole(
     made = versions(saver)
     assert len(made) == 1
     document, content_hash = made[0][7], made[0][8]
-    assert (document["title"], tree(document["blocks"]), answered) == (
-        "引用的第一段",
-        NESTED_TREE,
-        [document["blocks"]],
-    )
-    assert (came_to(lambda: canonical.checked(document)), canonical.document_hash(document)) == (
-        "returned",
+    assert answered == [document.get("blocks")]
+    assert came_to(lambda: canonical.checked(document)) == "returned"
+    assert (canonical.document_hash(document), document["title"], tree(document["blocks"])) == (
         content_hash,
+        title,
+        blocks,
     )
 
 
@@ -955,10 +977,13 @@ def test_a_version_written_meanwhile_is_used(
 ) -> None:
     """R1-F02: while the child ran, another run wrote the validated version of the same Markdown, parser and pipeline
     (its language another): the write-back finds it (the key's conflict) under its row's lock and makes it current at
-    once, the article's language that version's."""
+    once, the article's language that version's. R7-F03: the article had a language of its own, another: the
+    version's replaces it (the article's is kept only when the version has none)."""
     ingestion = save(agent)
     run(converts_run=0)
-    resource, _, _, revision, *_ = article_of(saver, ingestion)
+    admin(saver, "UPDATE resources SET content_language = 'fr' WHERE id = %s", article_of(saver, ingestion)[0])
+    resource, _, _, revision, _, language = article_of(saver, ingestion)
+    assert language == "fr"
     real = sandbox.run
 
     def meanwhile(entry: str, data: bytes, wall_s: float) -> Any:
@@ -1400,6 +1425,54 @@ def test_a_lease_lost_once_the_write_back_s_last_check_is_done_writes_nothing(
         event.remove(engine, "after_cursor_execute", statement)
     assert (ran, job_of(saver)[:3]) == ([when] * nth, ("running", 1, None))
     assert (versions(saver), whole(saver, resource)) == before
+
+
+ENDS_MARKED = "test_ends_marked"
+
+
+def end_marked(w: jobs.Writes, ws: uuid.UUID, job_id: uuid.UUID, payload: Any, end: str) -> None:
+    """The type's record of how its job ended, in the database: a job of the type keyed by the one that ended."""
+    jobs.enqueue(w, ws, ENDS_MARKED, {}, dedupe_key=f"ended-{job_id}")
+
+
+jobs.register(jobs.JobType(ENDS_MARKED, {}, ends=lambda *_: None, ended=end_marked))
+
+
+def test_a_success_with_nothing_to_write_is_rolled_back_with_its_record_once_the_lease_is_lost(
+    saver: Saver, engine: Engine
+) -> None:
+    """R7-F01: ADR-066 point 2 (R6-F01), for every job's success: one with no write-back of its own (worker.Done(), as
+    an AI probe's), of a type that records how its jobs end (`ended`, in the transaction that ends the job). The
+    heartbeat finds the lease lost once the job is marked succeeded: the worker's last look, right before the commit,
+    rolls it all back, the type's record of the end too; the job left running with no error code."""
+    ws = saver.account.workspace_id
+    with engine.begin() as conn:
+        conn.execute(text("SELECT set_config('app.workspace_id', :ws, true)"), {"ws": str(ws)})
+        jobs.enqueue(conn, ws, ENDS_MARKED, {}, dedupe_key="to end")
+    events, ran = list[threading.Event](), list[str]()
+
+    def handled(claimed: jobs.Claimed, lost: threading.Event) -> worker.Outcome:
+        events.append(lost)
+        return worker.Done()
+
+    def statement(conn: Any, cursor: Any, statement: str, parameters: Any, context: Any, executemany: bool) -> None:
+        if events and "UPDATE jobs SET state = 'succeeded'" in statement:
+            ran.append("the job marked succeeded")
+            events[0].set()  # the worker's own event: its heartbeat finds the lease lost once this has run
+
+    event.listen(engine, "after_cursor_execute", statement)
+    try:
+        worker.cycle(engine, {ENDS_MARKED: worker.Handler(handled)}, timedelta(seconds=30))
+        found = saver.rows(
+            "SELECT dedupe_key, state, attempt, error_code FROM jobs WHERE workspace_id = %s AND type = %s",
+            ws,
+            ENDS_MARKED,
+        )
+    finally:
+        event.remove(engine, "after_cursor_execute", statement)
+        admin(saver, "UPDATE jobs SET state = 'cancelled', lease_token = NULL, lease_expires_at = NULL"
+              " WHERE workspace_id = %s AND type = %s AND state = 'running'", ws, ENDS_MARKED)  # fmt: skip
+    assert (ran, found) == (["the job marked succeeded"], [("to end", "running", 1, None)])
 
 
 OTHER_VERSION = """INSERT INTO content_versions(workspace_id, resource_id, canonical_ast, content_hash, source_hash,

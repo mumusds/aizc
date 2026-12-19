@@ -104,18 +104,33 @@ def test_worker_stops_cleanly_on_signal(stop_signal: signal.Signals, tmp_path: P
 
 
 # The worker command run in a process of its own, the worker loop and each job module's attempt replaced (each one,
-# so that whichever is wired in is what answers): the handlers it would run with, the markdown one called once.
+# so that whichever is wired in is what answers): the handlers it would run with, the markdown one called once. The
+# worker's engines are recorded as they are made (worker_engine: the database's address and the lease they are for),
+# so the engine an attempt is given is known by identity; no address is printed.
 WIRED = """
 import json, sys, threading
-from app import cli, extracting, fetching, markdowning, structuring, worker
+from app import cli, extracting, fetching, jobs, markdowning, structuring, worker
+from app.config import load_app_config
 
-called, wired = [], {}
+called, wired, made, real_engine = [], {}, [], worker.worker_engine
+
+
+def worker_engine(database_url, lease):
+    engine = real_engine(database_url, lease)
+    made.append((database_url, lease, engine))
+    return engine
+
+
+def whose(engine):
+    url = load_app_config().database_url
+    ours = any(one is engine and given == url and lease == jobs.LEASE for given, lease, one in made)
+    return "the worker's engine" if ours else f"another {type(engine).__name__}"
 
 
 def attempt(module):
     def run(engine, *rest, **options):
         given = ["lost" if one is lost else repr(one) for one in rest]
-        called.append([module.__name__, type(engine).__name__, *given])
+        called.append([module.__name__, whose(engine), *given])
         return module.__name__
 
     return run
@@ -123,6 +138,7 @@ def attempt(module):
 
 for module in (extracting, fetching, markdowning, structuring):
     module.run = attempt(module)
+worker.worker_engine = worker_engine
 worker.run = lambda handlers, database_url: wired.update(handlers) or 0
 lost = threading.Event()
 status = cli.main(["worker"])
@@ -135,7 +151,9 @@ print(json.dumps([status, came, called, handler.keeps_outcome]))
 def test_the_worker_hands_a_markdown_job_to_the_markdown_stage(tmp_path: Path) -> None:
     """R6-F04: ADR-066 points 1 and 2: the worker process (cli.py) runs a markdown job with markdowning's handler:
     its attempt (markdowning.run, given the worker's own engine, the job and its lease's event), not another stage's
-    (the page read's would take the Markdown's payload for a page's), and the outcome kept as its own."""
+    (the page read's would take the Markdown's payload for a page's), and the outcome kept as its own. R7-F02: the
+    engine is the one worker.worker_engine made for the configured database and the job lease (its connect timeout,
+    its transactions bounded by the lease), known by identity, not merely an Engine."""
     env = {k: v for k, v in os.environ.items() if k != "TECHVAULT_CONFIG_FILE"}
     env["TECHVAULT_CONFIG_FILE"] = str(unreachable_database(tmp_path))
     done = subprocess.run(
@@ -143,7 +161,7 @@ def test_the_worker_hands_a_markdown_job_to_the_markdown_stage(tmp_path: Path) -
     )
     assert (done.returncode, json.loads(done.stdout.splitlines()[-1] if done.stdout else "null")) == (
         0,
-        [0, "app.markdowning", [["app.markdowning", "Engine", "'the job'", "lost"]], False],
+        [0, "app.markdowning", [["app.markdowning", "the worker's engine", "'the job'", "lost"]], False],
     )
 
 
