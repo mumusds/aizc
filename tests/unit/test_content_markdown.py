@@ -360,6 +360,10 @@ def math(start: int, end: int, tex: str) -> dict[str, Any]:
         ("$$ $$ 空", [("paragraph", "$$ $$ 空", {})]),
         ("$a</script>b$ 与 $c<!--d$ 与 $e</SCRIPT f$ 与 $a<b$",
          [("paragraph", "$a</script>b$ 与 $c<!--d$ 与 $e</SCRIPT f$ 与 a<b", {"marks": [math(43, 46, "a<b")]})]),
+        ("路径 $HOME。<!-- 标价为 US$，![示意图](https://e.org/p.png) --> 后",
+         [("paragraph", "路径 $HOME。<!-- 标价为 US$，![示意图](https://e.org/p.png) --> 后", {})]),
+        ("$$a <!-- b $$ ![图](https://e.org/p.png) --> 与 $x$",
+         [("paragraph", "$$a <!-- b $$ ![图](https://e.org/p.png) --> 与 x", {"marks": [math(46, 47, "x")]})]),
         ("$$\n- a\n\n$$",
          [("paragraph", "$$", {}), ("list", "", {"ordered": False}), ("list_item", "a", {}), ("paragraph", "$$", {})]),
     ],
@@ -373,6 +377,8 @@ def math(start: int, end: int, tex: str) -> dict[str, Any]:
          "a digit after the closing dollar or the opening one", "a space after the opening dollar",
          "a space before the closing dollar", "an escaped dollar", "a dollar escaped inside",
          "a closing dollar after an escaped backslash", "blank TeX", "what would end the script",
+         "a comment begun in what is no formula, ended past its closing dollar",
+         "the same between double dollars",
          "a blank line: no display math"],
 )  # fmt: skip
 def test_math_between_dollars_is_a_formula_its_tex_as_written(
@@ -381,7 +387,8 @@ def test_math_between_dollars_is_a_formula_its_tex_as_written(
     """ADR-064 point 1 (R2-F01, R3-F01, R3-F02): TeX between dollars is a formula (a math mark, display math a math
     block) whose TeX is as written: not read as Markdown (no emphasis, no escapes), its spaces not folded; display
     math ends the paragraph before it and starts no list or quote; dollars that make no formula are text, and a
-    closing dollar that is not valid ends the search for one."""
+    closing dollar that is not valid ends the search for one. A comment begun in what is no formula and ended past
+    its closing dollar is a comment whole, as text: the image written in it is no image (R6-F01)."""
     assert every(markdown) == expected
 
 
@@ -506,27 +513,40 @@ a|b
 最后一段"""
 
 
-def test_the_tokens_the_parser_makes_are_counted_up_to_their_bound(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    ("markdown", "count", "kinds"),
+    [
+        (TOKENS, 82, ["heading", "paragraph", "image", "list", "quote", "table", "paragraph"]),
+        ("*a* " * 10 + "![图](x)", 45, ["paragraph", "image"]),
+    ],
+    ids=["blocks, inline content and descriptions", "an image after text"],
+)
+def test_the_tokens_the_parser_makes_are_counted_up_to_their_bound(
+    monkeypatch: pytest.MonkeyPatch, markdown: str, count: int, kinds: list[str]
+) -> None:
     """The parser makes a Python object of some 300 bytes for each token, so a document of many (nested empty quotes,
     empty list items) can be past the child's memory before any HTML is counted. The tokens of the whole document,
     its blocks', its inline content's, an image's description's (one in another's too) and the last one made, are
-    counted: up to TOKENS_MAX the document is converted, one more and it is refused. The count compared is every token
-    of the parsed document, each one's children too."""
+    counted once each: up to TOKENS_MAX the document is converted, one more and it is refused. The tokens made
+    (env["made"]) are the parsed document's, each one's children too; for an image after text, trying its description
+    counts none again (R6-F03)."""
     bound = converting.TOKENS_MAX
     monkeypatch.setattr(converting, "TOKENS_MAX", 10**9)
-    made = tokens_in(converting.PARSER.parse(TOKENS, {}))
+    env: dict[str, Any] = {}
+    parsed = tokens_in(converting.PARSER.parse(markdown, env))
 
     def outcome() -> Any:
-        found = answer(given(TOKENS))
+        found = answer(given(markdown))
         return found if isinstance(found, str) else [block["type"] for block in found["blocks"]]
 
-    monkeypatch.setattr(converting, "TOKENS_MAX", made)
+    monkeypatch.setattr(converting, "TOKENS_MAX", env["made"])
     at_the_bound = outcome()
-    monkeypatch.setattr(converting, "TOKENS_MAX", made - 1)
-    assert [bound, made, at_the_bound, outcome()] == [
+    monkeypatch.setattr(converting, "TOKENS_MAX", env["made"] - 1)
+    assert [bound, parsed, env["made"], at_the_bound, outcome()] == [
         1_000_000,
-        82,
-        ["heading", "paragraph", "image", "list", "quote", "table", "paragraph"],
+        count,
+        count,
+        kinds,
         "refused: AST_LIMIT_EXCEEDED",
     ]
 
@@ -537,18 +557,22 @@ def test_the_tokens_the_parser_makes_are_counted_up_to_their_bound(monkeypatch: 
         ("blocks", "#\n" * 1000),
         ("blocks", "-\n" * 1000),
         ("blocks", (">" * 98 + "\n\n") * 100),
+        ("blocks", "|a|\n|-|\n" + "x\n" * 1000),
+        ("blocks", "|a|\n|-|\n" + "|x" * 1000 + "\n"),
         ("inline", "*a* " * 1000),
         ("inline", "*a* " * 10 + "![" + "*a* " * 5 + "](x)"),
     ],
-    ids=["empty headings", "empty list items", "quotes in quotes", "single-letter emphasis", "an image after text"],
-)
+    ids=["empty headings", "empty list items", "quotes in quotes", "a long table", "a row of many cells",
+         "single-letter emphasis", "an image after text"],
+)  # fmt: skip
 def test_the_tokens_are_counted_as_they_are_made(monkeypatch: pytest.MonkeyPatch, step: str, markdown: str) -> None:
-    """A document of more tokens than TOKENS_MAX is refused a few tokens past it, as they are made, not once all are (by
-    then the child's memory would be gone): the document's own blocks are counted as each is made, an empty list item
-    too (no block rule is tried in it), a quote's as each is, inline content's at each step, an image's description's
-    with the text's before it (some 40 tokens, then 20 in the description: neither alone is past 50, and the image is
-    the last of it). The parser's block or inline step is run alone into a list of the test's own, which holds what
-    was made when it refused (the description's are parsed into a list of their own)."""
+    """A document of more tokens than TOKENS_MAX is refused before one past it is made, not once all are (by then the
+    child's memory would be gone): the document's own blocks are counted as each is made, an empty list item's too, a
+    quote's, a table's, whose rows the table rule makes before it returns (R6-F02: a column of 1000 rows), and a row's
+    cells past the header's, before they are added (a row of 1000); inline content's as each is made, an image's
+    description's with the text's before it (some 40 tokens, then 20 in the description: neither alone is past 50,
+    and the image is the last of it). The parser's block or inline step is run alone into a list of the test's own,
+    which holds what was made when it refused (the description's are parsed into a list of their own)."""
     monkeypatch.setattr(converting, "TOKENS_MAX", 50)
     tokens: list[Any] = []
 
@@ -562,7 +586,7 @@ def test_the_tokens_are_counted_as_they_are_made(monkeypatch: pytest.MonkeyPatch
             return refusal.code
         return "all made"
 
-    assert (made(), len(tokens) <= 53) == ("AST_LIMIT_EXCEEDED", True)
+    assert (made(), len(tokens) <= 50) == ("AST_LIMIT_EXCEEDED", True)
 
 
 @pytest.mark.parametrize(

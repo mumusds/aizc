@@ -965,14 +965,25 @@ TABLE_AT_THE_BOUND = "|".join("h" * 10) + "\n" + "|".join("-" * 10) + "\n" + ("|
 
 @pytest.mark.parametrize(
     "markdown",
-    [(">" * 98 + "\n\n") * 15_000, TABLE_AT_THE_BOUND + "-\n" * 525_000],
-    ids=["quotes in quotes", "empty list items after a table"],
-)
+    [
+        (">" * 98 + "\n\n") * 15_000,
+        TABLE_AT_THE_BOUND + "-\n" * 525_000,
+        "|a|\n|-|\n" + "x\n" * 690_000,
+        "|a|\n|-|\n" + "|x" * 700_000 + "\n",
+        "*a* " * 375_000,
+        ("![" + "*a*" * 1000 + "](x) ") * 498,
+    ],
+    ids=["quotes in quotes", "empty list items after a table", "a column of 690,000 rows", "a row of 700,000 cells",
+         "single-letter emphasis", "images of long descriptions"],
+)  # fmt: skip
 def test_markdown_of_more_tokens_than_the_child_holds_is_refused_as_past_its_bounds(markdown: str) -> None:
     """Within the input's bound (1,500,000 characters): 15,000 lines of 98 `>` (2,940,000 tokens), a table near the
-    cells' bound and 525,000 empty list items (about 1,750,000). Parsed whole, either is past the child's memory, which
-    ends it (PARSER_CRASHED); the tokens are counted as they are made and both are refused as past the bounds
-    (ADR-064 point 4, TOKENS_MAX), not a crash. The child's code is the value."""
+    cells' bound and 525,000 empty list items (about 1,750,000), one table of a column and 690,000 rows (3,450,000,
+    made by the table rule before it returns, R6-F02), one of a row of 700,000 cells (2,100,000 as its cells past the
+    header's are added), 375,000 single-letter emphases (1,500,000) and 498 images, each with 1000 emphases in its
+    description (about 1,500,000, R6-F04). Parsed whole, the first three are past the child's memory, which ends it
+    (PARSER_CRASHED); the tokens are counted before each is made and all are refused as past the bounds (ADR-064
+    point 4, TOKENS_MAX, CELLS_MAX), not a crash. The child's code is the value."""
     assert len(markdown) <= 1_500_000
     try:
         sandbox.run("markdown", json.dumps({"title": "T", "markdown": markdown}).encode())
