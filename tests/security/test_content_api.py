@@ -16,7 +16,7 @@ from conftest import TEST_ORIGIN, Account, Contract, LiveDatabase, bearer, brows
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from jsonschema import Draft202012Validator, FormatChecker
-from test_extract_job import ARTICLE, admin, jobs_of, resource, run
+from test_extract_job import ARTICLE, PICTURED, admin, jobs_of, resource, run
 from test_fetch import Site, reply
 from test_fetch_job import HTML, alone, config, dns, engine, link, saver, site, sites
 from test_ingestions_api import Saver
@@ -27,6 +27,7 @@ from app.db import create_db_engine
 
 __all__ = ["alone", "config", "dns", "engine", "run", "saver", "site", "sites"]  # fixtures
 SECOND = ARTICLE.replace("正文第一段。".encode(), "第二篇的正文。".encode())
+EMPTY = '<html lang="zh-CN"><head><title>空的页</title></head><body></body></html>'.encode()
 SOME = "0b8f2c6e-1d4a-4c3b-9e7f-5a6b7c8d9e0f"
 # A UUID that Python's UUID would take but the contract's format does not: bare hex, braces, a urn: prefix.
 LOOSE = [SOME.replace("-", ""), "{" + SOME + "}", "urn:uuid:" + SOME]
@@ -154,6 +155,26 @@ def test_the_archived_body_is_read_once_the_site_is_gone(
     assert site.requests == asked
 
 
+def test_a_document_with_blocks_inside_blocks_comes_back_whole(
+    saver: Saver, site: Site, run: Callable[..., None], contract: Contract
+) -> None:
+    """ADR-069 point 2 (docs/10 section 8: the AST kept whole, nested): a quote holding a paragraph and an image."""
+    resource, document = made(saver, site, run, "/n", PICTURED)
+    (quote,) = [block for block in document["blocks"] if block["type"] == "quote"]
+    assert [child["type"] for child in quote["children"]] == ["paragraph", "image"]
+    assert read(contract, content(saver, resource)) == document
+
+
+def test_a_version_with_no_blocks_is_read_not_taken_for_none(
+    saver: Saver, site: Site, run: Callable[..., None], contract: Contract
+) -> None:
+    """A page with nothing to read still makes a version (ADR-058): it is read as it is, with no blocks; not the 404
+    of a resource with no version yet."""
+    resource, document = made(saver, site, run, "/e", EMPTY)
+    assert document["blocks"] == []
+    assert read(contract, content(saver, resource)) == document
+
+
 @pytest.mark.parametrize("status", ["candidate", "validated", "rejected"])
 def test_a_version_asked_for_comes_back_whole_whatever_its_status(
     saver: Saver, site: Site, run: Callable[..., None], contract: Contract, status: str
@@ -162,6 +183,7 @@ def test_a_version_asked_for_comes_back_whole_whatever_its_status(
     other, kept = another_version(saver, resource, document, status)
     assert kept["title"] != document["title"] and kept["blocks"] != document["blocks"]
     assert read(contract, content(saver, resource, version_id=str(other))) == kept
+    assert read(contract, content(saver, resource, version_id=str(other), format="ast")) == kept  # as docs/07 asks it
     assert read(contract, content(saver, resource)) == document  # the current one still
     assert read(contract, content(saver, resource, version_id=str(current_of(saver, resource)))) == document
 
@@ -225,11 +247,11 @@ def written(saver: Saver, resource: Any) -> list[Any]:
 def test_a_read_writes_nothing(saver: Saver, site: Site, run: Callable[..., None], contract: Contract) -> None:
     """ADR-069 point 3: no reading state, no revision, no version or audit event changed by a read."""
     resource, document = made(saver, site, run)
-    other, _ = another_version(saver, resource, document)
+    other, kept = another_version(saver, resource, document)
     before = written(saver, resource)
     assert before[0][0][0]["read_state"] == "unread"
     assert read(contract, content(saver, resource)) == document
-    assert read(contract, content(saver, resource, version_id=str(other)))["title"] == "另一版 1"
+    assert read(contract, content(saver, resource, version_id=str(other))) == kept
     assert written(saver, resource) == before
 
 
@@ -358,13 +380,16 @@ def test_a_request_the_contract_does_not_take_is_422(
     assert checked(contract, response)["error"]["details"] == {"fields": [field]}
 
 
+@pytest.mark.parametrize("version", [False, True])
 def test_markdown_is_a_422_not_kept_till_its_slice(
-    saver: Saver, site: Site, run: Callable[..., None], contract: Contract
+    saver: Saver, site: Site, run: Callable[..., None], contract: Contract, version: bool
 ) -> None:
-    """ADR-069 point 4: format=markdown, a later slice's, is a 422 for now; not cached, as it will be a 200 then."""
+    """ADR-069 point 4: format=markdown, a later slice's, is a 422 for now, with a version asked for too; not cached,
+    as it will be a 200 then."""
     resource, _ = made(saver, site, run)
     assert takes(contract, "query", "format", "markdown")  # the contract's: a later slice's
-    response = content(saver, resource, format="markdown")
+    asked = {"version_id": str(current_of(saver, resource))} if version else {}
+    response = content(saver, resource, format="markdown", **asked)
     assert response.status_code == 422, response.text
     assert response.headers.get("cache-control") == "private, no-store"
     assert checked(contract, response)["error"]["details"] == {"fields": ["query.format"]}
