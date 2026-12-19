@@ -137,7 +137,7 @@ e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  t007s13-r1/mer
 **R1-F04｜失败到底时不看文章是否仍是生成的文章（中）。**
 - **核实：成立。**
 - **修复：** `FAIL_RESOURCE` 加上 `type = 'article' AND source_kind = 'ai_generated'`，先锁文章再改。
-- **用例：** 转换期间文章有了版本、不再是生成的、不再是文章，失败以后仍是 `partial`；最后一次租约过期由回收任务的进程失败，同样三种情况（加原样的一种）。
+- **用例：** 转换期间文章有了版本、不再是生成的、不再是文章，失败以后仍是 `partial`；最后一次租约过期由回收任务的进程失败：原样的一种，以及不再是生成的、不再是文章两种（第 2 轮 R2-F06 指出这里原先写成“同样三种情况（加原样的一种）”，有了版本的一种当时回收的用例里并没有；第 2 轮补上，并加了处理状态不是 `partial` 的一种）。
 
 **R1-F05｜回退标题在整份核对之前读块，类型不对时抛普通异常（中）。**
 - **核实：成立。** 标题 `7` 被 `str()` 成 `"7"`；块没有 `text`、`text` 为 `null`、`blocks` 为 `null` 分别是 `KeyError`、`AttributeError`、`TypeError`，记成 `handler_error` 重试。
@@ -224,4 +224,92 @@ eba8d021c4ea38a260103fcba355bdaf1edc8d0c64048c4f4933493acf73e63c  t007s13-r2/fix
 8440dba173ee31d168fa44b2dfb139ec0af6b1da0682c6c92fc231a2ed1d9e07  t007s13-r2/fix-check-18586e74/head.txt
 ccb605240b980afda79a9c024f08be369373c67538c838360be09151b18b0e76  t007s13-r2/fix-check-18586e74/mutants.log
 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  t007s13-r2/fix-check-18586e74/status-after.txt
+```
+
+
+## 审核第 2 轮：1 高 6 中 1 低；8 条都成立并修复（2026-12-19）
+
+审核范围 `c593eda0..12b4accc`，模型 gpt-6.3-astra，推理强度 xhigh（`reports/runtime/t007s13-r2/r2-review.json`，启动脚本 `t007s13-r2/t007s13-r2.sh`）。高、中级合计 7 条，比第 1 轮的 12 条少，继续审。
+
+**R2-F01｜写回等锁期间丢了租约，之后抛出的异常仍写下失败结果（高）。**
+- **核实：成立。** `_kept` 的写回只在正常返回时才最后看租约；写回里抛出的（例如等到的版本已不是已核对的）越过了 `run` 的处理，worker 另开事务记 `handler_error`，最后一次尝试还会让文章失败。
+- **修复：** 写回里抛出的，心跳已报告租约丢了的，一律当作租约丢了（`LeaseLost`）抛出，worker 什么也不写；角色不安全的错误照样抛出。ADR-066 写明：`jobs.fail` 开始以后只靠数据库的租约围栏（同 ADR-058 的代价）。
+- **用例：** 用已有的版本、写回等那个版本的行锁，另一个事务把它改为 `rejected`；等待期间心跳报告租约丢了，写回随后抛出：最后一次尝试，任务仍是 `running`、没有 `handler_error`，文章仍是 `partial`、没有当前版本。
+
+**R2-F02｜新的顶层导入让单独导入 `app.pipeline` 失败（中）。**
+- **核实：成立。** `pipeline → markdowning → extracting → structuring → ai.suggest → from app.pipeline import tag_key` 成环；`tests/conftest.py` 与 worker 入口先导入 `extracting`，掩盖了它。
+- **修复：** `pipeline` 在排 Markdown 任务的地方才导入 `markdowning`，注释写明原因。
+- **用例：** 新的 `tests/unit/test_imports.py`：在一个子进程里，每个模块（迁移除外）先清掉已导入的 `app` 模块、再单独导入，全部成功。把导入移回顶层，这个用例以断言失败。
+
+**R2-F03｜复用版本的用例测不出键的条件被删减，解析器版本只核对了前缀（中）。**
+- **核实：成立。**
+- **修复（用例）：** 文章已有一个只在 Markdown 哈希、解析器或管线一处不同的版本（`validated` 与 `rejected` 各一种，共 6 种）：不用它、也不被它挡住，子进程照样转换，写下并激活新的版本，那个版本照旧。解析器版本按锁定的库写成字面值 `markdown/1 markdown-it-py/4.3.0`。
+
+**R2-F04｜没有用例核对建文章与排任务同一事务、转换在事务外（中）。**
+- **核实：成立。**
+- **用例：** 测试在本工作区装一个拒绝插入 `markdown` 任务的触发器（无论结果都删掉）：存入以后文章与任务都没有（`[(0, 0)]`）。起子进程时，另开的会话看 `pg_locks`：除它自己以外没有会话锁着尝试读过的三张表（`[0]`）。
+
+**R2-F05｜时间与语言的断言放过了删掉更新或清空语言（中）。**
+- **核实：成立。**
+- **用例：** 时间改为严格晚于另一个事务写下的时间；文章原有语言 `fr`、版本的语言为空，转换以后文章仍是 `fr`。
+
+**R2-F06｜回收任务的进程失败的情况比记录写的少，也没有核对只失败 `partial` 的（中）。**
+- **核实：成立。** 记录第 140 行写“同样三种情况（加原样的一种）”，参数实际只有原样、不再是生成的、不再是文章三种；有了版本的一种只在普通失败里有。
+- **用例：** 回收任务的进程失败加上“已有版本”“处理状态不是 `partial`”两种，变了的逐列比较整行；普通的失败到底也加上处理状态不是 `partial` 的一种。第 140 行改为如实的写法，注明本轮的更正。
+
+**R2-F07｜标题回退的用例拿被测的上限当期望（中）。**
+- **核实：成立。**
+- **用例：** 期望写成字面的 500 个字；加一种第一个块没有字（分隔线、图片）、取后面第一个有字的块的。
+
+**R2-F08｜取消以后文章一定停在 `partial` 的说法不准（低）。**
+- **核实：成立。** 失败以后管理员重试、再取消的，文章仍是 `failed`。
+- **修复：** ADR-066 代价改为：停在原来的状态（`partial`，或重试以后再取消的 `failed`）。
+
+**两条后续建议：** ADR-064 第 2 条的交叉引用在第 11 片最终版合入时同步；`jobs.fail` 以后只靠数据库围栏已写进 ADR-066（R2-F01）。
+
+**合同（`bb90c3bd`）：** ADR-066 的租约一条（写回抛出、租约已丢的当作丢了；`jobs.fail` 开始以后只靠数据库围栏）、代价（取消）与验收（本轮的用例）、影响到的文件加上 `tests/unit/test_imports.py`；docs/29 第四十八批同步；`MANIFEST.json`。
+
+**代码与用例（`b73dff75`）：** `backend/app/markdowning.py`（R2-F01）、`backend/app/pipeline.py`（R2-F02）、`tests/security/test_markdown_job.py`（共 82 个）、`tests/unit/test_imports.py`（新）。
+
+**修复以前（`t007s13-r3/before/`，脚本 `t007s13-r3/before.sh`）：** 在 `18586e74`（第 2 轮审到的代码，记录提交没有改代码）的分离检出里换上本轮的用例文件（`t007s13-r3/test_markdown_job.r2.py`、`test_imports.r2.py`，取自 `b73dff75`），2 个失败、81 个通过，两个都以断言失败：
+- 写回抛出以前租约已丢的（R2-F01）：任务成了 `('failed', 3, 'handler_error')`，不是 `('running', 3, None)`；
+- 每个模块单独导入（R2-F02）：`app.ai.suggest`（`AttributeError`）、`app.api.jobs`、`app.api.resources`、`app.pipeline`（`ImportError`）四个导入失败。
+其余新加的用例（R2-F03 到 R2-F07）在旧代码上照样通过：它们补的是用例的空子，由下面的变异体判。跑完把两个文件改回（新的导入用例删掉），工作区干净。
+
+**修复以后（`t007s13-r3/fix-check-b73dff75/`，分离检出，每步一个有内存上限的作用域，2026-12-19 04:37 UTC 起）：**
+- `tests/security/test_markdown_job.py`、`tests/security/test_generated_content_api.py` 与数据库的验收文件 152 个通过（`-W error`）；`tests/unit` 与 `tests/contract` 2052 个通过（含新的 `test_imports.py`）；
+- `mypy`（不带路径，148 个源文件）、`ruff check`、`ruff format --check`（150 个文件）通过；
+- manifest（288 个文件）、db（32）两档 PASS，`gen_docs.py --check` 一致，`check_contract_adr.py` 通过；
+- docs 档只有已知的 1 个失败（`test_checkpoints_and_agent_state`：分支的授权文件与现在的 main 不同，要先合入 main；与本片无关）。
+
+**变异体（判定脚本 `t007s13-r3/mutants-judged.py`，照所有者的规则）：** 本片的 30 个、第 1 轮的 39 个、本轮的 15 个（`t007-mutants/mutants-t007s13-r2.py`）与 2 个移植（`t007-mutants/mutants-t007s13-r2-ports.py`：本轮改写了两处的行，照新的行移植本片的“丢了租约照样写”与第 1 轮的“写回不最后看租约”），共 86 个，每次跑 `tests/security/test_markdown_job.py` 与 `tests/unit/test_imports.py`（83 个，`-W error -rf`），4 GiB 内存上限。在 `b73dff75` 上（`fix-check-b73dff75/mutants.log`，到 05:47 UTC）：未变异 83 个通过；73 个以断言杀死，每次 83 个用例都跑完；13 个不适用：本片的 11 个与上一轮相同（行在第 1 轮改写，已移植），另 2 个是上面移植的那两个（本片那一行现在出现两次，第 1 轮那一行已改写），移植的都杀死。跑完工作区干净。
+
+本轮手写的代码加 28 行、删 9 行，用例加 231 行、删 16 行（`git diff --numstat 12b4accc..b73dff75`，不含 ADR、docs/29 与 MANIFEST）。
+
+各文件的 SHA-256（`reports/runtime/` 下）：
+
+```
+6623dee2a56da6cffd5f05e9c8ad6be60c80750d049d7edfeb0fdf164ff7330b  t007s13-r2/r2-review.json
+1bfb9a4a348bc9e6b8c7a18d7bbfe8310634fbc8acca9600c1deb71b47943da5  t007s13-r2/t007s13-r2.sh
+ff3f5dc4ea423c86c2019f584e488654a81945f11b836d3b86289e948241d7b6  t007-mutants/mutants-t007s13-r2.py
+607169d8f259a8006945e9b4c638ba7d458ef67d22d879c196474960a85e35d1  t007-mutants/mutants-t007s13-r2-ports.py
+d8c3322876ce625f55600c5ddc74d8af40f07d4bbc79648e7fc94aa2a22a12ff  t007s13-r3/mutants-judged.py
+74bbaf8c547c7dcce9ba9bc0b7c276aab2ccc98b9fc0fab1d3fcacbc2f58438c  t007s13-r3/before.sh
+48b655e0e213556f205ba564fa00af73d413f939cda4bbb3e331c28af1a72804  t007s13-r3/fix-check.sh
+ddb8539a7e5a7829bc8f79ea65c1741fdd0687b3e314428a1d977103e2221989  t007s13-r3/run-r3.sh
+9d77ee91f1bc2bd2fa1931e17e80a2c9553b59f5e54f34ac594b800c4dd93395  t007s13-r3/test_markdown_job.r2.py
+b12de7375cb6e8f927832e938cbcafc20802cebea9769a58ab95d714bd36a995  t007s13-r3/test_imports.r2.py
+3f45b708defeb3a253e72adc28b297547479b61351680bdd879fb0080875a674  t007s13-r3/before/new-tests-old-code.out
+2c7aea9dd7addddae0773fdd24eba3b5b647fd4f3bbac03083fa486619d907f0  t007s13-r3/before/exits.txt
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  t007s13-r3/before/status-after.txt
+e100f327be10d11dd9256dcd39d55c72c3069ca065542eb4f996b8f521e23981  t007s13-r3/fix-check-b73dff75/head.txt
+fd539f0819f03f1dff761a7382f5c911d372a012fce955e4cd3acdc58c86e518  t007s13-r3/fix-check-b73dff75/exits.txt
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  t007s13-r3/fix-check-b73dff75/status-after.txt
+e987113730fa4229ad97a4875cc863733ed68b4f0529358f13e1b623bc4ccf24  t007s13-r3/fix-check-b73dff75/mutants.log
+e332468c96becfcd2b86bdcd823108c01a8a3af93a13a657a5d44655790a08da  t007s13-r3/fix-check-b73dff75/job-api-db-tests.out
+bcaf65f6d6a7c626ed6cd9b4d992cf2f60808f698b716774d5a4f1d111d85655  t007s13-r3/fix-check-b73dff75/unit-contract.out
+1a34d57e130f0972e66df1e34a837955fc0928b625aa07e745b55cd43c587b4e  t007s13-r3/fix-check-b73dff75/mypy.out
+5ff4096a9169403553528fff86ff2497313a1b7331edbcfbd107f04edcd2da90  t007s13-r3/fix-check-b73dff75/verify-docs.out
+dba3389b63372bdea9134b06daa01c13a4c8077d0121fee6374390d8ef502cee  t007s13-r3/fix-check-b73dff75/verify-db.out
+8604b60860d08f72ecd591c79c2f5a6ec7c041be9a77f196bfbf9148cc13598c  t007s13-r3/fix-check-b73dff75/verify-manifest.out
 ```
