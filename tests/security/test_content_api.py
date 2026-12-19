@@ -10,8 +10,9 @@ from typing import Any
 
 import httpx2 as httpx
 import pytest
-from conftest import Account, Contract, LiveDatabase, bearer, browser, sign_in, writes
+from conftest import TEST_ORIGIN, Account, Contract, LiveDatabase, bearer, browser, sign_in, writes
 from fastapi import FastAPI
+from fastapi.testclient import TestClient
 from test_extract_job import ARTICLE, admin, resource, run
 from test_fetch import Site, reply
 from test_fetch_job import HTML, alone, config, dns, engine, link, saver, site, sites
@@ -23,6 +24,15 @@ SECOND = ARTICLE.replace("正文第一段。".encode(), "第二篇的正文。".
 
 def content(saver: Saver, resource: Any, **query: str) -> httpx.Response:
     return saver.page.get(f"/api/v1/resources/{resource}/content", params=query)
+
+
+def as_a_browser_sees_it(saver: Saver) -> TestClient:
+    """The saver's session on a client that gets a server error as its 500, as a browser does (not raised here)."""
+    page = TestClient(
+        saver.page.app, base_url=TEST_ORIGIN, headers=dict(saver.page.headers), raise_server_exceptions=False
+    )
+    page.cookies.update(saver.page.cookies)
+    return page
 
 
 def saved(saver: Saver, site: Site, run: Callable[..., None], path: str, body: bytes, extracts_run: int) -> Any:
@@ -73,8 +83,8 @@ def test_the_current_version_comes_back_as_the_document_it_holds(
     resource, document = made(saver, site, run)
     response = content(saver, resource)
     assert response.status_code == 200, response.text
-    assert response.headers["content-type"] == "application/json"
-    assert response.headers["cache-control"] == "private, no-store"
+    assert response.headers.get("content-type") == "application/json"
+    assert response.headers.get("cache-control") == "private, no-store"
     assert contract.check("getContent", response) == document
     assert content(saver, resource, format="ast").json() == document
 
@@ -84,7 +94,9 @@ def test_a_version_asked_for_comes_back_whatever_its_status(
 ) -> None:
     resource, document = made(saver, site, run)
     other = another_version(saver, resource, document)
-    assert contract.check("getContent", content(saver, resource, version_id=str(other)))["title"] == "另一版"
+    asked = content(saver, resource, version_id=str(other))
+    assert asked.status_code == 200, asked.text
+    assert contract.check("getContent", asked)["title"] == "另一版"
     assert content(saver, resource).json() == document  # the current one still
     assert content(saver, resource, version_id=str(current_of(saver, resource))).json() == document
 
@@ -113,9 +125,11 @@ def test_a_token_reads_it_with_resource_read_only(
     stranger = browser(live_app)  # no cookie of the saver's
     assert stranger.get(path, headers=token(["resource:read"])).json() == document
     refused = stranger.get(path, headers=token(["ingest:write", "resource:write"]))
-    assert (refused.status_code, refused.json()["error"]["code"]) == (403, "insufficient_scope")
+    assert refused.status_code == 403, refused.text
+    assert refused.json()["error"]["code"] == "insufficient_scope"
     nobody = stranger.get(path)
-    assert (nobody.status_code, nobody.json()["error"]["code"]) == (401, "unauthenticated")
+    assert nobody.status_code == 401, nobody.text
+    assert nobody.json()["error"]["code"] == "unauthenticated"
 
 
 @pytest.fixture
@@ -139,7 +153,8 @@ def test_none_but_the_caller_s_own_version_is_found_and_all_else_is_the_same_404
         content(saver, resource, version_id=str(current_of(saver, second))),  # another resource's version
         content(saver, waiting),  # no version yet
     ):
-        assert (response.status_code, contract.check("getContent", response)["error"]["code"]) == (404, "not_found")
+        assert response.status_code == 404, response.text
+        assert contract.check("getContent", response)["error"]["code"] == "not_found"
     assert content(saver, resource).json() == document
 
 
@@ -157,6 +172,6 @@ def test_a_request_the_contract_does_not_take_is_422(
     field: str,
 ) -> None:  # fmt: skip
     resource, _ = made(saver, site, run)
-    response = content(saver, path or resource, **query)
-    assert response.status_code == 422
+    response = as_a_browser_sees_it(saver).get(f"/api/v1/resources/{path or resource}/content", params=query)
+    assert response.status_code == 422, response.text
     assert contract.check("getContent", response)["error"]["details"] == {"fields": [field]}
