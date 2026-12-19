@@ -1,30 +1,36 @@
 """The Canonical AST (contracts/content.schema.json; docs/10 sections 2 and 8; ADR-054).
 
-`checked` takes a document as JSON gives it and returns it as the contract has it, or raises Invalid with a fixed code:
-the schema, as strict (no other field, no value of another type), with the patterns matched whole (`re.fullmatch`: a
-`$` lets a trailing newline through); the tree walked within its bounds first (depth at most 32 below the top, 20,000
-blocks in all; AST_LIMIT_EXCEEDED, never cut short); every block's id once in the version; and every block's
-`content_hash` its payload's hash (`block_hash`). A version's own hash (`content_versions.content_hash`) is the hash of
-the whole document as checked (`document_hash`).
+`checked` takes a document as JSON gives it and gives back that same document, as it was given (what is hashed is what
+is stored, nothing filled in; review R3-01), or raises Invalid with a fixed code:
+the tree walked within its bounds first, one block at a time (depth at most 32 below the top, 20,000 blocks in all;
+AST_LIMIT_EXCEEDED, never cut short, the rest not laid out first); the document one that can be written as JSON (no NaN
+or infinity, no lone surrogate, nothing JSON has not, not nested past what can be written); the schema, as strict (no
+other field, no value of another type), with the patterns matched whole (`re.fullmatch`: a `$` lets a trailing newline
+through) and the formats as their RFCs have them (the repo's one reading of each: `app.links.absolute_uri`,
+`app.api.schemas.moment_bound`); every block's id once in the version; and every block's `content_hash` its payload's
+hash (`block_hash`). A version's own hash (`content_versions.content_hash`) is the hash of the whole document as checked
+(`document_hash`). Every hash is of `canonical_json`, which writes each number by its decimal value, whatever notation
+PostgreSQL's jsonb gives it back in: a version read back from the table hashes as it did when written.
 """
 
 import hashlib
 import json
 import re
 from collections.abc import Iterator, Mapping, Sequence
-from datetime import datetime
+from decimal import Decimal
 from typing import Annotated, Any, Literal
-from urllib.parse import urlsplit
 from uuid import UUID
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
+
+from app.api.schemas import moment_bound
+from app.links import absolute_uri
 
 SCHEMA_VERSION = "1.0"
 MAX_DEPTH = 32  # below the top level (docs/10 section 8): a top-level block is at 0
 MAX_BLOCKS = 20_000  # in the whole tree
 BLOCK_ID = re.compile(r"b_[A-Za-z0-9_-]{1,80}")
 HASH = re.compile(r"[0-9a-f]{64}")
-DATE_TIME = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)", re.IGNORECASE)  # RFC 3339
 
 # Fixed codes, safe to record (no content).
 LIMIT, CYCLE, INVALID, DUPLICATE_ID, HASH_MISMATCH = (
@@ -50,16 +56,13 @@ def _whole(pattern: re.Pattern[str]) -> AfterValidator:
 
 
 def _uri(value: str) -> str:
-    parts = urlsplit(value)  # raises ValueError for what it cannot read
-    if not parts.scheme or not re.fullmatch(r"[A-Za-z][A-Za-z0-9+.-]*", parts.scheme):
+    if not absolute_uri(value):  # RFC 3986's absolute URI, as the links are read (extract review R1-01)
         raise ValueError("not an absolute URI")
     return value
 
 
 def _date_time(value: str) -> str:
-    if not DATE_TIME.fullmatch(value):
-        raise ValueError("not an RFC 3339 date-time")
-    datetime.fromisoformat(value.upper().replace("Z", "+00:00"))  # a real date and time
+    moment_bound(value)  # RFC 3339's, as the API reads it: a moment that exists, its leap seconds too
     return value
 
 
@@ -159,9 +162,34 @@ class Document(_Strict):
     blocks: Annotated[list[Block], Field(max_length=MAX_BLOCKS)]
 
 
+def _as_stored(value: Any) -> Any:
+    """A JSON value by its decimal values (review R2-01, R3-05): jsonb keeps a number's decimal value, and the notation
+    it gives it back in may change (`1e+20` back as the integer `100000000000000000000`, `-0.0` as `0.0`; the driver
+    may give an int or a float), so a number whose decimal value has no fraction is written as that integer (`1e20`,
+    `100.0`, `-0.0` as `100000000000000000000`, `100`, `0`; the decimal the float is written as, not its binary value);
+    any other number, text, truth and null as they are. Only JSON's own kinds, as JSON gives them (a dict with text
+    keys, a list, text, an int, a float, a truth, null; review R3-02, R4-01): TypeError for anything else, a tuple, a
+    mapping or a number of another kind included, which `json.dumps` would write otherwise or not at all."""
+    kind = type(value)
+    if kind is dict:
+        if not all(type(key) is str for key in value):
+            raise TypeError("an object's keys are text")
+        return {key: _as_stored(item) for key, item in value.items()}
+    if kind is list:
+        return [_as_stored(item) for item in value]
+    if kind is float:  # finite or not: NaN and infinity are left for json to refuse
+        return int(Decimal(repr(value))) if value.is_integer() else value
+    if value is None or kind is str or kind is int or kind is bool:
+        return value
+    raise TypeError(f"JSON has no {kind.__name__}")
+
+
 def canonical_json(value: Any) -> bytes:
-    """The one serialization every hash is of: sorted keys, no spaces, UTF-8 as written."""
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+    """The one serialization every hash is of: sorted keys, no spaces, UTF-8 as written, each number as jsonb gives it
+    back (`_as_stored`); JSON's values only (ValueError for NaN or infinity, as for a lone surrogate, which UTF-8 cannot
+    write; TypeError for what JSON has not)."""
+    stored = _as_stored(value)
+    return json.dumps(stored, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
 
 
 def block_hash(block: Mapping[str, Any]) -> str:
@@ -170,41 +198,50 @@ def block_hash(block: Mapping[str, Any]) -> str:
     return hashlib.sha256(canonical_json({key: block[key] for key in ("type", "text", "attrs")})).hexdigest()
 
 
+_DONE = object()  # a level's siblings all read
+
+
 def walk(blocks: Sequence[Any]) -> Iterator[Mapping[str, Any]]:
     """Every block, in document order, within the bounds (LIMIT); a block that is its own ancestor is CYCLE, anything
-    not a block with a list of children INVALID. Lazily: a caller may stop early, the bounds hold for what it saw."""
-    stack: list[tuple[Any, int, frozenset[int]]] = [(block, 0, frozenset()) for block in reversed(blocks)]
+    not a JSON object (a dict) with a JSON array (a list) of children INVALID, nothing read from it first (R4-02,
+    R5-01); the sequence given is read as given. Lazily: a caller may stop early, the bounds hold for what it saw. One
+    block at a time, each level's siblings read as it goes: past the bounds, the rest is never laid out (R1-03)."""
+    levels: list[tuple[Iterator[Any], frozenset[int]]] = [(iter(blocks), frozenset())]
     seen = 0
-    while stack:
-        block, depth, ancestors = stack.pop()
-        if depth > MAX_DEPTH or seen >= MAX_BLOCKS:
+    while levels:
+        siblings, ancestors = levels[-1]
+        block = next(siblings, _DONE)
+        if block is _DONE:
+            levels.pop()
+            continue
+        if len(levels) - 1 > MAX_DEPTH or seen >= MAX_BLOCKS:
             raise Invalid(LIMIT)
         if id(block) in ancestors:
             raise Invalid(CYCLE)
-        if not isinstance(block, Mapping) or not isinstance(block.get("children"), list):
+        if type(block) is not dict or type(block.get("children")) is not list:  # JSON's own object and array (R5-01)
             raise Invalid(INVALID)
         seen += 1
         yield block
-        below = ancestors | {id(block)}
-        stack.extend((child, depth + 1, below) for child in reversed(block["children"]))
+        levels.append((iter(block["children"]), ancestors | {id(block)}))
 
 
-def checked(document: Mapping[str, Any]) -> Document:
-    """The document as the contract has it (see the module's docstring), or Invalid."""
-    blocks = document.get("blocks") if isinstance(document, Mapping) else None
-    if not isinstance(blocks, list):
+def checked(document: Mapping[str, Any]) -> Mapping[str, Any]:
+    """The document it was given, once it is one the contract has (see the module's docstring), or Invalid."""
+    blocks = document.get("blocks") if type(document) is dict else None  # nothing read from what is not (R4-02)
+    if type(blocks) is not list:  # nothing read through a list of another kind (R5-01)
         raise Invalid(INVALID)
     every = list(walk(blocks))  # bounded before anything recurses into it
     try:
-        parsed = Document.model_validate(document)
-    except ValidationError:
+        canonical_json(document)  # what every hash is of; nothing JSON cannot write (R1-02)
+        Document.model_validate(document)
+    except (ValueError, TypeError, RecursionError):  # a ValidationError is a ValueError
         raise Invalid(INVALID) from None
     ids = [block["id"] for block in every]
     if len(set(ids)) != len(ids):
         raise Invalid(DUPLICATE_ID)
     if any(block["content_hash"] != block_hash(block) for block in every):
         raise Invalid(HASH_MISMATCH)
-    return parsed
+    return document
 
 
 def document_hash(document: Mapping[str, Any]) -> str:

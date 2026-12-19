@@ -153,10 +153,10 @@ def test_the_version_s_title(
 ) -> None:
     save(agent, title=given, markdown=markdown)
     run()
-    ((made,),) = saver.rows(
-        "SELECT canonical_ast FROM content_versions WHERE workspace_id = %s", saver.account.workspace_id
+    made = saver.rows(
+        "SELECT canonical_ast->>'title' FROM content_versions WHERE workspace_id = %s", saver.account.workspace_id
     )
-    assert made["title"] == title
+    assert made == [(title,)]  # one version, its title: no version at all fails this assertion too
 
 
 def test_a_run_again_makes_no_second_version(saver: Saver, agent: Agent, run: Callable[..., None]) -> None:
