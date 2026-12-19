@@ -18,7 +18,7 @@
 - 手写约 70 行代码与 190 行测试。
 
 审核之前的检查，都通过：
-- 上面两个测试文件与 `tests/security/test_markdown_job.py` 一起 29 个（`-W error`，两种顺序各一次）；
+- `tests/security/test_migration_0002.py` 与 `tests/security/test_markdown_job.py` 一起 29 个（6 个加 23 个；`-W error`，两种顺序各一次。第 1 轮 R1-F06 指出这里原先写成“上面两个测试文件与 test_markdown_job.py”，与 29 对不上，已改）；
 - `tests/integration/test_runtime_role.py` 8 个（单独一个进程）；
 - `tests/unit` 与 `tests/contract` 1230 个；
 - ruff、mypy；
@@ -99,4 +99,82 @@ a9a19bcda0eae1ee440882ce15929bee785cfbd0536df65e611869387ab38d8f  t007s14-r1/mer
 e46cd380dc5d4bde51801ce31945f093e96d0c702f6ea7ad66608359d6b1cf5a  t007s14-r1/merge-check-e96fcaa8/mutants.log
 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  t007s14-r1/merge-check-e96fcaa8/status-after.txt
 6d488fb5cd6d028ddf16271cf98f4e682da4e092cbf9939a6c352b4dbe03f2e1  t007s14-r1/judged-be5891a0.log
+```
+
+
+## 审核第 1 轮：1 高 4 中 1 低；都成立，已修（2026-12-19）
+
+审核范围 `28a2d9fa..bcc9aba6`，模型 gpt-6.3-astra，推理强度 xhigh（`reports/runtime/t007s14-r1/r1-review.json`，启动脚本 `t007s14-r1/t007s14-r1.sh`）。
+
+**R1-F01｜滚动升级期间，旧 worker 在补排之后建的生成文章永远没有任务（高）。**
+- **核实：成立。** docs/21 第 8 节的顺序是先 `migrate`、再重启 api 与 worker，旧代码跑到重启完成为止。生成文章是 worker 的存入任务建的，M1 的代码不排 `markdown` 任务；补排只扫一次。迁移提交以后、旧 worker 退出以前它建的文章，就一直是 `partial`。
+- **修复（`264bfe29`，合同）：** ADR-067 加第 5 条，docs/21 第 8 节照此改写：升级时先停掉所有旧 worker、等它们退出，再执行 `migrate`，再启动新的 worker、重启 api。api 不必先停：它只收下存入、排存入任务，这些任务由新的 worker 运行，建文章时照 ADR-066 排任务。代价写明 worker 停的那一会儿存入排着队，以及不照这个顺序升级时要再执行一次补排。
+- **没有改成 worker 启动时补排：** 那样每次启动都要逐个工作区扫一遍（ADR-067 第 2 条），而只有这一次升级需要。
+- **用例（`41d2d901`）：** 迁移时还排着队的存入（worker 停着时 api 收下的），迁移没有它的文章可排，新的 worker 建文章、排任务，文章 `ready`。
+
+**R1-F02｜每个工作区只有一篇该排的文章，测不出工作区里只排一篇（中）。**
+- **核实：成立。**
+- **用例：** 主用例的第一个工作区有两篇 Markdown 不同的文章，逐篇核对载荷与去重键，运行以后都 `ready`。
+
+**R1-F03｜“已有任务不动”的用例丢掉了 `queued()` 的返回值，也只看了排着的任务（中）。**
+- **核实：成立。**
+- **用例：** 已有的任务分三种：排着的、等重试的（尝试过一次、错误码、一小时以后再跑）、正在跑的（租约在）。每种核对迁移前后任务的各列（id、状态、尝试次数、错误码、租约、下次运行时间、载荷、去重键）都不变；报的个数等于所有工作区新增的任务数（会话共用的库里别的工作区可能还有该排的文章，所以比差值；这个工作区一个也没有）。
+
+**R1-F04｜没有第二步失败时整个迁移回滚的用例（中）。**
+- **核实：成立。**
+- **用例：** `test_techvault_migrate_refused_in_a_later_workspace_changes_nothing`。把测试库退回 `0001` 与 M1 的约束，用一个只在这个用例里存在的触发器让数据库拒绝后一个工作区的任务。照 `techvault migrate` 升级：
+  - 失败（`RaiseException`）以后另开连接看：约束仍是 M1 的，版本仍是 `0001`，前一个工作区没有任务；
+  - 去掉触发器再升级：版本到 `0002`，前一个工作区的文章排上任务；
+  - 之后不论成败，触发器删掉，测试库复原。
+
+**R1-F05｜没有 Markdown 存在、但不是字符串的反例（中）。**
+- **核实：成立。**
+- **用例：** 主用例加 Markdown 是数字、是对象的两篇，都不排。
+
+**R1-F06｜记录里三个测试文件合计的个数写错（低）。**
+- **核实：成立。** 29 是 `test_migration_0002.py`（6 个）与 `test_markdown_job.py`（23 个）一起跑的个数，`test_runtime_role.py` 的 8 个另跑。
+- **修复：** 本记录上文那一行就地改正，注明是本轮改的。
+
+**两条后续建议：** `a79d52e5` 也改了 ADR-067 的验收与 `MANIFEST.json`，记录第 17 行已写明；合入 main 以后再看已知的 `test_checkpoints_and_agent_state` 失败（交付前的最终验证要做）。
+
+**修复以后的检查（`t007s14-r2/fix-check-41d2d901/`，在 `41d2d901` 的分离检出里，每步一个有内存上限的作用域，2026-12-19 01:58–02:02 UTC；这期间机器上没有跑别的测试）：**
+- 本片的迁移用例、运行时角色的用例与库的验收文件（`tests/security/test_migration_0002.py`、`tests/integration/test_runtime_role.py`、`validation/test_database_live.py`，`-W error`）50 个通过；
+- `mypy`（不带路径，149 个源文件）、`ruff check`、`ruff format --check` 通过；
+- manifest（288 个文件）、db（32 个）两档 PASS，`gen_docs.py --check` 一致，`check_contract_adr.py` 通过；
+- docs 档只有已知的 1 个失败（`test_checkpoints_and_agent_state`：分支的授权文件与现在的 main 不同，要先合入 main；与本片无关）；
+- 跑完工作区干净。
+
+**本轮的变异体（`t007-mutants/mutants-t007s14-r1.py`）6 个，每个对应一条意见：**
+- 每个工作区只排一篇（R1-F02）；
+- 已有的任务重新排队、已有的任务加尝试次数（R1-F03）；
+- 第 1 步单独提交、每个工作区单独提交（R1-F04）；
+- 不是字符串的 Markdown 也排（R1-F05）。
+
+判定脚本 `t007s14-r2/mutants-judged.py` 带本片原来的 19 个与这 6 个，照所有者的规则判（选中的用例全部跑完、至少一个以断言失败才算杀死），每次跑整份 `tests/security/test_migration_0002.py`（`-W error -rf`），4 GiB 内存上限。在 `41d2d901` 上（`fix-check-41d2d901/mutants.log`）：未变异 10 个通过；**25 个都以断言杀死**，每次 10 个用例都跑完；跑完检出干净。
+
+本轮没有改产品代码；`tests/security/test_migration_0002.py` 加 133 行、删 17 行，ADR、`docs/21`、`docs/29` 与 `MANIFEST.json` 共加 24 行、删 16 行（`git diff --numstat bcc9aba6..41d2d901`）。
+
+各文件的 SHA-256（`reports/runtime/` 下）：
+
+```
+1cd83b3b798f7e2c6a1ab5bf748f4d3f1ee0e5f07dc8a7a380fe0aa6d418b48a  t007s14-r1/r1-review.json
+9d3766a31bfafab7cd72c6f970c1dc9a0bf31d22eaa45460a1ffd51cc030a66b  t007s14-r1/t007s14-r1.sh
+18366706110a21e02e3893959b4ef3db83b3adae053ff2b7f362e685ec3de72a  t007-mutants/mutants-t007s14-r1.py
+d13203c4e53d6fc3cb09de207a4dd23ba39ea63038428ad98c5853a64f81ec95  t007s14-r2/mutants-judged.py
+0a70f37175f08a29edd2372e0bfcce8658dde7c5d0ad20f3538af099b20b7190  t007s14-r2/fix-check.sh
+a39a93bf07aa571bb4030aca96ee277ed08ae0e9f5f385ed5c7e0bb4373898f6  t007s13-r2/run-fix-checks.sh
+3213334fc447fc078cdf24a9f507f8b4f30869b56aead984ed4b7ffcf1398a95  t007s11-r3/capped.sh
+6cf895d7f125d15103445a016996b4a6fb0b2fc4bb1ab01ca2e47978f413135b  t007s14-r2/fix-check-41d2d901/contract-adr.out
+fd01fabb05879ed27bbbdffdeb49178b92cfb42fd301063c0e3d033ce5083431  t007s14-r2/fix-check-41d2d901/format.out
+0e5b7e4bf090d3151a1bf32abbf57a99214d0ae47241567021cd7b293440a877  t007s14-r2/fix-check-41d2d901/gen-docs.out
+84075d8aa28d44db39aa7bf887b9ce446c539c0b3f7a9109c10a840629a9ace6  t007s14-r2/fix-check-41d2d901/migration-and-db-tests.out
+e0882189711bb25ec70ba990a19f0fd4a9bc195cd7cd2484ec95ec37251d583c  t007s14-r2/fix-check-41d2d901/mypy.out
+82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18  t007s14-r2/fix-check-41d2d901/ruff.out
+dba3389b63372bdea9134b06daa01c13a4c8077d0121fee6374390d8ef502cee  t007s14-r2/fix-check-41d2d901/verify-db.out
+8bf458dd128fe143d4cf4c27dfe62f885786587f3716b12bcc2a4d825735f868  t007s14-r2/fix-check-41d2d901/verify-docs.out
+8604b60860d08f72ecd591c79c2f5a6ec7c041be9a77f196bfbf9148cc13598c  t007s14-r2/fix-check-41d2d901/verify-manifest.out
+2bf0486303f411e7c6d37e8e1a2e714c597d2502de09a8db5dbac5649212ec3e  t007s14-r2/fix-check-41d2d901/exits.txt
+c244c6c0f283d89eb95f613c9c1e224016d8a7549fed2dfd9ccdcdd1ff7629ec  t007s14-r2/fix-check-41d2d901/head.txt
+0d21f781a9eefd0ae2d0099b66bbbd7bfe37012e8eaf8127540ba6ee88c4b246  t007s14-r2/fix-check-41d2d901/mutants.log
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  t007s14-r2/fix-check-41d2d901/status-after.txt
 ```
