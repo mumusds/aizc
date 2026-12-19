@@ -342,6 +342,14 @@ def math(start: int, end: int, tex: str) -> dict[str, Any]:
         ("价格 $5 与 $10，公式是$a*b*c$",
          [("paragraph", "价格 $5 与 $10，公式是a*b*c", {"marks": [math(15, 20, "a*b*c")]})]),
         ("$a $b$", [("paragraph", "$a b", {"marks": [math(3, 4, "b")]})]),
+        ("$$ $$ 后是 [说明](https://e.org/) 和 $$a*b*c$$",
+         [("paragraph", "$$ $$ 后是 说明 和",
+           {"marks": [{"type": "link", "href": "https://e.org/", "start": 9, "end": 11}]}),
+          ("math", "a*b*c", {"notation": "tex"})]),
+        ("$2x$，见[说明](https://e.org/)和$a*b*c$",
+         [("paragraph", "$2x$，见说明和a*b*c",
+           {"marks": [{"type": "link", "href": "https://e.org/", "start": 6, "end": 8}, math(9, 14, "a*b*c")]})]),
+        ("$x$th 与 $y$", [("paragraph", "$x$th 与 y", {"marks": [math(8, 9, "y")]})]),
         ("从 $5*到*$6", [("paragraph", "从 $5到$6", {})]),
         ("$x$5 与 $2x$", [("paragraph", "$x$5 与 $2x$", {})]),
         ("$ a*b*c$ 不是", [("paragraph", "$ abc$ 不是", {})]),
@@ -359,7 +367,9 @@ def math(start: int, end: int, tex: str) -> dict[str, Any]:
          "in a heading and a list item", "in a table's cells", "between words", "TeX's spaces as written",
          "dollars before digits",
          "a closing dollar not valid is not looked past", "a dollar before a digit opens nothing",
-         "the first dollar after the opening one decides", "a closing dollar before a digit",
+         "the first dollar after the opening one decides", "a formula not read: its closing dollars open nothing",
+         "a digit-led formula not read, then a link", "a letter after the closing dollar",
+         "a closing dollar before a digit",
          "a digit after the closing dollar or the opening one", "a space after the opening dollar",
          "a space before the closing dollar", "an escaped dollar", "a dollar escaped inside",
          "a closing dollar after an escaped backslash", "blank TeX", "what would end the script",
@@ -385,6 +395,17 @@ def test_each_formula_is_a_tex_script_in_a_span_of_its_own() -> None:
     )
 
 
+def test_a_pipe_escaped_in_a_table_s_cell_is_a_pipe_in_code_and_formulas_too() -> None:
+    """GFM: a table's rows are split into cells before what is in them is read, and `\\|` in a cell is a pipe, in code
+    and formulas too (ADR-064's cost, R4-F02: a norm in a cell is written `\\Vert`). Out of a table, TeX as written."""
+    (table,) = converted("| $\\|v\\|$ | `a\\|b` |\n|---|---|\n| x | y |")["blocks"]
+    assert table["attrs"]["cells"][0] == [
+        {"text": "|v|", "header": True, "marks": [math(0, 3, "|v|")]},
+        {"text": "a|b", "header": True, "marks": [{"type": "code", "start": 0, "end": 3}]},
+    ]
+    assert every("$\\|v\\|$") == [("paragraph", "\\|v\\|", {"marks": [math(0, 5, "\\|v\\|")]})]
+
+
 def test_a_table_row_keeps_the_cells_past_its_header_s() -> None:
     """R2-F04: GFM drops a row's cells past the header's; their text is kept, each a cell after the row's others."""
     for markdown, rows in [
@@ -406,12 +427,14 @@ def test_a_table_row_keeps_the_cells_past_its_header_s() -> None:
 @pytest.mark.parametrize(
     ("markdown", "alt"),
     [("![`id` 不可为空](ref.png)", "id 不可为空"), ("![<!-- 唯一信息 -->](ref.png)", "<!-- 唯一信息 -->"),
-     ("![<b>粗</b>字](ref.png)", "<b>粗</b>字"), ("![图 $x*y$ 与 `c`](ref.png)", "图 $x*y$ 与 c")],
-    ids=["inline code", "a comment", "a tag", "a formula, as written"],
+     ("![<b>粗</b>字](ref.png)", "<b>粗</b>字"), ("![图 $x*y$ 与 `c`](ref.png)", "图 $x*y$ 与 c"),
+     ("![图 $\\verb!a  b!$](ref.png)", "图 $\\verb!a b!$")],
+    ids=["inline code", "a comment", "a tag", "a formula, as written", "a formula's spaces folded as all the text's"],
 )  # fmt: skip
 def test_an_image_s_alternative_text_keeps_code_and_html_as_text(markdown: str, alt: str) -> None:
     """ADR-064 points 1 and 2: a relative image is no address, its alternative text kept, HTML in it as text and a
-    formula in it as written (R3-F02)."""
+    formula in it as written, dollars too (R3-F02); its whitespace folded as any alternative text's is (ADR-056, R4-F03:
+    an image holds no formula's mark)."""
     assert every(markdown) == [("image", "", {"image_state": "missing", "artifact_id": None, "alt": alt})]
 
 
@@ -447,6 +470,26 @@ def test_inline_markup_nested_past_the_parser_s_bound_is_kept_as_text() -> None:
 )
 def test_markdown_past_the_ast_s_bounds_is_refused(markdown: str) -> None:
     refused(given(markdown), "AST_LIMIT_EXCEEDED")
+
+
+def test_markdown_whose_html_is_past_a_page_s_bound_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    """ADR-064 point 4 (R4-F04): the HTML is bounded as a fetched page is (fetch.MAX_BODY, in characters), counted as
+    each token is rendered: a reference link writes its address each time it is used. At the bound the Markdown is
+    converted; one character past it, refused."""
+    from app import fetch
+
+    bound = converting.PAGE_MAX
+    markdown = "[a][r] [b][r]\n\n[r]: https://e.org/" + "x" * 100
+    html = converting.PARSER.render(markdown)
+
+    def outcome() -> Any:
+        found = answer(given(markdown))
+        return found if isinstance(found, str) else [block["text"] for block in found["blocks"]]
+
+    monkeypatch.setattr(converting, "PAGE_MAX", len(html))
+    at_the_bound = outcome()
+    monkeypatch.setattr(converting, "PAGE_MAX", len(html) - 1)
+    assert [bound, at_the_bound, outcome()] == [fetch.MAX_BODY, ["a b"], "refused: AST_LIMIT_EXCEEDED"]
 
 
 @pytest.mark.parametrize(

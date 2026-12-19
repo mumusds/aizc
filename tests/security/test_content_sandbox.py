@@ -930,6 +930,20 @@ def test_a_paragraph_of_many_dollars_is_made_blocks_in_the_child() -> None:
     ]
 
 
+def test_markdown_whose_html_would_outgrow_the_child_is_refused_as_past_its_bounds() -> None:
+    """R4-F04: a reference link writes its address each time it is used. 70,000 uses of a 4,090-character address
+    (with text outside the BMP, four bytes a character once joined) would render past the child's memory; they are
+    refused as past the bounds as they are rendered (ADR-064 point 4), not a crash. The child's code is the value."""
+    markdown = "😀 " + "[a][r] " * 70_000 + "\n\n[r]: https://e.org/" + "x" * 4_076
+    try:
+        sandbox.run("markdown", json.dumps({"title": "T", "markdown": markdown}, ensure_ascii=False).encode())
+    except Failed as failed:
+        code = failed.code
+    else:
+        code = "converted"
+    assert code == "AST_LIMIT_EXCEEDED"
+
+
 def test_markdown_with_a_host_not_in_ascii_is_made_blocks_in_the_child() -> None:
     """markdown-it-py writes a link's host in punycode (its address) and an autolink's punycode host as Unicode (its
     text), each through codecs, whose punycode module is imported on its first lookup: the entry looks it up before the

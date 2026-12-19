@@ -13,7 +13,8 @@ and 3): TeX between dollars is a formula, its TeX as written (not read as Markdo
 display math (`$$` lines) is one block; a table row keeps the cells past its header's that the table rule drops.
 
 The parser skips what is nested deeper than its bound (maxNesting); a document with a token as deep as that bound less
-one is refused instead, AST_LIMIT_EXCEEDED, before anything could be skipped. The input is {"title": str, "markdown":
+one is refused instead, AST_LIMIT_EXCEEDED, before anything could be skipped. So is one whose HTML would be longer than
+a fetched page may be (PAGE_MAX), as it is rendered. The input is {"title": str, "markdown":
 str} as UTF-8 JSON with each field once, each string whole (no lone surrogate); anything else is MARKDOWN_INPUT.
 """
 
@@ -39,6 +40,7 @@ from app.content.canonical import LIMIT, Invalid
 INPUT = "MARKDOWN_INPUT"
 FIELDS = frozenset({"title", "markdown"})
 MATH = "math_tex"  # a formula's token (_math)
+PAGE_MAX = 10 * 1024 * 1024  # the Markdown's HTML, in characters: a fetched page's bound once decoded (fetch.MAX_BODY)
 SCRIPT_END = re.compile(r"</script|<!--", re.IGNORECASE)
 
 
@@ -61,13 +63,14 @@ def _escaped(src: str, at: int) -> bool:
 
 
 def _math(state: StateInline, silent: bool) -> bool:
-    """TeX between dollars is a formula, its TeX as written (ADR-064 point 1, R2-F01, R3-F01 to R3-F03): read as
-    Markdown, `*` would make emphasis and a backslash would escape the next character; as text, cleaning would fold its
-    spaces. `$$…$$` to the next `$$`, display math. `$…$` when the opening `$` has no space and no digit after it (a
-    price, `$5`, opens nothing) and the first unescaped `$` after it closes it: no space before it, no digit after it,
-    else there is no formula here (as pandoc has it: a closing `$` that is not valid is not looked past, so a scan ends
-    at the next `$`). A formula of blank TeX, or one holding `</script` or `<!--` (no TeX does; they would end or
-    change the script it is written as, _Renderer), is text."""
+    """TeX between dollars is a formula, its TeX as written (ADR-064 point 1, R2-F01, R3-F01 to R3-F03, R4-F01): read
+    as Markdown, `*` would make emphasis and a backslash would escape the next character; as text, cleaning would fold
+    its spaces. `$$…$$` to the next `$$`, display math. `$…$` when the opening `$` has no space and no digit after it
+    (a price, `$5`, opens nothing) and the first unescaped `$` after it closes it: no space before it, no ASCII letter
+    or digit after it, else there is no formula here (a closing `$` that is not valid is not looked past, so a scan
+    ends at the next `$`). A formula of blank TeX, or one holding `</script` or `<!--` (no TeX does; they would end or
+    change the script it is written as, _as_script), is text as written, its dollars with it: its closing ones open
+    nothing."""
     src, at, last = state.src, state.pos, state.posMax
     if src[at] != "$":
         return False
@@ -84,15 +87,16 @@ def _math(state: StateInline, silent: bool) -> bool:
         close = src.find("$", start, last)
         while close != -1 and _escaped(src, close):
             close = src.find("$", close + 1, last)
-        if close == -1 or src[close - 1].isspace() or (close + 1 < last and src[close + 1].isdigit()):
+        after = src[close + 1] if close + 1 < last else ""
+        if close == -1 or src[close - 1].isspace() or (after.isascii() and after.isalnum()):
             return False
         end = close + 1
     tex = src[start:close]
-    if not tex.strip() or SCRIPT_END.search(tex):
-        return False
-    if not silent:
+    if not silent and tex.strip() and not SCRIPT_END.search(tex):
         token = state.push(MATH, "script", 0)
         token.content, token.markup, token.meta = tex, src[at:start], {"display": display}
+    elif not silent:
+        state.push("text", "", 0).content = src[at:end]
     state.pos = end
     return True
 
@@ -176,7 +180,37 @@ def _as_script(self: RendererProtocol, tokens: Sequence[Token], index: int, opti
 
 
 class _Renderer(RendererHTML):
-    """HTML as markdown-it renders it, but a formula in an image's alternative text is its Markdown as written."""
+    """HTML as markdown-it renders it, but within a page's bound, PAGE_MAX, counted as each token is rendered: a
+    reference link writes its address again each time it is used, so a short document could render to more than the
+    child's memory holds; past the bound, Invalid(LIMIT) (ADR-064 point 4, R4-F04). A formula in an image's
+    alternative text is its Markdown as written."""
+
+    def _within(self, part: str, env: Any) -> str:
+        env["written"] = env.get("written", 0) + len(part)
+        if env["written"] > PAGE_MAX:
+            raise Invalid(LIMIT)
+        return part
+
+    def render(self, tokens: Sequence[Token], options: OptionsDict, env: Any) -> str:
+        written = []
+        for index, token in enumerate(tokens):
+            if token.type == "inline":
+                if token.children:
+                    written.append(self.renderInline(token.children, options, env))  # counted there
+            elif token.type in self.rules:
+                written.append(self._within(self.rules[token.type](tokens, index, options, env), env))
+            else:
+                written.append(self._within(self.renderToken(tokens, index, options, env), env))
+        return "".join(written)
+
+    def renderInline(self, tokens: Sequence[Token], options: OptionsDict, env: Any) -> str:
+        written = []
+        for index, token in enumerate(tokens):
+            if token.type in self.rules:
+                written.append(self._within(self.rules[token.type](tokens, index, options, env), env))
+            else:
+                written.append(self._within(self.renderToken(tokens, index, options, env), env))
+        return "".join(written)
 
     def renderInlineAsText(self, tokens: Sequence[Token] | None, options: OptionsDict, env: Any) -> str:
         written = [
