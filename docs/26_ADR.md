@@ -1922,7 +1922,7 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
 ## ADR-069｜T006 第八片：`getContent` 读出正文版本｜接受
 
 **背景。**
-- R006 的接口是 `getAsset` 与 `getContent`。ADR-051 做了 `getAsset`，`getContent` 留到 T007 有了正文版本以后（ADR-051 第 5 条）。T006 的验收：原站失效后仍能阅读已归档的正文。
+- R006 的接口是 `getAsset` 与 `getContent`。ADR-051 做了 `getAsset`，`getContent` 留到 T007 有了正文版本以后（ADR-051 第 6 条）。T006 的验收：原站失效后仍能阅读已归档的正文。
 - 合同（`contracts/openapi.yaml`）：
   - 请求：`GET /api/v1/resources/{id}/content`，权限 `resource:read`，令牌或会话都可以；查询参数 `version_id`（UUID）与 `format`（`ast`、`markdown`，默认 `ast`）。
   - 回复：200 是 `ContentDocument`（JSON）或 `text/markdown`；另有 401、403、404、422、429、503 与 default。
@@ -1945,10 +1945,12 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
 
 **验收。** `tests/security/test_content_api.py`：
 - 当前版本原样返回，合乎合同的 `ContentDocument`，不缓存；
+- 原站失效以后（本地受控站点的文章改回 404）照样读到归档的正文，读时不去原站；
 - 当前版本换成另一个已核对的版本以后，不给 `version_id` 读到的是换上的那个；
 - 指定的版本（不是当前版本，状态为 `candidate`、`validated`、`rejected` 各一次，标题与块都与当前版本不同）整份原样返回；
 - 回收站里的照样读；
-- 令牌要有 `resource:read`，没有时 403，不登录时 401；
+- 令牌要有 `resource:read`：有时与会话读到同样的文档与头，没有时 403，不登录时 401；
+- 抽取失败、资源 `failed`、没有当前版本、版本是 `candidate` 或 `rejected` 的（ADR-058 第 4 条），指定版本照样整份读到，不指定是相同的 404；
 - 别的工作区的资源与版本、不存在的资源与版本、别的资源的版本、还没有版本的资源，都是 404，去掉追踪号以后整个错误对象相同，带 `no-store`；
 - 查询在行级安全不起作用的连接上，也只找到给定工作区的版本（第 1 条的另一道）；
 - 读以后资源的整行、它的正文版本与工作区的审计事件都没有变；
