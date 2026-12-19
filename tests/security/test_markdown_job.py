@@ -4,11 +4,12 @@ article ready; a run again makes no second version; an article that no longer wa
 conversion that fails leaves the article failed, its Markdown kept."""
 
 import hashlib
+import json
 import threading
 import time
 import uuid
 from collections.abc import Callable
-from datetime import UTC, timedelta
+from datetime import timedelta
 from typing import Any
 
 import pytest
@@ -16,7 +17,7 @@ from fastapi import FastAPI
 from sqlalchemy import Connection, Engine, event
 from test_cancel_retry_api import Background, behind, blockers, waiting
 from test_fetch_job import admin_job, alone, config, dns, engine, saver, site, sites
-from test_generated_content_api import MARKDOWN, TITLE, Agent, accepted, article
+from test_generated_content_api import MARKDOWN, TITLE, Agent, accepted, add_resource, article
 from test_ingestions_api import Saver
 from test_refresh_api import refresh
 
@@ -150,10 +151,11 @@ def test_a_generated_save_queues_its_markdown_job_and_the_job_makes_the_article_
         "queued", 0, None, {"resource_id": str(resource), "ingestion_id": ingestion}, None, None,
         f"markdown:{resource}:{hashlib.sha256(MARKDOWN.encode()).hexdigest()}:1",
     )  # fmt: skip
+    # R4-F05: the save's time made one apart from its updated_at and from the conversion's, fractions of a second too
+    admin(saver, "UPDATE ingestions SET created_at = '2001-02-03 04:05:06.789+00' WHERE id = %s", ingestion)
     run()
     assert job_of(saver)[:3] == ("succeeded", 1, None)
     ((version, author, status, artifact, source, parser, line, made, digest, report),) = versions(saver)
-    ((saved_at,),) = saver.rows("SELECT created_at FROM ingestions WHERE id = %s", ingestion)
     assert (author, status, artifact, source) == (
         "ai",
         "validated",
@@ -164,7 +166,7 @@ def test_a_generated_save_queues_its_markdown_job_and_the_job_makes_the_article_
     assert {key: made[key] for key in ("schema_version", "title", "language", "source")} == {
         "schema_version": "1.0", "title": TITLE, "language": "",
         "source": {"kind": "ai_generated", "url": None, "author": "configured-model", "published_at": None,
-                   "captured_at": saved_at.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")},
+                   "captured_at": "2001-02-03T04:05:06Z"},
     }  # fmt: skip
     assert [(b["type"], b["text"]) for b in made["blocks"]] == [
         ("heading", "内存设计"),
@@ -322,6 +324,69 @@ def test_an_article_in_the_trash_is_converted(saver: Saver, agent: Agent, run: C
 
 
 @pytest.mark.parametrize(
+    ("kind", "kept"),
+    [("as saved", ("inherit", "saved", False)), ("citing a resource", ("disabled", "saved", False)),
+     ("local only", ("local_only", "saved", False)), ("in the trash", ("inherit", "deleted", True))],
+)  # fmt: skip
+def test_the_conversion_changes_only_the_article_s_body(
+    saver: Saver, agent: Agent, run: Callable[..., None], kind: str, kept: tuple[str, str, bool]
+) -> None:
+    """R4-F03: making the version current changes the article's current version, state, revision and time, nothing
+    else (its language too here: the version has none): an article that cites resources stays disabled for every
+    model (ADR-039), one saved for local models only stays so (D14), one in the trash stays there (deleted, its
+    deletion time as it was)."""
+    body = article(add_resource(saver)) if kind == "citing a resource" else article()
+    if kind == "local only":
+        body["options"] = {"ai_policy": "local_only"}
+    ingestion = str(accepted(agent.saver, agent.post(body))["ingestion_id"])
+    run(converts_run=0)
+    resource = article_of(saver, ingestion)[0]
+    if kind == "in the trash":
+        admin(saver, "UPDATE resources SET library_state = 'deleted', deleted_at = now() WHERE id = %s", resource)
+    (before,) = whole(saver, resource)
+    run()
+    (after,) = whole(saver, resource)
+    changed = sorted(key for key in after if after[key] != before[key])
+    assert (before["ai_policy"], before["library_state"], before["deleted_at"] is not None) == kept
+    assert (changed, after["processing_state"]) == (
+        ["current_version_id", "processing_state", "revision", "updated_at"],
+        "ready",
+    )
+
+
+# Leading indentation (an indented code block), spaces at a line's end, CRLF and a last newline (R4-F04).
+AS_WRITTEN = "    缩进的代码\r\n\r\n正文行尾有空格  \r\n第二行\r\n"
+
+
+def test_the_markdown_is_taken_as_it_was_written(
+    saver: Saver, agent: Agent, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R4-F04: ADR-039, ADR-066 points 1 and 2: the Markdown as written is the original: its SHA-256 (of the string as
+    saved, nothing trimmed or folded) is in the job's dedupe key and the version's source hash, the child is given it
+    as it is, the save keeps it as it is, and its indented code is code, as written."""
+    ingestion = save(agent, markdown=AS_WRITTEN)
+    run(converts_run=0)
+    resource = article_of(saver, ingestion)[0]
+    given, real = list[str](), sandbox.run
+
+    def recorded(entry: str, data: bytes, wall_s: float) -> Any:
+        given.append(json.loads(data)["markdown"])
+        return real(entry, data, wall_s)
+
+    monkeypatch.setattr(sandbox, "run", recorded)
+    run()
+    digest = hashlib.sha256(AS_WRITTEN.encode("utf-8")).hexdigest()
+    ((source, made),) = [(row[4], row[7]) for row in versions(saver)]
+    kept = saver.rows("SELECT raw_payload #>> '{generated_content,markdown}' FROM ingestions WHERE id = %s", ingestion)
+    assert (job_of(saver)[6], source, given, kept) == (f"markdown:{resource}:{digest}:1", digest, [AS_WRITTEN],
+                                                       [(AS_WRITTEN,)])  # fmt: skip
+    assert [(block["type"], block["text"]) for block in made["blocks"]] == [
+        ("code", "缩进的代码\n"),
+        ("paragraph", "正文行尾有空格\n第二行"),
+    ]  # the code as written (the parser reads CRLF as a line end); two spaces at a line's end are a hard break
+
+
+@pytest.mark.parametrize(
     "change",
     [user_version, no_longer_generated, no_longer_an_article],
     ids=["a version made", "no longer generated", "no longer an article"],
@@ -398,6 +463,25 @@ def test_markdown_the_child_cannot_take_fails_the_job_at_once_and_keeps_the_mark
         "SELECT raw_payload #>> '{generated_content,markdown}' FROM ingestions WHERE id = %s", ingestion
     )
     assert kept == DEEP
+
+
+@pytest.mark.parametrize("code", ["PARSER_CRASHED", "PARSER_OUTPUT", "MARKDOWN_INPUT", "AST_LIMIT_EXCEEDED"])
+def test_a_child_s_failure_other_than_its_time_fails_the_job_at_once(
+    saver: Saver, agent: Agent, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch, code: str
+) -> None:
+    """R4-F06: ADR-066 point 4: only PARSER_TIMEOUT is tried again; the child's run failing with any other code (the
+    sandbox's own, the markdown entry's) would fail again for the same Markdown: through the worker, the job fails at
+    its first attempt with that code, the article failed, its Markdown still in the save."""
+    ingestion = save(agent)
+
+    def failing(entry: str, data: bytes, wall_s: float) -> Any:
+        raise sandbox.Failed(code)
+
+    monkeypatch.setattr(sandbox, "run", failing)
+    run()
+    failed_for_good(saver, ingestion, code)
+    kept = saver.rows("SELECT raw_payload #>> '{generated_content,markdown}' FROM ingestions WHERE id = %s", ingestion)
+    assert kept == [(MARKDOWN,)]
 
 
 def test_a_child_out_of_time_is_tried_again_then_fails(
@@ -904,6 +988,40 @@ def test_an_attempt_that_raised_once_the_lease_was_lost_writes_nothing(
     assert article_of(saver, ingestion)[1:3] == ("partial", None)
 
 
+def test_a_lease_lost_while_the_worker_logs_the_attempt_s_error_writes_nothing(
+    saver: Saver, agent: Agent, run: Callable[..., None], engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R4-F01: the attempt raises (the child cannot be started) while the lease is still held, so it is the worker's
+    to write as handler_error; the heartbeat finds the lease lost as the worker logs the error. The worker looks at
+    the heartbeat once that log and its last check are done, right before jobs.fail: it writes nothing, at the job's
+    last attempt too (the job left running with no error code, the article's whole row as it was)."""
+    ingestion = save(agent)
+    run(converts_run=0)
+    resource = article_of(saver, ingestion)[0]
+    admin(saver, "UPDATE jobs SET attempt = max_attempts - 1 WHERE workspace_id = %s AND type = 'markdown'",
+          saver.account.workspace_id)  # fmt: skip
+    left = whole(saver, resource)
+    events, logged, real = list[threading.Event](), list[str](), worker.log.warning
+
+    def warning(message: str, *args: Any) -> None:
+        if message.startswith("job %s: handler raised"):
+            events[0].set()  # the worker's own event: its heartbeat finds the lease lost as this is logged
+            logged.append(str(args[1]))
+        real(message, *args)
+
+    def unstartable(entry: str, data: bytes, wall_s: float) -> Any:
+        raise OSError("the child cannot be started")
+
+    def handled(claimed: jobs.Claimed, lost: threading.Event) -> worker.Outcome:
+        events.append(lost)
+        return markdowning.run(engine, claimed, lost)
+
+    monkeypatch.setattr(sandbox, "run", unstartable)
+    monkeypatch.setattr(worker.log, "warning", warning)
+    assert worker.cycle(engine, {markdowning.MARKDOWN: worker.Handler(handled)}, timedelta(seconds=30))
+    assert (logged, job_of(saver)[:3], whole(saver, resource)) == (["OSError"], ("running", 3, None), left)
+
+
 def test_an_unsafe_role_found_is_raised_though_the_lease_was_lost(
     saver: Saver, agent: Agent, run: Callable[..., None], engine: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -926,6 +1044,12 @@ def test_an_unsafe_role_found_is_raised_though_the_lease_was_lost(
 # The waits of other backends behind this one's locks cancelled (as a lock or statement timeout would end them).
 CANCEL_WAITING = """SELECT pg_cancel_backend(pid) FROM pg_stat_activity
                     WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid))"""
+
+
+def sqlstate_behind(error: BaseException | None) -> Any:
+    """The SQLSTATE of the database error a LeaseLost was raised for (its context): 57014 for a cancelled wait."""
+    behind_it = getattr(error, "__context__", None)
+    return getattr(getattr(behind_it, "orig", None), "sqlstate", None)
 
 
 @pytest.mark.parametrize("then", ["let go", "cancelled"])
@@ -959,10 +1083,11 @@ def test_a_lease_lost_while_the_write_back_waited_writes_nothing(
         holder.execute(lock[0], (lock[1],))
         written = behind(saver, holder, lambda: jobs.complete(engine, claimed, outcome.write))
         lost.set()
-        if then == "cancelled":
-            holder.execute(CANCEL_WAITING)
-            written.join(10)
+        if then == "cancelled":  # R4-F02: the one wait cancelled, the write-back over while the lock is still held
+            ended = (holder.execute(CANCEL_WAITING).fetchall(), written.join(10), written.is_alive())
+            assert ended == ([(True,)], None, False)
     assert came_to(written.finish) == "LeaseLost"
+    assert sqlstate_behind(written.error) == {"let go": None, "cancelled": "57014"}[then]
     assert (job_of(saver)[0], versions(saver), article_of(saver, ingestion)[1:3]) == ("running", [], ("partial", None))
 
 
@@ -1044,7 +1169,7 @@ def test_a_last_attempt_whose_write_back_raised_once_the_lease_was_lost_is_left_
     admin(saver, "UPDATE jobs SET attempt = max_attempts - 1 WHERE workspace_id = %s AND type = 'markdown'",
           saver.account.workspace_id)  # fmt: skip
     events: list[threading.Event] = []
-    ran, taken = threading.Event(), threading.Event()
+    ran, taken, ended = threading.Event(), threading.Event(), list[Any]()
 
     def unchecked(lost: threading.Event) -> Callable[[jobs.Writes], None]:
         def write(w: jobs.Writes) -> None:
@@ -1060,7 +1185,17 @@ def test_a_last_attempt_whose_write_back_raised_once_the_lease_was_lost_is_left_
             return worker.Done(write=unchecked(lost))
         ran.set()
         taken.wait(10)  # the job's row held by then
-        return outcome
+        assert isinstance(outcome, worker.Done) and outcome.write is not None
+        written = outcome.write
+
+        def recorded(w: jobs.Writes) -> None:
+            try:
+                written(w)
+            except Exception as error:
+                ended.append((type(error).__name__, sqlstate_behind(error)))
+                raise
+
+        return worker.Done(write=recorded)
 
     handlers = {markdowning.MARKDOWN: worker.Handler(handled)}
     if raising != "taking the job's row, nothing to write":
@@ -1074,9 +1209,10 @@ def test_a_last_attempt_whose_write_back_raised_once_the_lease_was_lost_is_left_
             taken.set()
             held_behind(saver, holder)
             events[0].set()  # the worker's own event: its heartbeat finds the lease lost
-            holder.execute(CANCEL_WAITING)
-            conversion.join(10)
+            # R4-F02: the one wait cancelled, the worker over while the lock is still held
+            ended.append((holder.execute(CANCEL_WAITING).fetchall(), conversion.join(10), conversion.is_alive()))
         conversion.finish()
+        assert ended == [("LeaseLost", "57014"), ([(True,)], None, False)]
     assert (job_of(saver)[:3], whole(saver, resource)) == (("running", 3, None), left)
 
 

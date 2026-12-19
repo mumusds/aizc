@@ -1,27 +1,16 @@
 """Each of the backend's modules imports on its own, first in a fresh interpreter (T007 slice 13, review round 2,
 R2-F02): an import cycle that one order of imports hides (the tests' and the worker's import extracting first) must not
-break another (the api's routers, `import app.pipeline` alone)."""
+break another (the api's routers, `import app.pipeline` alone). R4-F07: one interpreter per module, so that nothing
+another module loaded (a library, a registry, a process's state) is there to lean on."""
 
 import os
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 BACKEND = Path(__file__).resolve().parents[2] / "backend"
-# For each module, in one interpreter: every module of app dropped, then this one imported first. A module that
-# cannot is listed with its error's type; the list is the answer.
-EACH_ALONE = """
-import importlib, json, sys
-failed = []
-for name in json.loads(sys.argv[1]):
-    for loaded in [m for m in sys.modules if m == "app" or m.startswith("app.")]:
-        del sys.modules[loaded]
-    try:
-        importlib.import_module(name)
-    except Exception as error:
-        failed.append([name, type(error).__name__])
-print(json.dumps(failed))
-"""
+FIRST = "import importlib, sys; importlib.import_module(sys.argv[1])"
 
 
 def modules() -> list[str]:
@@ -33,17 +22,24 @@ def modules() -> list[str]:
     )
 
 
-def test_every_module_imports_on_its_own_first() -> None:
-    import json
-
-    names = modules()
+def imported_first(name: str) -> tuple[str, int, str]:
+    """The module imported first in an interpreter of its own, within a time bound: its name, the exit code and the
+    last line of what it wrote to stderr (the error's, when there is one)."""
     found = subprocess.run(
-        [sys.executable, "-c", EACH_ALONE, json.dumps(names)],
+        [sys.executable, "-c", FIRST, name],
         cwd=BACKEND,
         env=os.environ | {"PYTHONDONTWRITEBYTECODE": "1"},
         capture_output=True,
         text=True,
-        timeout=600,
+        timeout=120,
         check=False,
     )
-    assert (len(names) > 50, found.returncode, found.stdout.strip(), found.stderr) == (True, 0, "[]", "")
+    return name, found.returncode, (found.stderr.strip().splitlines() or [""])[-1]
+
+
+def test_every_module_imports_on_its_own_first() -> None:
+    names = modules()
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        found = list(pool.map(imported_first, names))
+    assert len(names) > 50
+    assert [each for each in found if each[1:] != (0, "")] == []
