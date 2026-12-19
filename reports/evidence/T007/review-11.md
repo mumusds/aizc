@@ -459,3 +459,112 @@ ea31c234ebaab1562aa2dc8f4d348875e3edba755315a33bd9a44d4f33260fb0  t007s11-r3/mut
 25b002acf7a409d52f313d4988faae2bb80c3c0fd1faaddb2b02022697dd6716  t007s11-r3/judged-db58d163/mutants.log
 85bcc4156f623e34d9bee79e38e9f54c0d13511a4265aaf60b81d560bd2bdeeb  t007s11-r3/judged-ports-db58d163/mutants.log
 ```
+
+## 审核第 4 轮：2 高 2 中；2 条成立并修复，2 条写进代价并用用例固定（2026-12-19）
+
+审核范围 `7945d9fd..f7402575`，模型 gpt-6.3-astra，推理强度 xhigh（`reports/runtime/t007s11-r4/r4-review.json`，启动脚本 `t007s11-r3/t007s11-r4.sh`）。审核环境是 Python 3.14.4 与 markdown-it-py 3.0.0；我在锁定的 Python 3.12 与 4.3.0 上逐条复现。高、中级意见四轮依次是 5、6、3、4 条：本轮比上一轮多，是第一次没有减少。
+
+**R4-F01｜没有当成公式的那一对 `$`，结尾的又去开公式，吞掉后面的链接与公式（高）。**
+
+- **核实：成立。**
+  - `$$ $$ 后是 [说明](https://e.org/) 和 $$a*b*c$$`：第一对 `$$` 之间是空白，不是公式，但第二个 `$$` 又当开头，配到最后一个公式的开头，中间的正文与链接成了数学块，`a*b*c` 当 Markdown 读，星号成了强调。
+  - `$2x$，见[说明](https://e.org/)和$a*b*c$`：`$2x$` 以数字开头，不开公式；它结尾的 `$` 开了 `$，见[说明](https://e.org/)和$`。
+- **修复（`9fc5ba46` 改 ADR-064 第 1 条，`793f2dbb` 改代码）：**
+  - 找到了一对定界符、但不当公式的（TeX 是空白，或含 `</script`、`<!--`），连同两头的定界符整段照原样是文字，它结尾的 `$` 不再开公式。
+  - 结尾的 `$` 后面紧挨着 ASCII 字母或数字的，不算结尾（以前只看数字）。第二个例子里 `$，见…和$` 的结尾后面是 `a`，所以不是公式，链接照旧，`$a*b*c$` 照旧是公式。
+- **仍然分不开的（写进 ADR-064 的代价）：** 数字开头没有读成公式的 `$2x$`，后面隔着正文、紧挨着一个以非字母数字开头的公式（`$2x$，见[说明](u)。$\beta$`），中间的正文会成为那个公式的 TeX（照写，不丢字，链接成为公式里的文字）。它与价格后面跟着公式（`$5，见[说明](u)。$\alpha$`）字面上一样，取价格的读法。数字开头的公式可以写成 `${2}x$`。
+
+**R4-F02｜表格切格子时改了 TeX 里的反斜杠（高）。**
+
+- **核实：在锁定的 4.3.0 上复现，但这是 GFM 规定的读法，判为不成立。** 表格的格子里，`$\|v\|_2$` 的 TeX 成了 `|v|_2`，行内代码 `` `a\|b` `` 也成了 `a|b`。GFM 先把一行切成格子，再读格子里的内容；格子里的 `\|` 是转义的竖线，代码里也一样（GFM 规范的表格一节）。所以在 GFM 里，这一格的原文就是 `$|v|_2$`，没有改写 TeX。
+- **处理：**
+  - ADR-064 的代价写明：格子里的 `\|` 是竖线，代码与公式里也是；格子里的公式要写范数，用 `\Vert`。
+  - 新用例 `test_a_pipe_escaped_in_a_table_s_cell_is_a_pipe_in_code_and_formulas_too` 固定这个读法，同时证明表格以外的 `\|` 照写。
+
+**R4-F03｜图片替代文字里的公式，连续空白被折叠（中，规格争议）。**
+
+- **核实：成立。** ADR-064 写的是替代文字里的公式“照 Markdown 原样”，但替代文字整段照 ADR-056 折叠空白。图片没有公式的标记，没有地方存照写的 TeX。
+- **处理：** 这是 ADR-056 对替代文字的一般规则。ADR-064 第 1 条与代价改为写明：替代文字照网页的规则折叠空白，里面的公式也一样。替代文字的用例加一种：`$\verb!a  b!$` 成为 `$\verb!a b!$`。
+
+**R4-F04｜重复引用一个长地址，渲染出的 HTML 在回答的界之前就超出子进程的内存（中）。**
+
+- **核实：成立。** 引用式链接每用一次都把地址再写一遍。审核按比例推算：七万次引用一个 4096 字的地址，带一个基本平面以外的字，渲染出的字符串就超过 1 GiB，子进程只能崩溃，回不了约定的 `AST_LIMIT_EXCEEDED`。下面修复以前的结果证实了这一点。
+- **修复（`9fc5ba46` 改 ADR-064 第 4 条，`793f2dbb` 改代码）：** 渲染器边渲染边计字数（块与行内每个记号的 HTML），超过抓取的网页解码以后的上限（`fetch.MAX_BODY`，10 MiB，按字数计）就整篇拒绝，`AST_LIMIT_EXCEEDED`。一篇正常的文档，HTML 与 Markdown 的字数在同一个量级（1500000 字的上限里，每个字都要转义的引号约 900 万字）。超出这个界的，是引用式链接反复写长地址、表格的行按表头补出大量空格子（50 列的表头下每行只写一个 `|`，2 个字渲染成 500 多个字）这类写法；写得足够多时，以前会让子进程崩溃（表格的这一种未在子进程里实测）。
+
+**新用例（`793f2dbb`）：**
+- 公式的用例加 3 种：本轮的两个例子，以及结尾的 `$` 后面是字母。
+- 替代文字的用例加 1 种（空白折叠）。
+- 表格格子里转义的竖线（代码、公式），以及表格以外照写。
+- `test_markdown_whose_html_is_past_a_page_s_bound_is_refused`：界与 `fetch.MAX_BODY` 相等；HTML 正好在界上，照常转换；多一个字，拒绝。
+- `test_markdown_whose_html_would_outgrow_the_child_is_refused_as_past_its_bounds`：七万次引用一个 4090 字的地址，带基本平面以外的字，经子进程回 `AST_LIMIT_EXCEEDED`。
+- `22fba176`（只改用例，见下面的变异体）：上限的用例改为四种文档，HTML 的大部分分别出自引用式链接、代码围栏、缩进代码、HTML 块，每种在界上照常转换、多一个字拒绝。
+
+**修复以前（`t007s11-r4/before/`）：** 在 `db58d163`（`f7402575` 审到的代码；记录不改代码）的分离检出里，换上本轮的两个用例文件（取自 `793f2dbb`），5 个失败、260 个通过：
+- 公式的 3 种新用例以断言失败；
+- HTML 上限的用例因为还没有 `PAGE_MAX` 而 `AttributeError`；
+- 七万次引用经子进程回 `PARSER_CRASHED`（断言失败）。
+替代文字的空白折叠与表格格子里的竖线两个用例在旧代码上照样通过：它们固定已有的读法（R4-F02、R4-F03），不是修复。`22fba176` 加的三种文档不在这次运行里（在旧代码上它们同样没有 `PAGE_MAX`）。跑完把两个文件改回，工作区干净。
+
+**修复以后（`postfix-793f2dbb/`，加了用例以后再在 `postfix-22fba176/`；分离检出，每步一个有内存上限的作用域）：**
+- 两个用例文件 265 个通过（`22fba176` 上 268 个）；`tests/unit` 与 `tests/contract` 2086 个通过（2089 个）；
+- `mypy`（不带路径）、`ruff check`、`ruff format --check` 通过；
+- manifest PASS，`gen_docs.py --check` 一致，`check_contract_adr.py` 通过；
+- docs 档只有已知的 1 个失败（`test_checkpoints_and_agent_state`：分支的授权文件与现在的 main 不同，要先合入 main；与本片无关）；
+- 跑完工作区干净。
+
+**变异体（照所有者 2026-12-18 的判定：用例全部跑完、至少一个以断言失败才算杀死）：**
+- **在 `793f2dbb` 上整套重判（`judged-793f2dbb/`，`mutants-judged-r4.py`）：** 本片、合并、第 1–3 轮、第 3 轮的移植与本轮的 8 个（`mutants-t007s11-r4.py`），共 78 个。63 个以断言杀死，14 个不适用（11 个与上一轮相同；另 3 个是第 3 轮的，本轮改了它们那几行），1 个存活。
+- **存活的是“块级记号不计数”。** 原用例的文档只有链接与段落；代码围栏、缩进代码、HTML 块由各自的渲染规则输出，这一路不计数时测不出来。
+- **只改用例（`22fba176`）：** 见上面的新用例。先在工作目录里把这个变异体放进去跑过：三种新文档以断言失败。
+- **在 `22fba176` 上（`judged-22fba176/`，`mutants-judged-r4b.py`）：** 本轮的 8 个，与第 3 轮那 3 个照新代码的移植（`mutants-t007s11-r4-ports.py`），11 个都以断言杀死，每次 268 个用例都跑完。其余列表没有再跑：它们在 `793f2dbb` 上已整套判过，`22fba176` 只加用例，杀死它们的断言仍在。
+
+本轮手写的代码加 47 行、删 13 行，用例加 72 行、删 4 行（`git diff --numstat f7402575..22fba176`，不含 ADR、docs/29 与 MANIFEST）。
+
+各文件的 SHA-256（`reports/runtime/` 下）：
+
+```
+160e81ccc041ec3ca9681890f39f0122fd2499b39185483e0393b6180d24a9fe  t007s11-r3/t007s11-r4.sh
+b67fa2d7cb3c0857a619fcfa499448a954d191105839fc0aecdf0cb212c82c81  t007s11-r4/r4-review.json
+3213334fc447fc078cdf24a9f507f8b4f30869b56aead984ed4b7ffcf1398a95  t007s11-r4/capped.sh
+f67762deefc366e06952200a2ac94cbe97e4d539787b2bf1ef0315d188972085  t007s11-r4/run-r4.sh
+67c35a5a646062b253ede6f8fcdef697570ad35c03399975e3a340f78c9559b6  t007s11-r4/run-r4b.sh
+00eb052acde6ca2c24340da7f49c5fb939f3540424bb3e36641d5cded7d3e7f5  t007s11-r4/postfix.sh
+b55ccf1c062fe18f62814f7a7de7f11d2a9b0db9796e7b14988707c23d439d5c  t007s11-r4/mutants-judged-r4.py
+3c75361f2aaf595e39e7af0caf633bffa1a4ee2115ae2c6cbc2dbf67ded4d24f  t007s11-r4/mutants-judged-r4b.py
+f120a83b55a1edf235a19cfaddce488bc83a7b1591527b6f8d66aede5379e828  t007-mutants/mutants-t007s11-r4.py
+f793414562f128769ce26fab5e13913cd93d77f68ab87a36d2c6ca2b39cf1a36  t007-mutants/mutants-t007s11-r4-ports.py
+7730ff1902290e696fc8ed501f724a5d0f98b980c3ec32e053f592b34242fdc8  t007s11-r4/test_content_markdown.r4.py
+9579c9a45ee4263630f26fb75ebabb790fec84a3cad76bdb5d1251cf60a530ca  t007s11-r4/test_content_sandbox.r4.py
+9b50deb0551f82ca3fe358aebef2012912832626eaef114cd6bd9cd042d446a7  t007s11-r4/before/exits.txt
+f049bf5cf179b91b8a0a88b0ec3606bb213056736d33b64f62d9e1d4176da411  t007s11-r4/before/new-tests-old-code.out
+6ed2d3a29ccdab6126d689cad99719889f9bf3a0dae8af8d01abc6d8bf5b0849  t007s11-r4/before/new-tests-old-code.result
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  t007s11-r4/before/status-after.txt
+6cf895d7f125d15103445a016996b4a6fb0b2fc4bb1ab01ca2e47978f413135b  t007s11-r4/postfix-793f2dbb/contract-adr.out
+e65898e2baba2c4f040a1dd77e92e960c83c8dd19b461f5ee55dcb165bf49ab8  t007s11-r4/postfix-793f2dbb/format.out
+0e5b7e4bf090d3151a1bf32abbf57a99214d0ae47241567021cd7b293440a877  t007s11-r4/postfix-793f2dbb/gen-docs.out
+44c87c1dbb99f09198aa9ef2494752b85e61794ec703cc093bfc70f38a4858ad  t007s11-r4/postfix-793f2dbb/mypy.out
+82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18  t007s11-r4/postfix-793f2dbb/ruff.out
+9db8419e5a0826d30e6e28d640d84acfd54f68639b694d4866e5721486cbb14f  t007s11-r4/postfix-793f2dbb/two-files.out
+3b6d44ac22b344fe8fededa5c8ab09aeed1dc85f8f499a5d19b9b3ef44b84df7  t007s11-r4/postfix-793f2dbb/unit-contract.out
+83dc23aba449efd36a4ce21144a6ebee34383d47e601657ba25204dab363e469  t007s11-r4/postfix-793f2dbb/verify-docs.out
+8604b60860d08f72ecd591c79c2f5a6ec7c041be9a77f196bfbf9148cc13598c  t007s11-r4/postfix-793f2dbb/verify-manifest.out
+da5ac3e5f39cf4f58cbf61670fed0b0725ac3fda66ec1a86fd68010513b97305  t007s11-r4/postfix-793f2dbb/exits.txt
+c876a568a21f9e9a3d1a831445df5d4cc665d3c11232146462b97ebc983e9f4e  t007s11-r4/postfix-793f2dbb/head.txt
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  t007s11-r4/postfix-793f2dbb/status-after.txt
+f635beaa09e64ff7c5da0ea6fc78a8e0aa9d03d53b79b7f0dff79e28ca723eb5  t007s11-r4/judged-793f2dbb/exit.txt
+c4f8e508a3c76f400666f48f8580427f697b619ae8910a8b81e38db6f3d8ecc7  t007s11-r4/judged-793f2dbb/mutants.log
+6cf895d7f125d15103445a016996b4a6fb0b2fc4bb1ab01ca2e47978f413135b  t007s11-r4/postfix-22fba176/contract-adr.out
+e65898e2baba2c4f040a1dd77e92e960c83c8dd19b461f5ee55dcb165bf49ab8  t007s11-r4/postfix-22fba176/format.out
+0e5b7e4bf090d3151a1bf32abbf57a99214d0ae47241567021cd7b293440a877  t007s11-r4/postfix-22fba176/gen-docs.out
+44c87c1dbb99f09198aa9ef2494752b85e61794ec703cc093bfc70f38a4858ad  t007s11-r4/postfix-22fba176/mypy.out
+82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18  t007s11-r4/postfix-22fba176/ruff.out
+57ccca7f87ff4e8e5a171452527c72151b0db3303d0c9e529239c58709b6c584  t007s11-r4/postfix-22fba176/two-files.out
+5db63bc5fdb3ed063d205ba37c9ae90ce65097897ad1b3942fc8dbcefcaf3188  t007s11-r4/postfix-22fba176/unit-contract.out
+9f3ca54dc1b949e5936e0d4b5a53e54ac44213b56cec438b15317eef38b03706  t007s11-r4/postfix-22fba176/verify-docs.out
+8604b60860d08f72ecd591c79c2f5a6ec7c041be9a77f196bfbf9148cc13598c  t007s11-r4/postfix-22fba176/verify-manifest.out
+1e58b30c386d79878c827a10eab703b596afe442bb61a573cc1809b3c9b11bb8  t007s11-r4/postfix-22fba176/exits.txt
+3457e26b2338e70938ba1c8013f65332a1fe36b6951e74be2c33e50495586039  t007s11-r4/postfix-22fba176/head.txt
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  t007s11-r4/postfix-22fba176/status-after.txt
+82a4a91ffc52b6dde2326fb9222559df6ddb1a69ba73dd569c3cef8b2d47883e  t007s11-r4/judged-22fba176/exit.txt
+55768b7385d1f9ea80863342bbb5deeabef55cffed3e43ef537f97bddeb970d0  t007s11-r4/judged-22fba176/mutants.log
+```
