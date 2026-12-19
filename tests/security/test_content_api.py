@@ -1,8 +1,10 @@
 """getContent (T006 slice 8, ADR-069) against the live database: a resource's current version, or the one asked for,
 comes back as the document the version holds, the contract's ContentDocument; only with resource:read, only in the
-caller's workspace; anything else is the same 404. The versions read are those the extract job writes (ADR-058): an
-article saved, its page fetched from a local site the test controls and cleaned in the parsing child."""
+caller's workspace; anything else is the same 404, not cached; a read writes nothing. The versions read are those the
+extract job writes (ADR-058): an article saved, its page fetched from a local site the test controls and cleaned in the
+parsing child; other versions are written beside them as the database's administrator."""
 
+import copy
 import json
 import uuid
 from collections.abc import Callable
@@ -17,6 +19,9 @@ from test_extract_job import ARTICLE, admin, resource, run
 from test_fetch import Site, reply
 from test_fetch_job import HTML, alone, config, dns, engine, link, saver, site, sites
 from test_ingestions_api import Saver
+
+from app.api import content as reading
+from app.db import create_db_engine
 
 __all__ = ["alone", "config", "dns", "engine", "run", "saver", "site", "sites"]  # fixtures
 SECOND = ARTICLE.replace("正文第一段。".encode(), "第二篇的正文。".encode())
@@ -57,19 +62,25 @@ def made(
     return article, document
 
 
-def another_version(saver: Saver, resource: Any, document: dict[str, Any]) -> Any:
-    """A second version of the resource, not its current one: the same document under another title."""
+def another_version(
+    saver: Saver, resource: Any, document: dict[str, Any], status: str = "candidate", n: int = 1
+) -> tuple[Any, dict[str, Any]]:
+    """Another version of the resource, not its current one, of the status given: the document with another title and
+    another paragraph (still the contract's ContentDocument). Its id, its document."""
+    changed = copy.deepcopy(document)
+    changed["title"] = f"另一版 {n}"
+    (paragraph,) = [block for block in changed["blocks"] if block["type"] == "paragraph"]
+    paragraph["text"] = f"另一版的正文 {n}。"
     with saver.db.admin() as su:
         row = su.execute(
             """INSERT INTO content_versions(workspace_id, resource_id, canonical_ast, content_hash, source_hash,
                                             parser_version, pipeline_version, status, author_kind)
-               SELECT workspace_id, id, %s::jsonb, repeat('d', 64), repeat('e', 64), 'edit/1', 'user/1', 'candidate',
-                      'user'
+               SELECT workspace_id, id, %s::jsonb, repeat('d', 64), repeat('e', 64), %s, 'user/1', %s, 'user'
                FROM resources WHERE id = %s RETURNING id""",
-            (json.dumps(document | {"title": "另一版"}, ensure_ascii=False), resource),
+            (json.dumps(changed, ensure_ascii=False), f"edit/{n}", status, resource),
         ).fetchone()
     assert row is not None
-    return row[0]
+    return row[0], changed
 
 
 def current_of(saver: Saver, resource: Any) -> Any:
@@ -89,16 +100,73 @@ def test_the_current_version_comes_back_as_the_document_it_holds(
     assert content(saver, resource, format="ast").json() == document
 
 
-def test_a_version_asked_for_comes_back_whatever_its_status(
-    saver: Saver, site: Site, run: Callable[..., None], contract: Contract
+@pytest.mark.parametrize("status", ["candidate", "validated", "rejected"])
+def test_a_version_asked_for_comes_back_whole_whatever_its_status(
+    saver: Saver, site: Site, run: Callable[..., None], contract: Contract, status: str
 ) -> None:
     resource, document = made(saver, site, run)
-    other = another_version(saver, resource, document)
+    other, kept = another_version(saver, resource, document, status)
+    assert kept["title"] != document["title"] and kept["blocks"] != document["blocks"]
     asked = content(saver, resource, version_id=str(other))
     assert asked.status_code == 200, asked.text
-    assert contract.check("getContent", asked)["title"] == "另一版"
+    assert asked.headers.get("cache-control") == "private, no-store"
+    assert contract.check("getContent", asked) == kept
     assert content(saver, resource).json() == document  # the current one still
     assert content(saver, resource, version_id=str(current_of(saver, resource))).json() == document
+
+
+def test_with_none_asked_for_the_version_read_is_the_one_the_resource_points_at(
+    saver: Saver, site: Site, run: Callable[..., None]
+) -> None:
+    """The current version, as resources.current_version_id says: not the first validated one, nor the latest."""
+    resource, document = made(saver, site, run)
+    middle, kept = another_version(saver, resource, document, "validated", 1)
+    another_version(saver, resource, document, "validated", 2)  # the latest
+    admin(saver, "UPDATE resources SET current_version_id = %s WHERE id = %s", middle, resource)
+    assert content(saver, resource).json() == kept
+
+
+def written(saver: Saver, resource: Any) -> list[Any]:
+    """What a read must leave as it was: the resource's row, its versions, the workspace's audit events."""
+    return [
+        saver.rows("SELECT to_jsonb(r) FROM resources r WHERE id = %s", resource),
+        saver.rows("SELECT to_jsonb(v) FROM content_versions v WHERE resource_id = %s ORDER BY id", resource),
+        saver.rows(
+            "SELECT to_jsonb(a) FROM audit_events a WHERE workspace_id = %s ORDER BY id", saver.account.workspace_id
+        ),
+    ]
+
+
+def test_a_read_writes_nothing(saver: Saver, site: Site, run: Callable[..., None]) -> None:
+    """ADR-069 point 3: no reading state, no revision, no version or audit event changed by a read."""
+    resource, document = made(saver, site, run)
+    other, _ = another_version(saver, resource, document)
+    before = written(saver, resource)
+    assert before[0][0][0]["read_state"] == "unread"
+    assert content(saver, resource).status_code == 200
+    assert content(saver, resource, version_id=str(other)).status_code == 200
+    assert written(saver, resource) == before
+
+
+def test_the_query_keeps_to_the_workspace_given_even_where_row_level_security_does_not_apply(
+    saver: Saver, site: Site, run: Callable[..., None], other: Saver, live_db: LiveDatabase
+) -> None:
+    """ADR-069 point 1: besides row-level security, the query names the workspace. Run as the database's administrator
+    (row-level security does not apply), it finds the version for the resource's own workspace only."""
+    resource, document = made(saver, site, run)
+    unchecked = create_db_engine(live_db.admin_url, check_runtime_role=False, pool_size=1)
+    try:
+        with unchecked.begin() as conn:
+            found = [
+                [
+                    row.canonical_ast
+                    for row in conn.execute(reading.VERSION, {"ws": ws, "id": resource, "version": None})
+                ]
+                for ws in (other.account.workspace_id, saver.account.workspace_id)
+            ]
+        assert found == [[], [document]]  # another workspace's: none; its own (the control): the version
+    finally:
+        unchecked.dispose()
 
 
 def test_a_resource_in_the_trash_reads_as_any_other(saver: Saver, site: Site, run: Callable[..., None]) -> None:
@@ -132,6 +200,16 @@ def test_a_token_reads_it_with_resource_read_only(
     assert nobody.json()["error"]["code"] == "unauthenticated"
 
 
+def not_found(response: httpx.Response, contract: Contract) -> dict[str, Any]:
+    """The contract's 404, not cached (the version may be written later: ADR-069 point 2, as ADR-051 point 3); its
+    error without the trace id, which differs from one request to the next."""
+    assert response.status_code == 404, response.text
+    assert response.headers.get("cache-control") == "private, no-store"
+    error = dict(contract.check("getContent", response)["error"])
+    error.pop("trace_id")
+    return error
+
+
 @pytest.fixture
 def other(live_app: FastAPI, live_db: LiveDatabase, make_account: Callable[..., Account], contract: Contract) -> Saver:
     account = make_account()
@@ -145,16 +223,19 @@ def test_none_but_the_caller_s_own_version_is_found_and_all_else_is_the_same_404
     resource, document = made(saver, site, run)
     second, _ = made(saver, site, run, "/b", SECOND)
     waiting = saved(saver, site, run, "/c", ARTICLE, 0)  # its extract job not run
-    for response in (
-        content(other, resource),  # another workspace's resource
-        content(other, resource, version_id=str(current_of(saver, resource))),
-        content(saver, uuid.uuid4()),
-        content(saver, resource, version_id=str(uuid.uuid4())),
-        content(saver, resource, version_id=str(current_of(saver, second))),  # another resource's version
-        content(saver, waiting),  # no version yet
-    ):
-        assert response.status_code == 404, response.text
-        assert contract.check("getContent", response)["error"]["code"] == "not_found"
+    errors = [
+        not_found(response, contract)
+        for response in (
+            content(other, resource),  # another workspace's resource
+            content(other, resource, version_id=str(current_of(saver, resource))),
+            content(saver, uuid.uuid4()),
+            content(saver, resource, version_id=str(uuid.uuid4())),
+            content(saver, resource, version_id=str(current_of(saver, second))),  # another resource's version
+            content(saver, waiting),  # no version yet
+        )
+    ]
+    assert errors == [errors[0]] * 6  # the same reply, saying nothing of which
+    assert errors[0]["code"] == "not_found"
     assert content(saver, resource).json() == document
 
 
@@ -164,7 +245,8 @@ def test_none_but_the_caller_s_own_version_is_found_and_all_else_is_the_same_404
         ("not-a-uuid", {}, "path.id"),
         (None, {"version_id": "v1"}, "query.version_id"),
         (None, {"format": "html"}, "query.format"),
-        (None, {"format": "markdown"}, "query.format"),  # a later slice's (ADR-069 point 4)
+        (None, {"versionId": "00000000-0000-4000-8000-000000000000"}, "query.versionId"),  # not read as none given
+        (None, {"format": "ast", "version": "1"}, "query.version"),
     ],
 )
 def test_a_request_the_contract_does_not_take_is_422(
@@ -175,3 +257,14 @@ def test_a_request_the_contract_does_not_take_is_422(
     response = as_a_browser_sees_it(saver).get(f"/api/v1/resources/{path or resource}/content", params=query)
     assert response.status_code == 422, response.text
     assert contract.check("getContent", response)["error"]["details"] == {"fields": [field]}
+
+
+def test_markdown_is_a_422_not_kept_till_its_slice(
+    saver: Saver, site: Site, run: Callable[..., None], contract: Contract
+) -> None:
+    """ADR-069 point 4: format=markdown, a later slice's, is a 422 for now; not cached, as it will be a 200 then."""
+    resource, _ = made(saver, site, run)
+    response = as_a_browser_sees_it(saver).get(f"/api/v1/resources/{resource}/content", params={"format": "markdown"})
+    assert response.status_code == 422, response.text
+    assert response.headers.get("cache-control") == "private, no-store"
+    assert contract.check("getContent", response)["error"]["details"] == {"fields": ["query.format"]}
