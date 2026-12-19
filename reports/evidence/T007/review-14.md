@@ -214,7 +214,7 @@ e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  t007s14-r2/fix
 
 **变异体（判定脚本 `t007s14-r3/mutants-judged.py`，照所有者的规则）：** 本片的 19 个、第 1 轮的 6 个，加本轮的 5 个（`t007-mutants/mutants-t007s14-r2.py`：还没有文章的存入也排、已有的任务改尝试上限、改优先级、挂回存入、第一步什么也不做），每次跑整份 `tests/security/test_migration_0002.py`（`-W error -rf`），4 GiB 内存上限。在 `6df7a690` 上（`fix-check-6df7a690/mutants.log`）：未变异 10 个通过；29 个以断言杀死，1 个无效。
 - **无效的那个是变异体写错了：** “还没有文章的存入也排”把任务写在文章的工作区里，没有文章时它为空，行级安全先拒绝（`InsufficientPrivilege`），轮不到约束。照审核说的情形改写（`t007-mutants/mutants-t007s14-r2b.py`：任务在存入的工作区，文章的 id 为空，去重键为空，撞非空约束），单独判（`t007s14-r3/mutants-judged-r2b.py`，日志 `fix-check-6df7a690-r2b.log`）：以断言杀死，杀死它的正是本轮改的用例（`('NotNullViolation', []) == (0, [])`）。
-- “第一步什么也不做”只让两个经 Alembic 的用例失败，排在它们后面的用例照常通过：测试库由测试自己的语句复原（R2-F05）。
+- “第一步什么也不做”在 `6df7a690` 上让 2 个用例失败（`[2 failed, 8 passed]`）：经 Alembic 升级的 `test_techvault_migrate_takes_a_database_m1_made_to_0002` 以断言失败（约束仍是 M1 的）；直接调用 `mend_authors()` 的 `test_0002_lets_a_database_m1_made_take_versions_written_by_ai` 不是以断言失败（写 `ai` 的版本被约束拒绝，`CheckViolation`），判定脚本当时只记以断言失败的，没有记下它的名字；另一个经 Alembic 的用例（回滚）通过，它不核对约束。经 Alembic 的两个用例排在文件最后，后面没有用例；在 `06af0b41` 上把它们挪到最前面再跑，后面的用例除直接调用 `mend_authors()` 的那个以外都通过：测试库由测试自己的语句复原（R2-F05）。（第 3 轮 R3-F05 更正：原来写的是“只让两个经 Alembic 的用例失败，排在它们后面的用例照常通过”；证据 `t007s14-r4/old-file-6df7a690/`、`t007s14-r4/restore-order-06af0b41/`。）
 
 本轮没有改产品代码；`tests/security/test_migration_0002.py` 加 52 行、删 22 行，ADR、`docs/21`、`docs/29` 与 `MANIFEST.json` 共加 28 行、删 21 行（`git diff --numstat b9cd1ed8..6df7a690`）。
 
@@ -244,4 +244,84 @@ f4b835d6d5597c87cba0c730d14424b3d769cca75797729ce337d47c4cfc784f  t007s14-r3/fix
 5ecb112d4e710ea8dc336031ee94ad3aaced6788e67c8f7bde35cf3af4834daf  t007s14-r3/fix-check-6df7a690/mutants.log
 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  t007s14-r3/fix-check-6df7a690/status-after.txt
 5f60844c71408ecc4a789b8e95ec9c5f41d27ab109f837b6c2d079f508429813  t007s14-r3/fix-check-6df7a690-r2b.log
+```
+
+
+## 审核第 3 轮：1 高 4 中 1 低；都成立，已修；第 1–3 轮高、中级 5、5、5，停审（2026-12-19）
+
+审核范围 `28a2d9fa..42263974`，模型 gpt-6.3-astra，推理强度 xhigh（`reports/runtime/t007s14-r3/r3-review.json`，启动脚本 `t007s14-r3/t007s14-r3.sh`）。高、中级意见第 1–3 轮都是 5 条，连续两轮没有减少，按收敛检查停审：本轮的修复不再开第 4 轮，只做一次收口复核（只审 `42263974` 以后的修复差异）。
+
+**R3-F01｜照新的升级顺序停下 M1 的试用服务，备份以前库就删了（高，规格争议）。**
+- **核实：成立。** docs/29 第四十九批写“本机按 M1 建好的试用库不必再手动执行那一句”，可 M1 报告的试用方式（`tests/e2e/backend.py`，报告第 48、57 行）每次启动新建一个库、停下时删掉；照第 5 条先停服务，库在备份以前就没有了。其实不论按什么顺序，停下试用服务都会删库：试用库从来带不到新代码。
+- **修复（`60f8e3b0`，合同）：** ADR-067 第 4 条下写明适用的库：0002 与第 5 条的升级顺序针对由 `techvault migrate` 建好、服务停下以后仍在的库（docs/21 的部署）；M1 报告那种试用库停下即删，新代码的试用新建的库直接到 `0002`，没有要迁移的；ADR-065 第 2 条说的试用库也是这样。代价加一条：试用库里的内容升级时保不住。docs/29 第四十九批随之改写。
+
+**R3-F02｜回滚的用例测不出补排以后、Alembic 记版本以前的提前提交（中）。**
+- **核实：成立。** 唯一的故障在后一个工作区插入任务时，`upgrade()` 在 `queue_markdown` 以后提交，用例看不出来。
+- **用例（`06af0b41`）：** 回滚的用例加一种故障：Alembic 记版本（`UPDATE alembic.alembic_version`）时数据库拒绝。另开连接看到约束仍是 M1 的、版本 `0001`、两个工作区都没有任务；去掉故障再升级，约束与 ADR-065 的相同，两个工作区的文章都排上。经 SQLAlchemy 抛出的拒绝按包着的数据库错误判（`refused`）。用例改名为 `test_techvault_migrate_refused_before_it_ends_changes_nothing`。
+
+**R3-F03｜同一个工作区里已有任务与没有任务的文章并存，测不出漏排（中）。**
+- **核实：成立。**
+- **用例：** “已有的任务不动”的三种情况里，同一个工作区另有一篇 M1 那样没有任务的文章：它照样排上，报的个数为 1，已有的任务整行照旧。
+
+**R3-F04｜补排的任务没有核对可运行的状态与尝试次数（中）。**
+- **核实：成立。** 回收站的用例只比较去重键；补排的用例不比较 `attempt`、`max_attempts`。
+- **用例：** 补排的任务除了编号与时间，整行与 ADR-066 存入时排的相同（`as_queued`：排着、尝试 0 次、上限 3 次、优先级 0、没有租约与错误、不挂在存入或项上），并且立即可运行（`next_run_at` 不晚于读的时刻）；补排的、回收站的、并存的三处都这样比较。
+
+**R3-F05｜记录里“第一步什么也不做”的失败用例与提交不符（中）。**
+- **核实：成立。** 两个经 Alembic 的用例是文件里最后两个，没有“排在它们后面的用例”；直接调用 `mend_authors()` 的用例也会失败（不是断言）；判定脚本只留了断言失败的原因，另一个失败的名字没有记下。
+- **修复：** 第 2 轮记录那一行改为如实的写法（见上，注明本轮的更正）。在 `6df7a690` 上重放（`t007s14-r4/old-file.sh`，`old-file-6df7a690/`，照文件的顺序，`-v -rA`）：失败的是 `test_techvault_migrate_takes_a_database_m1_made_to_0002`（断言）与直接调用 `mend_authors()` 的 `test_0002_lets_a_database_m1_made_take_versions_written_by_ai`（`CheckViolation`，不是断言），其余 8 个通过。在 `06af0b41` 上，照文件的顺序（`fix-check-06af0b41/mutants.log`）与经 Alembic 的用例先跑（`t007s14-r4/restore-order.sh`，`restore-order-06af0b41/`）都是同样 4 个失败：经 Alembic 的两个用例（回滚的两种故障各一次）以断言失败，直接调用的那个是 `CheckViolation`，其余 7 个通过。 判定脚本改为每个结果写出全部失败的用例：以断言失败的带原因，其余的写名字（`t007s14-r4/mutants-judged.py`）。回滚的用例在重试成功以后也核对约束。
+
+**R3-F06｜升级说明漏了最后一次尝试的任务被强行停下时会失败（低）。**
+- **核实：成立。** 停止信号让正在跑的任务在步长时间内做完；被强行停下的，租约过期以后最后一次尝试的失败（`lease_expired`），存入任务失败时存入与没做完的项也记为失败。
+- **修复：** ADR-067 第 5 条与 docs/21 第 8 节第 1 步照此写明；代价加上。
+
+**两条后续建议：** 第 11、13 片最终版合入以后重跑本片与 Markdown 任务的联合回归，已在计划里；两篇 Markdown 相同的生成文章、停用的工作区，记在后续。
+
+**修复以前（`t007s14-r4/before/`，脚本 `t007s14-r4/before.sh`）：** 在 `6df7a690`（第 3 轮审到的代码与用例，记录提交没有改它们）的分离检出里，用本轮的变异体（`t007-mutants/mutants-t007s14-r3.py`，8 个）按修复以后同样的规则判：未变异时 10 个用例通过；只有“补排的任务推迟一天才可运行”“补排的任务挂在存入上”两个以断言杀死，其余 6 个（两步都提交以后才记版本、漏掉一个已有任务的工作区、尝试上限 1 次、优先级 1、已尝试 1 次、回收站里的文章的任务取消）都活下来：R3-F02、R3-F03、R3-F04 说的空子都在。跑完工作区干净。
+
+**修复以后（`t007s14-r4/fix-check-06af0b41/`，分离检出，每步一个有内存上限的作用域，2026-12-19 04:29–04:36 UTC，连同下面的变异体）：**
+- `tests/security/test_migration_0002.py`、`tests/integration/test_runtime_role.py`、`validation/test_database_live.py` 51 个通过（`-W error`）；
+- `mypy`（不带路径，149 个源文件）、`ruff check`、`ruff format --check`（151 个文件）通过；
+- manifest（288 个文件）、db（32）两档 PASS，`gen_docs.py --check` 一致，`check_contract_adr.py` 通过；
+- docs 档只有已知的 1 个失败（`test_checkpoints_and_agent_state`：分支的授权文件与现在的 main 不同，要先合入 main；与本片无关）。
+
+**变异体（判定脚本 `t007s14-r4/mutants-judged.py`，照所有者的规则；每个结果写出全部失败的用例：以断言失败的带原因，其余的写名字）：** 本片的 19 个、第 1 轮的 6 个、第 2 轮的 4 个与改写的 1 个（“还没有文章的存入也排”只判改写的 `mutants-t007s14-r2b.py`），加本轮的 8 个（`t007-mutants/mutants-t007s14-r3.py`：两步都提交以后才记版本、漏掉一个已有任务的工作区、补排的任务尝试上限 1 次、优先级 1、推迟一天、挂在存入上、已尝试 1 次、回收站里的文章的任务取消），共 38 个，每次跑整份 `tests/security/test_migration_0002.py`（`-W error -rf`），4 GiB 内存上限。在 `06af0b41` 上（`fix-check-06af0b41/mutants.log`）：未变异 11 个通过；38 个都以断言杀死，每次 11 个用例都跑完；跑完工作区干净。
+
+本轮没有改产品代码；`tests/security/test_migration_0002.py` 加 101 行、删 39 行，ADR、`docs/21`、`docs/29` 与 `MANIFEST.json` 共加 17 行、删 14 行（`git diff --numstat 42263974..06af0b41`）。
+
+各文件的 SHA-256（`reports/runtime/` 下）：
+
+```
+e820412ef56709df2df6d8cc14ca6c9dd151b96d61647ab9285c5b53d2a1daf8  t007s14-r3/r3-review.json
+d14b476870ed952077e99130e6e1224cdd5adf3ece13efb09823a092f7439324  t007s14-r3/t007s14-r3.sh
+4b756c4504363042a5dfb2eebed984366a286a7dfd29742d4b8ce76481c14ccc  t007-mutants/mutants-t007s14-r3.py
+a14bf828088eac65589b9f7066c67b4c06bb5c9c3ab1301d969a3ba9b6509c7f  t007s14-r4/mutants-judged.py
+186a39f15813ac47439d41cc1a5b4ebdd2e7e1e8a434d67990f4679746298205  t007s14-r4/mutants-judged-before.py
+99e86912db91b424fa8e0b9621af834dece0e1f601e33dcb5d0265111cd4fbf1  t007s14-r4/before.sh
+630cb76b37bd3cb34d0e5f638c456f8f0314c19907b7220a37e2b90ce23e3361  t007s14-r4/fix-check.sh
+2694ddfd5c6c563c53f7495f55ccc946fe142b8aa74ec89f81133380220dde1d  t007s14-r4/restore-order.sh
+4d9fd62bfa14bdb97158be8c50e21d3bd6bd4a1cf000667a141b66978746dda7  t007s14-r4/old-file.sh
+6108de75effaf07d6eab2678abbdd57f3b7ca5d106d75b7b80d9944e096b3f1f  t007s14-r4/run-r4.sh
+5703d4a3e94bbfda5cd539607b44619cfa23db709e19c29c186a7675f803099a  t007s14-r4/run-chain.sh
+99e28715c9a4041988372bd416101d7b81f97bf4ba93d3921565b3fe0e906956  t007s14-r4/before/mutants.log
+f635beaa09e64ff7c5da0ea6fc78a8e0aa9d03d53b79b7f0dff79e28ca723eb5  t007s14-r4/before/exits.txt
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  t007s14-r4/before/status-after.txt
+e128c9fb9e7f2eda18586ba9067102c38770fad9b51615545120ce9209a9a1f0  t007s14-r4/fix-check-06af0b41/head.txt
+63348fe911346a44239677bf72bd26824faa2b419352801abcc31543728c6d11  t007s14-r4/fix-check-06af0b41/exits.txt
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  t007s14-r4/fix-check-06af0b41/status-after.txt
+e4281ee1a6de23304f61ed5c2893066eda576442dc114a5ce6f1173e20653897  t007s14-r4/fix-check-06af0b41/mutants.log
+97d904359127dca0ae2501bbf72667f9171ce5a16ce11174ca7270adca93713d  t007s14-r4/fix-check-06af0b41/migration-and-db-tests.out
+e0882189711bb25ec70ba990a19f0fd4a9bc195cd7cd2484ec95ec37251d583c  t007s14-r4/fix-check-06af0b41/mypy.out
+2b378f4201042abdd96b13657019ee040575b3292ceb5e28590829960bc35f13  t007s14-r4/fix-check-06af0b41/verify-docs.out
+dba3389b63372bdea9134b06daa01c13a4c8077d0121fee6374390d8ef502cee  t007s14-r4/fix-check-06af0b41/verify-db.out
+8604b60860d08f72ecd591c79c2f5a6ec7c041be9a77f196bfbf9148cc13598c  t007s14-r4/fix-check-06af0b41/verify-manifest.out
+f5c4485c0dd88dae5a6fff5f070f3b3809bd28f1ee3dd24e41425d630a5cbddf  t007s14-r4/restore-order-06af0b41/order.txt
+a2870b633240b213d566d82eb487ed9a2ec3eba7334df4763d4a051fc98cd09a  t007s14-r4/restore-order-06af0b41/mutant.diff
+360fa38e08553dbdb2c8829438763e678def70573bff79d325bdc5ad42ca3705  t007s14-r4/restore-order-06af0b41/alembic-first.out
+b78b4bab3b5f863aa47a64adf9a8133f6b0086475e23d0ec493fb98583ecd7cc  t007s14-r4/restore-order-06af0b41/exits.txt
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  t007s14-r4/restore-order-06af0b41/status-after.txt
+dd37b4c772aeebc971f3bd702a386c96e3a88679a54579c88226716454b257fb  t007s14-r4/old-file-6df7a690/head.txt
+a2870b633240b213d566d82eb487ed9a2ec3eba7334df4763d4a051fc98cd09a  t007s14-r4/old-file-6df7a690/mutant.diff
+e065b9173f36d2b3675078b83e5f533c43eb6fa8016d7fcea6d373a21cd06c87  t007s14-r4/old-file-6df7a690/file-order.out
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  t007s14-r4/old-file-6df7a690/status-after.txt
 ```
