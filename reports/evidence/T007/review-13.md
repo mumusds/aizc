@@ -67,3 +67,49 @@
 | G2 | PASS（1230），2026-12-09 04:19 PST | `reports/runtime/20261209T121853-gates/gates.json`（SHA-256 `c3851a53b6a3de443d43a7ad4f73b8c2b9937867c2dee1b3dd013a659ba8dd47`），副本 `reports/runtime/t007s13-gates-57609bf-G2/` |
 
 G0、G3、G4、G6 不读这个文件，沿用 `df2278b` 的结果。
+
+## 合入第 12 片，变异体照所有者的规则重判（2026-12-18）
+
+**合并。**
+- `03265d6c` 合入第 12 片 `f7ee747c`（里面带着第 11 片第 1 轮修复以后的 `af5d6d2f`）。
+- `28a2d9fa` 合入第 12 片审核结束时的 `c593eda0`：第 1 轮的修复 `3f189af7`（作者的验收用例只接住 `CheckViolation`），第 2 轮通过。
+- 两次都只有 `MANIFEST.json` 冲突：取第 12 片的版本，再 `verify.py --write-manifest` 重新生成。本片自己的文件没有冲突。
+- 第 11 片还在审核，它的最终版合入以后另做回归。
+
+**变异体重判。** 所有者 2026-12-18 规定：选中的用例全部跑完、至少一个以断言失败，才算杀死；崩溃、别的异常、超时都记为无效。本片原来的 30 个变异体（`mutants-t007s13.py`，未改）只用 `-x` 看了退出码，所以用新的判定脚本 `t007s13-r1/mutants-judged.py` 重跑：整份 `tests/security/test_markdown_job.py`（`-W error -rf`），每次在 4 GiB 内存上限的作用域里，在分离的检出中跑。
+
+- **在 `03265d6c` 上（`judged-before-03265d6c.log`）：29 个以断言杀死，1 个无效。** “标题只取回答的”让 `test_the_version_s_title` 的一个用例在解包时抛 `ValueError`（没有写出版本，取不到那一行），不是断言失败。
+- **只改用例（`42b2772a`）：** 把读出的行作为一个值来比较（`assert made == [(title,)]`）。没有写出版本时，是这条断言失败。
+- **在 `42b2772a` 上（`judged-42b2772a.log`）：30 个都以断言杀死，** 每次 23 个用例都跑完。
+
+**合并以后的检查（`merge-check-28a2d9fa/`，在 `28a2d9fa` 的分离检出里，每步一个有内存上限的作用域）：**
+- 本片的用例与库的验收文件（`tests/security/test_markdown_job.py`、`validation/test_database_live.py`，`-W error`）55 个通过；
+- `mypy`（不带路径）、`ruff check`、`ruff format --check` 通过；
+- manifest、db（32 个）两档 PASS，`gen_docs.py --check` 一致，`check_contract_adr.py` 通过；
+- docs 档只有已知的 1 个失败（`test_checkpoints_and_agent_state`：分支的授权文件与现在的 main 不同，要先合入 main；与本片无关）；
+- 30 个变异体在 `28a2d9fa` 上再判一次（`merge-check-28a2d9fa/mutants.log`）：30 个都以断言杀死，每次 23 个用例都跑完；
+- 跑完工作区干净。
+
+各文件的 SHA-256（`reports/runtime/` 下）：
+
+```
+9ea2052c20eae29a380e8304cb8ff6df314eee075532ac3dea68f54566f9c046  t007s13-r1/mutants-judged.py
+852daf371cc5d1a422a22e08c943aa10b092386f4233539dfeae8258dbddc6ca  t007-mutants/mutants-t007s13.py
+4b56ea9769d147539eee082fd126e2a9be75ce6e0bd2f271c91906f7e8a65495  t007s13-r1/judged-before-03265d6c.log
+4239229390b533bac885ca394048656360f75fbdd2873bb0911b47a5f665aed6  t007s13-r1/judged-42b2772a.log
+6ecc3bc5c49e8d61f62efb856986778e929b4d3f8a0cecbcc286704293af9d72  t007s13-r1/merge-check.sh
+3213334fc447fc078cdf24a9f507f8b4f30869b56aead984ed4b7ffcf1398a95  t007s11-r3/capped.sh
+6cf895d7f125d15103445a016996b4a6fb0b2fc4bb1ab01ca2e47978f413135b  t007s13-r1/merge-check-28a2d9fa/contract-adr.out
+7a340da38ae65b1fde7d1e27b294de067e2bd0ac37ef92c9f1edbe0cafbed9ba  t007s13-r1/merge-check-28a2d9fa/format.out
+0e5b7e4bf090d3151a1bf32abbf57a99214d0ae47241567021cd7b293440a877  t007s13-r1/merge-check-28a2d9fa/gen-docs.out
+aa8cf090a76112b83949d8d9b2b8b39d09231f3483eb78bd6ddf8b55e2238c23  t007s13-r1/merge-check-28a2d9fa/job-and-db-tests.out
+6cc51e6d734f69afc4b639a3379d25d6b00f3cd05159e86430b9b95bc9fb1745  t007s13-r1/merge-check-28a2d9fa/mypy.out
+82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18  t007s13-r1/merge-check-28a2d9fa/ruff.out
+dba3389b63372bdea9134b06daa01c13a4c8077d0121fee6374390d8ef502cee  t007s13-r1/merge-check-28a2d9fa/verify-db.out
+256d6b1a82c1a3cec543436e7e1e8d7e7419a5bfcc624304baac73e1d5e04d80  t007s13-r1/merge-check-28a2d9fa/verify-docs.out
+8604b60860d08f72ecd591c79c2f5a6ec7c041be9a77f196bfbf9148cc13598c  t007s13-r1/merge-check-28a2d9fa/verify-manifest.out
+ca1393433c32d6b6f675dfa67a8d9747986b40b1e60b80cadb8b930a6b3d330f  t007s13-r1/merge-check-28a2d9fa/exits.txt
+a56aa672d1f030c178c6194583fb7fcaf33c28a42e83367f91d4a544517d7f50  t007s13-r1/merge-check-28a2d9fa/head.txt
+b6a8329dc083739be7602e3b8a071cd26883cbaa6c135a158d00b7df158fbb8a  t007s13-r1/merge-check-28a2d9fa/mutants.log
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  t007s13-r1/merge-check-28a2d9fa/status-after.txt
+```
