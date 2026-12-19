@@ -472,14 +472,25 @@ def test_markdown_past_the_ast_s_bounds_is_refused(markdown: str) -> None:
     refused(given(markdown), "AST_LIMIT_EXCEEDED")
 
 
-def test_markdown_whose_html_is_past_a_page_s_bound_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    ("markdown", "texts"),
+    [
+        ("[a][r] [b][r]\n\n[r]: https://e.org/" + "x" * 100, ["a b"]),
+        ("```\n<a&b> " + "x" * 100 + "\n```", ["<a&b> " + "x" * 100 + "\n"]),
+        ("    <a&b> " + "x" * 100, ["<a&b> " + "x" * 100 + "\n"]),
+        ("<div>\n" + "x" * 100 + "\n</div>", ["<div> " + "x" * 100 + " </div>"]),
+    ],
+    ids=["inline tokens: a reference link", "a code fence", "an indented code block", "an HTML block"],
+)
+def test_markdown_whose_html_is_past_a_page_s_bound_is_refused(
+    monkeypatch: pytest.MonkeyPatch, markdown: str, texts: list[str]
+) -> None:
     """ADR-064 point 4 (R4-F04): the HTML is bounded as a fetched page is (fetch.MAX_BODY, in characters), counted as
-    each token is rendered: a reference link writes its address each time it is used. At the bound the Markdown is
-    converted; one character past it, refused."""
+    each token is rendered, inline or block, its own renderer's or markdown-it's: a reference link writes its address
+    each time it is used. At the bound the Markdown is converted; one character past it, refused."""
     from app import fetch
 
     bound = converting.PAGE_MAX
-    markdown = "[a][r] [b][r]\n\n[r]: https://e.org/" + "x" * 100
     html = converting.PARSER.render(markdown)
 
     def outcome() -> Any:
@@ -489,7 +500,7 @@ def test_markdown_whose_html_is_past_a_page_s_bound_is_refused(monkeypatch: pyte
     monkeypatch.setattr(converting, "PAGE_MAX", len(html))
     at_the_bound = outcome()
     monkeypatch.setattr(converting, "PAGE_MAX", len(html) - 1)
-    assert [bound, at_the_bound, outcome()] == [fetch.MAX_BODY, ["a b"], "refused: AST_LIMIT_EXCEEDED"]
+    assert [bound, at_the_bound, outcome()] == [fetch.MAX_BODY, texts, "refused: AST_LIMIT_EXCEEDED"]
 
 
 @pytest.mark.parametrize(
