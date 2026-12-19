@@ -28,6 +28,11 @@ M1_AUTHORS = """ALTER TABLE content_versions DROP CONSTRAINT content_versions_au
 AUTHORS = """SELECT pg_get_constraintdef(oid) FROM pg_constraint
              WHERE conrelid = 'content_versions'::regclass AND conname = 'content_versions_author_kind_check'"""
 ADR_065 = "CHECK ((author_kind = ANY (ARRAY['parser'::text, 'user'::text, 'ai'::text])))"  # as PostgreSQL 17 shows it
+# ADR-065's CHECK written back by the tests' own statement, not by v0002.mend_authors, which they check (R2-F05)
+PUT_RIGHT = (
+    "ALTER TABLE content_versions DROP CONSTRAINT content_versions_author_kind_check, "
+    "ADD CONSTRAINT content_versions_author_kind_check " + ADR_065
+)
 BACK_TO_0001 = "UPDATE alembic.alembic_version SET version_num = '0001' WHERE version_num = '0002'"
 BACK_TO_0002 = "UPDATE alembic.alembic_version SET version_num = '0002' WHERE version_num = '0001'"
 VERSION = "SELECT version_num FROM alembic.alembic_version"
@@ -78,6 +83,24 @@ def refused(call: Callable[[], Any]) -> str:
     return "returned"
 
 
+def put_right(live_db: LiveDatabase) -> None:
+    """The session's database as it was before a test took it back to 0001 (R2-F05): the fault's trigger and function
+    dropped, ADR-065's CHECK written back (PUT_RIGHT), the version 0002 again; each step committed on its own, so one
+    that fails leaves those before it done."""
+    with psycopg.connect(live_db.admin_url) as su:
+        for statement in NO_REFUSAL:
+            su.execute(statement)
+    with psycopg.connect(live_db.admin_url) as su:
+        su.execute(PUT_RIGHT)
+    with psycopg.connect(live_db.admin_url) as su:
+        su.execute(BACK_TO_0002)
+
+
+def authors(live_db: LiveDatabase) -> list[tuple[Any, ...]]:
+    with psycopg.connect(live_db.admin_url) as su:
+        return su.execute(AUTHORS).fetchall()
+
+
 def everywhere(saver: Saver) -> int:
     """The markdown jobs in all workspaces, counted past row-level security."""
     with saver.db.admin() as su:
@@ -98,10 +121,9 @@ def markdown_jobs(saver: Saver) -> list[tuple[Any, ...]]:
 
 
 def whole_jobs(saver: Saver) -> list[tuple[Any, ...]]:
-    """The workspace's markdown jobs, every column a run again might change."""
+    """The workspace's markdown jobs, each whole: every column of its row (R2-F04)."""
     return saver.rows(
-        """SELECT id, state, attempt, error_code, lease_token, lease_expires_at, next_run_at, payload, dedupe_key
-           FROM jobs WHERE workspace_id = %s AND type = 'markdown' ORDER BY id""",
+        "SELECT to_jsonb(j) FROM jobs j WHERE workspace_id = %s AND type = 'markdown' ORDER BY id",
         saver.account.workspace_id,
     )
 
@@ -167,8 +189,12 @@ def test_0002_queues_an_article_in_the_trash_too(
 ) -> None:
     _, resource = m1_save(agent, run)
     admin(saver, "UPDATE resources SET library_state = 'deleted', deleted_at = now() WHERE id = %s", resource)
-    queued(live_db)
-    assert [job[1] for job in markdown_jobs(saver)] == [markdowning.markdown_key(resource, MARKDOWN)]
+    before = everywhere(saver)
+    count = queued(live_db)
+    assert (count, [job[1] for job in markdown_jobs(saver)]) == (
+        everywhere(saver) - before,
+        [markdowning.markdown_key(resource, MARKDOWN)],
+    )
 
 
 @pytest.mark.parametrize("state", ["queued", "retry_wait", "running"])
@@ -191,7 +217,7 @@ def test_0002_leaves_a_markdown_job_already_there_as_it_is(
     elif state == "running":
         assert jobs.claim(engine, uuid.UUID(str(saver.account.workspace_id)), [markdowning.MARKDOWN]) is not None
     before, counted = whole_jobs(saver), everywhere(saver)
-    assert [job[1] for job in before] == [state]
+    assert [job[0]["state"] for job in before] == [state]
     count = queued(live_db)
     assert (count, whole_jobs(saver)) == (everywhere(saver) - counted, before)
 
@@ -199,11 +225,13 @@ def test_0002_leaves_a_markdown_job_already_there_as_it_is(
 def test_a_save_still_queued_at_the_migration_is_converted_by_the_new_worker(
     saver: Saver, agent: Agent, run: Callable[..., None], live_db: LiveDatabase
 ) -> None:
-    """R1-F01: a save the api took while the worker was stopped (ADR-067 point 5) has no article yet; 0002 has nothing
-    of it to queue, and the new worker makes its article with its markdown job (ADR-066): the article ready."""
+    """R1-F01: a save the api took before it was stopped (ADR-067 point 5) that no worker ran has no article yet; 0002
+    has nothing of it to queue, refuses nothing for it (what it says it queued is what it queued elsewhere, R2-F03),
+    and the new worker makes its article with its markdown job (ADR-066): the article ready."""
     ingestion = save(agent)
-    queued(live_db)
-    assert markdown_jobs(saver) == []
+    before = everywhere(saver)
+    count = queued(live_db)
+    assert (count, markdown_jobs(saver)) == (everywhere(saver) - before, [])
     run()
     assert article_of(saver, ingestion)[1] == "ready"
     assert [row[1] for row in versions(saver)] == ["ai"]
@@ -245,20 +273,22 @@ def test_techvault_migrate_takes_a_database_m1_made_to_0002(
     saver: Saver, agent: Agent, run: Callable[..., None], live_db: LiveDatabase
 ) -> None:
     """The migration as `techvault migrate` runs it (Alembic, one transaction, the migration role) on the session's
-    database put back to 0001 with M1's authors, then put right again whatever happens."""
+    database put back to 0001 with M1's authors, then put right again whatever happens, by the test's own statements
+    (put_right, R2-F05)."""
     ingestion, resource = m1_save(agent, run)
+    assert (authors(live_db), migrate.current(live_db.migrator_url)) == (
+        [(ADR_065,)],
+        "0002",
+    )  # what put_right restores
     with psycopg.connect(live_db.admin_url) as su:
         su.execute(M1_AUTHORS)
         su.execute(BACK_TO_0001)
     try:
         migrate.upgrade(live_db.migrator_url)
         revision = migrate.current(live_db.migrator_url)
-        with psycopg.connect(live_db.admin_url) as su:
-            mended = su.execute(AUTHORS).fetchall()
+        mended = authors(live_db)
     finally:
-        with psycopg.connect(live_db.admin_url) as su:
-            v0002.mend_authors(su)
-            su.execute(BACK_TO_0002)
+        put_right(live_db)
     assert (revision, mended) == ("0002", [(ADR_065,)])
     assert [job[1] for job in markdown_jobs(saver)] == [markdowning.markdown_key(resource, MARKDOWN)]
     run()
@@ -272,7 +302,7 @@ def test_techvault_migrate_refused_in_a_later_workspace_changes_nothing(
     """R1-F04: the session's database put back to 0001 with M1's authors, and the database refusing step 2 in the
     later of two workspaces: the whole migration rolls back. Seen from another connection, the authors are M1's, the
     version 0001, and the earlier workspace has no job; the fault taken away, the migration goes through. The
-    database put right again whatever happens."""
+    database put right again whatever happens, by the test's own statements (put_right)."""
     _, mine = m1_save(agent, run)
     _, theirs = m1_save(other, run)
     (first, first_saver, first_article), (last, _, _) = sorted(
@@ -282,6 +312,10 @@ def test_techvault_migrate_refused_in_a_later_workspace_changes_nothing(
         ],
         key=lambda ours: ours[0],
     )
+    assert (authors(live_db), migrate.current(live_db.migrator_url)) == (
+        [(ADR_065,)],
+        "0002",
+    )  # what put_right restores
     with psycopg.connect(live_db.admin_url) as su:
         su.execute(M1_AUTHORS)
         su.execute(BACK_TO_0001)
@@ -299,11 +333,7 @@ def test_techvault_migrate_refused_in_a_later_workspace_changes_nothing(
         migrate.upgrade(live_db.migrator_url)
         then = (migrate.current(live_db.migrator_url), [job[1] for job in markdown_jobs(first_saver)])
     finally:
-        with psycopg.connect(live_db.admin_url) as su:
-            for statement in NO_REFUSAL:
-                su.execute(statement)
-            v0002.mend_authors(su)
-            su.execute(BACK_TO_0002)
+        put_right(live_db)
     assert first != last
     assert (came_to, left, jobs_left) == ("RaiseException", (m1, [("0001",)]), [])
     assert then == ("0002", [markdowning.markdown_key(first_article, MARKDOWN)])
