@@ -87,20 +87,30 @@ def takes(contract: Contract, where: str, name: str, value: str) -> bool:
     return bool(schemas) and Draft202012Validator(schemas[0], format_checker=FormatChecker()).is_valid(value)
 
 
-def saved(saver: Saver, site: Site, run: Callable[..., None], path: str, body: bytes, extracts_run: int) -> Any:
-    """An article saved and its page fetched, its extract job run `extracts_run` times at most: the resource's id."""
+def saved(
+    saver: Saver, site: Site, run: Callable[..., None], path: str, body: bytes, extracts_run: int,
+    later: bool = False, via: str | None = None,
+) -> Any:  # fmt: skip
+    """An article saved (to read later, if `later`; at `via`, an address that redirects to it, if given) and its page
+    fetched, its extract job run `extracts_run` times at most: the resource's id."""
     site.routes[path] = reply(200, body, HTML)
-    url = link(site, path)
-    saver.save(url)
+    if via is not None:
+        site.routes[via] = reply(301, b"", ("Location", path))
+    url = link(site, via or path)
+    if later:
+        saver.save(url, options={"read_later": True})
+    else:
+        saver.save(url)
     run(extracts_run=extracts_run)
     return resource(saver, url)[0]
 
 
 def made(
-    saver: Saver, site: Site, run: Callable[..., None], path: str = "/a", body: bytes = ARTICLE
-) -> tuple[Any, dict[str, Any]]:
-    """An article with its first version (ADR-058): the resource's id, the version's document."""
-    article = saved(saver, site, run, path, body, 10)
+    saver: Saver, site: Site, run: Callable[..., None], path: str = "/a", body: bytes = ARTICLE,
+    later: bool = False, via: str | None = None,
+) -> tuple[Any, dict[str, Any]]:  # fmt: skip
+    """An article with its first version (ADR-058), saved as `saved` says: the resource's id, the version's document."""
+    article = saved(saver, site, run, path, body, 10, later, via)
     ((state, current),) = saver.rows(
         "SELECT processing_state, current_version_id FROM resources WHERE id = %s", article
     )
@@ -208,6 +218,17 @@ def test_the_document_comes_back_with_each_value_of_its_json_type(
     assert read(contract, content(saver, resource)) == exactly(document)
 
 
+def test_the_document_s_source_is_the_version_s_not_the_address_saved(
+    saver: Saver, site: Site, run: Callable[..., None], contract: Contract
+) -> None:
+    """ADR-069 point 2: the document as the version holds it, its source too: saved at an address that redirects, the
+    version's source is where the page came from (ADR-058 point 4: WARC-Target-URI), not resources.original_url."""
+    resource, document = made(saver, site, run, "/landed", via="/moved")
+    ((original,),) = saver.rows("SELECT original_url FROM resources WHERE id = %s", resource)
+    assert (original, document["source"]["url"]) == (link(site, "/moved"), link(site, "/landed"))
+    assert read(contract, content(saver, resource)) == exactly(document)
+
+
 @pytest.mark.parametrize("status", ["candidate", "validated", "rejected"])
 def test_a_version_asked_for_comes_back_whole_whatever_its_status(
     saver: Saver, site: Site, run: Callable[..., None], contract: Contract, status: str
@@ -287,14 +308,16 @@ def written(saver: Saver, resource: Any) -> list[Any]:
 
 
 def test_a_read_writes_nothing(saver: Saver, site: Site, run: Callable[..., None], contract: Contract) -> None:
-    """ADR-069 point 3: no reading state, no revision, no version or audit event changed by a read."""
-    resource, document = made(saver, site, run)
+    """ADR-069 point 3: no reading state, no revision, no version or audit event changed by a read; an article saved to
+    read later stays there, not done (D08: read_later_at and read_later_done_at)."""
+    resource, document = made(saver, site, run, later=True)
     other, kept = another_version(saver, resource, document)
     before = written(saver, resource)
-    assert before[0][0][0]["read_state"] == "unread"
-    assert read(contract, content(saver, resource)) == exactly(document)
-    assert read(contract, content(saver, resource, version_id=str(other))) == exactly(kept)
-    assert written(saver, resource) == before
+    row = before[0][0][0]
+    assert (row["read_state"], row["read_later_at"] is not None, row["read_later_done_at"]) == ("unread", True, None)
+    for asked, expected in (({}, document), ({"version_id": str(other)}, kept)):
+        assert read(contract, content(saver, resource, **asked)) == exactly(expected)
+        assert written(saver, resource) == before
 
 
 @pytest.mark.parametrize("asked", ["none", "the current one", "another"])
@@ -335,12 +358,23 @@ def test_a_resource_in_the_trash_reads_as_any_other(
 
 
 def test_a_token_reads_it_with_resource_read_only(
-    saver: Saver, site: Site, run: Callable[..., None], live_app: FastAPI, contract: Contract
+    saver: Saver, site: Site, run: Callable[..., None], live_app: FastAPI, other: Saver, contract: Contract
 ) -> None:
+    """ADR-069 points 1 and 2 for a token with resource:read as for a session: the current version or the one asked
+    for; another workspace's token finds neither, the same 404 as a session for no resource."""
     resource, document = made(saver, site, run)
+    another, kept = another_version(saver, resource, document)
     path = f"/api/v1/resources/{resource}/content"
     stranger = as_a_browser_sees_it(browser(live_app))  # no cookie of the saver's
-    assert read(contract, stranger.get(path, headers=token(saver, ["resource:read"]))) == exactly(document)
+    reader = token(saver, ["resource:read"])
+    assert read(contract, stranger.get(path, headers=reader)) == exactly(document)
+    assert read(contract, stranger.get(path, params={"version_id": str(another)}, headers=reader)) == exactly(kept)
+    theirs = token(other, ["resource:read"])
+    errors = [
+        not_found(stranger.get(path, params=asked, headers=theirs), contract)
+        for asked in ({}, {"version_id": str(another)})
+    ]
+    assert errors == [not_found(content(saver, uuid.uuid4()), contract)] * 2
     refused = stranger.get(path, headers=token(saver, ["ingest:write", "resource:write"]))
     assert refused.status_code == 403, refused.text
     assert checked(contract, refused)["error"]["code"] == "insufficient_scope"
