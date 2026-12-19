@@ -514,3 +514,38 @@ follow_ups（没有验收依据的新建议，记进后续待办）：
 - 指定版本时 `source.url` 仍与当前版本的相同；只在指定版本时混进当前版本地址的实现仍可能通过。
 
 按审核规则第 6 条，收口复核仍有中级问题：本片记为 BLOCKED，不开 PR。修复按所有者的 D4 另开修复单元（`agent/T006-content-fix`，从本记录的提交开始）：只修 R7-C01 这一条及其直接回退，先写失败的复现，独立审核最多 3 轮加 1 次收口复核。
+
+## 修复单元（`agent/T006-content-fix`，从 BLOCKED 的记录 `020a44bf` 开始）
+
+依据所有者的 D4：只修收口复核确认的 R7-C01 及其直接回退，先写失败的复现，再独立审核（最多 3 轮加 1 次收口复核），以前各轮的意见与记录都保留。收口复核的两条 follow_ups 没有验收依据，不在本单元修，记进后续待办。
+
+**复现**：名单 `mutants-t006s8-fix1.py` 的 2 个变异体都只写不在待看里的文章：
+- 读时把它加进待看（填上 `read_later_at`）；
+- 读时把它记成在读（`read_state` 为 `reading`）。
+
+在 `020a44bf` 上单独跑这 2 个，都存活，R7-C01 由此得到证实。
+
+**修复** `a0a5a844`，只改测试：`test_a_read_writes_nothing` 按 `later` 参数化，分为普通存入与存入待看两种。
+- 每种先核对读前的状态：未读；`read_later_at` 普通的为空、待看的有值；`read_later_done_at` 为空。
+- 读当前版本、读另一版，每读一次都比较资源整行、各版本与审计事件。
+
+**检查**，`a0a5a844` 的树上都通过：
+- 36 个用例（`-W error`）；
+- 不带路径的 mypy、ruff、format。
+
+| 运行 | 结果 |
+| --- | --- |
+| 修复前：本单元名单单独跑，`020a44bf`（工作区，未改动） | 2 个都存活 |
+| 修复后：`a0a5a844` 上 58 + 2，共 60 个 | 全部因断言失败被杀死 |
+
+| 文件 | SHA-256 |
+| --- | --- |
+| 收口复核的运行脚本 `closing.sh` | `6dfa6db022ff09c834cf2ea0f27558eeab98e03e223cf5b692c2caa0ac3fc359` |
+| `fix1-tests.out` | `0346ccf83cb10205cc7cb98d86bd240a90a34778576baa7ae58b4e2f19e51656` |
+| `fix1-lint-mypy.out` | `4c4a665426bd7e2c31c03fe0525ff1f36866379468f399322f0e59d63cd7d4f7` |
+| `fix1-lint-ruff.out` | `82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18` |
+| `fix1-lint-format.out` | `964318833f36fc4b46ef2579d502bee6dacc9e35a11a75f619e781887df03cb9` |
+| 名单 `mutants-t006s8-fix1.py` | `7631f2402e740e4e065061519f9eb721595d210b6c91f753ccb17cdc9e1016fd` |
+| 运行脚本 `mutants-judged-11.py` | `8638ceda6d4abb7361a067d58e0ec5e5d2592d2510b319c821d6141e603d5054` |
+| 修复前 `mutants-fix1-before-020a44bf.log` | `afeb914f71b1b63e7e6e817ea9094969ed8c159ebd8ca897395d3306b16e934a` |
+| 修复后 `mutants-a0a5a844.log` | `fd0e531947f255a43b9fe905008985dc88b8c0cfa9d5fc71ed1e2506f2bc811e` |
