@@ -959,6 +959,30 @@ def test_markdown_whose_tables_would_outgrow_the_child_as_they_are_parsed_is_ref
     assert code == "AST_LIMIT_EXCEEDED"
 
 
+# A table of 10 columns and 22,000 rows of one-letter cells: 220,010 cells, within CELLS_MAX (440,042 characters)
+TABLE_AT_THE_BOUND = "|".join("h" * 10) + "\n" + "|".join("-" * 10) + "\n" + ("|".join("a" * 10) + "\n") * 22_000 + "\n"
+
+
+@pytest.mark.parametrize(
+    "markdown",
+    [(">" * 98 + "\n\n") * 15_000, TABLE_AT_THE_BOUND + "-\n" * 525_000],
+    ids=["quotes in quotes", "empty list items after a table"],
+)
+def test_markdown_of_more_tokens_than_the_child_holds_is_refused_as_past_its_bounds(markdown: str) -> None:
+    """Within the input's bound (1,500,000 characters): 15,000 lines of 98 `>` (2,940,000 tokens), a table near the
+    cells' bound and 525,000 empty list items (about 1,750,000). Parsed whole, either is past the child's memory, which
+    ends it (PARSER_CRASHED); the tokens are counted as they are made and both are refused as past the bounds
+    (ADR-064 point 4, TOKENS_MAX), not a crash. The child's code is the value."""
+    assert len(markdown) <= 1_500_000
+    try:
+        sandbox.run("markdown", json.dumps({"title": "T", "markdown": markdown}).encode())
+    except Failed as failed:
+        code = failed.code
+    else:
+        code = "converted"
+    assert code == "AST_LIMIT_EXCEEDED"
+
+
 def test_markdown_with_a_host_not_in_ascii_is_made_blocks_in_the_child() -> None:
     """markdown-it-py writes a link's host in punycode (its address) and an autolink's punycode host as Unicode (its
     text), each through codecs, whose punycode module is imported on its first lookup: the entry looks it up before the

@@ -483,6 +483,88 @@ def test_tables_with_more_cells_in_all_than_an_answer_holds_are_refused_as_they_
     ]
 
 
+def tokens_in(tokens: list[Any]) -> int:
+    """Every token, each one's children too, and theirs (an image's description is its children)."""
+    return sum(1 + tokens_in(token.children or []) for token in tokens)
+
+
+TOKENS = """# 标题
+
+段落有 *强调*、[链接](https://例子.测试/) 与 ![图 *一* 里面 ![二](b.png)](a.png)
+
+- 项
+-
+- 再一项
+
+> 引用
+> > 引用里的引用
+
+a|b
+-|-
+1|2
+
+最后一段"""
+
+
+def test_the_tokens_the_parser_makes_are_counted_up_to_their_bound(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The parser makes a Python object of some 300 bytes for each token, so a document of many (nested empty quotes,
+    empty list items) can be past the child's memory before any HTML is counted. The tokens of the whole document,
+    its blocks', its inline content's, an image's description's (one in another's too) and the last one made, are
+    counted: up to TOKENS_MAX the document is converted, one more and it is refused. The count compared is every token
+    of the parsed document, each one's children too."""
+    bound = converting.TOKENS_MAX
+    monkeypatch.setattr(converting, "TOKENS_MAX", 10**9)
+    made = tokens_in(converting.PARSER.parse(TOKENS, {}))
+
+    def outcome() -> Any:
+        found = answer(given(TOKENS))
+        return found if isinstance(found, str) else [block["type"] for block in found["blocks"]]
+
+    monkeypatch.setattr(converting, "TOKENS_MAX", made)
+    at_the_bound = outcome()
+    monkeypatch.setattr(converting, "TOKENS_MAX", made - 1)
+    assert [bound, made, at_the_bound, outcome()] == [
+        1_000_000,
+        82,
+        ["heading", "paragraph", "image", "list", "quote", "table", "paragraph"],
+        "refused: AST_LIMIT_EXCEEDED",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("step", "markdown"),
+    [
+        ("blocks", "#\n" * 1000),
+        ("blocks", "-\n" * 1000),
+        ("blocks", (">" * 98 + "\n\n") * 100),
+        ("inline", "*a* " * 1000),
+        ("inline", "*a* " * 10 + "![" + "*a* " * 5 + "](x)"),
+    ],
+    ids=["empty headings", "empty list items", "quotes in quotes", "single-letter emphasis", "an image after text"],
+)
+def test_the_tokens_are_counted_as_they_are_made(monkeypatch: pytest.MonkeyPatch, step: str, markdown: str) -> None:
+    """A document of more tokens than TOKENS_MAX is refused a few tokens past it, as they are made, not once all are (by
+    then the child's memory would be gone): the document's own blocks are counted as each is made, an empty list item
+    too (no block rule is tried in it), a quote's as each is, inline content's at each step, an image's description's
+    with the text's before it (some 40 tokens, then 20 in the description: neither alone is past 50, and the image is
+    the last of it). The parser's block or inline step is run alone into a list of the test's own, which holds what
+    was made when it refused (the description's are parsed into a list of their own)."""
+    monkeypatch.setattr(converting, "TOKENS_MAX", 50)
+    tokens: list[Any] = []
+
+    def made() -> str:
+        try:
+            if step == "blocks":
+                converting.PARSER.block.parse(markdown, converting.PARSER, {}, tokens)
+            else:
+                converting.PARSER.inline.parse(markdown, converting.PARSER, {"made": 0}, tokens)
+        except Invalid as refusal:
+            return refusal.code
+        return "all made"
+
+    assert (made(), len(tokens) <= 53) == ("AST_LIMIT_EXCEEDED", True)
+
+
 @pytest.mark.parametrize(
     ("markdown", "alt"),
     [("![`id` 不可为空](ref.png)", "id 不可为空"), ("![<!-- 唯一信息 -->](ref.png)", "<!-- 唯一信息 -->"),

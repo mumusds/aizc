@@ -16,8 +16,9 @@ table rule, first in the preset, took a fence's, an HTML block's or display math
 
 The parser skips what is nested deeper than its bound (maxNesting); a document with a token as deep as that bound less
 one is refused instead, AST_LIMIT_EXCEEDED, before anything could be skipped. So is one whose tables have more cells in
-all than an answer can hold (CELLS_MAX), as they are parsed, and one whose HTML would be longer than a fetched page may
-be (PAGE_MAX), as it is rendered. The input is {"title": str, "markdown": str} as UTF-8 JSON with each field once, each
+all than an answer can hold (CELLS_MAX), as they are parsed, one for which the parser would make more tokens than the
+child's memory holds (TOKENS_MAX), as they are made, and one whose HTML would be longer than a fetched page may be
+(PAGE_MAX), as it is rendered. The input is {"title": str, "markdown": str} as UTF-8 JSON with each field once, each
 string whole (no lone surrogate); anything else is MARKDOWN_INPUT.
 """
 
@@ -29,10 +30,13 @@ from typing import Any
 
 from markdown_it import MarkdownIt
 from markdown_it.common.utils import escapeHtml, mdTrim
+from markdown_it.parser_block import ParserBlock
 from markdown_it.renderer import RendererHTML, RendererProtocol
 from markdown_it.rules_block import paragraph, reference, table
 from markdown_it.rules_block.state_block import StateBlock
 from markdown_it.rules_block.table import escapedSplit, getLine
+from markdown_it.rules_core.state_core import StateCore
+from markdown_it.rules_inline import image
 from markdown_it.rules_inline.state_inline import StateInline
 from markdown_it.token import Token
 from markdown_it.utils import OptionsDict
@@ -49,6 +53,11 @@ PAGE_MAX = 10 * 1024 * 1024  # the Markdown's HTML, in characters: a fetched pag
 # table of data at least CELL_SKELETON bytes of it outside its strings (extract, ADR-056 point 12; review round 5).
 CELLS_MAX = SKELETON_MAX // extract.CELL_SKELETON
 CELL_OPENS = frozenset({"th_open", "td_open"})
+# The tokens the parser makes for a document (its blocks', its inline content's, an image's description's), counted as
+# they are made: each is a Python object of some 300 bytes, and 1,500,000 characters of nested empty quotes (98 `>` a
+# line) make 2,940,000 of them, 966 MB to parse, past the child's memory before any HTML is counted. This repository's
+# Markdown makes one for every 2 (tables of short cells) to 22 characters.
+TOKENS_MAX = 1_000_000
 SCRIPT_END = re.compile(r"</script|<!--", re.IGNORECASE)
 
 
@@ -237,6 +246,73 @@ class _Renderer(RendererHTML):
 
 
 PARSER = MarkdownIt("js-default", {"html": True}, renderer_cls=_Renderer)  # raw HTML recognised whole, as text
+
+
+def _made_blocks(state: StateBlock, start: int, end: int, silent: bool) -> bool:
+    """Tried first wherever a block may start (in a quote or a list item too): past TOKENS_MAX tokens made, the
+    document is refused, Invalid(LIMIT); else no block here."""
+    if len(state.tokens) > TOKENS_MAX:
+        raise Invalid(LIMIT)
+    return False
+
+
+class _Blocks(ParserBlock):
+    """The preset's block parser, the tokens made checked as _made_blocks does each time it tokenizes a part: the
+    document, each quote and each list item. An empty list item is made with no block rule tried in it, so a list of
+    them, one token for each character, would be checked only once whole."""
+
+    def tokenize(self, state: StateBlock, startLine: int, endLine: int) -> None:
+        if len(state.tokens) > TOKENS_MAX:
+            raise Invalid(LIMIT)
+        super().tokenize(state, startLine, endLine)
+
+
+def _made_inline(state: StateInline, silent: bool) -> bool:
+    """Tried first at each step of inline content: as _made_blocks, the tokens made being those counted before this
+    content (env["made"], _inline) and its own so far."""
+    if state.env["made"] + len(state.tokens) > TOKENS_MAX:
+        raise Invalid(LIMIT)
+    return False
+
+
+def _image(state: StateInline, silent: bool) -> bool:
+    """The preset's image rule, its description's tokens counted: they are parsed apart, into the image's children, so
+    the text's tokens so far are counted in env["made"] while they are, and they are once made."""
+    around = len(state.tokens)
+    state.env["made"] += around
+    try:
+        found = image(state, silent)
+    finally:
+        state.env["made"] -= around
+    if found and not silent:
+        state.env["made"] += len(state.tokens[-1].children or ())
+    return found
+
+
+def _inline(state: StateCore) -> None:
+    """The preset's inline step (rules_core.inline), the tokens made counted in env["made"]: the blocks', then each
+    inline content's as it is parsed. Past TOKENS_MAX once all are made, Invalid(LIMIT): the checks as they are made
+    refuse a document far past it early, this one is exact."""
+    state.env["made"] = len(state.tokens)
+    for token in state.tokens:
+        if token.type == "inline":
+            if token.children is None:
+                token.children = []
+            state.md.inline.parse(token.content, state.md, state.env, token.children)
+            state.env["made"] += len(token.children)
+    if state.env["made"] > TOKENS_MAX:
+        raise Invalid(LIMIT)
+
+
+# The tokens made, counted as they are (TOKENS_MAX): before every other rule, as each part is tokenized, in the image
+# rule, and in the inline step
+PARSER.block.ruler.before("code", "tokens_made", _made_blocks)
+_BLOCKS = _Blocks()
+_BLOCKS.ruler = PARSER.block.ruler
+PARSER.block = _BLOCKS
+PARSER.inline.ruler.before("text", "tokens_made", _made_inline)
+PARSER.inline.ruler.at("image", _image)
+PARSER.core.ruler.at("inline", _inline)
 PARSER.block.ruler.before("reference", "footnote_text", _footnote)
 # A table's header is a paragraph's line (GFM): tried after every block that starts on its own line (a fence, display
 # math, an HTML block, a heading, a list, a quote), not first as in the preset (R5-F01).
