@@ -309,7 +309,7 @@ fad54215b7220f6e9736258a6587b3ca9cb09da2cbce5cbab57a3f9de61a2608  judged-2accee5
   - 3 个存活，都是本轮写的公式边界：结尾的 `$` 后面是数字、开头的 `$` 后面是空白、结尾的 `$` 前面是空白。
 - 那 4 个原来靠崩溃转成的值失败的变异体，现在都由子进程的用例以断言杀死（`'PARSER_CRASHED' == 'MARKDOWN_INPUT'` 不成立）；“落单的代理码点”由单元用例以断言杀死。
 - `0c2e9788` 只补上三个边界的用例。在它上面重跑本轮的 12 个（`mutants-judged-r2only.py`，日志 `fix-r2/judged-r2only-0c2e9788/mutants.log`）：12 个全部以断言杀死，每次 244 个用例都跑完。
-- 其余 38 个只重跑在 `b77647e8` 上：`0c2e9788` 只加用例，没有删改原来的用例。
+- 其余 38 个只重跑在 `b77647e8` 上，没有在 `0c2e9788` 上重跑。`0c2e9788` 删改了原来的用例：把 `$ a*b*c $ 不是`（开头后面、结尾前面都是空白）换成各只碰一个条件的两个用例，再加一个结尾的 `$` 后面是数字的用例，改了对应的用例名；别的用例没有动。（更正：这里原来写的是“`0c2e9788` 只加用例，没有删改原来的用例”，不对，第 3 轮 R3-F04 指出。第 3 轮在新的修复上重跑了全部变异体，见下一节。）
 
 修复后与修复前探针输出的对比（`probe-r2-b77647e8.out`、`probe-r2b-b77647e8.out`）：
 - 公式与多出的格子都照写下的保留；
@@ -357,4 +357,105 @@ e65898e2baba2c4f040a1dd77e92e960c83c8dd19b461f5ee55dcb165bf49ab8  t007s11-r2/fix
 652e2c4bca1de91edfc384850346c64025c6fdf605d226fd748c10426c96f386  t007s11-r2/mutants-judged-r2only.py
 2c346ea9cdf8dbe952155dd7a0fe40392e8575b9dd8762064d9d87521c00b149  t007s11-r2/fix-r2/judged-b77647e8/mutants.log
 3c43ac10cd28ab19bc571dd7e99c788a4fa2e560476b619789c599f0428342ec  t007s11-r2/fix-r2/judged-r2only-0c2e9788/mutants.log
+```
+
+## 审核第 3 轮：2 高 1 中 1 低；全部成立并修复（2026-12-18）
+
+审核范围 `7945d9fd..f745cbaa`，模型 gpt-6.3-astra，推理强度 xhigh（`reports/runtime/t007s11-r3/r3-review.json`，启动脚本 `t007s11-r2/t007s11-r3.sh`）。审核环境里没有锁定的 Python 3.12 与 markdown-it-py 4.3.0，它的探针跑在 Python 3.14.4 上。我在锁定的环境里逐条复现（`t007s11-r3/probe-r3.py`，旧代码的输出 `probe-r3-0c2e9788.out`）。高、中级意见三轮依次是 5、6、3 条，在减少，所以继续第 4 轮。
+
+**R3-F01｜价格符号越过正文与后面的公式配对，链接丢了（高）。**
+
+- **核实：成立。** 旧规则在开头的 `$` 之后逐个找结尾的 `$`，不合法的结尾就跳过、接着往后找。
+  - `价格 $5 与 $10，见 [说明](https://e.org/)，再看 $x$。`：`$10` 一直配到 `看 $x` 前面，中间的链接成了公式里的文字，链接标记没了。
+  - `价格 $5 与 $10，公式是$a*b*c$`：`$10，公式是$` 成了公式，后面的 `a*b*c$` 当 Markdown 读，星号成了强调（`公式是$abc$`）。pandoc 也会这样配：它只看结尾的 `$` 后面是不是数字。
+- **修复（`f5c1758e` 改 ADR-064 第 1 条，`db58d163` 改代码）：**
+  - 开头的 `$` 后面是空白或数字，不开公式（`$5` 是价格）；
+  - 它后面第一个没有转义的 `$`（前面的反斜杠是奇数个才算转义）决定：前面不是空白、后面不是数字，公式到它为止；不是，这里就没有公式，不越过它往后找。
+- **代价（写进 ADR-064）：** 以数字开头的行内公式（`$2x$`）照文字。价格与公式冲突时，价格优先。
+
+**R3-F02｜公式照文字进入清洗，连续的空格被折叠（高）。**
+
+- **核实：成立。** 第 2 轮让 `$…$` 照文字保留，但文字要经过网页清洗，连续空白折叠成一个：`$\verb!a  b!$` 成了 `$\verb!a b!$`，`$$x  +  y$$` 成了 `$$x + y$$`。R007（`contracts/requirements.json`，正文清洗与保真；docs/01：公式、表格不被改写）与 docs/10 要求 TeX 照写。
+- **修复（`db58d163`）：** 公式不再是文字。`$…$` 与 `$$…$$` 渲染成清洗本来就认作数学的 TeX 脚本（ADR-057：`<script type="math/tex">`，`$$` 的加 `mode=display`）：
+  - 行内的成为段落、标题、列表项、单元格、链接文字里的数学标记，标记里的 TeX 照写；块的文字照网页的规则折叠，与网页里的公式相同；
+  - `$$` 的成为数学块，TeX 照写（换行、连续空格都在）；写在段落中间时，把段落分成前后两段。
+  - 脚本里的文字不解码实体，遇到 `</script` 就结束（Python 3.12 的 `html.parser`），所以 TeX 原样写进脚本。TeX 是空白的，或含 `</script`、`<!--`（不分大小写）的，不是公式，照文字。
+  - 图片的替代文字是纯文字，公式在里面照 Markdown 原样（连 `$`）：渲染器的 `renderInlineAsText` 不认识公式的记号，会把它丢掉，所以换了一个只改这一处的渲染器。
+- 旧代码还有一处同类的问题，一并修好：`$a\\$`（结尾的 `$` 前面是两个反斜杠，即一个转义了的反斜杠）旧规则不认作结尾，照 Markdown 读，少了一个反斜杠。
+
+**R3-F03｜没有合法结尾的 `$` 被反复扫描（中）。**
+
+- **核实：成立。** 在锁定的环境里，旧代码渲染 1024、2048、4096、8192 个 `$1 ` 分别用 0.049、0.193、0.759、3.033 秒 CPU，`$a ` 相同，翻一倍约四倍，是平方级。65536 个 `$1 `（196608 个字，在一块的字数界内）经子进程，回的是 `PARSER_CRASHED`（见下面修复以前的结果；照上面的增长推算，超过子进程 60 秒的 CPU 上限）。
+- **修复（`db58d163`）：** 不越过第一个没有转义的 `$` 往后找（R3-F01 的修复），每次扫描到下一个 `$` 为止，整段是线性的。同样的输入新代码用 0.001–0.011 秒（`probe-r3-db58d163.out`）。
+- **自己发现的同类问题：** 公式成了 TeX 脚本以后，清洗把脚本换成 `<math>` 时要找它在父元素里的位置（bs4 的 `replace_with` 从头数兄弟），同一段里公式一多就是平方的代价。经子进程，8192、16384、32768 个 `$a$ ` 分别用 1.55、4.73、16.28 秒，65536 个超出 CPU 上限。所以每个公式包在自己的 `<span>` 里，它的父元素只有它一个：同样的数量用 0.89、1.62、3.29 秒，50000 个（一块的字数界内）4.95 秒。
+  - 网页里同一个父元素下有大量 TeX 脚本时，清洗有同样的平方代价。这是第 3–5 片清洗里已有的，不在本片范围，记为后续待办。
+
+**R3-F04｜记录说 `0c2e9788` 没有删改原来的用例，不对（低）。**
+
+- **核实：成立。** `0c2e9788` 把 `$ a*b*c $ 不是` 换成了两个各只碰一个条件的用例，改了用例名。
+- **修复：** 上一节那句话就地更正，写明换了什么，并注明是第 3 轮指出的。
+
+**新用例与改过的用例（`db58d163`）：**
+- `test_math_between_dollars_is_kept_as_written` 改名为 `test_math_between_dollars_is_a_formula_its_tex_as_written`，共 23 种。原来的 12 种里，是公式的 6 种改成公式的形状（标记或数学块，TeX 照写），不是公式的 6 种不变。新加：标题与列表项里、表格的格子里、中文字之间、TeX 里连续的空格、本轮的两个例子、第一个 `$` 决定、开头的 `$` 后面是数字、偶数个反斜杠后的结尾、TeX 是空白、会结束脚本的（`</script`、`<!--`、大写的 `</SCRIPT`）。
+- `test_each_formula_is_a_tex_script_in_a_span_of_its_own`：渲染出的 HTML 逐字比对。
+- 替代文字的用例加一种：公式照原样。
+- `test_a_paragraph_of_many_dollars_is_made_blocks_in_the_child`：一段 65536 个 `$1 `、65536 个 `$a `、50000 个 `$a$ `，经子进程转成块；子进程回的错误码作为值比较。
+
+**修复以前（`before.sh`，在 `0c2e9788` 的代码上；`f745cbaa` 只改了记录，输出 `before/`）：** 本轮的两份用例文件（`test_content_*.r3.py`）在旧代码上 17 个失败、241 个通过，都是断言失败：公式 15 个、渲染的比对 1 个，经子进程的那一个得到 `PARSER_CRASHED`（价格那一段超出 CPU 上限）。工作区跑完是干净的。
+
+**修复以后（`postfix.sh`，在 `db58d163` 的分离检出里，每步一个有内存上限的作用域，输出 `postfix-db58d163/`）：**
+- 两份用例文件 258 个通过，`tests/unit` 与 `tests/contract` 2080 个通过（`-W error`）；
+- `mypy`（不带路径）、`ruff check`、`ruff format --check` 通过；
+- manifest 通过，`gen_docs.py --check` 一致，`check_contract_adr.py` 通过；
+- docs 档只有已知的 1 个失败（`test_checkpoints_and_agent_state`：分支的授权文件与现在的 main 不同，要先合入 main；第 11 片以前就有，与本片无关）。
+- 跑完工作区干净。
+
+**变异体（所有者的规则；在 `db58d163` 上）：**
+- 全部 67 个（本片 15、合并 5、第 1 轮 18、第 2 轮 12、本轮 17：`t007-mutants/mutants-t007s11-r3.py`；判定脚本 `mutants-judged-r3.py`，日志 `judged-db58d163/mutants.log`）：56 个以断言杀死，11 个不适用，没有存活或无效的；每次 258 个用例都跑完。
+  - 本轮的 17 个都以断言杀死：越过不合法的结尾往后找、数字或空白开公式、转义的 `$` 结尾、任何反斜杠都算转义、结尾前面是空白或后面是数字、空白的 TeX、会结束脚本的（三种）、没有 `$$` 公式、`$$` 当行内、不包 `<span>`、公式又成了文字、替代文字里去掉 `$`、`$$` 的开头只算一个 `$`。
+  - 不适用的 11 个：本片的 4 个（第 1 轮已改写）；第 2 轮针对旧 `_math` 代码行的 4 个，它们的规则由本轮的“空白开公式”“结尾前面是空白”“转义的 `$` 结尾”“结尾后面是数字”照新代码改写；第 1 轮针对解析器那一行的 3 个，那一行加了渲染器以后对不上了，照现在的写法改写（`mutants-t007s11-r3-ports.py`，判定脚本 `mutants-judged-r3ports.py`，日志 `judged-ports-db58d163/mutants.log`）：3 个都以断言杀死，每次 258 个用例都跑完。
+
+本轮手写的代码加 62 行、删 23 行，用例加 86 行、删 15 行（`git diff --numstat f745cbaa..db58d163`，不含 ADR 与 MANIFEST）。
+
+**后续待办：** 网页里同一父元素下大量 TeX 脚本的平方代价（清洗，第 3–5 片的代码）单独跟踪。
+
+各文件的 SHA-256（`reports/runtime/` 下）：
+
+```
+580f8552edc1ccbceeb51cdb6ba70a4eeb7f3ab88f068499ddfbfd1b7ea6767a  t007s11-r2/t007s11-r3.sh
+e88d6c58203accdcca472e41253e3f008bf19a273e36dd1930e2b19f11b9ded9  t007s11-r2/review-r3.out
+2497dad346d5249a2430df6e5e237f08f48dc47661234edadf90ad285310246b  t007s11-r3/r3-review.json
+140bfc760e8a097587902d83075da9b20f8f5e60ab501fbcb09edd06578f5f86  t007s11-r3/r3-codex.log
+119fe76e956d7955335aa9dbe8bafa2ddcf28dcda8523e2faaa47973ad02a077  t007s11-r3/r3-prompt.md
+4c5f45345847a9e0efdd9aafb01be8f3891b306ae9f061b6f735c17a16255e1e  t007s11-r3/r3-meta.txt
+345163ddbcba912d1d53ea679fccc18ebb7f2b30a7cd8410bb2417539e6f7e48  t007s11-r3/probe-r3.py
+7e9360575a091ad0c596a8dca0abd55f38e2193bfbbc4733a9b14b27391fa9d0  t007s11-r3/probe-r3-0c2e9788.out
+9c99e8ad266b131ce706a6fa6534ebe5ed54aff15daa7075b3d748598f16847e  t007s11-r3/probe-r3-db58d163.out
+988488cfa84ddd4a0cd21173be1fa07b991ce14fbdc2918a1a779db64793e596  t007s11-r3/before.sh
+90aeb20581a5ebdea51c9b5e06a27c02ff554e5a4756d6f056e9edfdfe2b86e0  t007s11-r3/test_content_markdown.r3.py
+ca01ee28f59b17c0b4980f3fa1d1a6e5b63d12371676103bd644df4e47712918  t007s11-r3/test_content_sandbox.r3.py
+3213334fc447fc078cdf24a9f507f8b4f30869b56aead984ed4b7ffcf1398a95  t007s11-r3/capped.sh
+9008f64d628cca226bfedd46790a0f544b8f6c422e29dd9c0f3f4d729292606a  t007s11-r3/before/exits.txt
+758ffc7091e85c1893b1474e27cb3e3446e0a070bb0b030d7810537ca5e1d7bc  t007s11-r3/before/new-tests-old-code.out
+e91614b4fbc55e4b6208b1037d39b36e0b085c4b5eba496b97cc507d1eaa2f71  t007s11-r3/before/new-tests-old-code.result
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  t007s11-r3/before/status-after.txt
+23745fad7e9b7a5f6787a1e82add7ff9aa94fb362db6591c8deb52e4a906360d  t007s11-r3/postfix.sh
+6cf895d7f125d15103445a016996b4a6fb0b2fc4bb1ab01ca2e47978f413135b  t007s11-r3/postfix-db58d163/contract-adr.out
+e65898e2baba2c4f040a1dd77e92e960c83c8dd19b461f5ee55dcb165bf49ab8  t007s11-r3/postfix-db58d163/format.out
+0e5b7e4bf090d3151a1bf32abbf57a99214d0ae47241567021cd7b293440a877  t007s11-r3/postfix-db58d163/gen-docs.out
+44c87c1dbb99f09198aa9ef2494752b85e61794ec703cc093bfc70f38a4858ad  t007s11-r3/postfix-db58d163/mypy.out
+82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18  t007s11-r3/postfix-db58d163/ruff.out
+02b289e46fe1203ffbc9a2c3c59597fdd6a53bf627b58abebfa51374bee161e4  t007s11-r3/postfix-db58d163/two-files.out
+ddc30186a346492fc76d3b4bec069974fe32e6ac6a82452bbf0d10d05d2adb16  t007s11-r3/postfix-db58d163/unit-contract.out
+50932d496931671730da590fc3aa6838166ee6a4bd54647073914239e6cad9e3  t007s11-r3/postfix-db58d163/verify-docs.out
+8604b60860d08f72ecd591c79c2f5a6ec7c041be9a77f196bfbf9148cc13598c  t007s11-r3/postfix-db58d163/verify-manifest.out
+23bf6a7f4e99657f20fbbac4aac940cea52e6bc44abe31667b8cbc9392a95b04  t007s11-r3/postfix-db58d163/exits.txt
+37f3259e572c0caf14aa14528d364c05e954b8becb9d9e57ab17d633161348b0  t007s11-r3/postfix-db58d163/head.txt
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  t007s11-r3/postfix-db58d163/status-after.txt
+081d1a02c4bf4d4ef3df9ea583fe2489214b9c3fb5fbd2630184b6ede76c731e  t007-mutants/mutants-t007s11-r3.py
+07460eae27d86c4306344ae731cf69734b4ca23c5d878ea56e6047c44eda0e76  t007-mutants/mutants-t007s11-r3-ports.py
+024be7fc7b43b252bed921624e951572a6d050c43bab05925e46d49d20b0804f  t007s11-r3/mutants-judged-r3.py
+ea31c234ebaab1562aa2dc8f4d348875e3edba755315a33bd9a44d4f33260fb0  t007s11-r3/mutants-judged-r3ports.py
+25b002acf7a409d52f313d4988faae2bb80c3c0fd1faaddb2b02022697dd6716  t007s11-r3/judged-db58d163/mutants.log
+85bcc4156f623e34d9bee79e38e9f54c0d13511a4265aaf60b81d560bd2bdeeb  t007s11-r3/judged-ports-db58d163/mutants.log
 ```
