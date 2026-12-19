@@ -1084,8 +1084,9 @@ def test_a_lease_lost_while_the_write_back_waited_writes_nothing(
         written = behind(saver, holder, lambda: jobs.complete(engine, claimed, outcome.write))
         lost.set()
         if then == "cancelled":  # R4-F02: the one wait cancelled, the write-back over while the lock is still held
-            ended = (holder.execute(CANCEL_WAITING).fetchall(), written.join(10), written.is_alive())
-            assert ended == ([(True,)], None, False)
+            cancelled = holder.execute(CANCEL_WAITING).fetchall()
+            written.join(10)
+            assert (cancelled, written.is_alive()) == ([(True,)], False)
     assert came_to(written.finish) == "LeaseLost"
     assert sqlstate_behind(written.error) == {"let go": None, "cancelled": "57014"}[then]
     assert (job_of(saver)[0], versions(saver), article_of(saver, ingestion)[1:3]) == ("running", [], ("partial", None))
@@ -1210,9 +1211,11 @@ def test_a_last_attempt_whose_write_back_raised_once_the_lease_was_lost_is_left_
             held_behind(saver, holder)
             events[0].set()  # the worker's own event: its heartbeat finds the lease lost
             # R4-F02: the one wait cancelled, the worker over while the lock is still held
-            ended.append((holder.execute(CANCEL_WAITING).fetchall(), conversion.join(10), conversion.is_alive()))
+            cancelled = holder.execute(CANCEL_WAITING).fetchall()
+            conversion.join(10)
+            ended.append((cancelled, conversion.is_alive()))
         conversion.finish()
-        assert ended == [("LeaseLost", "57014"), ([(True,)], None, False)]
+        assert ended == [("LeaseLost", "57014"), ([(True,)], False)]
     assert (job_of(saver)[:3], whole(saver, resource)) == (("running", 3, None), left)
 
 
