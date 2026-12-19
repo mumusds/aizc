@@ -436,3 +436,67 @@
 | 修复后 `mutants-0cc55888.log` | `2e23ed8d6223b4e05afb4a28dc115b5bdf468bcf548224e0126668385814016c` |
 
 数据：本轮高、中级 3 条（前五轮 6、4、4、3、2 条），比上一轮多 1 条，但没有连续两轮不减少，不停审，审第 7 轮。误报 0 条，修复带进来的新问题 0 条；3 条都是测试缺口，产品代码没有改。
+
+### 第 7 轮（受审 `70a8a629`）：0 高 3 中 0 低，不通过；停审，转收口复核
+
+审核者 Codex `gpt-6.3-astra`，推理 xhigh。`review.json` 的 SHA-256 是 `8678abf6840547aedee6b48f0324086d26ac091732d2a9fb9d93cb2f4e3156da`，`codex.log` 的是 `bd40e77c70aaef9d5a2eb4beab9f7895bc86b30b8d169d3961900edc538616f6`，副本都在 `reports/runtime/t006s8-port/r7-review/`。
+
+3 条逐条核实，都成立。
+
+| 编号 | 级别 | 意见 | 处理 |
+| --- | --- | --- | --- |
+| R7-01 | 中 | 令牌只读过唯一的当前版本，带 `version_id` 的令牌请求都在 Markdown 那里先回了 422；也没有令牌读别的工作区的资源 | 已修复，在令牌的用例里：<br>- 只有 `resource:read` 的令牌按 `version_id` 读回另一版，整份比较；<br>- 别的工作区的令牌读这个资源、读这个版本，回的 404 与会话读没有的资源时一样，不缓存。 |
+| R7-02 | 中 | 读不写东西的用例用的文章都不在待看里，读时把待看标成已看、或者清掉待看也看不出（D08：`read_later_at` 与 `read_later_done_at`） | 已修复：<br>- 文章用 `options.read_later` 存入，先确认它在待看、没看完；<br>- 读当前版本、读另一版，每读一次都核对资源整行、各版本与审计事件不变。 |
+| R7-03 | 中 | 存入地址与来源地址总是同一个，把文档的 `source.url` 换成 `resources.original_url` 也看不出 | 已修复：新用例存入一个会跳转的地址，先确认版本的 `source.url` 是跳转后的地址（ADR-058 第 4 条：WARC-Target-URI），与 `original_url` 不同，再整份读回。 |
+
+R7-03 的建议还提到另可让旧版本的语言或来源与当前版本不同。原先的另一版只改了标题和段落，语言与来源都与当前版本相同：读指定版本时混进当前版本的语言或来源，比较看不出。这一点也采纳了：测试写下的另一版换成别的语言（`en`）和别的采集时间（`source.captured_at`），并断言两者都与当前版本不同。
+
+修复提交，都只改测试（`tests/security/test_content_api.py`，35 个用例）：
+- `ec709c40`：R7-01 至 R7-03；
+- `6a88936f`：R7-03 的另一点。
+
+**检查**，两个提交的树上都通过：
+- 35 个用例（`-W error`）；
+- 不带路径的 mypy、ruff、format。
+
+**变异测试**，判定同上。本轮 6 个变异体：
+- 令牌的请求不看 `version_id`；
+- 令牌的 404 不带 `no-store`；
+- 令牌的 404 换一句话；
+- 读时把待看的文章标成已看；
+- 读时把文章移出待看；
+- 文档的 `source.url` 换成存入的地址。
+
+R7-03 的另一点另有 2 个变异体（名单 `mutants-t006s8-r7b.py`）：指定版本时，语言或来源取自当前版本。
+
+| 运行 | 结果 |
+| --- | --- |
+| 修复前：本轮 6 个单独跑，测试是 `70a8a629` 的（分离的检出） | 6 个都存活，三条意见都由此得到证实 |
+| 修复后：`ec709c40` 上 15 + 11 + 5 + 5 + 5 + 4 + 5 + 6，共 56 个 | 全部因断言失败被杀死 |
+| 另一点修复前：那 2 个单独跑，测试是 `ec709c40` 的（分离的检出） | 2 个都存活，这一点由此得到证实 |
+| 另一点修复后：`6a88936f` 上 56 + 2，共 58 个 | 全部因断言失败被杀死 |
+
+| 文件 | SHA-256 |
+| --- | --- |
+| `r7-tests.out` | `b21004cae7204b614bc8d09352f508b645cfb9dd9d63c754161c1fe8bb55ec8c` |
+| `r7-lint-mypy.out` | `4c4a665426bd7e2c31c03fe0525ff1f36866379468f399322f0e59d63cd7d4f7` |
+| `r7-lint-ruff.out` | `82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18` |
+| `r7-lint-format.out` | `964318833f36fc4b46ef2579d502bee6dacc9e35a11a75f619e781887df03cb9` |
+| 名单 `mutants-t006s8-r7.py` | `c4cf1a062ce17a079e5ae5a04af5ac0c8135ae708219ece0a43669d1a2d13a47` |
+| 运行脚本 `mutants-judged-9.py` | `6025cbab69c97b38ecfaae089ae6968b8211b7394e339ed5c428a8ab7bf99c2f` |
+| 修复前 `mutants-r7-before-70a8a629.log` | `c41b8f097a90dbb6bb8a4f679f500a760436b3c7839e13bccb885411ed5f8f26` |
+| 修复后 `mutants-ec709c40.log` | `0a14bf107428df4cfb9a178d143669bb0b48ccf3cb1842be9a9aee0ad1851ce0` |
+| `r7b-tests.out` | `4cb3a0c5d415d9abfa7313f5cb07211b43dee125df7848ab6b59affe593a8483` |
+| `r7b-lint-mypy.out` | `4c4a665426bd7e2c31c03fe0525ff1f36866379468f399322f0e59d63cd7d4f7` |
+| `r7b-lint-ruff.out` | `82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18` |
+| `r7b-lint-format.out` | `964318833f36fc4b46ef2579d502bee6dacc9e35a11a75f619e781887df03cb9` |
+| 名单 `mutants-t006s8-r7b.py` | `c35f9ceb25577356b3aab04a7ca3fe5fb137fed263bcb9f534aababbdd2b1369` |
+| 运行脚本 `mutants-judged-10.py` | `2686ccdfed8d7a8d7764ad11818d3e8470029a93fe9bafedabdd698672deccf7` |
+| 另一点修复前 `mutants-r7b-before-ec709c40.log` | `bb3e57d276c9a9fae8733086690ba7b10676cb41de997e99d14faf21392b8093` |
+| 另一点修复后 `mutants-6a88936f.log` | `9b443de14cfd6fe6695acef929d5b7f0a1304e82ce07567499c5287bedecda0c` |
+
+数据：本轮高、中级 3 条（前六轮 6、4、4、3、2、3 条）。第 7 轮 ≥ 第 6 轮 ≥ 第 5 轮（3 ≥ 3 ≥ 2），连续两轮没有减少，按审核规则第 5 条停审：不做第 8 轮，对本轮修复（`70a8a629..HEAD`）做一次收口复核。误报 0 条，修复带进来的新问题 0 条；3 条都是测试缺口，产品代码没有改。
+
+**后续待办**（第 7 轮的 follow_ups，与前几轮相同）：
+- R006 完成时确认 G3 的集成证据覆盖原站失效后读正文；本片的用例由 G6 跑。
+- Markdown 导出交付时换掉临时的 422 验收；同名查询参数重复时怎么处理，仍待统一约定。
