@@ -5,6 +5,7 @@ conversion that fails leaves the article failed, its Markdown kept."""
 
 import hashlib
 import threading
+import time
 import uuid
 from collections.abc import Callable
 from datetime import UTC, timedelta
@@ -12,8 +13,8 @@ from typing import Any
 
 import pytest
 from fastapi import FastAPI
-from sqlalchemy import Engine
-from test_cancel_retry_api import behind
+from sqlalchemy import Connection, Engine, event
+from test_cancel_retry_api import Background, behind, blockers, waiting
 from test_fetch_job import admin_job, alone, config, dns, engine, saver, site, sites
 from test_generated_content_api import MARKDOWN, TITLE, Agent, accepted, article
 from test_ingestions_api import Saver
@@ -86,6 +87,15 @@ def counted(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 
 def unused(entry: str, data: bytes, wall_s: float) -> Any:
     raise AssertionError("the Markdown converted again")
+
+
+def came_to(call: Callable[[], Any]) -> str:
+    """What the call came to, as a value: the name of the exception it raised, whatever it is, else 'returned'."""
+    try:
+        call()
+    except Exception as error:
+        return type(error).__name__
+    return "returned"
 
 
 def raised(call: Callable[[], Any], kind: type[BaseException]) -> str:
@@ -251,21 +261,22 @@ def user_version(saver: Saver, resource: Any) -> None:
     admin(saver, USER_VERSION, resource)
 
 
+NO_LONGER_GENERATED = "UPDATE resources SET source_kind = 'manual' WHERE id = %s"
+NO_LONGER_AN_ARTICLE = "UPDATE resources SET type = 'website', subtype = 'bookmark' WHERE id = %s"
+WHOLE = "SELECT to_jsonb(r) FROM resources r WHERE id = %s"
+
+
 def no_longer_generated(saver: Saver, resource: Any) -> None:
-    admin(saver, "UPDATE resources SET source_kind = 'manual' WHERE id = %s", resource)
+    admin(saver, NO_LONGER_GENERATED, resource)
 
 
 def no_longer_an_article(saver: Saver, resource: Any) -> None:
-    admin(saver, "UPDATE resources SET type = 'website', subtype = 'bookmark' WHERE id = %s", resource)
+    admin(saver, NO_LONGER_AN_ARTICLE, resource)
 
 
-def resource_row(saver: Saver, resource: Any) -> list[tuple[Any, ...]]:
-    """The resource as it stands (none once it is gone): type, source kind, state, current version, revision, time."""
-    return saver.rows(
-        """SELECT type, source_kind, processing_state, current_version_id, revision, updated_at FROM resources
-           WHERE id = %s""",
-        resource,
-    )
+def whole(saver: Saver, resource: Any) -> list[dict[str, Any]]:
+    """The resource's whole row as the database has it (R3-F05: every column), none once it is gone."""
+    return [row[0] for row in saver.rows(WHOLE, resource)]
 
 
 def another_state(saver: Saver, resource: Any) -> None:
@@ -294,11 +305,11 @@ def test_an_article_that_no_longer_wants_its_body_is_not_converted(
     run(converts_run=0)
     resource = article_of(saver, ingestion)[0]
     change(saver, resource)
-    before = (versions(saver), resource_row(saver, resource))
+    before = (versions(saver), whole(saver, resource))
     calls = counted(monkeypatch)
     run()
     assert job_of(saver)[:3] == ("succeeded", 1, None)
-    assert (calls, versions(saver), resource_row(saver, resource)) == ([], *before)
+    assert (calls, versions(saver), whole(saver, resource)) == ([], *before)
 
 
 def test_an_article_in_the_trash_is_converted(saver: Saver, agent: Agent, run: Callable[..., None]) -> None:
@@ -310,40 +321,62 @@ def test_an_article_in_the_trash_is_converted(saver: Saver, agent: Agent, run: C
     assert article_of(saver, ingestion)[1] == "ready" and len(versions(saver)) == 1
 
 
+@pytest.mark.parametrize(
+    "change",
+    [user_version, no_longer_generated, no_longer_an_article],
+    ids=["a version made", "no longer generated", "no longer an article"],
+)
 def test_an_article_changed_while_its_markdown_was_converted_gets_no_version(
-    saver: Saver, agent: Agent, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+    saver: Saver,
+    agent: Agent,
+    run: Callable[..., None],
+    monkeypatch: pytest.MonkeyPatch,
+    change: Callable[[Saver, Any], None],
 ) -> None:
+    """R3-F06: while the child converts, the article gets a version, stops being a generated one, or stops being an
+    article: the write-back, under the article's lock, finds it no longer wants its body: no version is written, the
+    job succeeds, the article's whole row as the change left it."""
     ingestion = save(agent)
     run(converts_run=0)
     resource = article_of(saver, ingestion)[0]
-    real = sandbox.run
+    real, left = sandbox.run, []
 
     def meanwhile(entry: str, data: bytes, wall_s: float) -> Any:
-        user_version(saver, resource)
+        change(saver, resource)
+        left.extend(whole(saver, resource))
         return real(entry, data, wall_s)
 
     monkeypatch.setattr(sandbox, "run", meanwhile)
     run()
-    assert job_of(saver)[0] == "succeeded"
-    assert [row[1] for row in versions(saver)] == ["user"]
+    assert job_of(saver)[:3] == ("succeeded", 1, None)
+    assert [row[1] for row in versions(saver)] == (["user"] if change is user_version else [])
+    assert (len(left), whole(saver, resource)) == (1, left)
 
 
-def test_the_write_back_checks_the_article_under_its_lock(saver: Saver, agent: Agent, run: Callable[..., None]) -> None:
-    """R1-F08: another transaction holds the article's row and gives it a version; the write-back waits for it (FOR
-    UPDATE), then reads it as committed: no version of its own. Read without the lock, the write-back would see the
-    article with no version, and make its own current once the other committed."""
+@pytest.mark.parametrize(
+    "change",
+    [USER_VERSION, NO_LONGER_GENERATED, NO_LONGER_AN_ARTICLE],
+    ids=["a version", "not generated", "not an article"],
+)
+def test_the_write_back_checks_the_article_under_its_lock(
+    saver: Saver, agent: Agent, run: Callable[..., None], change: str
+) -> None:
+    """R1-F08, R3-F06: another transaction holds the article's row and gives it a version (or makes it no longer a
+    generated article, or no longer an article); the write-back waits for it (FOR UPDATE), then reads it as committed:
+    no version of its own, the job succeeds, the article's whole row as the other left it. Read without the lock, the
+    write-back would see the article as it was, and make its own version current once the other committed."""
     ingestion = save(agent)
     run(converts_run=0)
-    resource, _, _, revision, *_ = article_of(saver, ingestion)
+    resource = article_of(saver, ingestion)[0]
     with saver.db.admin() as holder, holder.transaction():
         holder.execute("SELECT 1 FROM resources WHERE id = %s FOR UPDATE", (resource,))
-        holder.execute(USER_VERSION, (resource,))
+        holder.execute(change, (resource,))
+        left = [row[0] for row in holder.execute(WHOLE, (resource,)).fetchall()]
         conversion = behind(saver, holder, lambda: run(converts_run=1))
     conversion.finish()
     assert job_of(saver)[:3] == ("succeeded", 1, None)
-    assert [row[1] for row in versions(saver)] == ["user"]
-    ((user, *_),) = versions(saver)
-    assert article_of(saver, ingestion)[1:4] == ("partial", user, revision)
+    assert [row[1] for row in versions(saver)] == (["user"] if change == USER_VERSION else [])
+    assert (len(left), whole(saver, resource)) == (1, left)
 
 
 DEEP = ">" * 100 + " 太深"
@@ -424,13 +457,14 @@ def test_the_last_lease_run_out_fails_only_a_generated_article_with_no_version(
 ) -> None:
     """R1-F04, R1-F12: the job's last lease run out, the reaper fails it (lease_expired), and the article with it while
     it is still a partial generated article with no version; one changed meanwhile (R2-F06: a version made current,
-    no longer generated, no longer an article, no longer partial) is left as it is, its whole row."""
+    no longer generated, no longer an article, no longer partial) is left as it is, its whole row (R3-F05: every
+    column); the one failed keeps the rest of its row."""
     ingestion = save(agent)
     run(converts_run=0)
     resource = article_of(saver, ingestion)[0]
     if change is not None:
         change(saver, resource)
-    left = resource_row(saver, resource)
+    (left,) = whole(saver, resource)
     ws = uuid.UUID(str(saver.account.workspace_id))
     claimed = jobs.claim(engine, ws, [markdowning.MARKDOWN])
     assert claimed is not None
@@ -438,10 +472,13 @@ def test_the_last_lease_run_out_fails_only_a_generated_article_with_no_version(
           claimed.id)  # fmt: skip
     jobs.reap(engine, ws)
     assert (job_of(saver)[0], job_of(saver)[2]) == ("failed", jobs.LEASE_EXPIRED)
-    if change is None:
-        assert resource_row(saver, resource)[0][2:4] == ("failed", None)
+    (now,) = whole(saver, resource)
+    if change is None:  # failed, its time taken anew: the rest of its row as it was
+        rest = {key for key in left if key not in ("processing_state", "updated_at")}
+        assert (now["processing_state"], now["updated_at"] != left["updated_at"]) == ("failed", True)
+        assert {key: now[key] for key in rest} == {key: left[key] for key in rest}
     else:
-        assert resource_row(saver, resource) == left
+        assert now == left
 
 
 @pytest.mark.parametrize(
@@ -481,22 +518,23 @@ def test_a_failed_conversion_leaves_an_article_changed_meanwhile_as_it_is(
     change: Callable[[Saver, Any], None],
 ) -> None:
     """R1-F04: while the child ran, the article got a body, stopped being a generated article, or (R2-F06) left the
-    partial state; the conversion that fails leaves it as the change did, not failed: it is no longer the job's to
-    fail."""
+    partial state; the conversion that fails leaves it as the change did (R3-F05: its whole row), not failed: it is no
+    longer the job's to fail."""
     ingestion = save(agent, markdown=DEEP)
     run(converts_run=0)
     resource = article_of(saver, ingestion)[0]
-    real = sandbox.run
+    real, left = sandbox.run, []
 
     def meanwhile(entry: str, data: bytes, wall_s: float) -> Any:
         change(saver, resource)
+        left.extend(whole(saver, resource))
         return real(entry, data, wall_s)
 
     monkeypatch.setattr(sandbox, "run", meanwhile)
     run()
     assert job_of(saver)[:3] == ("failed", 1, "AST_LIMIT_EXCEEDED")
-    assert resource_row(saver, resource)[0][2] == ("processing" if change is another_state else "partial")
     assert [row[1] for row in versions(saver)] == (["user"] if change is user_version else [])
+    assert (len(left), whole(saver, resource)) == (1, left)  # R3-F05: its whole row
 
 
 def rehashed(block: dict[str, Any], **fields: Any) -> None:
@@ -830,11 +868,11 @@ def test_a_lease_lost_anywhere_in_the_attempt_writes_nothing(
             real_scope(conn, ws)
 
         monkeypatch.setattr(markdowning, "_scope", scope)
-    before = (versions(saver), resource_row(saver, resource))
+    before = (versions(saver), whole(saver, resource))
     claimed = jobs.claim(engine, saver.account.workspace_id, [markdowning.MARKDOWN])
     assert claimed is not None
     assert type(markdowning.run(engine, claimed, lost)).__name__ == "Drop"
-    assert (versions(saver), resource_row(saver, resource)) == before
+    assert (versions(saver), whole(saver, resource)) == before
 
 
 def test_an_attempt_that_raised_once_the_lease_was_lost_writes_nothing(
@@ -881,16 +919,24 @@ def test_an_unsafe_role_found_is_raised_though_the_lease_was_lost(
     assert raised(lambda: markdowning.run(engine, claimed, lost), RuntimeRoleError) == "RuntimeRoleError"
 
 
+# The waits of other backends behind this one's locks cancelled (as a lock or statement timeout would end them).
+CANCEL_WAITING = """SELECT pg_cancel_backend(pid) FROM pg_stat_activity
+                    WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid))"""
+
+
+@pytest.mark.parametrize("then", ["let go", "cancelled"])
 @pytest.mark.parametrize(
     ("comes_to", "waits_for"), [("a version", "resources"), ("a version", "jobs"), ("no version", "jobs")]
 )
 def test_a_lease_lost_while_the_write_back_waited_writes_nothing(
-    saver: Saver, agent: Agent, run: Callable[..., None], engine: Engine, comes_to: str, waits_for: str
+    saver: Saver, agent: Agent, run: Callable[..., None], engine: Engine, comes_to: str, waits_for: str, then: str
 ) -> None:
     """R1-F01: the attempt came to a version, or to none (the article no longer a generated one); its write-back
     waits for a row another transaction holds (the article's, or the job's, which the write-back takes last), and
     the heartbeat finds the lease lost meanwhile: under the locks it waited for, the write-back sees it and rolls
-    back (LeaseLost), the job and the article as the database has them."""
+    back (LeaseLost), the job and the article as the database has them. R3-F01: its wait ended by an error instead
+    (cancelled), the write-back raises LeaseLost all the same, the one with nothing to write too: not an error the
+    worker would write as handler_error."""
     ingestion = save(agent)
     run(converts_run=0)
     resource = article_of(saver, ingestion)[0]
@@ -909,7 +955,10 @@ def test_a_lease_lost_while_the_write_back_waited_writes_nothing(
         holder.execute(lock[0], (lock[1],))
         written = behind(saver, holder, lambda: jobs.complete(engine, claimed, outcome.write))
         lost.set()
-    assert raised(written.finish, jobs.LeaseLost) == "LeaseLost"
+        if then == "cancelled":
+            holder.execute(CANCEL_WAITING)
+            written.join(10)
+    assert came_to(written.finish) == "LeaseLost"
     assert (job_of(saver)[0], versions(saver), article_of(saver, ingestion)[1:3]) == ("running", [], ("partial", None))
 
 
@@ -963,6 +1012,68 @@ def test_a_write_back_that_raised_once_the_lease_was_lost_writes_nothing(
         events[0].set()  # the worker's own event: its heartbeat finds the lease lost
     conversion.finish()
     assert (job_of(saver)[:3], article_of(saver, ingestion)[1:3]) == (("running", 3, None), ("partial", None))
+
+
+def held_behind(saver: Saver, holder: Any) -> None:
+    """Once a backend waits on a lock the holder's connection has."""
+    holder_pid = int(holder.execute("SELECT pg_backend_pid()").fetchone()[0])
+    deadline = time.monotonic() + 10
+    while not any(holder_pid in blockers(saver, pid) for pid in waiting(saver)):
+        assert time.monotonic() < deadline, "the write-back never waited"
+        time.sleep(0.05)
+
+
+@pytest.mark.parametrize("raising", ["taking the job's row, nothing to write", "a write-back of no check of its own"])
+def test_a_last_attempt_whose_write_back_raised_once_the_lease_was_lost_is_left_running(
+    saver: Saver, agent: Agent, run: Callable[..., None], engine: Engine, raising: str
+) -> None:
+    """R3-F01: at the job's last attempt the heartbeat finds the lease lost (the database still holds it), and the
+    write-back then raises: the Markdown one with nothing to write (the article no longer a generated one), its wait
+    for the job's row ended by an error (cancelled, as a timeout would end it); or one that checks nothing itself
+    (any job's: the worker's own check, which also covers an error before the write-back's function is called). The
+    worker writes nothing: the job is left running, with no error code, for the reaper; the article as it was."""
+    ingestion = save(agent)
+    run(converts_run=0)
+    resource = article_of(saver, ingestion)[0]
+    no_longer_generated(saver, resource)
+    left = whole(saver, resource)
+    admin(saver, "UPDATE jobs SET attempt = max_attempts - 1 WHERE workspace_id = %s AND type = 'markdown'",
+          saver.account.workspace_id)  # fmt: skip
+    events: list[threading.Event] = []
+    ran, taken = threading.Event(), threading.Event()
+
+    def unchecked(lost: threading.Event) -> Callable[[jobs.Writes], None]:
+        def write(w: jobs.Writes) -> None:
+            lost.set()  # the heartbeat finds the lease lost as the write-back runs
+            raise RuntimeError("raised once the lease was lost")
+
+        return write
+
+    def handled(claimed: jobs.Claimed, lost: threading.Event) -> worker.Outcome:
+        events.append(lost)
+        outcome = markdowning.run(engine, claimed, lost)
+        if raising != "taking the job's row, nothing to write":
+            return worker.Done(write=unchecked(lost))
+        ran.set()
+        taken.wait(10)  # the job's row held by then
+        return outcome
+
+    handlers = {markdowning.MARKDOWN: worker.Handler(handled)}
+    if raising != "taking the job's row, nothing to write":
+        worker.cycle(engine, handlers, timedelta(seconds=30))
+    else:
+        conversion = Background(lambda: worker.cycle(engine, handlers, timedelta(seconds=30)))
+        assert ran.wait(10)
+        with saver.db.admin() as holder, holder.transaction():
+            holder.execute("SELECT 1 FROM jobs WHERE workspace_id = %s AND type = 'markdown' FOR UPDATE",
+                           (saver.account.workspace_id,))  # fmt: skip
+            taken.set()
+            held_behind(saver, holder)
+            events[0].set()  # the worker's own event: its heartbeat finds the lease lost
+            holder.execute(CANCEL_WAITING)
+            conversion.join(10)
+        conversion.finish()
+    assert (job_of(saver)[:3], whole(saver, resource)) == (("running", 3, None), left)
 
 
 OTHER_VERSION = """INSERT INTO content_versions(workspace_id, resource_id, canonical_ast, content_hash, source_hash,
@@ -1060,27 +1171,96 @@ def test_the_article_and_its_markdown_job_are_made_in_one_transaction(
     assert made == [(0, 0)]
 
 
-HELD = """SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid = l.relation
-          WHERE l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
-            AND c.relname IN ('resources', 'ingestions', 'content_versions') AND l.pid <> pg_backend_pid()"""
-
-
 def test_the_markdown_is_converted_outside_any_transaction(
-    saver: Saver, agent: Agent, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+    saver: Saver, agent: Agent, run: Callable[..., None], engine: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """R2-F04: ADR-066 point 2: the child converts the Markdown outside any transaction: as it is started, no session
-    holds a lock on the tables the attempt read (a transaction still open would hold one on each it read)."""
+    """R2-F04, R3-F04: ADR-066 point 2: the child converts the Markdown outside any transaction: as it is started, the
+    thread that runs the attempt has none open on the worker's engine (its transactions counted by the engine's own
+    events, by thread: begun, less committed or rolled back), the read's ended and no other begun."""
     save(agent)
     run(converts_run=0)
+    begun: dict[threading.Thread, int] = {}
     held: list[int] = []
+
+    def began(conn: Connection) -> None:
+        begun[threading.current_thread()] = begun.get(threading.current_thread(), 0) + 1
+
+    def ended(conn: Connection) -> None:
+        begun[threading.current_thread()] = begun.get(threading.current_thread(), 0) - 1
+
     real = sandbox.run
 
     def seen(entry: str, data: bytes, wall_s: float) -> Any:
-        with saver.db.admin() as su:
-            row = su.execute(HELD).fetchone()
-        held.append(-1 if row is None else int(row[0]))
+        held.append(begun.get(threading.current_thread(), 0))
         return real(entry, data, wall_s)
 
     monkeypatch.setattr(sandbox, "run", seen)
-    run()
+    listened = (("begin", began), ("commit", ended), ("rollback", ended))
+    for name, listener in listened:
+        event.listen(engine, name, listener)
+    try:
+        run()
+    finally:
+        for name, listener in listened:
+            event.remove(engine, name, listener)
     assert (held, job_of(saver)[:3]) == ([0], ("succeeded", 1, None))
+
+
+def test_a_save_rolled_back_after_its_markdown_job_was_queued_leaves_neither(
+    saver: Saver, agent: Agent, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R3-F03: ADR-066 point 1, the other way round: the job queued for real (the queue returned), the save's
+    write-back then rolls back at its last check before COMMIT (a fault for this test, once): neither the article nor
+    its job is there; and at that point another connection does not see the job (one that did could be taken by
+    another worker while the article cannot be seen, and left behind by the rollback)."""
+    ws = saver.account.workspace_id
+    made = """SELECT (SELECT count(*) FROM resources WHERE workspace_id = %s AND source_kind = 'ai_generated'),
+                     (SELECT count(*) FROM jobs WHERE workspace_id = %s AND type = 'markdown')"""
+    real, seen = worker._before_commit, list[tuple[Any, ...]]()
+
+    def faulted_once(deadline: float) -> jobs.BeforeCommit:
+        check = real(deadline)
+
+        def checked() -> None:
+            check()
+            if not seen:
+                seen.extend(saver.rows(made, ws, ws))  # another connection's
+                raise RuntimeError("a fault for this test, as the save commits")
+
+        return checked
+
+    monkeypatch.setattr(worker, "_before_commit", faulted_once)
+    save(agent)
+    run(converts_run=0)
+    ((state, error),) = saver.rows("SELECT state, error_code FROM jobs WHERE workspace_id = %s", ws)
+    assert (seen, saver.rows(made, ws, ws), state, error) == ([(0, 0)], [(0, 0)], "retry_wait", worker.HANDLER_ERROR)
+
+
+def test_two_saves_of_the_same_markdown_each_get_a_version_of_their_own(
+    saver: Saver, agent: Agent, run: Callable[..., None]
+) -> None:
+    """R3-F02: ADR-039: two saves of the same generated Markdown (other titles, other producers) make two articles;
+    each job makes its own article's version: the version of the same Markdown, parser and pipeline is looked for in
+    its own article only (another article's is not its own, and could not be its current version). Both jobs succeed,
+    each article ready with a version of its own, its save's title and producer."""
+    saved = [
+        save(agent, title=title, producer=producer)
+        for title, producer in (("第一篇", "a-model"), ("第二篇", "b-model"))
+    ]
+    run()
+    jobs_left = saver.rows(
+        "SELECT state, attempt, error_code FROM jobs WHERE workspace_id = %s AND type = 'markdown'",
+        saver.account.workspace_id,
+    )
+    made = []
+    for ingestion in saved:
+        resource, state, current, *_ = article_of(saver, ingestion)
+        (version,) = saver.rows(
+            """SELECT resource_id, canonical_ast->>'title', canonical_ast->'source'->>'author' FROM content_versions
+               WHERE id = %s""",
+            current,
+        )
+        made.append((state, version[0] == resource, version[1:]))  # its own article's
+    assert jobs_left == [("succeeded", 1, None)] * 2
+    assert made == [("ready", True, ("第一篇", "a-model")), ("ready", True, ("第二篇", "b-model"))]
+    assert len(versions(saver)) == 2

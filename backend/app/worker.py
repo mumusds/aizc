@@ -47,8 +47,9 @@ the reaper's wait (an AI probe's result on its entry): the next round ends it (j
 
 The handler returns what happened (Done, Retry, Fail, Block), or Drop to write nothing back; the write-back refuses the
 others with LeaseLost when the lease is no longer this worker's. An exception from the handler, or from the write-back
-it supplied (rolled back by then), is a retryable failure with error_code handler_error. If even that cannot be written,
-the lease runs out. Only job ids, codes and exception type names are logged.
+it supplied (rolled back by then), is a retryable failure with error_code handler_error, unless the attempt's heartbeat
+has found its lease lost (the `lost` event; ADR-058 point 4, ADR-066 R3-F01): then nothing is written. If even that
+cannot be written, the lease runs out. Only job ids, codes and exception type names are logged.
 
 Stop signals (SIGTERM, SIGINT) are blocked before any thread starts and never caught by a signal handler (a handler
 that logs can interrupt a log write and fail; see tests/unit/test_cli.py). The worker checks for one before each
@@ -367,7 +368,12 @@ def _write(engine: Engine, job: jobs.Claimed, outcome: Done | Retry | Fail | Blo
 
 
 def _write_back(
-    engine: Engine, job: jobs.Claimed, outcome: Outcome | Exception, deadline: float, keeps_outcome: bool = False
+    engine: Engine,
+    job: jobs.Claimed,
+    outcome: Outcome | Exception,
+    deadline: float,
+    lost: threading.Event,
+    keeps_outcome: bool = False,
 ) -> None:
     if _Fatal.found.is_set():
         log.info("job %s: the database role is unsafe, result dropped", job.id)
@@ -393,6 +399,9 @@ def _write_back(
                     raise
                 except Exception as again:
                     log.warning("job %s: it raised %s again; its lease will run out", job.id, type(again).__name__)
+                return
+            if lost.is_set():  # the lease may be someone else's: nothing written (R3-F01)
+                log.info("job %s: lease lost, %s dropped", job.id, type(exc).__name__)
                 return
             # the handler, or its write-back (rolled back), or the database: record it if we can
             log.warning("job %s: handler raised %s", job.id, type(exc).__name__)
@@ -443,7 +452,7 @@ def run_job(
             late.set()
             log.warning("job %s: handler finished past its step time, result dropped", job.id)
             return
-        _write_back(engine, job, outcome, deadline, handler.keeps_outcome)
+        _write_back(engine, job, outcome, deadline, beat.lost, handler.keeps_outcome)
 
     renewing = threading.Thread(target=beat.beat, name=f"lease-{job.id}", daemon=True)
     watching = threading.Thread(target=beat.watch, name=f"watch-{job.id}", daemon=True)
