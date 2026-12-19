@@ -192,3 +192,48 @@
 | 日志 `mutants-c62ed10c.log` | `e9df573f62ce3a09d970534aecf434bfcf0449b912100fcc9765bde9340edb23` |
 
 数据：本轮高、中级 6 条，误报 0 条，修复带进来的新问题 0 条。
+
+### 第 2 轮（受审 `4bed0029`）：0 高 4 中 0 低，不通过
+
+审核者 Codex `gpt-6.3-astra`，推理 xhigh。`review.json` 的 SHA-256 是 `29491ded1328dd43cce24d0c11a6b897e34d1d153889e240c93caafb5f0ee015`，`codex.log` 的是 `f19fc162117709242e14341078d513f83b12bf5c8035ae577984631f2edda9e9`，副本都在 `reports/runtime/t006s8-port/r2-review/`。
+
+4 条都是测试缺陷，逐条核实，都成立。
+
+| 编号 | 级别 | 意见 | 处理 |
+| --- | --- | --- | --- |
+| R2-01 | 中 | 另写的版本改了段落却留着旧的块哈希，版本哈希是 64 个 `d`，通不过 `canonical.checked`；读历史版本时沿用当前版本的块哈希也看不出 | 已修复：重算改过的段落的块哈希（与原来的不同），整份 `canonical.checked`，版本哈希是 `canonical.document_hash`。 |
+| R2-02 | 中 | 没有测“资源不指向当前版本、但留着版本”时指定版本的读 | 已修复：清空 `current_version_id` 以后，指定留着的版本整份读到（带 `no-store`）；不指定时是相同的 404。 |
+| R2-03 | 中 | 去掉查询里的 `r.id = :id`，服务端抛 MultipleResultsFound 进了测试，不是断言 | 已修复：所有的读都经“把服务端错误当作 500 回给它”的客户端，服务端出错时由对回复的断言判定。 |
+| R2-04 | 中 | UUID 的反例 Python 的 UUID 也不收，换成普通 UUID 看不出 | 已修复：<br>- 反例：路径与 `version_id` 各加 32 位不带连字符、花括号、`urn:` 前缀三种写法，期望 422；<br>- 正例：大写带连字符的写法读得到；<br>- 每个探针先按合同里这个参数的 schema（带 format 检查）核对，确认它在合同内还是合同外。 |
+
+修复提交：`de418b40`，只改测试（`tests/security/test_content_api.py`，24 个用例）。
+
+**检查**，`de418b40` 上都通过：
+- `tests/security/test_content_api.py` 24 个通过（`-W error`）；
+- 不带路径的 mypy、ruff、format。
+- 产品代码没有改，`tests/unit` 与 `tests/contract` 沿用第 1 轮在 `c62ed10c` 上的结果。
+
+**变异测试**，判定同上。本轮 5 个变异体：
+- 指定版本配上当前版本的块哈希；
+- 只读指向当前版本的资源；
+- 查询不写资源号；
+- 路径的 `id` 用普通 UUID；
+- `version_id` 用普通 UUID。
+
+| 运行 | 结果 |
+| --- | --- |
+| 修复前：本轮名单单独跑，测试是 `4bed0029` 的（分离的检出） | 4 个存活，1 个 INCONCLUSIVE（不写资源号：MultipleResultsFound）。四条意见都由此得到证实。 |
+| 修复后：`de418b40` 上原片 15、第 1 轮 11、本轮 5，共 31 个 | 全部因断言失败被杀死 |
+
+| 文件 | SHA-256 |
+| --- | --- |
+| `r2-tests.out` | `94f39aede78de616848f162242a02dd129c3b977b3c0868d54fcbc8397aa4af2` |
+| `r2-lint-mypy.out` | `4c4a665426bd7e2c31c03fe0525ff1f36866379468f399322f0e59d63cd7d4f7` |
+| `r2-lint-ruff.out` | `82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18` |
+| `r2-lint-format.out` | `964318833f36fc4b46ef2579d502bee6dacc9e35a11a75f619e781887df03cb9` |
+| 名单 `mutants-t006s8-r2.py` | `583e7fc93aa9600f36a6071b7a9a5eba725541e384b3b1aa924801fec180ee97` |
+| 运行脚本 `mutants-judged-4.py` | `d7ed4ec5209f64a596f4c550a7d83a3913c968627ef0d3e056ebb51c4e4911d6` |
+| 修复前 `mutants-r2-before-4bed0029.log` | `cc9b40bb3256070b09a8b1d1ee8614e3c82979d37caae20b582af4aa2c4a5636` |
+| 修复后 `mutants-de418b40.log` | `95b2c0da17b94093986c666001d83179bdaa941a36b8b3831085e48c233768dc` |
+
+数据：本轮高、中级 4 条（上一轮 6 条），误报 0 条，修复带进来的新问题 0 条。
