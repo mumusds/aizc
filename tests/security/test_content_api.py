@@ -51,12 +51,22 @@ def checked(contract: Contract, response: httpx.Response) -> Any:
     declared = op["responses"].get(str(response.status_code)) or op["responses"]["default"]
     ref = declared["content"]["application/json"]["schema"]["$ref"]
     assert response.headers.get("content-type") == "application/json", response.text
-    body = response.json()
+    try:
+        body = response.json()
+    except ValueError as error:  # the contract's body is JSON: a reply that is not is the assertion's failure
+        raise AssertionError(f"not JSON: {response.text!r}") from error
     problems = [
         error.message for error in contract.validator({"$ref": "urn:techvault:openapi" + ref}).iter_errors(body)
     ]
     assert problems == [], problems
     return body
+
+
+def read(contract: Contract, response: httpx.Response) -> Any:
+    """A read that succeeded (ADR-069 point 2): 200, not cached, the contract's ContentDocument; the document."""
+    assert response.status_code == 200, response.text
+    assert response.headers.get("cache-control") == "private, no-store"
+    return checked(contract, response)
 
 
 def takes(contract: Contract, where: str, name: str, value: str) -> bool:
@@ -128,12 +138,8 @@ def test_the_current_version_comes_back_as_the_document_it_holds(
     saver: Saver, site: Site, run: Callable[..., None], contract: Contract
 ) -> None:
     resource, document = made(saver, site, run)
-    response = content(saver, resource)
-    assert response.status_code == 200, response.text
-    assert response.headers.get("content-type") == "application/json"
-    assert response.headers.get("cache-control") == "private, no-store"
-    assert checked(contract, response) == document
-    assert content(saver, resource, format="ast").json() == document
+    assert read(contract, content(saver, resource)) == document
+    assert read(contract, content(saver, resource, format="ast")) == document
 
 
 def test_the_archived_body_is_read_once_the_site_is_gone(
@@ -144,9 +150,7 @@ def test_the_archived_body_is_read_once_the_site_is_gone(
     resource, document = made(saver, site, run)
     site.routes["/a"] = reply(404)
     asked = list(site.requests)
-    response = content(saver, resource)
-    assert response.status_code == 200, response.text
-    assert checked(contract, response) == document
+    assert read(contract, content(saver, resource)) == document
     assert site.requests == asked
 
 
@@ -157,12 +161,9 @@ def test_a_version_asked_for_comes_back_whole_whatever_its_status(
     resource, document = made(saver, site, run)
     other, kept = another_version(saver, resource, document, status)
     assert kept["title"] != document["title"] and kept["blocks"] != document["blocks"]
-    asked = content(saver, resource, version_id=str(other))
-    assert asked.status_code == 200, asked.text
-    assert asked.headers.get("cache-control") == "private, no-store"
-    assert checked(contract, asked) == kept
-    assert content(saver, resource).json() == document  # the current one still
-    assert content(saver, resource, version_id=str(current_of(saver, resource))).json() == document
+    assert read(contract, content(saver, resource, version_id=str(other))) == kept
+    assert read(contract, content(saver, resource)) == document  # the current one still
+    assert read(contract, content(saver, resource, version_id=str(current_of(saver, resource)))) == document
 
 
 @pytest.mark.parametrize("status", ["candidate", "rejected"])
@@ -184,10 +185,7 @@ def test_a_version_kept_by_a_failed_extraction_is_read_when_asked_for(
     assert saver.rows("SELECT processing_state, current_version_id FROM resources WHERE id = %s", resource) == [
         ("failed", None)
     ]
-    asked = content(saver, resource, version_id=str(kept))
-    assert asked.status_code == 200, asked.text
-    assert asked.headers.get("cache-control") == "private, no-store"
-    assert checked(contract, asked) == document
+    assert read(contract, content(saver, resource, version_id=str(kept))) == document
     assert not_found(content(saver, resource), contract) == not_found(content(saver, uuid.uuid4()), contract)
 
 
@@ -199,20 +197,18 @@ def test_an_id_in_capitals_is_the_contract_s_uuid_too(
     resource, document = made(saver, site, run)
     upper, version = str(resource).upper(), str(current_of(saver, resource)).upper()
     assert takes(contract, "path", "id", upper) and takes(contract, "query", "version_id", version)
-    response = content(saver, upper, version_id=version)
-    assert response.status_code == 200, response.text
-    assert response.json() == document
+    assert read(contract, content(saver, upper, version_id=version)) == document
 
 
 def test_with_none_asked_for_the_version_read_is_the_one_the_resource_points_at(
-    saver: Saver, site: Site, run: Callable[..., None]
+    saver: Saver, site: Site, run: Callable[..., None], contract: Contract
 ) -> None:
     """The current version, as resources.current_version_id says: not the first validated one, nor the latest."""
     resource, document = made(saver, site, run)
     middle, kept = another_version(saver, resource, document, "validated", 1)
     another_version(saver, resource, document, "validated", 2)  # the latest
     admin(saver, "UPDATE resources SET current_version_id = %s WHERE id = %s", middle, resource)
-    assert content(saver, resource).json() == kept
+    assert read(contract, content(saver, resource)) == kept
 
 
 def written(saver: Saver, resource: Any) -> list[Any]:
@@ -226,42 +222,52 @@ def written(saver: Saver, resource: Any) -> list[Any]:
     ]
 
 
-def test_a_read_writes_nothing(saver: Saver, site: Site, run: Callable[..., None]) -> None:
+def test_a_read_writes_nothing(saver: Saver, site: Site, run: Callable[..., None], contract: Contract) -> None:
     """ADR-069 point 3: no reading state, no revision, no version or audit event changed by a read."""
     resource, document = made(saver, site, run)
     other, _ = another_version(saver, resource, document)
     before = written(saver, resource)
     assert before[0][0][0]["read_state"] == "unread"
-    assert content(saver, resource).status_code == 200
-    assert content(saver, resource, version_id=str(other)).status_code == 200
+    assert read(contract, content(saver, resource)) == document
+    assert read(contract, content(saver, resource, version_id=str(other)))["title"] == "另一版 1"
     assert written(saver, resource) == before
 
 
+@pytest.mark.parametrize("asked", ["none", "the current one", "another"])
 def test_the_query_keeps_to_the_workspace_given_even_where_row_level_security_does_not_apply(
-    saver: Saver, site: Site, run: Callable[..., None], other: Saver, live_db: LiveDatabase
+    saver: Saver, site: Site, run: Callable[..., None], other: Saver, live_db: LiveDatabase, asked: str
 ) -> None:
-    """ADR-069 point 1: besides row-level security, the query names the workspace. Run as the database's administrator
-    (row-level security does not apply), it finds the version for the resource's own workspace only."""
+    """ADR-069 point 1: besides row-level security, the query names the workspace, for a version asked for or none. Run
+    as the database's administrator (row-level security does not apply), it finds the version for the resource's own
+    workspace only."""
     resource, document = made(saver, site, run)
+    another, kept = another_version(saver, resource, document)
+    version, expected = {
+        "none": (None, document),
+        "the current one": (current_of(saver, resource), document),
+        "another": (another, kept),
+    }[asked]
     unchecked = create_db_engine(live_db.admin_url, check_runtime_role=False, pool_size=1)
     try:
         with unchecked.begin() as conn:
             found = [
                 [
                     row.canonical_ast
-                    for row in conn.execute(reading.VERSION, {"ws": ws, "id": resource, "version": None})
+                    for row in conn.execute(reading.VERSION, {"ws": ws, "id": resource, "version": version})
                 ]
                 for ws in (other.account.workspace_id, saver.account.workspace_id)
             ]
-        assert found == [[], [document]]  # another workspace's: none; its own (the control): the version
+        assert found == [[], [expected]]  # another workspace's: none; its own (the control): the version
     finally:
         unchecked.dispose()
 
 
-def test_a_resource_in_the_trash_reads_as_any_other(saver: Saver, site: Site, run: Callable[..., None]) -> None:
+def test_a_resource_in_the_trash_reads_as_any_other(
+    saver: Saver, site: Site, run: Callable[..., None], contract: Contract
+) -> None:
     resource, document = made(saver, site, run)
     admin(saver, "UPDATE resources SET library_state = 'deleted', deleted_at = now() WHERE id = %s", resource)
-    assert content(saver, resource).json() == document
+    assert read(contract, content(saver, resource)) == document
 
 
 def test_a_token_reads_it_with_resource_read_only(
@@ -280,10 +286,7 @@ def test_a_token_reads_it_with_resource_read_only(
         return bearer(issued.json()["token"])
 
     stranger = as_a_browser_sees_it(browser(live_app))  # no cookie of the saver's
-    read = stranger.get(path, headers=token(["resource:read"]))
-    assert read.status_code == 200, read.text
-    assert read.headers.get("cache-control") == "private, no-store"
-    assert checked(contract, read) == document
+    assert read(contract, stranger.get(path, headers=token(["resource:read"]))) == document
     refused = stranger.get(path, headers=token(["ingest:write", "resource:write"]))
     assert refused.status_code == 403, refused.text
     assert checked(contract, refused)["error"]["code"] == "insufficient_scope"
@@ -328,7 +331,7 @@ def test_none_but_the_caller_s_own_version_is_found_and_all_else_is_the_same_404
     ]
     assert errors == [errors[0]] * 6  # the same reply, saying nothing of which
     assert errors[0]["code"] == "not_found"
-    assert content(saver, resource).json() == document
+    assert read(contract, content(saver, resource)) == document
 
 
 @pytest.mark.parametrize(
