@@ -313,3 +313,219 @@ bcaf65f6d6a7c626ed6cd9b4d992cf2f60808f698b716774d5a4f1d111d85655  t007s13-r3/fix
 dba3389b63372bdea9134b06daa01c13a4c8077d0121fee6374390d8ef502cee  t007s13-r3/fix-check-b73dff75/verify-db.out
 8604b60860d08f72ecd591c79c2f5a6ec7c041be9a77f196bfbf9148cc13598c  t007s13-r3/fix-check-b73dff75/verify-manifest.out
 ```
+
+## 审核第 3 轮：1 高 5 中；6 条都成立并修复（2026-12-19）
+
+审核范围 `c593eda0..05bee656`，模型 gpt-6.3-astra，推理强度 xhigh（`reports/runtime/t007s13-r3/r3-review.json`，启动脚本 `t007s13-r3/t007s13-r3.sh`）。高、中级合计三轮依次是 12、7、6 条，一直在减少，继续审第 4 轮。
+
+**R3-F01｜不必转换时的写回在租约丢了以后抛出，仍被记成 `handler_error`（高）。**
+- **核实：成立。** 文章不必转换时，`_attempt` 直接回 `Done(write=held)`，绕过了第 2 轮加在 `_kept` 里的处理。`held` 在锁到任务的行以后才看租约；等锁期间心跳报告租约丢了，取锁的语句随后抛出（例如等锁被取消），worker 照样记 `handler_error`，最后一次尝试会让任务失败。worker 在进入写回以前设语句时限时抛出的，也是同样的缺口。
+- **修复：**
+  - `markdowning._guarded` 包住这一阶段的每个写回，不必转换的那个也包：租约丢了以后写回抛出的，一律当作租约丢失（`LeaseLost`）；角色不安全的错误照样抛出。`_kept` 改用它。
+  - `worker._write_back` 把处理函数或写回抛出的异常记为 `handler_error` 以前，先看这次尝试的心跳（`lost`）：已经报告租约丢了的，什么也不写，留给回收。这一处对所有任务都生效，同 ADR-058 第 4 条。
+- **用例：**
+  - `test_a_lease_lost_while_the_write_back_waited_writes_nothing` 加参数 `then`：等锁的写回在租约丢了以后，或者等到锁（`let go`），或者等锁被取消（`cancelled`，`pg_cancel_backend`）。两种写回都以 `LeaseLost` 结束，什么也没写。
+  - 新的 `test_a_last_attempt_whose_write_back_raised_once_the_lease_was_lost_is_left_running` 有两种：不必转换的写回等任务的行锁时租约丢了，随后等锁被取消；一个自己什么也不查的写回在租约丢了以后抛出。最后一次尝试里，任务都是 `('running', 3, None)`，文章整行不变。
+
+**R3-F02｜复用版本的用例漏了“属于哪篇文章”这一项（中）。**
+- **核实：成立。** 六种异键的用例都在同一篇文章上改哈希或版本号。从 `markdowning.SAME` 删掉 `resource_id = :resource`，用例照样通过。
+- **用例：** 新的 `test_two_saves_of_the_same_markdown_each_get_a_version_of_their_own`。同一个工作区两次存入同一份 Markdown，标题（第一篇、第二篇）与 `producer` 都不同。两个任务都成功，两篇文章各有自己的当前版本，标题与作者是各自存入的，共两个版本。
+
+**R3-F03｜排任务失败的用例证明不了文章与任务在同一个事务里（中）。**
+- **核实：成立。** 拒绝插入任务的触发器让内外两个事务都回滚。改成在自己的事务里排任务、再把异常往外抛，断言照样通过。
+- **用例：** 新的 `test_a_save_rolled_back_after_its_markdown_job_was_queued_leaves_neither`。排任务成功以后、存入的写回提交以前（`worker._before_commit`），注入一次故障。
+  - 故障以前，另一个连接看不到文章和任务（`[(0, 0)]`）；回滚以后也一样都没有。
+  - 存入任务照常进入 `retry_wait`，错误码 `handler_error`。
+
+**R3-F04｜三张表的锁数证明不了转换时没有打开的事务（中）。**
+- **核实：成立。** 另开一个事务包住转换、但不碰那三张表，锁数仍是 0；别的会话碰那几张表，正确的实现反而失败。
+- **用例：** 重写 `test_the_markdown_is_converted_outside_any_transaction`。在 worker 的引擎上按线程记录事务事件（`begin`、`commit`、`rollback`），交给子进程时，执行这次尝试的线程没有进行中的事务（`held == [0]`）。
+
+**R3-F05｜说是“整行照旧”，实际只比较了六列（中）。**
+- **核实：成立。** `resource_row` 只读六列；普通失败的用例只看处理状态。
+- **用例：** 改用 `whole()`，按 `to_jsonb` 读整行，去掉 `resource_row`。
+  - 回收任务的进程失败：变了的文章逐列比较整行，失败的那篇只有 `processing_state` 改成 `failed`、`updated_at` 变了，其余各列不变。
+  - 普通的失败到底：在 `meanwhile` 里取整行快照，失败以后整行照旧。
+  - 不必转换、租约丢失时什么也不写的用例：也改成比较整行。
+
+**R3-F06｜转换成功以后的复核只覆盖了“有了当前版本”（中）。**
+- **核实：成立。** 转换期间文章不再是生成的、不再是文章的情况，只在第一次读或转换失败时有。
+- **用例：**
+  - 转换期间被改了的用例参数化成三种：有了版本、不再是生成的、不再是文章。任务都成功，文章整行照改了的样子。
+  - 另一个事务锁着文章的用例：照同样三种参数化，SQL 是 `USER_VERSION`、`NO_LONGER_GENERATED`、`NO_LONGER_AN_ARTICLE`，在那个事务里读整行比较。
+
+**合同（`a23e0f95`）：**
+- ADR-066 的租约一条：加上 R3-F01，不必转换的写回也一样；worker 记 `handler_error` 以前看心跳，对所有任务都生效。
+- 验收：写进 R3-F01 到 R3-F06 的用例。影响到的文件加 `backend/app/worker.py`。
+- docs/29 第四十八批同步，并更新 `MANIFEST.json`。
+- 提交以前在工作区跑各档（`t007s13-r4/adr-checks/`，脚本 `adr-checks.sh`）：manifest（288 个文件）、reference（413）、design（50）、db（32）PASS，`gen_docs.py --check` 一致，`check_contract_adr.py` 通过；docs 档只有已知的 1 个失败。本轮的用例文件连同 `tests/unit/test_imports.py` 在工作区 94 个通过。
+
+**代码与用例（`8e16fac8`）：** `backend/app/markdowning.py`、`backend/app/worker.py`（R3-F01），以及 `tests/security/test_markdown_job.py`。
+
+**修复以前**（`t007s13-r4/before/`，脚本 `before.sh`，由 `run-r4.sh` 调用）：在 `b73dff75`（`05bee656` 审到的代码，记录提交没改代码）上跑本轮的用例文件（`test_markdown_job.r3.py`，取自 `8e16fac8`）和 `tests/unit/test_imports.py`，3 个失败、91 个通过，退出码 1。失败的 3 个都是 R3-F01 代码修复的用例，都以断言失败：
+- `test_a_lease_lost_while_the_write_back_waited_writes_nothing[no version-jobs-cancelled]`：`'OperationalError' == 'LeaseLost'`；
+- `test_a_last_attempt_whose_write_back_raised_once_the_lease_was_lost_is_left_running` 的两种（`taking the job's row, nothing to write`、`a write-back of no check of its own`）：任务成了 `('failed', 3, …)`。
+
+R3-F02 到 R3-F06 只改用例，在旧代码上通过；它们的作用由变异体说明。
+
+**修复以后的检查**（`t007s13-r4/fix-check-8e16fac8/`，脚本 `fix-check.sh`；一次一项，每项在限内存的 systemd 作用域里，检出在 `8e16fac8`）：
+- 本片的用例、生成内容接口的用例和数据库验收：163 个通过。
+- 跑 worker 的各个用例文件（`worker.py` 改了）：1 个失败、1112 个通过。失败的是 `tests/integration/test_worker.py::test_a_worker_paused_inside_its_write_back_does_not_hold_the_job`：等 worker 日志里出现 “lease lost, result dropped” 超时。见下文“修复复核”。
+- `tests/unit` 与 `tests/contract` 2052 个通过；mypy 148 个文件没有问题；ruff、format（150 个文件）通过。
+- manifest（288）、reference（413）、design（50）、db（32）PASS；`gen_docs.py --check` 一致；`check_contract_adr.py` 通过。docs 档只有已知的 1 个失败（`test_checkpoints_and_agent_state`：分支的授权内容与 origin/main 不同，要先合入 main）。
+- 批次结束时检出仍然干净（`status-after.txt` 为空）。
+
+**变异体**（同一目录的 `mutants.log`，`mutants-judged.py`，按所有者 2026-12-18 的规则判定）：本片、第 1 轮、第 2 轮、移植与第 3 轮的列表共 97 个；未变异时 94 个用例都通过。79 个以断言杀死，15 个不适用（所在的行被后来的轮次改写，已移植并杀死），1 个存活，2 个无法判定：
+- 存活：第 1 轮的“租约丢了以后仍把错误抛出”（`markdowning.run` 里 `if lost.is_set()` 改成 `if False`）。R3-F01 以后，worker 自己也会丢弃这个错误；用例只看任务与文章，看不出差别。
+- 无法判定：第 3 轮的“用了另一篇文章的版本”和“在自己的事务里排任务”。两个用例都先解包再断言，变异体下抛的是 `ValueError`，不算以断言杀死。
+
+**修复复核发现的问题与再修复（`d8c53594`）。** 上面三处都是本轮修复带出来的，按同一条规则先复现、再改、再复核：
+- **worker 的用例。** R3-F01 在 `worker._write_back` 加的分支，日志写的不是 worker 别处丢弃结果时的那句。修复：这句改成 “lease lost, result dropped (it raised <异常类型>)”，与别处一致，用例不改。
+- **存活的变异体。** `test_an_attempt_that_raised_once_the_lease_was_lost_writes_nothing` 记下 `markdowning.run` 返回的类型，断言是 `Drop`：这次尝试自己就丢弃了，不靠 worker。
+- **无法判定的两个。** 两个用例改成比较整个列表（`test_two_saves_of_the_same_markdown_each_get_a_version_of_their_own` 连同 `resource_id` 是否本篇一起读；`test_a_save_rolled_back_after_its_markdown_job_was_queued_leaves_neither` 比较所有任务的行）。
+- 第 3 轮那个删掉 worker 这一分支的变异体，因为日志改了而不再适用，移植到 `mutants-t007s13-r3b.py`。
+
+**再修复的证据（`t007s13-r4b/`，脚本 `run-r4b.sh`，2026-12-19 12:02–12:30 UTC，每步一个有内存上限的作用域）：**
+- **以前（`before/`，`before.sh`）：** 在 `8e16fac8` 上换上 `d8c53594` 的用例文件（`test_markdown_job.r3b.py`），连同 `tests/unit/test_imports.py` 94 个通过。三处改的只是比较得更多，代码本来就对，它们的作用由变异体说明。
+- **复现（`repro.sh`，`repro-<提交>/`）：** 失败的 worker 用例单独跑三次，每次用自己的 basetemp，留下 worker 的日志（`lines.txt`，只有任务 id 和异常类型）。
+  - 在 `8e16fac8` 上三次都失败，等日志超时；worker 写的是 “lease lost, InternalError dropped”。第一个 worker 恢复以后，写回抛出 `InternalError`，这时心跳已经报告租约丢了，于是走了 R3-F01 新加的分支。
+  - 在 `d8c53594` 上三次都通过，日志是 “lease lost, result dropped (it raised InternalError)”。
+- **复核（`fix-check-d8c53594/`，`fix-check.sh`，与上面同样的各项）：**
+  - 本片、生成内容接口与数据库验收 163 个通过；跑 worker 的各个用例文件 1113 个通过；`tests/unit` 与 `tests/contract` 2052 个通过；
+  - mypy 148 个文件没有问题；ruff、format（150 个文件）通过；
+  - manifest（288）、reference（413）、design（50）、db（32）PASS，`gen_docs.py --check` 一致，`check_contract_adr.py` 通过；docs 档只有已知的 1 个失败；
+  - 跑完检出干净。
+- **变异体（同一目录的 `mutants.log`，`t007s13-r4b/mutants-judged.py`）：** 只跑这次修复关系到的 7 个，按名字列出；其余的在 `fix-check-8e16fac8` 的判定照旧有效（这次的用例只比较得更多，代码只改了一句日志）。未变异的一次 94 个通过。6 个以断言杀死，1 个套不上：
+  - 原先存活的第 1 轮那个：由 `test_an_attempt_that_raised_once_the_lease_was_lost_writes_nothing` 杀死（`[] == ['Drop']`）；
+  - 原先无法判定的两个：分别由 `test_two_saves_of_the_same_markdown_each_get_a_version_of_their_own`、`test_a_save_rolled_back_after_its_markdown_job_was_queued_leaves_neither` 以断言杀死；
+  - 用例改过、原先也靠它们杀死的本片两个（`no author`、`the given title not passed`）：照样杀死；
+  - 第 3 轮那个删掉 worker 分支的：日志改了，套不上；它的移植（`mutants-t007s13-r3b.py`）杀死。
+
+本轮手写的代码加 40 行、删 21 行，用例加 233 行、删 53 行（`git diff --numstat 05bee656..8e16fac8`，不含 ADR、docs/29 与 MANIFEST）；再修复的代码加 1 行、删 1 行，用例加 15 行、删 10 行（`8e16fac8..d8c53594`）。
+
+各文件的 SHA-256（`reports/runtime/` 下）：
+
+```
+1b2adde13ae8bae1052b9de0b0e2441236f214caa6fa044206ded8bb7ece68bc  t007s13-r3/r3-review.json
+8084613adc3d237d953c1d05b9911a101c5503590071973fe3b3cf283d825d9a  t007s13-r3/t007s13-r3.sh
+c9204e23d2473cfe4b208fc2cbfa04a5fe2a2c03b38127a9aa295c01d167e8e8  t007-mutants/mutants-t007s13-r3.py
+22f4b25f65683ada14550468fbbb7377b7249c5270f97219dcd82b2f02e1f4b2  t007-mutants/mutants-t007s13-r3b.py
+ab20fd794aaeee8ae0f4ddd1a0d682bd411b1d042a5ad093a156157db5dce2ee  t007s13-r4/adr-checks.sh
+6cf895d7f125d15103445a016996b4a6fb0b2fc4bb1ab01ca2e47978f413135b  t007s13-r4/adr-checks/contract-adr.out
+422f6c9e4c8bddc3581726d23d07374ab5ec76c49efbdc1f4228e2757d3e6459  t007s13-r4/adr-checks/contract-adr.result
+f8332b5bfc5ceafc61d83b7b6f2e5f111b8e70a64478e6d7279c6210e637ea88  t007s13-r4/adr-checks/exits.txt
+0e5b7e4bf090d3151a1bf32abbf57a99214d0ae47241567021cd7b293440a877  t007s13-r4/adr-checks/gen-docs.out
+47dcc2be65309da5253a007ab2cc160fd28c038500e72643e3f3c3b5dfb9b5c5  t007s13-r4/adr-checks/gen-docs.result
+2d31dce92d7e0aa88960e1761347fdbf5a516b319d3d3a53273920c098dd2224  t007s13-r4/adr-checks/head.txt
+86782517c71dcea3def89f11abcc9b04bfc461af8defcebb11961abcabf0efb1  t007s13-r4/adr-checks/job-tests.out
+9f6ae968b2a9bfd2209bebd4a5a0203bfa9fc3368c9d8cfab343f5ee6da831a7  t007s13-r4/adr-checks/job-tests.result
+dba3389b63372bdea9134b06daa01c13a4c8077d0121fee6374390d8ef502cee  t007s13-r4/adr-checks/verify-db.out
+01313f183868fb405993fd9c5de6f8432fa28bc2f9b405d7e9c967ae20ea9b7a  t007s13-r4/adr-checks/verify-db.result
+ef78be03ad47931711d228f42884c5bf64c94c5327f8a24256067b133b3aa2c7  t007s13-r4/adr-checks/verify-design.out
+ef5926b3d9f09787d91738b1baa63fe1533b7a778a1563424238177a3e2f5015  t007s13-r4/adr-checks/verify-design.result
+c788923f1eb38c8105f2900b5ad5cac150e4dc2f847fe8f5d3a0bdf2db2de2fb  t007s13-r4/adr-checks/verify-docs.out
+b3add54523c2c1b508f36c4dc4b15ce1422233411634b78024abb9310d3bd1ca  t007s13-r4/adr-checks/verify-docs.result
+8604b60860d08f72ecd591c79c2f5a6ec7c041be9a77f196bfbf9148cc13598c  t007s13-r4/adr-checks/verify-manifest.out
+ec23992deffd4a12565193aea0e5fd4b4a0488e996f21711f972f483c873e40c  t007s13-r4/adr-checks/verify-manifest.result
+2ddc7694a6696e2f2ca25956dde77a1c4c2df8751218190aaef5ebe321087730  t007s13-r4/adr-checks/verify-reference.out
+13f1df4db32a22af1eebbba7294edfa4c28070a4e2ba31c4812fc63e2899bb7e  t007s13-r4/adr-checks/verify-reference.result
+1e27767bfb80310f301dba4856f21c3034dcaefc5b89dcdeeb95a98ec74f7544  t007s13-r4/before.sh
+e9f90b2abe6c7467c6f59e84a84d2391c3bd9a535b936367c85307ef17eea80a  t007s13-r4/before/exits.txt
+d40877cb5c48c4803fc7483515ad996624037db13708a2503bbc4bba1f7e3dc5  t007s13-r4/before/new-tests-old-code.out
+cd2d14f7d9ee34c32cff8a0b0a3edd178ae512ae3d360bd688841c614e00a0c6  t007s13-r4/before/new-tests-old-code.result
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  t007s13-r4/before/status-after.txt
+6cf895d7f125d15103445a016996b4a6fb0b2fc4bb1ab01ca2e47978f413135b  t007s13-r4/fix-check-8e16fac8/contract-adr.out
+77d6b251a2f038bf7b3062e122678dbc44dde12e9f871603b95ef0cbb5fb6f51  t007s13-r4/fix-check-8e16fac8/contract-adr.result
+eee0923ec6c40d743509544a12359e28f961d6c2149d734fe99711c6300f1367  t007s13-r4/fix-check-8e16fac8/exits.txt
+16006ccc54d042d314cab75dd45b99fd6bc649a8eef755d9c74562102b097290  t007s13-r4/fix-check-8e16fac8/format.out
+b3df633147ce7ca5962210425340918db93f870223fcab51da568788f5d706f4  t007s13-r4/fix-check-8e16fac8/format.result
+0e5b7e4bf090d3151a1bf32abbf57a99214d0ae47241567021cd7b293440a877  t007s13-r4/fix-check-8e16fac8/gen-docs.out
+ec990fe17d309485c7396d628aa34146994dd554563a90dbe8de6c4892173d4d  t007s13-r4/fix-check-8e16fac8/gen-docs.result
+474b3aa74894c67235eaec3c3f540cbdd725dd71828b2d8001fb538105eb625a  t007s13-r4/fix-check-8e16fac8/head.txt
+9c16723d1382a39e2c48df510cae7e90e4150948fcfc9d161d3030b5ce164acf  t007s13-r4/fix-check-8e16fac8/job-api-db-tests.out
+2124f11c5951acb52831be2d790d2fefb272bc13225cf3322db68849dd07e69b  t007s13-r4/fix-check-8e16fac8/job-api-db-tests.result
+5e0c0a8f4a6eac6c61c496fd74d7dbdfe3aa75587a74ebcde990df635c1e0455  t007s13-r4/fix-check-8e16fac8/mutants.log
+1a34d57e130f0972e66df1e34a837955fc0928b625aa07e745b55cd43c587b4e  t007s13-r4/fix-check-8e16fac8/mypy.out
+39db1313e0dedfeeda7e7ebe2a347f54787111580cab8b2a7955832fe10a0040  t007s13-r4/fix-check-8e16fac8/mypy.result
+82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18  t007s13-r4/fix-check-8e16fac8/ruff.out
+2b71bc99da2d6013ebae13b1b8226c114106724101381278081f41c569212bcf  t007s13-r4/fix-check-8e16fac8/ruff.result
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  t007s13-r4/fix-check-8e16fac8/status-after.txt
+f5869b5fc1967c1af5340c18e528685969a3733d6ed945d5604f3b874b46929f  t007s13-r4/fix-check-8e16fac8/unit-contract.out
+1a678ec5918bb5a50815fb250d7b0daad3cb66e42c742425309ef044e70af84c  t007s13-r4/fix-check-8e16fac8/unit-contract.result
+dba3389b63372bdea9134b06daa01c13a4c8077d0121fee6374390d8ef502cee  t007s13-r4/fix-check-8e16fac8/verify-db.out
+a82d37284b9f0aedeae27c02a4f903ceb5daa97500a3aa8059b200d53a1c1f8e  t007s13-r4/fix-check-8e16fac8/verify-db.result
+ef78be03ad47931711d228f42884c5bf64c94c5327f8a24256067b133b3aa2c7  t007s13-r4/fix-check-8e16fac8/verify-design.out
+abff3ec0b4c511d2d644cbb8c65e77dfc5ae752892f1044236dd6d78cb803af3  t007s13-r4/fix-check-8e16fac8/verify-design.result
+c5682465e28bbfff2b5018f5fa05f2068fb7baedb402be31be89757cd687d938  t007s13-r4/fix-check-8e16fac8/verify-docs.out
+471e17cbe80bda9dc638279d7ca004b9414c53008d3a5d52cea281bc3547cc1c  t007s13-r4/fix-check-8e16fac8/verify-docs.result
+8604b60860d08f72ecd591c79c2f5a6ec7c041be9a77f196bfbf9148cc13598c  t007s13-r4/fix-check-8e16fac8/verify-manifest.out
+71b6889cf325fb21afcd306b7d600152ff4933f25f488e072b01cfd9c7b58d8d  t007s13-r4/fix-check-8e16fac8/verify-manifest.result
+2ddc7694a6696e2f2ca25956dde77a1c4c2df8751218190aaef5ebe321087730  t007s13-r4/fix-check-8e16fac8/verify-reference.out
+6c1f3165c6d7080caa325e40cf1a14a42273d811015b24f25acb26fabd6be564  t007s13-r4/fix-check-8e16fac8/verify-reference.result
+51f73061ffd78b419b7f43d76b0a5e38b69120e2ef4ad06bef4ceb21d101100e  t007s13-r4/fix-check-8e16fac8/worker-users.out
+e44bfa016d10b59f4201cbc9ae8dc49510d32f495d5b438db25075858f7a2d5b  t007s13-r4/fix-check-8e16fac8/worker-users.result
+f27c78470b0859e7f8e6ce9222100fe05aa90523cbde726ee71306909f209ecf  t007s13-r4/fix-check.sh
+79b1a47cdd632228e09f3e9dbc026bde4cb047f9b1b66026a2f54eb80f576897  t007s13-r4/mutants-judged.py
+63b7ecedabb149196bfda3f1a3b65dc39782ec8e9f20a7063a744197ea3aac4f  t007s13-r4/run-r4.out
+83e59755beca68be283b8fd4606c2a82e6ac4ce53037a0748f593e3ceae339f5  t007s13-r4/run-r4.sh
+2b4cd412d6ded6f83bb70b334dd45cb8185a6d60587a55c78792f0d964847f09  t007s13-r4/test_markdown_job.r3.py
+8c3a4d94d5cb87cff4b921d07bc37c549cf1df30d1f03fc86f517a77e095efda  t007s13-r4b/before.sh
+f104fd7a5b4b80e8652d0be107105f8d5cff2108c4ecb4e4d0d6900e8cd3dc6a  t007s13-r4b/before/exits.txt
+be8995ee77fe7b9b6a5f2241861b0120b7c54495dcac4d4b664754f5831a513a  t007s13-r4b/before/new-tests-old-code.out
+1928f81f1b49fdc0748d77cf03bc808dec77efdfbb3ce1832a3c0a548222a8bb  t007s13-r4b/before/new-tests-old-code.result
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  t007s13-r4b/before/status-after.txt
+6cf895d7f125d15103445a016996b4a6fb0b2fc4bb1ab01ca2e47978f413135b  t007s13-r4b/fix-check-d8c53594/contract-adr.out
+e92fafd59b344b20895c6a0a0f80428108f3429213a3dacbc49eba5276d795fc  t007s13-r4b/fix-check-d8c53594/contract-adr.result
+e45dc28f60a41e18e5d3e58e63c5fb6777569051a6a19717b9e4a0b81738fdb1  t007s13-r4b/fix-check-d8c53594/exits.txt
+16006ccc54d042d314cab75dd45b99fd6bc649a8eef755d9c74562102b097290  t007s13-r4b/fix-check-d8c53594/format.out
+e5b0ded767fa0b3282aa7b13e5a03c910e4374953862080aed9052e0635c98c5  t007s13-r4b/fix-check-d8c53594/format.result
+0e5b7e4bf090d3151a1bf32abbf57a99214d0ae47241567021cd7b293440a877  t007s13-r4b/fix-check-d8c53594/gen-docs.out
+47dcc2be65309da5253a007ab2cc160fd28c038500e72643e3f3c3b5dfb9b5c5  t007s13-r4b/fix-check-d8c53594/gen-docs.result
+bdf93ca733c5b2cc07da70daed3ef1095908274c6b497a92fe9749c906a2464c  t007s13-r4b/fix-check-d8c53594/head.txt
+c23892e6e7820ac35391024482d08ed4fef433b373e0aaf1c3185a4d853ec690  t007s13-r4b/fix-check-d8c53594/job-api-db-tests.out
+47a6ba95d32054395813e77c65687c5a37ce810e4004f182b309c3db4c7ecfd0  t007s13-r4b/fix-check-d8c53594/job-api-db-tests.result
+f13ffe2cbd5ab44e5cf2bb8496f29c376693c5830f9b93e2cfba921fd4085b6e  t007s13-r4b/fix-check-d8c53594/mutants.log
+1a34d57e130f0972e66df1e34a837955fc0928b625aa07e745b55cd43c587b4e  t007s13-r4b/fix-check-d8c53594/mypy.out
+878f88a1a61e74387dd731583ed240d419a5a7fd827168dedacf00ce211c06c0  t007s13-r4b/fix-check-d8c53594/mypy.result
+82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18  t007s13-r4b/fix-check-d8c53594/ruff.out
+b63e31d05557903b2d33c8c6134e1fe57b9bb4c3b8681da83a666e9af08c5124  t007s13-r4b/fix-check-d8c53594/ruff.result
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  t007s13-r4b/fix-check-d8c53594/status-after.txt
+7e683963e34fcf1fcb56ad2e4b00f012c3ff0d8ed977b8cf4d94447c1af01ffe  t007s13-r4b/fix-check-d8c53594/unit-contract.out
+4231b13664e8050046f9d48ab5b420524f9c747929975f11194f69a54fc5c005  t007s13-r4b/fix-check-d8c53594/unit-contract.result
+dba3389b63372bdea9134b06daa01c13a4c8077d0121fee6374390d8ef502cee  t007s13-r4b/fix-check-d8c53594/verify-db.out
+a4d5a7128fe479af639a127541b7c5fdf612ae8b4a27fc5d43ae16d6055607da  t007s13-r4b/fix-check-d8c53594/verify-db.result
+ef78be03ad47931711d228f42884c5bf64c94c5327f8a24256067b133b3aa2c7  t007s13-r4b/fix-check-d8c53594/verify-design.out
+5e457514aa4cbb5fad428ce949c44eb51e4c2741b8d72b6f73d78a419d47fe3a  t007s13-r4b/fix-check-d8c53594/verify-design.result
+8473a7c0f83ba36ff6f7cf147f8b81f1f042d47d26e67c415a5c7e700f505257  t007s13-r4b/fix-check-d8c53594/verify-docs.out
+c2314d94807c03409c1a9385286fc48cd81839a0b87c3231e856dcf5544d8e47  t007s13-r4b/fix-check-d8c53594/verify-docs.result
+8604b60860d08f72ecd591c79c2f5a6ec7c041be9a77f196bfbf9148cc13598c  t007s13-r4b/fix-check-d8c53594/verify-manifest.out
+65fbbc264c1d16d8b4f7f993b2264b75b1e80518b3d6f57b4da9561f642d9fbc  t007s13-r4b/fix-check-d8c53594/verify-manifest.result
+2ddc7694a6696e2f2ca25956dde77a1c4c2df8751218190aaef5ebe321087730  t007s13-r4b/fix-check-d8c53594/verify-reference.out
+3b8d1600eaa6470d026f0931dc46c6fd2e668a3dc3cc51de2f40aa20aed57a0b  t007s13-r4b/fix-check-d8c53594/verify-reference.result
+ef42489fdb5385377ef5321ecbfdec8bf06684afd09e0817e461dc1405377ca4  t007s13-r4b/fix-check-d8c53594/worker-users.out
+d93d5d7f113db89fefc06901fa90a359ed831d03251dffb7943a907ff95c9b2e  t007s13-r4b/fix-check-d8c53594/worker-users.result
+bbde26178a870900b7b1af4fe760a7f85901b59a3d1342bbcfb69680f56aa470  t007s13-r4b/fix-check.sh
+1d823cc5d89a3ff57ffb0e5973f8e02494b9a65e7a5441387349061565fbf57a  t007s13-r4b/mutants-judged.py
+d773d4eee76392230e3be1684787d0d9fd7ed2ac933862a7f0f763f47974b489  t007s13-r4b/repro-8e16fac8/exits.txt
+c4b4e02178be6ad9b88d0464a98940d28fb5ab1ff01b6bb28679dc72578688aa  t007s13-r4b/repro-8e16fac8/lines.txt
+66123410828beb3fb0e04113eeae8724f867a2b5ec5efb02cdf17d75e9c3cbd5  t007s13-r4b/repro-8e16fac8/run-1.out
+ffbd564c2bc509c6105841ffa6e3d0ec2a63ce5e05cd5fa5e6d6f8e888e38f7e  t007s13-r4b/repro-8e16fac8/run-1.result
+9205d4e2518cef4a5937d7be9fbbebd2231e59cead19e3fc2f980f5bfeb541aa  t007s13-r4b/repro-8e16fac8/run-2.out
+5c658bcfe2bf771ed2cd33a3483c16bba5be4783a1fcab86b4238606780c73b3  t007s13-r4b/repro-8e16fac8/run-2.result
+577c0253bf706c8b302860680b4638268a00bb732a222b96d354c49655790275  t007s13-r4b/repro-8e16fac8/run-3.out
+688ff9659612e88cb3eb4afe58299ba505c86f0461a8ebac8bfd46984e0d17df  t007s13-r4b/repro-8e16fac8/run-3.result
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  t007s13-r4b/repro-8e16fac8/status-after.txt
+80521fb55645bca97e94570df9aa4bcac192b0d8cb20638a1743da421ba4ea85  t007s13-r4b/repro-d8c53594/exits.txt
+969cce7eb5e10efc38ed9f49bba99e562b79b6d14f6c5355a84ae885468890da  t007s13-r4b/repro-d8c53594/lines.txt
+ef675f0f01b477cb385c37cea10682f026dd41fbff108f03fbf15d476016d560  t007s13-r4b/repro-d8c53594/run-1.out
+c6df739cca2c419e1666e6c876272868f36329fcc02bed8b1a6be144269065a0  t007s13-r4b/repro-d8c53594/run-1.result
+67c2ee87516f0cf69b6d30830da85dadc1b97eb98830cdbc87a35f13519fd3df  t007s13-r4b/repro-d8c53594/run-2.out
+703fe8bc322d09f3dbaf2a598578d721f6f47b952a0270446d959848965037be  t007s13-r4b/repro-d8c53594/run-2.result
+c1c5728b5c2060c85504367d729440c81e93b33906566835ee6bdad27e3a9ca9  t007s13-r4b/repro-d8c53594/run-3.out
+ec9ef79d0741c6288322b2e42cbd1231090080f7e10c542840e9e666991a97e0  t007s13-r4b/repro-d8c53594/run-3.result
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  t007s13-r4b/repro-d8c53594/status-after.txt
+18807be07a3c78c73c1d947a88e004cfbbe7fffe68366efe5c6d773ecd7789c8  t007s13-r4b/repro.sh
+ec7e88bdc6b378589b30056c6429ee9b0cdb91c9839ac39914562e72de74b53f  t007s13-r4b/run-r4b.out
+6faeb0a231ce1e64f88b1f5f8991c06d33c1be676993d0d4b9879268c17130a7  t007s13-r4b/run-r4b.sh
+de8df8fe746ed85a99a7bb5fd1dce1275dd940f0ef020ab5a9c819229974142f  t007s13-r4b/test_markdown_job.r3b.py
+```
