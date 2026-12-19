@@ -11,6 +11,7 @@ import pytest
 from conftest import Account, Contract, LiveDatabase, browser, sign_in
 from fastapi import FastAPI
 from sqlalchemy import Engine
+from sqlalchemy.exc import DBAPIError
 from test_fetch_job import alone, config, dns, engine, saver, site, sites
 from test_generated_content_api import MARKDOWN, Agent
 from test_ingestions_api import Saver
@@ -36,13 +37,22 @@ PUT_RIGHT = (
 BACK_TO_0001 = "UPDATE alembic.alembic_version SET version_num = '0001' WHERE version_num = '0002'"
 BACK_TO_0002 = "UPDATE alembic.alembic_version SET version_num = '0002' WHERE version_num = '0001'"
 VERSION = "SELECT version_num FROM alembic.alembic_version"
-# A fault for one test: the database refuses a markdown job of one workspace (dropped again whatever happens)
+# Faults for one test (dropped again whatever happens): the database refuses a markdown job of one workspace, or the
+# version Alembic records once the migration's steps are done (R3-F02)
 REFUSAL = """CREATE OR REPLACE FUNCTION test_0002_refused() RETURNS trigger LANGUAGE plpgsql
              AS $$ BEGIN RAISE EXCEPTION 'refused by the test'; END $$"""
-REFUSE = """CREATE TRIGGER test_0002_refused BEFORE INSERT ON jobs FOR EACH ROW
-            WHEN (NEW.type = 'markdown' AND NEW.workspace_id = '{workspace}'::uuid)
-            EXECUTE FUNCTION test_0002_refused()"""
-NO_REFUSAL = ("DROP TRIGGER IF EXISTS test_0002_refused ON jobs", "DROP FUNCTION IF EXISTS test_0002_refused()")
+REFUSE = {
+    "a later workspace's job": """CREATE TRIGGER test_0002_refused BEFORE INSERT ON jobs FOR EACH ROW
+                                  WHEN (NEW.type = 'markdown' AND NEW.workspace_id = '{workspace}'::uuid)
+                                  EXECUTE FUNCTION test_0002_refused()""",
+    "the version Alembic records": """CREATE TRIGGER test_0002_refused BEFORE UPDATE ON alembic.alembic_version
+                                      FOR EACH ROW EXECUTE FUNCTION test_0002_refused()""",
+}
+NO_REFUSAL = (
+    "DROP TRIGGER IF EXISTS test_0002_refused ON jobs",
+    "DROP TRIGGER IF EXISTS test_0002_refused ON alembic.alembic_version",
+    "DROP FUNCTION IF EXISTS test_0002_refused()",
+)
 
 
 @pytest.fixture
@@ -75,11 +85,16 @@ def queued(live_db: LiveDatabase) -> int | str:
 
 def refused(call: Callable[[], Any]) -> str:
     """What the call came to, as a value: the name of the database's refusal (an error a PL/pgSQL RAISE gives) when
-    it raised one, else 'returned'; anything else it raises is raised."""
+    it raised one, as it is (0002's own statements) or wrapped by SQLAlchemy (Alembic's), else 'returned'; anything
+    else it raises is raised."""
     try:
         call()
     except psycopg.errors.RaiseException as refusal:
         return type(refusal).__name__
+    except DBAPIError as wrapped:
+        if isinstance(wrapped.orig, psycopg.errors.RaiseException):
+            return type(wrapped.orig).__name__
+        raise
     return "returned"
 
 
@@ -128,6 +143,41 @@ def whole_jobs(saver: Saver) -> list[tuple[Any, ...]]:
     )
 
 
+def fresh_jobs(saver: Saver) -> list[tuple[Any, ...]]:
+    """The workspace's markdown jobs, each whole but for its id and times, and whether it may run now; by their key
+    (R3-F04)."""
+    return saver.rows(
+        """SELECT to_jsonb(j) - 'id' - 'next_run_at' - 'created_at' - 'updated_at', next_run_at <= now() FROM jobs j
+           WHERE workspace_id = %s AND type = 'markdown' ORDER BY dedupe_key COLLATE "C"
+        """,
+        saver.account.workspace_id,
+    )
+
+
+def as_queued(saver: Saver, resource: Any, ingestion: str, markdown: str) -> tuple[dict[str, Any], bool]:
+    """A markdown job as ADR-066 queues it for a save (markdowning.queue, jobs.enqueue's defaults), in fresh_jobs's
+    terms: queued, to run now, not tried yet, tried three times at most, of no priority, with no lease and no error,
+    hung on no save or item (R3-F04)."""
+    return (
+        {
+            "workspace_id": str(saver.account.workspace_id),
+            "type": "markdown",
+            "payload": {"resource_id": str(resource), "ingestion_id": ingestion},
+            "dedupe_key": markdowning.markdown_key(resource, markdown),
+            "state": "queued",
+            "priority": 0,
+            "attempt": 0,
+            "max_attempts": 3,
+            "lease_token": None,
+            "lease_expires_at": None,
+            "error_code": None,
+            "ingestion_id": None,
+            "item_id": None,
+        },
+        True,
+    )
+
+
 def m1_save(agent: Agent, run: Callable[..., None], **content: Any) -> tuple[str, Any]:
     """A generated article as M1 left it: made, partial, no markdown job (the stage did not exist)."""
     ingestion = save(agent, **content)
@@ -164,19 +214,11 @@ def test_0002_queues_the_markdown_job_of_each_generated_article_m1_left_without_
     before = everywhere(saver)
     count = queued(live_db)
     assert count == everywhere(saver) - before >= 3  # what it says it queued, in all workspaces
-    assert markdown_jobs(saver) == sorted(
-        [
-            ({"resource_id": str(resource), "ingestion_id": ingestion}, markdowning.markdown_key(resource, MARKDOWN),
-             "queued", None, None),
-            ({"resource_id": str(also), "ingestion_id": second}, markdowning.markdown_key(also, "# 第二篇"),
-             "queued", None, None),
-        ],
-        key=lambda job: job[1],
-    )  # fmt: skip
-    assert markdown_jobs(other.saver) == [
-        ({"resource_id": str(theirs), "ingestion_id": elsewhere}, markdowning.markdown_key(theirs, MARKDOWN),
-         "queued", None, None),
-    ]  # fmt: skip
+    assert fresh_jobs(saver) == sorted(
+        [as_queued(saver, resource, ingestion, MARKDOWN), as_queued(saver, also, second, "# 第二篇")],
+        key=lambda job: str(job[0]["dedupe_key"]),
+    )
+    assert fresh_jobs(other.saver) == [as_queued(other.saver, theirs, elsewhere, MARKDOWN)]
     assert queued(live_db) == 0  # once: a run again queues nothing, in any workspace
     run()
     assert (article_of(saver, ingestion)[1], article_of(saver, second)[1]) == ("ready", "ready")
@@ -187,23 +229,22 @@ def test_0002_queues_the_markdown_job_of_each_generated_article_m1_left_without_
 def test_0002_queues_an_article_in_the_trash_too(
     saver: Saver, agent: Agent, run: Callable[..., None], live_db: LiveDatabase
 ) -> None:
-    _, resource = m1_save(agent, run)
+    """The job of an article in the trash as any other's, column by column (R3-F04)."""
+    ingestion, resource = m1_save(agent, run)
     admin(saver, "UPDATE resources SET library_state = 'deleted', deleted_at = now() WHERE id = %s", resource)
     before = everywhere(saver)
     count = queued(live_db)
-    assert (count, [job[1] for job in markdown_jobs(saver)]) == (
-        everywhere(saver) - before,
-        [markdowning.markdown_key(resource, MARKDOWN)],
-    )
+    assert (count, fresh_jobs(saver)) == (everywhere(saver) - before, [as_queued(saver, resource, ingestion, MARKDOWN)])
 
 
 @pytest.mark.parametrize("state", ["queued", "retry_wait", "running"])
 def test_0002_leaves_a_markdown_job_already_there_as_it_is(
     saver: Saver, agent: Agent, run: Callable[..., None], engine: Engine, live_db: LiveDatabase, state: str
 ) -> None:
-    """R1-F03: the job queued, waiting to be tried again, or running under a lease: each of its columns as it was,
-    and what 0002 says it queued is what it queued elsewhere (none here; a refusal of the job's key would be no
-    count)."""
+    """R1-F03: the job queued, waiting to be tried again, or running under a lease: each of its columns as it was;
+    another article of the workspace that M1 left without its job is queued all the same (R3-F03), and what 0002 says
+    it queued is that one (a refusal of the first job's key would be no count)."""
+    waiting_save, waiting = m1_save(agent, run, markdown="# 另一篇")
     save(agent)
     run(converts_run=0)
     if state == "retry_wait":
@@ -219,7 +260,16 @@ def test_0002_leaves_a_markdown_job_already_there_as_it_is(
     before, counted = whole_jobs(saver), everywhere(saver)
     assert [job[0]["state"] for job in before] == [state]
     count = queued(live_db)
-    assert (count, whole_jobs(saver)) == (everywhere(saver) - counted, before)
+    after = whole_jobs(saver)
+    kept = [job for job in after if job[0]["id"] in {there[0]["id"] for there in before}]
+    new = [job[0]["dedupe_key"] for job in after if job not in kept]
+    assert (count, everywhere(saver) - counted, kept, new) == (
+        1,
+        1,
+        before,
+        [markdowning.markdown_key(waiting, "# 另一篇")],
+    )
+    assert as_queued(saver, waiting, waiting_save, "# 另一篇") in fresh_jobs(saver)
 
 
 def test_a_save_still_queued_at_the_migration_is_converted_by_the_new_worker(
@@ -296,16 +346,18 @@ def test_techvault_migrate_takes_a_database_m1_made_to_0002(
     assert [row[1] for row in versions(saver)] == ["ai"]
 
 
-def test_techvault_migrate_refused_in_a_later_workspace_changes_nothing(
-    saver: Saver, agent: Agent, other: Agent, run: Callable[..., None], live_db: LiveDatabase
+@pytest.mark.parametrize("fault", list(REFUSE))
+def test_techvault_migrate_refused_before_it_ends_changes_nothing(
+    saver: Saver, agent: Agent, other: Agent, run: Callable[..., None], live_db: LiveDatabase, fault: str
 ) -> None:
     """R1-F04: the session's database put back to 0001 with M1's authors, and the database refusing step 2 in the
-    later of two workspaces: the whole migration rolls back. Seen from another connection, the authors are M1's, the
-    version 0001, and the earlier workspace has no job; the fault taken away, the migration goes through. The
-    database put right again whatever happens, by the test's own statements (put_right)."""
+    later of two workspaces, or the version Alembic records once both steps are done (R3-F02): the whole migration
+    rolls back. Seen from another connection, the authors are M1's, the version 0001, and neither workspace has a
+    job; the fault taken away, the migration goes through: ADR-065's authors, both articles queued. The database put
+    right again whatever happens, by the test's own statements (put_right)."""
     _, mine = m1_save(agent, run)
     _, theirs = m1_save(other, run)
-    (first, first_saver, first_article), (last, _, _) = sorted(
+    (first, first_saver, first_article), (last, last_saver, last_article) = sorted(
         [
             (uuid.UUID(str(saver.account.workspace_id)), saver, mine),
             (uuid.UUID(str(other.saver.account.workspace_id)), other.saver, theirs),
@@ -321,19 +373,29 @@ def test_techvault_migrate_refused_in_a_later_workspace_changes_nothing(
         su.execute(BACK_TO_0001)
         m1 = su.execute(AUTHORS).fetchall()
         su.execute(REFUSAL)
-        su.execute(REFUSE.format(workspace=last))
+        su.execute(REFUSE[fault].format(workspace=last))
     try:
         came_to = refused(lambda: migrate.upgrade(live_db.migrator_url))
         with psycopg.connect(live_db.admin_url) as su:
             left = (su.execute(AUTHORS).fetchall(), su.execute(VERSION).fetchall())
-        jobs_left = markdown_jobs(first_saver)
+        jobs_left = (markdown_jobs(first_saver), markdown_jobs(last_saver))
         with psycopg.connect(live_db.admin_url) as su:
             for statement in NO_REFUSAL:
                 su.execute(statement)
         migrate.upgrade(live_db.migrator_url)
-        then = (migrate.current(live_db.migrator_url), [job[1] for job in markdown_jobs(first_saver)])
+        then = (
+            migrate.current(live_db.migrator_url),
+            authors(live_db),
+            [job[1] for job in markdown_jobs(first_saver)],
+            [job[1] for job in markdown_jobs(last_saver)],
+        )
     finally:
         put_right(live_db)
     assert first != last
-    assert (came_to, left, jobs_left) == ("RaiseException", (m1, [("0001",)]), [])
-    assert then == ("0002", [markdowning.markdown_key(first_article, MARKDOWN)])
+    assert (came_to, left, jobs_left) == ("RaiseException", (m1, [("0001",)]), ([], []))
+    assert then == (
+        "0002",
+        [(ADR_065,)],
+        [markdowning.markdown_key(first_article, MARKDOWN)],
+        [markdowning.markdown_key(last_article, MARKDOWN)],
+    )
