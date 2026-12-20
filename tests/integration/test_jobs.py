@@ -727,16 +727,39 @@ def test_a_backoff_counts_from_when_the_failure_is_recorded(
     assert wait and wait[0] > jobs.backoff(1) - timedelta(seconds=1)
 
 
+FIRST_TAKEN: list[uuid.UUID] = []  # the jobs whose type's rows were taken first (JobType.first), once each time
+ENDS_ASKED: list[uuid.UUID] = []
+
+
+def _takes_first(w: jobs.Writes, ws: uuid.UUID, job_id: uuid.UUID) -> None:
+    FIRST_TAKEN.append(job_id)
+
+
+def _says_nothing(w: jobs.Writes, ws: uuid.UUID, job_id: uuid.UUID, payload: Any) -> jobs.Verdict | None:
+    ENDS_ASKED.append(job_id)
+    return None
+
+
+jobs.register(jobs.JobType("test_first", {}, first=_takes_first))
+jobs.register(jobs.JobType("test_first_ends", {}, first=_takes_first, ends=_says_nothing))
+
+
+@pytest.mark.parametrize("job_type", ["test_fetch", "test_first", "test_first_ends"])
 def test_a_failure_with_no_write_back_waits_for_a_renew_under_way_and_is_recorded(
-    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID
+    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID, job_type: str
 ) -> None:
     """The T006 slice 9 port's review round 3 F03: fail with no write-back, for a type that takes no rows first, takes
     the job's row, then checks the lease under the lock (its final statement). A renew of the same lease has updated
     the row and not committed as the old expiry passes: the failure waits for it and is recorded on the lease it
-    renewed. A check before the lock would read the old expiry and lose the failure (the job left running)."""
-    (job_id,) = queue(engine, workspace)
-    job = jobs.claim(engine, workspace, TYPES, lease=timedelta(seconds=2))
-    assert job is not None
+    renewed. A check before the lock would read the old expiry and lose the failure (the job left running). Review
+    round 4 F04: the same for a type that takes rows first (JobType.first, as the images and structure jobs), with
+    `ends` too: those rows, then the job's row, then the check."""
+    with engine.begin() as conn:
+        conn.execute(text("SELECT set_config('app.workspace_id', :ws, true)"), {"ws": str(workspace)})
+        payload = {"resource_id": uuid.uuid4()} if job_type == "test_fetch" else {}
+        job_id = jobs.enqueue(conn, workspace, job_type, payload, dedupe_key=uuid.uuid4().hex)
+    job = jobs.claim(engine, workspace, [job_type], lease=timedelta(seconds=2))
+    assert job is not None and job.id == job_id
     outcome: list[object] = []
 
     def failing() -> None:
@@ -754,7 +777,7 @@ def test_a_failure_with_no_write_back_waits_for_a_renew_under_way_and_is_recorde
             time.sleep(0.05)
         thread = threading.Thread(target=failing)
         thread.start()
-        deadline = time.monotonic() + 10
+        deadline, waited = time.monotonic() + 10, False
         while thread.is_alive() and time.monotonic() < deadline:  # until it ends, or waits for the renew's row
             with live_db.admin() as su:
                 found = su.execute(
@@ -762,13 +785,17 @@ def test_a_failure_with_no_write_back_waits_for_a_renew_under_way_and_is_recorde
                     (holder.info.backend_pid,),
                 ).fetchone()
             if found and found[0] > 0:
+                waited = True
                 break
             time.sleep(0.02)
         holder.commit()
     thread.join(10)
+    assert waited  # the failure waited for the renew's row
     assert outcome == ["retry_wait"]
     stored = row(live_db, job_id)
     assert (stored["state"], stored["error_code"], stored["lease_token"]) == ("retry_wait", "upstream_timeout", None)
+    assert FIRST_TAKEN.count(job_id) == (0 if job_type == "test_fetch" else 1)
+    assert ENDS_ASKED.count(job_id) == (1 if job_type == "test_first_ends" else 0)
 
 
 @pytest.mark.parametrize("how", ["taken_over", "left_running"])

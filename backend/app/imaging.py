@@ -220,19 +220,23 @@ def _counted(engine: Engine, job: jobs.Claimed, end: float, lost: threading.Even
     the count, by the database and by the heartbeat (`lost`, review round 2 F06), as fetching._counted. Each of its
     waits, for the counter's row and for the job's, is within what is left until `end` (time.monotonic()) as it begins
     (review round 2 F05: a wait's lock_timeout is its own, and the first one's would let the two add up past `end`), so
-    together they end by `end`; and the time left is looked at before each wait and before the commit, a lock got at
-    once included (review round 3 F02). The seconds left as it commits; None, nothing counted, when one wait outlasts
-    them (review round 1 F09) or none is left; LeaseLost, nothing counted, when the lease is gone."""
+    together they end by `end`, give or take the round trip that set the last bound; and the time left is looked at
+    before each wait's bound is set, again once it is set, just before the wait (review round 4 F02: setting it may
+    take the rest), and before the commit, a lock got at once included (review round 3 F02). The seconds left as it
+    commits; None, nothing counted, when one wait outlasts them (review round 1 F09) or none is left; LeaseLost,
+    nothing counted, when the lease is gone."""
     row = {"ws": job.workspace_id, "id": job.id}
     try:
         with engine.begin() as conn:
             _scope(conn, job.workspace_id)
             # the UTC month's count (review round 1 F10), then the job's row
             for statement, params in ((fetching.COUNT, {"ws": job.workspace_id}), (fetching.LOCK_JOB, row)):
-                left = end - time.monotonic()  # as this wait begins
+                left = end - time.monotonic()  # as this wait's bound is set
                 if left <= 0:
                     raise _Late
                 conn.execute(fetching.LOCK_WAIT, {"left": f"{max(1, int(left * 1000))}ms"})
+                if end - time.monotonic() <= 0:  # as the wait begins: setting the bound took the rest
+                    raise _Late
                 conn.execute(statement, params)
             if conn.execute(jobs.STILL_HELD, row | {"token": job.lease_token}).one_or_none() is None or lost.is_set():
                 raise jobs.LeaseLost  # the transaction rolled back as it leaves
@@ -290,13 +294,30 @@ def _validated(w: jobs.Writes, key: dict[str, Any]) -> UUID | None:
     return UUID(str(row.id))
 
 
-def _kept(config: AppConfig, ws: UUID, resource: UUID, taken: Mapping[str, Image]) -> jobs.WriteBack:
+def _still_held(w: jobs.Writes, job: jobs.Claimed, lost: threading.Event) -> None:
+    """The job's row taken (jobs takes it last too, and then waits for no other row) and the lease checked under it, by
+    the database and by the heartbeat: LeaseLost, the write-back rolled back, when it is gone. Once the rows the
+    write-back may wait for are taken and before anything is stored: an administrator's cancel of the job alone
+    (admin_job_action takes its row only) or the lease's end, committed while the write-back waited for them, stores
+    nothing (review round 4 F01; round 3 F01 is the save's cancel, waited for before the write-back)."""
+    held = {"id": job.id, "ws": job.workspace_id, "token": job.lease_token}
+    w.execute(jobs.LOCK, held)
+    if w.execute(jobs.STILL_HELD, held).one_or_none() is None or lost.is_set():
+        raise jobs.LeaseLost("the lease ended while the write-back waited")
+
+
+def _kept(
+    config: AppConfig, job: jobs.Claimed, lost: threading.Event, resource: UUID, taken: Mapping[str, Image]
+) -> jobs.WriteBack:
     """The images taken stored and pointed at, in a new version of the version current then (point 3): its save's row
-    taken before it (_save_first), then the resource's structure jobs that may be under way, then the resource."""
+    taken before it (_save_first), then the resource's structure jobs that may be under way, then the resource, then
+    the job's (_still_held)."""
+    ws = job.workspace_id
 
     def write(w: jobs.Writes) -> None:
         w.execute(LOCK_STRUCTURING, {"ws": ws, "id": str(resource)})  # held to the commit, read after the resource's
         current = w.execute(LOCK_RESOURCE, {"ws": ws, "id": resource}).scalar_one_or_none()
+        _still_held(w, job, lost)
         if current is None or w.execute(STRUCTURING, {"ws": ws, "id": str(resource)}).first() is not None:
             return
         row = w.execute(VERSION, {"ws": ws, "id": current}).one()
@@ -353,7 +374,7 @@ def run(engine: Engine, config: AppConfig, job: jobs.Claimed, lost: threading.Ev
         room = MAX_TOTAL - _archived(conn, ws, row.canonical_ast)
     if same is not None:  # nothing fetched: the version there is made current, or the job fails (point 1)
         return (
-            worker.Done(write=_kept(config, ws, resource, {}))
+            worker.Done(write=_kept(config, job, lost, resource, {}))
             if same.status == "validated"
             else worker.Fail(NOT_VALIDATED)
         )
@@ -362,7 +383,7 @@ def run(engine: Engine, config: AppConfig, job: jobs.Claimed, lost: threading.Ev
         taken = _fetched(engine, config, job, wanted, room, lost)
     except jobs.LeaseLost:
         return worker.Drop("lease lost while images were fetched")
-    return worker.Done(write=_kept(config, ws, resource, taken))
+    return worker.Done(write=_kept(config, job, lost, resource, taken))
 
 
 def handler(config: AppConfig, engine: Engine | None = None) -> worker.Handler:
