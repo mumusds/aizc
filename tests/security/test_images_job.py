@@ -16,8 +16,10 @@ from collections.abc import Callable
 from datetime import timedelta
 from typing import Any, cast
 
+import psycopg
 import pytest
 from sqlalchemy import Engine, event, text
+from sqlalchemy.exc import OperationalError
 from test_cancel_retry_api import Background, behind, blockers, cancel, issue, waiting
 from test_egress import remote_allowed
 from test_extract_job import FILLER, admin, resource, versions
@@ -463,6 +465,143 @@ def test_a_lease_given_up_while_the_write_back_waits_for_the_resource_stores_not
     assert resource(saver, url)[2] == first and len(versions(saver)) == 1 and image_artifacts(saver) == []
 
 
+def until(condition: Callable[[], bool]) -> bool:
+    """Whether `condition` holds within ten seconds (polled), for a test that asserts it once it is known."""
+    deadline = time.monotonic() + 10
+    while not condition():
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+    return True
+
+
+def test_an_administrator_s_cancel_under_way_as_the_write_back_takes_the_job_s_row_is_waited_for(
+    saver: Saver, site: Site, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review round 5 F03: an administrator's cancel of the images job takes its row (FOR UPDATE) while the write-back
+    waits for the resource's row, and has not committed when the resource is free. The write-back waits for it at the
+    job's row (it takes the row, HOLD_JOB, before it checks the lease) and, once it commits, finds the job cancelled
+    before anything is stored: no `storage.put`, no version. With the lease checked without the row, it would read the
+    lease as it was before the cancel, store the image, and be rolled back at its last statement, the file left."""
+    url = saved(saver, site, run, "/a.png")
+    made, _, first, *_ = resource(saver, url)
+    (job,) = images_job_ids(saver)
+    put, puts = storage.put, []
+
+    def counting(*args: Any, **kwargs: Any) -> Any:
+        puts.append(args[3:4])
+        return put(*args, **kwargs)
+
+    monkeypatch.setattr(storage, "put", counting)
+    locked = threading.Event()
+    holding: list[Background] = []
+    waited: list[bool] = []
+
+    def holding_then_cancelling() -> None:
+        with saver.db.admin() as canceller:
+            canceller.autocommit = False
+            with saver.db.admin() as holder, holder.transaction():
+                holder.execute("SELECT 1 FROM resources WHERE id = %s FOR UPDATE", (made,))
+                ((pid,),) = holder.execute("SELECT pg_backend_pid()").fetchall()
+                locked.set()
+                wait_until(lambda: any(pid in blockers(saver, waiter) for waiter in waiting(saver)), "never waited")
+                canceller.execute("SELECT set_config('app.instance_admin', 'on', true)")
+                canceller.execute("SELECT * FROM admin_job_action(%s, 'cancel')", (job,))  # its row, not committed
+                ((cancelling,),) = canceller.execute("SELECT pg_backend_pid()").fetchall()
+            # the resource is free: the write-back takes it, then waits for the cancel at the job's row
+            waited.append(until(lambda: any(cancelling in blockers(saver, waiter) for waiter in waiting(saver))))
+            canceller.commit()
+
+    def image_then_hold(out: io.BufferedIOBase) -> None:
+        holding.append(Background(holding_then_cancelling))
+        assert locked.wait(10)
+        out.write(reply(200, PNG, TEXT))
+
+    site.routes["/a.png"] = image_then_hold
+    run()
+    holding[0].finish()
+    assert waited == [True]
+    assert puts == []  # the cancel seen before anything was stored
+    assert images_jobs_coded(saver) == [("cancelled", None)]
+    assert resource(saver, url)[2] == first and len(versions(saver)) == 1 and image_artifacts(saver) == []
+
+
+class Taken(Exception):
+    """A row's lock got by a probe, which lets it go at once (its transaction rolled back)."""
+
+
+def test_the_heartbeat_renews_while_the_write_back_stores_and_an_administrator_waits(
+    saver: Saver, site: Site, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review round 5 F01: from once the resource is taken to its commit, the write-back holds the job's row FOR KEY
+    SHARE. As it stores an image, the heartbeat's renewal could take the row (FOR NO KEY UPDATE, as jobs.renew does):
+    storing waits for other transactions' artifacts rows, and a lease not renewed meanwhile is given up. An
+    administrator's action could not (FOR UPDATE, as admin_job_action takes it): it waits for the commit (review round
+    5 F03, ADR-070 point 1). Then the image is kept, the job succeeds."""
+    site.routes["/a.png"] = reply(200, PNG, TEXT)
+    url = saved(saver, site, run, "/a.png")
+    (job,) = images_job_ids(saver)
+    put, could = storage.put, []
+    taking = {  # the heartbeat's lock on the row, then an administrator's
+        "NO KEY UPDATE": "SELECT 1 FROM jobs WHERE id = %s FOR NO KEY UPDATE NOWAIT",
+        "UPDATE": "SELECT 1 FROM jobs WHERE id = %s FOR UPDATE NOWAIT",
+    }
+
+    def probing(*args: Any, **kwargs: Any) -> Any:
+        with saver.db.admin() as other:
+            for mode, statement in taking.items():
+                try:
+                    with other.transaction():  # rolled back as it leaves, a lock got or not
+                        other.execute(statement, (job,))
+                        raise Taken
+                except Taken:
+                    could.append((mode, True))
+                except psycopg.errors.LockNotAvailable:
+                    could.append((mode, False))
+        return put(*args, **kwargs)
+
+    monkeypatch.setattr(storage, "put", probing)
+    run()
+    assert could == [("NO KEY UPDATE", True), ("UPDATE", False)]
+    assert [image["image_state"] for image in images(current(saver, url)["ast"])] == ["archived"]
+    assert images_jobs_coded(saver) == [("succeeded", None)]
+
+
+def test_a_lease_given_up_while_an_image_is_stored_stores_no_other(
+    saver: Saver, site: Site, run: Callable[..., None], engine: Engine, config: AppConfig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """Review round 5 F01: the heartbeat gives the lease up (`lost`) as the write-back stores the first of two images
+    (storing may wait for other transactions' artifacts rows): the second is not stored, LeaseLost, no version (the
+    worker's own look at `lost` comes only right before the commit, after every image was stored)."""
+    site.routes["/a.png"] = reply(200, PNG, TEXT)
+    site.routes["/b.jpg"] = reply(200, JPEG, TEXT)
+    url = saved(saver, site, run, "/a.png", "/b.jpg")
+    _, _, first, *_ = resource(saver, url)
+    job = jobs.claim(engine, saver.account.workspace_id, [imaging.IMAGES])
+    assert job is not None
+    lost = threading.Event()
+    outcome = imaging.run(engine, config, job, lost)
+    assert isinstance(outcome, worker.Done) and outcome.write is not None
+    assert requested(site) == ["/a.png", "/b.jpg"]
+    put, puts = storage.put, []
+
+    def given_up_meanwhile(*args: Any, **kwargs: Any) -> Any:
+        puts.append(args[3:4])
+        lost.set()  # as this one waited for an artifacts row
+        return put(*args, **kwargs)
+
+    monkeypatch.setattr(storage, "put", given_up_meanwhile)
+    raised: list[type[BaseException]] = []
+    try:
+        jobs.complete(engine, job, outcome.write)
+    except jobs.LeaseLost as error:
+        raised.append(type(error))
+    assert raised == [jobs.LeaseLost]
+    assert puts == [(PNG,)]  # the first only
+    assert resource(saver, url)[2] == first and len(versions(saver)) == 1 and image_artifacts(saver) == []
+
+
 @pytest.mark.parametrize("how", ["no model", "no budget", "no reply, its last attempt", "raised, its last attempt"])
 def test_a_structure_job_s_end_takes_its_save_s_row_first_as_a_cancel_does(
     saver: Saver, site: Site, run: Callable[..., None], fake: Model, monkeypatch: pytest.MonkeyPatch, how: str
@@ -705,7 +844,7 @@ def test_each_image_has_its_own_time_within_fetch_time(
     assert images_jobs_coded(saver) == [("succeeded", None)]
 
 
-COUNT_SENDS = (("wait", fetching.LOCK_WAIT), ("counter", fetching.COUNT), ("job", fetching.LOCK_JOB))
+COUNT_SENDS = (("wait", imaging.BOUND), ("counter", fetching.COUNT), ("job", fetching.LOCK_JOB))
 
 
 def sent(context: Any, clause: Any) -> bool:
@@ -805,19 +944,20 @@ def test_a_count_committed_as_the_time_runs_out_is_asked_for(
 def test_the_job_s_row_s_wait_has_what_the_counter_s_left(
     saver: Saver, site: Site, run: Callable[..., None], engine: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Review round 2 F05: each of the count's waits has a lock_timeout of its own, what FETCH_TIME leaves as it
-    begins. The counter's row takes half of FETCH_TIME (the clock moved on as it is taken): the job's row's wait has
-    less than that half, not the counter's (with that, a wait past the end is rolled back only after it: the look
-    before the commit of round 3 F02). Then the image is asked for and kept, the job succeeds."""
+    """Review round 2 F05: each of the count's waits has a bound of its own (lock_timeout, and statement_timeout since
+    review round 5 F02: imaging.BOUND), what FETCH_TIME leaves as it begins. The counter's row takes half of
+    FETCH_TIME (the clock moved on as it is taken): the job's row's wait has less than that half, not the counter's
+    (with that, a wait past the end is rolled back only after it: the look before the commit of round 3 F02). Then the
+    image is asked for and kept, the job succeeds."""
     site.routes["/p.png"] = reply(200, PNG, TEXT)
     url = saved(saver, site, run, "/p.png")
     real, ahead = time.monotonic, [0.0]
     monkeypatch.setattr(imaging, "time", types.SimpleNamespace(monotonic=lambda: real() + ahead[0]))
-    timeouts: list[str] = []  # the lock_timeout each statement the count sent was given
-    waits: list[tuple[str, str]] = []  # each row the count asked for, with the lock_timeout in effect
+    timeouts: list[str] = []  # the bound each statement the count sent was given
+    waits: list[tuple[str, str]] = []  # each row the count asked for, with the bound in effect
 
     def waiting_for(conn: Any, cursor: Any, statement: str, parameters: Any, context: Any, many: bool) -> None:
-        if sent(context, fetching.LOCK_WAIT):
+        if sent(context, imaging.BOUND):
             timeouts.append(parameters["left"])
         elif sent(context, fetching.COUNT) and not waits:
             waits.append(("counter", timeouts[-1]))
@@ -837,6 +977,95 @@ def test_the_job_s_row_s_wait_has_what_the_counter_s_left(
     assert requested(site) == ["/p.png"]
     assert [image["image_state"] for image in images(current(saver, url)["ast"])] == ["archived"]
     assert images_jobs_coded(saver) == [("succeeded", None)]
+
+
+def test_a_count_that_waits_for_the_table_then_the_row_ends_by_its_bound(
+    saver: Saver, site: Site, run: Callable[..., None], engine: Engine
+) -> None:
+    """Review round 5 F02: lock_timeout is timed per lock, and the count's statement takes two in turn: the counters'
+    table's (another transaction holds it in SHARE mode for half the time left) and then the counter's row (another
+    holds it past the end). The statement is bounded as a whole (statement_timeout, imaging.BOUND): it is cancelled
+    once the time left is past, not after a second full wait for the row; nothing counted, None (the image not asked
+    for)."""
+    site.routes["/p.png"] = reply(200, PNG, TEXT)
+    saved(saver, site, run, "/p.png")
+    job = jobs.claim(engine, saver.account.workspace_id, [imaging.IMAGES])
+    assert job is not None
+    counted = fetch_count(saver)
+    ended: list[str | None] = []  # how the count's statement ended, when it failed
+
+    def failing(context: Any) -> None:
+        if context.execution_context is not None and sent(context.execution_context, fetching.COUNT):
+            ended.append(getattr(context.original_exception, "sqlstate", None))
+
+    locked = threading.Event()
+
+    def table_held() -> None:
+        with saver.db.admin() as holder, holder.transaction():
+            holder.execute("LOCK TABLE usage_counters IN SHARE MODE")
+            ((pid,),) = holder.execute("SELECT pg_backend_pid()").fetchall()
+            locked.set()
+            wait_until(lambda: any(pid in blockers(saver, waiter) for waiter in waiting(saver)), "no count waited")
+            time.sleep(1.5)  # half the time left: then the row is waited for
+
+    event.listen(engine, "handle_error", failing)
+    try:
+        with saver.db.admin() as row_held:
+            row_held.autocommit = False
+            row_held.execute("SELECT 1 FROM usage_counters WHERE workspace_id = %s FOR UPDATE",
+                             (saver.account.workspace_id,))  # fmt: skip
+            holding = Background(table_held)
+            outcome: list[object] = []
+            try:
+                assert locked.wait(10)
+                try:
+                    outcome.append(imaging._counted(engine, job, time.monotonic() + 3.0, threading.Event()))
+                except OperationalError as error:  # inspected below
+                    outcome.append(getattr(error.orig, "sqlstate", None))
+            finally:
+                holding.finish()
+                row_held.rollback()
+    finally:
+        event.remove(engine, "handle_error", failing)
+    assert outcome == [None]  # the time ran out: nothing counted, not raised
+    assert ended == [imaging.QUERY_CANCELED]  # by its bound, not by a second lock_timeout of the row's (55P03)
+    assert fetch_count(saver) == counted
+
+
+def test_a_count_cancelled_before_its_bound_is_past_is_raised(
+    saver: Saver, site: Site, run: Callable[..., None], engine: Engine
+) -> None:
+    """Review round 5 F02: a statement of the count cancelled while its time is not past (not by its bound: an
+    operator's pg_cancel_backend) is raised as it was before the bound, not taken as the time running out."""
+    site.routes["/p.png"] = reply(200, PNG, TEXT)
+    saved(saver, site, run, "/p.png")
+    job = jobs.claim(engine, saver.account.workspace_id, [imaging.IMAGES])
+    assert job is not None
+    counted = fetch_count(saver)
+    locked = threading.Event()
+
+    def cancelling() -> None:
+        with saver.db.admin() as holder, holder.transaction():
+            holder.execute("SELECT 1 FROM usage_counters WHERE workspace_id = %s FOR UPDATE",
+                           (saver.account.workspace_id,))  # fmt: skip
+            ((pid,),) = holder.execute("SELECT pg_backend_pid()").fetchall()
+            locked.set()
+            wait_until(lambda: any(pid in blockers(saver, waiter) for waiter in waiting(saver)), "no count waited")
+            (count,) = [waiter for waiter in waiting(saver) if pid in blockers(saver, waiter)]
+            holder.execute("SELECT pg_cancel_backend(%s)", (count,))
+
+    holding = Background(cancelling)
+    raised: list[str | None] = []
+    try:
+        assert locked.wait(10)
+        try:
+            imaging._counted(engine, job, time.monotonic() + 30.0, threading.Event())
+        except OperationalError as error:
+            raised.append(getattr(error.orig, "sqlstate", None))
+    finally:
+        holding.finish()
+    assert raised == [imaging.QUERY_CANCELED]
+    assert fetch_count(saver) == counted
 
 
 def images_job_ids(saver: Saver) -> list[Any]:

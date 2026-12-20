@@ -729,10 +729,13 @@ def test_a_backoff_counts_from_when_the_failure_is_recorded(
 
 FIRST_TAKEN: list[uuid.UUID] = []  # the jobs whose type's rows were taken first (JobType.first), once each time
 ENDS_ASKED: list[uuid.UUID] = []
+RENEWS_ENDING: set[uuid.UUID] = set()  # the jobs whose renew under way is let go (committed) from now on
+FIRST_AFTER_RENEW: dict[uuid.UUID, list[bool]] = {}  # each time the rows first were taken: after the renew was let go?
 
 
 def _takes_first(w: jobs.Writes, ws: uuid.UUID, job_id: uuid.UUID) -> None:
     FIRST_TAKEN.append(job_id)
+    FIRST_AFTER_RENEW.setdefault(job_id, []).append(job_id in RENEWS_ENDING)
 
 
 def _says_nothing(w: jobs.Writes, ws: uuid.UUID, job_id: uuid.UUID, payload: Any) -> jobs.Verdict | None:
@@ -753,7 +756,9 @@ def test_a_failure_with_no_write_back_waits_for_a_renew_under_way_and_is_recorde
     the row and not committed as the old expiry passes: the failure waits for it and is recorded on the lease it
     renewed. A check before the lock would read the old expiry and lose the failure (the job left running). Review
     round 4 F04: the same for a type that takes rows first (JobType.first, as the images and structure jobs), with
-    `ends` too: those rows, then the job's row, then the check."""
+    `ends` too: those rows, then the job's row, then the check. Review round 5 F04: the rows first are taken before
+    the job's row, so before the renew holding it is let go (taken after the job's row, they would be taken only once
+    the renew committed)."""
     with engine.begin() as conn:
         conn.execute(text("SELECT set_config('app.workspace_id', :ws, true)"), {"ws": str(workspace)})
         payload = {"resource_id": uuid.uuid4()} if job_type == "test_fetch" else {}
@@ -788,6 +793,7 @@ def test_a_failure_with_no_write_back_waits_for_a_renew_under_way_and_is_recorde
                 waited = True
                 break
             time.sleep(0.02)
+        RENEWS_ENDING.add(job_id)  # before the commit: rows first taken once it is let go see it
         holder.commit()
     thread.join(10)
     assert waited  # the failure waited for the renew's row
@@ -795,6 +801,7 @@ def test_a_failure_with_no_write_back_waits_for_a_renew_under_way_and_is_recorde
     stored = row(live_db, job_id)
     assert (stored["state"], stored["error_code"], stored["lease_token"]) == ("retry_wait", "upstream_timeout", None)
     assert FIRST_TAKEN.count(job_id) == (0 if job_type == "test_fetch" else 1)
+    assert FIRST_AFTER_RENEW.get(job_id, []) == ([] if job_type == "test_fetch" else [False])  # before the job's row
     assert ENDS_ASKED.count(job_id) == (1 if job_type == "test_first_ends" else 0)
 
 
