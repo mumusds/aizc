@@ -340,3 +340,97 @@ eda78fd720abc84a19b2c1c6320341a7bf5f226512de17474483408fd1284a59  review-r2/code
 856409b03d8416010ea1dca103bf635321129bc740496cb7f1d9898af5971cbf  review-r2/prompt.md
 68e068d6f1f402410f924b4e7fb0fee48338059bc9743a4ddfe4e8de135b05ac  review-r2/review.json
 ```
+
+## 落地分支审核第 3 轮（2026-12-20）
+
+Codex（`gpt-6.3-astra`，xhigh，读自 `codex.log`）审第 2 轮的修复 `f5cdf7bc`、`e1047606`、`5d0800b5` 与记录 `f17798fe`（`reports/runtime/t006s9-land/review-r3.sh f17798fe`，基线 `3a365cd4`；原始结果在 `reports/runtime/t006s9-land/review-r3/`）：1 高 4 中 1 低（高、中合计第 1 轮 12、第 2 轮 9、这一轮 5）。六条都成立，逐条对着代码与 PostgreSQL 的锁语义核实过。
+
+| 编号 | 级别 | 问题 | 修复 |
+|---|---|---|---|
+| R3-F01 | 高 | 写回在等存入的锁以前核对租约，锁到以后不再核对；撤销提交时任务已撤销，写回照样调用 `storage.put` 把图片写进存储，事务回滚撤不掉已写的文件（ADR-048 第 5 条） | 有 `first` 的类型，锁到这些行以后再核对一次租约，才做写回 |
+| R3-F02 | 中 | 计数事务的等锁上限至少 1 毫秒：时间已经用完、锁又能立刻拿到时，计数照样提交，随后因为没有时间不发请求，多计一次 | 每次等锁以前与提交以前看剩下的时间，用完了就回滚（`_Late`）；`_counted` 交回提交以前剩下的时间，计数了就按它请求，提交本身的时间不再扣 |
+| R3-F03 | 中 | 没有写回的 `fail` 原来先锁任务的行、再在锁下核对；第 2 轮改成先做一次不加锁的核对，没有 `first` 的类型也受影响：同一租约的续租已更新、未提交，旧期限刚过时，失败被当成失租丢掉 | 没有写回时照原来的顺序：先取 `first` 的行，再锁任务的行，由最后那条语句在锁下核对 |
+| R3-F04 | 中 | F04 的用例在存图片时才暂停，那时结构任务与资源都已锁住，分不出两把锁的先后 | 新用例：抓取期间另一个事务锁住结构任务的行，写回等它，等的时候资源的行用 `SKIP LOCKED` 拿得到，放开以后照常写回 |
+| R3-F05 | 中 | 慢回复的用例都把 `FETCH_TIME` 设得比单张的 `TIMEOUT` 短，去掉单张时限分不出来 | 新用例：`TIMEOUT` 1 秒、`FETCH_TIME` 10 秒，第一张 2 秒才回复、不收，第二张照常收下 |
+| R3-F06 | 低 | 说明称回收进程的每个事务都先取 `first`；批量转入等待再试的那一句只锁任务的行 | 模块说明、`First` 的注释与 ADR-070 限定为回收进程结束最后一次租约过期的任务的事务 |
+
+**更正第 2 轮记录。** 第 2 轮记录“没有照做的建议”一段说，写回看到“已撤销、任务仍在运行”的情形不会出现，加复核没有用。这个说法不对：写回不需要看到那种状态。它在撤销以前核对过租约，然后等存入；撤销提交以后，写回拿到锁，没有再核对就开始存图片，到最后那条语句才被拒绝，那时文件已经写进存储（R3-F01）。所以复核放在锁到存入以后、写回以前，不在写回里面。
+
+提交：`cb937387`（ADR-070 第 1 条、第 2 条第 3 步、验收与代价，docs/29 第五十二批，MANIFEST），`f95c0857`（`backend/app/jobs.py`、`backend/app/imaging.py`、`tests/security/test_images_job.py`、`tests/integration/test_jobs.py`）。
+
+**`jobs.py` 的改动。** `_first` 交回这个类型有没有要先取的行。`_write_then`：核对租约，取 `first` 的行；取了就再核对一次，再做写回，最后锁任务的行。`_ending`（只有 `fail` 用）：有写回时同 `_write_then`；没有写回时先取 `first` 的行，再锁任务的行，不在锁以前核对。没有 `first` 的类型，`complete`、`block`、`fail` 的语句与第 2 轮以前完全相同。
+
+**复现**（`reports/runtime/t006s9-land/r3-repro.sh f95c0857`：用例照 `f95c0857`，`jobs.py` 与 `imaging.py` 取 `cb937387` 时的样子，跑完还原，树干净）：`r3-repro/before.out` 5 failed, 6 passed，5 个都以断言失败：F01（撤销提交以后 `storage.put` 照样调用了一次，存的是 a.png）、F02 三个（计数行或任务行锁到时用完：照样计数，没有请求；提交时用完：计数了却没有请求）、F03（`fail` 在锁以前核对，读到旧期限，抛出 `LeaseLost`，没有记下失败）。通过的 6 个：F04、F05 的用例（原来的代码就是对的，用例缺口，由变异体证明），以及按名字一起选中的结构任务四种结束先取存入的用例。修复以后先跑了图片任务与任务队列的全部用例（`r3-after/`）：241 个通过。
+
+**新用例与改写的用例：**
+- `test_the_images_write_back_takes_its_save_s_row_first_as_a_cancel_does`（R3-F01）：加上 `storage.put` 一次也没有调用；
+- `test_the_time_running_out_within_the_count_counts_nothing`（2 个：计数行锁到时、任务行锁到时用完；R3-F02）：把 `imaging` 用的时钟换成可以拨快的，在那条语句执行以后拨过 `FETCH_TIME`；不计数、不请求、图片仍缺、任务成功；
+- `test_a_count_committed_as_the_time_runs_out_is_asked_for`（R3-F02）：在计数事务提交时拨过 `FETCH_TIME`；图片照样请求、收下，计数一次；
+- `tests/integration/test_jobs.py::test_a_failure_with_no_write_back_waits_for_a_renew_under_way_and_is_recorded`（R3-F03）：管理连接以同一租约更新期限、不提交，等已提交的期限过去，再调用 `fail`；它等续租提交，记下 `retry_wait`；
+- `test_the_images_write_back_takes_the_structure_jobs_rows_before_the_resource_s`（R3-F04）；
+- `test_each_image_has_its_own_time_within_fetch_time`（R3-F05）。
+
+**变异。** `reports/runtime/t006s9-land/mutants-t006s9land-r3.py`，87 个：第 2 轮的 79 个，6 个按本轮改写的地方改了匹配的文字（时限、两张之间的心跳、计数的等待上限与从单张时间里扣、两次等待共用一个上限、计数超时照样抛出；去掉的规则不变），“结束任务的事务不先取”改为两处一起去掉；加本轮 8 个：锁到 `first` 的行以后不再核对（F01）；等锁以前不看时间、提交以前不看时间、计数以后重新量时间（没有就不请求）（F02）；没有写回的失败在锁以前核对、不先取（F03，前者跑任务队列的用例）；先锁资源再锁结构任务（F04）；单张的时间就是 `FETCH_TIME` 剩下的（F05）。判定同前。检查脚本 `check-r3.sh` 同 `check-r2.sh`，变异体的总时限放宽到 12000 秒。
+
+**第一次检查**（`reports/runtime/t006s9-land/check-f95c0857/`，2026-12-20 17:23–19:32Z），每项都在有内存上限的作用域里，没有 OOM，开始与结束时树干净：ruff、格式、mypy 通过；3529 个用例通过（`-W error`）；变异体 87 个中 85 个以断言失败杀死，每个都跑完它那组用例（图片任务的 79 个；F03 那一个跑任务队列的 162 个）；两个存活：
+- “第 2 轮 F05：两次等待共用一个上限”（只在计数行以前设 `lock_timeout`）。第 2 轮的用例让任务行的等待超过计数行留下的时间：原来靠第二次等待超时、计数回滚来分辨。本轮 F02 在提交以前再看一次时间以后，这个变异体等到任务行放开、拿到锁，提交以前看到时间已经用完，照样回滚：提交的计数、请求与写出的东西都一样，分不出来。差别在于它等过了 `FETCH_TIME` 的终点（最多多等计数行用掉的那一段）。
+- “第 3 轮 F02：等锁以前不看时间”。时间在计数行上用完以后，它照样以 1 毫秒的上限去锁任务行，再由提交以前那一次看时间回滚，结果也一样；差别是时间已到还开始一次等待。
+规则本身都没有错，补用例、不改产品代码（`9634b2ed`）。两个用例都看计数发出的语句（引擎上的 `after_cursor_execute`，按应用的 `text()` 语句认）：
+- 新增 `test_the_job_s_row_s_wait_has_what_the_counter_s_left`：计数行拿到时把 `imaging` 的时钟拨过 `FETCH_TIME` 的一半，断言任务行那次等待的 `lock_timeout` 小于一半、计数行那次大于一半；图片照样请求、收下，任务成功。
+- `test_the_time_running_out_within_the_count_counts_nothing` 加一条断言：时间用完以后计数不再发出任何语句（计数行上用完：只有设上限与计数两条；任务行上用完：再加上限与任务行两条）。
+
+**第二次检查**（`check-survivor-r3.sh 9634b2ed`，`reports/runtime/t006s9-land/check-9634b2ed/`，2026-12-20 20:03–20:09Z，只改了用例，所以只跑这些项）：ruff、格式、mypy 通过；图片任务的 80 个用例通过；两个存活的变异体（`mutants-t006s9land-r3s.py`：第 3 轮的脚本只留这两个，判定不变）都以断言失败杀死，每个都跑完 80 个用例：“两次等待共用一个上限”让任务行那次等待的上限是 299999 毫秒，不小于一半的 150000，任务行以前也少发了一次设上限；“等锁以前不看时间”在计数行上时间用完以后照样设上限、锁任务行。开始与结束时树干净。其余 85 个在第一次检查里已经以断言失败杀死；这次改的两个用例只加了断言、新增了一个，没有去掉原来的断言。
+
+**审核没有核对的。** Codex 按只读限制没有跑用例、数据库与本地站点；`reports/runtime` 在它的读取范围之外。上面的检查在本机跑过。
+
+原始结果的 SHA-256（`reports/runtime/t006s9-land/r3-hashes.txt`）：
+
+```
+5c8e57e72258127c9ccd3ff44d5a69c0299b68dea573376f1ef4e31111eeff56  check-f95c0857/exits.txt
+02eae0eec614f7dd9e5ec647c9e728a9b5668c203cb5bb4f7227070524c44795  check-f95c0857/format.out
+95fa1169f3bfcaaf102dac09f1e7b7c94a3fa08d492f08b8107852c16ee63bb6  check-f95c0857/format.result
+c35966448ac8a744886b665f2471478571604b7327f38ff3e474ce5eb5193d1d  check-f95c0857/head.txt
+0455234a08327e58f5319c45ae39f8ba60db8b1ab314991705417146c347269a  check-f95c0857/mutants.log
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-f95c0857/mutants.out
+bf62f92288edfbf517e7ddac3943d16e9ef3a659fb22ed809c2ed4a031569bdb  check-f95c0857/mutants.result
+aa3f3fffc890fbcbb1d545ae3b1643de0f1d19181264830ef57f9f7f6e5a2ce4  check-f95c0857/mypy.out
+fe1415987d968dca201350d1ce9f2c85725e962a1332b49d25e55e7166a82648  check-f95c0857/mypy.result
+82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18  check-f95c0857/ruff.out
+84b6aed29cdeb951340c9ccc93cd27e218ddee5b684f83a20bdecb8cbdf5ed68  check-f95c0857/ruff.result
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-f95c0857/status-after.txt
+0017247d56c6947cf1c135d746b71842d26e6b9d8658d628ea1a8866ef326ca9  check-f95c0857/tests.out
+b75cceeb141c0d9af3dbf698dc49900228e3cd2ed6d275fea29e48ff140e250c  check-f95c0857/tests.result
+5c55a81c89c4bd423c2e588ad440fc851f7014fef0a3f5bfe0e7d0b5cb7c2644  check-9634b2ed/exits.txt
+02eae0eec614f7dd9e5ec647c9e728a9b5668c203cb5bb4f7227070524c44795  check-9634b2ed/format.out
+f2d37f2d1493ede107b8d847d74ea3c2e8d826222ae4df7cc6a31068d833c9e1  check-9634b2ed/format.result
+956c9eac1047a90490787341ecb2f604f16409aaf14575000026b8ff41897cda  check-9634b2ed/head.txt
+6d09f90cef8032259f0b38aef598b811879b79734a131d7df952109b1b3526a9  check-9634b2ed/mutants.log
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-9634b2ed/mutants.out
+b10e809c741831553f296c0cf201b061f7ca86ef2c5c3378156b67546dea129b  check-9634b2ed/mutants.result
+aa3f3fffc890fbcbb1d545ae3b1643de0f1d19181264830ef57f9f7f6e5a2ce4  check-9634b2ed/mypy.out
+3596e1daa41ff123d55b7a56fe20c0657644f9bf543a156be761ec1c4f38be7f  check-9634b2ed/mypy.result
+82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18  check-9634b2ed/ruff.out
+e7d8f7409d2f59f5cf6ab832ace234bff568f42df8945a950fc42eb3a92d2895  check-9634b2ed/ruff.result
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-9634b2ed/status-after.txt
+4a83e719dea26ef960b9b8fb2c3ed241e726e2e818373b33fcd12d4f6d07c6e0  check-9634b2ed/tests.out
+f6dc7d97bd149bf8e71af82309d0dcf4d959194c18876f0b5212cca6a3901c90  check-9634b2ed/tests.result
+de6dc2ede214d53b3b3075ed4b91b804f00a55ba057041605e7f6d8cf802cb57  r3-repro/before.out
+d6b5f80a5632d3a2faf2067cb284658b9b2b0780b46037625f7c3abb2f67d24b  r3-repro/before.result
+805d7429bf644d48c870a32d216eb1833ffdefca208da56b568cfb6b1a02daad  r3-repro/exits.txt
+6926617afc6108219fff8e36a6defaccb61257893c546b042df6f34001c16ef1  r3-repro/tree.txt
+c6e68e182c4b7fe5971533d34dfa8326a929e3716cb92a8e2e19d782bb2a96c9  r3-after/after.out
+bfe6a2326c329b9055167150654710dae03dd5fc770468f76724eff028e07b67  r3-after/after.result
+8b67fe99849039683b84204e15417a82ecdb062a5f60e037a4cdf8bf2bd4d5f8  r3-after/exits.txt
+28d47c33ab0e38b77e82c379a33ec12ad97dae7fede9f2e0e13e4c9ec6ce6ae6  mutants-t006s9land-r3.py
+73624e8a7a768c1e4037afa5bad9dd2c01f47e1809ba07575cf5af0a96d4f344  mutants-t006s9land-r3s.py
+54ec13a4b3c96b2fd74615bb3f218d3a34410564b9b6987e606cb3132ebfe6a1  r3-repro.sh
+7b88ece7501ce10a326074682b0e2e85bcec4a10f052428b9fea5f8e4706b017  r3-repro.log
+3e8bd0e1de091c7b7fc12d91fd34243c49d085e82accbed3811531e700a97344  check-r3.sh
+ecdefaade1d49cc09da4ec83591f86518d5a02d422fbc0d067b7cbf8edba69b8  check-survivor-r3.sh
+49a26448cac4252343cb9863702b210c4371fa5dd99a8eebdbda58213b4f6144  review-r3.out
+521997a6270fb61c1dd44ffd0fb2970c488d27c64df2264a3c38d6aef9b7dd64  review-r3.sh
+3f2bd2cec23b2a9681f0dcd7134d6ce97dd38b99156f6330dde6776e60447d7a  review-r3/codex.log
+bbfa8a1f96daa545b2cfaeb0f1e3b11272e1c57e0a65a566174be39d8b739edd  review-r3/meta.txt
+e7ac8d4d114348411111a9ce9aa93c723a9fc44d5c2a0fa92743dbf24ba39c7d  review-r3/prompt.md
+530d729127c942a9ffa95c9df3d48933c3bb28793f07868f08949a402d69d056  review-r3/review.json
+```
