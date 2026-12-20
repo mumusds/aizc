@@ -220,6 +220,11 @@ def test_code_spans_that_touch_are_one_and_code_is_cut_where_a_link_begins_or_en
     assert marked("abc", {"type": "code", "start": 0, "end": 3}, inside) == "# T\n\n`a`[`b`](https://e.org/b)`c`\n"
     across = {"type": "link", "start": 2, "end": 4, "href": "https://e.org/c"}
     assert marked("abcd", {"type": "code", "start": 0, "end": 3}, across) == "# T\n\n`ab`[`c`d](https://e.org/c)\n"
+    over = {"type": "code", "start": 1, "end": 5}  # crosses the first code: left out whole, the part a link cuts too
+    in_link = {"type": "link", "start": 3, "end": 5, "href": "https://e.org/d"}
+    assert (
+        marked("abcde", {"type": "code", "start": 0, "end": 2}, over, in_link) == "# T\n\n`ab`c[de](https://e.org/d)\n"
+    )
     unsafe = {"type": "link", "start": 1, "end": 2, "href": "javascript:x"}  # its text: the code is one again
     assert marked("abc", {"type": "code", "start": 0, "end": 3}, unsafe) == "# T\n\n`abc`\n"
     struck = [{"type": "code", "start": 0, "end": 1}, {"type": "del", "start": 1, "end": 2},
@@ -240,6 +245,9 @@ def test_a_deletion_is_written_as_its_text_where_tildes_would_not_be_read_as_one
     assert struck("x.ab", 1, 4) == "# T\n\nx.ab\n"
     assert struck("甲乙丙", 1, 2) == "# T\n\n甲~~乙~~丙\n"
     assert struck("a b c", 1, 4) == "# T\n\na b c\n"  # white space just inside
+    assert struck("a.b", 0, 2) == "# T\n\na.b\n"  # punctuation just inside the closing ~~, a letter after it
+    assert struck("a, b", 2, 4) == "# T\n\na, b\n"  # white space just inside, punctuation outside: not one either
+    assert struck("a ,", 0, 2) == "# T\n\na ,\n"
 
 
 def test_marks_nest_as_deep_as_max_nesting_and_deeper_ones_are_their_text() -> None:
@@ -251,6 +259,13 @@ def test_marks_nest_as_deep_as_max_nesting_and_deeper_ones_are_their_text() -> N
         shown = "RecursionError"
     kept = export.MAX_NESTING + 1
     assert shown == "# T\n\n" + "<sup>" * kept + "x" * 10 + "</sup>" * kept + "\n"
+    cell = {"text": "x" * 10, "header": False, "colspan": 2, "marks": deep}  # a safe HTML table's cell: the same bound
+    try:
+        shown = written(block("table", "", cells=[[cell]]))
+    except RecursionError:
+        shown = "RecursionError"
+    sups = "<sup>" * kept + "x" * 10 + "</sup>" * kept
+    assert shown == f'# T\n\n<table>\n<tr><td colspan="2">{sups}</td></tr>\n</table>\n'
 
 
 def test_a_link_is_written_only_for_http_https_and_mailto_and_its_address_reads_back_as_it_is() -> None:
@@ -293,6 +308,10 @@ def test_a_table_keeps_its_grid_header_caption_pipes_and_line_breaks() -> None:
     )
     headless = [[{"text": "1", "header": False}, {"text": "2", "header": True}], [{"text": "3", "header": False}]]
     assert written(block("table", "", cells=headless)) == "# T\n\n|  |  |\n| --- | --- |\n| 1 | 2 |\n| 3 |\n"
+    wider = [[{"text": "1", "header": False}], [{"text": "2", "header": False}, {"text": "3", "header": False}]]
+    assert written(block("table", "", cells=wider)) == (  # R1-03: as wide as the widest row (a reader keeps its cells)
+        "# T\n\n|  |  |\n| --- | --- |\n| 1 |\n| 2 | 3 |\n"
+    )
     assert written(block("table", "甲\t乙", cells=[])) == "# T\n\n甲\t乙\n"
 
 
@@ -311,6 +330,14 @@ def test_a_table_gfm_cannot_hold_is_a_safe_html_table_one_block_whatever_its_spa
         "<td><pre><code>  f()&#13;&#10;</code></pre></td>"
         '<td>&lt;a&gt;<a href="https://e.org/?a=1&amp;b=&quot;2&quot;">&amp;<del>链</del></a></td></tr>\n</table>\n'
     )
+    alone = [("x\ny", "<pre><code>x&#10;y</code></pre>"), (" x ", "<code> x </code>")]  # a line break; white space
+    for text, html in alone:  # each reason alone, in a table that is otherwise one GFM can write
+        cells = [[{"text": text, "header": False, "marks": [{"type": "code", "start": 0, "end": 3}]},
+                  {"text": "z", "header": False}]]  # fmt: skip
+        assert (
+            written(block("table", "", cells=cells))
+            == f"# T\n\n<table>\n<tr><td>{html}</td><td>z</td></tr>\n</table>\n"
+        )
     cut = [[{"text": "a b c", "header": False, "colspan": 2,
              "marks": [{"type": "code", "start": 0, "end": 5},
                        {"type": "link", "start": 2, "end": 3, "href": "https://e.org"}]}]]  # fmt: skip
@@ -324,6 +351,26 @@ def test_a_table_gfm_cannot_hold_is_a_safe_html_table_one_block_whatever_its_spa
     assert len(shown) == len("# T\n\n<table>\n</table>\n") + len(
         '<tr><td colspan="1000" rowspan="65534">大</td></tr>\n'
     ) + 19999 * len("<tr></tr>\n")
+
+
+def test_a_safe_html_table_s_marks_are_escaped_and_nest_as_text_s() -> None:
+    """R1-03 (docs/10 section 2): in a safe HTML table, code is escaped; a link in a link is its text; a mark that
+    crosses another's boundary is left out, its text kept (as _marked has them)."""
+
+    def cell(text: str, *marks: dict[str, Any]) -> str:
+        return written(
+            block("table", "", cells=[[{"text": text, "header": False, "colspan": 2, "marks": list(marks)}]])
+        )
+
+    def table(html: str) -> str:
+        return f'# T\n\n<table>\n<tr><td colspan="2">{html}</td></tr>\n</table>\n'
+
+    assert cell("<b>&", {"type": "code", "start": 0, "end": 4}) == table("<code>&lt;b&gt;&amp;</code>")
+    outer = {"type": "link", "start": 0, "end": 3, "href": "https://a.example/"}
+    inner = {"type": "link", "start": 1, "end": 2, "href": "https://b.example/"}
+    assert cell("abc", outer, inner) == table('<a href="https://a.example/">abc</a>')
+    crossing = [{"type": "del", "start": 0, "end": 2}, {"type": "sup", "start": 1, "end": 4}]
+    assert cell("abcd", *crossing) == table("<del>ab</del>cd")
 
 
 def test_an_image_from_its_original_or_as_a_link_to_its_address_and_an_excluded_one_is_left_out() -> None:
@@ -392,6 +439,8 @@ def test_an_item_stays_tight_only_when_what_follows_its_text_may_follow_a_line_o
     assert written(nested) == "# T\n\n- + -\n"
     table = block("table", "", cells=[[{"text": "x", "header": True}]])
     assert written(item(table)) == "# T\n\n- 甲\n  | x |\n  | --- |\n"
+    captioned = block("table", "", cells=[[{"text": "x", "header": True}]], caption="表一")  # 甲 表一, were it tight
+    assert written(item(captioned)) == "# T\n\n- 甲\n\n  表一\n\n  | x |\n  | --- |\n"
     assert (
         written(item(block("heading", "乙", block("paragraph", "丙"), level=3))) == "# T\n\n- 甲\n\n  ### 乙\n\n  丙\n"
     )
