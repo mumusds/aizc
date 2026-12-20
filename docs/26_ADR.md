@@ -2390,3 +2390,30 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
 **验收。** `tests/unit/test_content_markdown.py`：各种 Markdown 结构转成的块（ATX 与 setext 标题、软换行与硬换行、行内代码与删除线的标记、粗体斜体只留字、绝对与相对的链接和图片、`mailto`、尖括号自动链接、实体、有序与无序的嵌套列表、嵌套引用、分隔线、表格）；代码围栏（信息串、波浪线、围栏里的围栏、没有闭合）与缩进代码逐字保留；写在 Markdown 里的 HTML（脚本、HTML 块、行内标签、注释、像素图）是文字，清洗记录为空，注释与属性里的 Markdown（图片）也是文字，标签里的实体照写，跨空行的注释是一段文字，`<div>` 块到空行为止；脚注的定义（中文不带空格、带空格、在列表项里）是文字，链接引用照旧成为链接，以 `[^` 开头、不是定义的行照旧（setext 标题）；嵌套的引用与列表照原样嵌套（不并列），每块的来源位置在页面唯一的 `<article>` 里；标题（照给的、折叠空白、取第一个标题块、都没有时为空）；一篇 AI 写的文章金标准逐块比对，保留率 100%；嵌套到解析器上限的引用与列表整篇拒绝（同时证明解析器自己会略去），AST 深度界内保留、界外拒绝；行内嵌套过深逐字保留（整段逐字比较）；数学公式成为公式，TeX 照写（行内的成为标记，`$$` 之间的与 `$$` 的段落成为数学块；引用里的、链接文字里的、标题与列表项里的、中文字之间的、公式里转义的 `$`、偶数个反斜杠后的结束符、TeX 里连续的空白；美元符号后面是数字、结尾的 `$` 后面是数字、里面紧挨着空白、转义的开头、跨空行、TeX 是空白、含 `</script`（大写也算）或 `<!--` 的照旧不是公式，它结尾的 `$` 不开公式；从被拒的公式里开始、越过它结尾的 `$` 才结束的注释仍是一整段文字，里面的图片语法不成为图片，注释在本段里没有结束的照旧到结尾的 `$` 为止，在它里面结束的注释后面的 TeX 照写（星号不成为强调）（第 6 轮 R6-F01）；从公式里开始、越过它结尾的 `$` 或 `$$` 才结束的标签使它不成为公式，标签整段是文字，属性里的图片语法不成为图片，在 TeX 里面结束的标签是 TeX（第 7 轮 R7-F01），前面已有在 TeX 里结束的完整标签的也一样（第 8 轮 R8-F01）；结尾的 `$` 后面是字母的不是公式；数字开头没有读成公式、后面的公式以字母开头的（`$2x$，见[说明](…)和$a*b*c$`），中间的链接照旧；不合法的结束符不往后找）；表格格子里转义的竖线照 GFM 是竖线，表格外的 TeX 照写；渲染出的 HTML 逐字比对（每个公式是自己 `<span>` 里的 TeX 脚本）；表格一行多出的格子照留，表格照旧结束它前面的段落；以别的块开头的行（围栏、HTML 注释、公式段、标题、引用、列表）不成为表头，围栏里的字、注释、TeX 照原样（第 5 轮 R5-F01）；全篇表格的格子到界为止转换，多一格在解析时就拒绝（两张表合计，补上的与多出的格子都算，过界的一格是一行多出的、是只有表头没有行的表的两种都试，第 5 轮 R5-F02；过界的一格是一行多出的时，拒绝时那一行多出的格子还没有加上，第 8 轮 R8-F02）；解析器做出的记号到界为止转换、多一个拒绝（块的、行内的、图片说明里的都算；长段文字后面一张图片也算到界为止，不多算，第 6 轮 R6-F03；表体一行比表头多一格的也到界为止，第 7 轮 R7-F02），一张很长的表、一行很多多出的格子，在做出过界的记号以前拒绝（第 6 轮 R6-F02）；图片的替代文字里的行内代码、注释、标签照文字，公式照 Markdown 原样，空白照替代文字的规则折叠；渲染出的 HTML 到页面的界为止转换、多一个字拒绝（与 `fetch.MAX_BODY` 相同；按字数计，基本平面以外的字也是一个；全篇合计，两段各在界内、合起来过界的拒绝，第 5 轮 R5-F03）；块数、字数过界拒绝；十八种不合形状的输入回 `MARKDOWN_INPUT`（含 JSON 字符串里不是 UTF-8 的字节、同一字段写两次藏住 `NaN`、落单的代理码点或同样的值）；输入照 UTF-8 写（不转义成 ASCII），基本平面以外的字与其后标记的位置照读。`tests/security/test_content_sandbox.py`：经子进程转换一篇（输入照 UTF-8 写，标题、正文有基本平面以外的字，核对标记的位置）、九种不合形状的输入经子进程都回 `MARKDOWN_INPUT`（不是子进程崩溃）；`sandbox.run` 只认每个入口自己的错误码，别的入口的回 `PARSER_OUTPUT`（第 2 轮 R2-F06）；一段 65536 个价格（`$1 `）、65536 个没有结束的 `$`（`$a `）、50000 个公式（`$a$ `），都在块的字数界内，经子进程在它的界内转成块（第 3 轮 R3-F03）；七万次引用一个 4090 字的地址（带基本平面以外的字）经子进程回 `AST_LIMIT_EXCEEDED`，不是崩溃（第 4 轮 R4-F04）；一百张 50 列、500 行只有一个 `|` 的表格经子进程回 `AST_LIMIT_EXCEEDED`，不是崩溃（第 5 轮 R5-F02）；150 万字以内的每行 98 个 `>` 的空引用、接近格数界的表格加上空列表项、单字的强调或说明很长的图片，一列六十九万行的表、一行七十万格的表，经子进程都回 `AST_LIMIT_EXCEEDED`，不是崩溃（记号的界，第 6 轮 R6-F02、R6-F04）；链接的主机名不是 ASCII 时，经子进程的地址写成 punycode、自动链接的文字写回 Unicode，与不封住时相同。变更测试：去掉上面每一条规则，都有测试失败。
 
 **影响的文件。** `backend/app/content/markdown.py`（新）、`backend/app/content/child.py`、`backend/pyproject.toml`、`uv.lock`、`tests/unit/test_content_markdown.py`（新）、`tests/security/test_content_sandbox.py`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。
+
+## ADR-065｜T007 第十二片：正文版本的作者加 `ai`｜接受
+
+**背景。**
+- ADR-039：生成的文章（`generated_content`）的正文版本由建立正文版本的阶段从存入记录里的 Markdown 做出，作者记为 AI；“到那时由那个任务的 ADR 给 `content_versions.author_kind` 加 `ai`”。T007 的验收：补建的首个正文版本“作者为 ai”。
+- `database/001_initial.sql` 里 `content_versions.author_kind` 只能是 `parser` 或 `user`，写不进 `ai`。
+- `database/README.md`：第一次部署之后，表结构的修改一律追加新的迁移文件；在此之前（还没有任何部署过的库）的勘误直接改 `001_initial.sql`，并在本文件记录。代理没有部署过任何实例（AGENTS.md：不部署）。
+
+**决定。**
+
+1. `content_versions.author_kind` 的 CHECK 改为 `IN ('parser','user','ai')`。
+   - `ai`：版本的文字是生成模型写的，解析器只把它原样转成规范 AST（生成的文章，ADR-039、ADR-064）。
+   - 模型对网页正文提出的结构操作（ADR-061、ADR-062）不写文字，那样的版本仍是 `parser`。
+   - 使用者编辑出的版本是 `user`，不变。
+2. **迁移方式。** 照 ADR-011、ADR-016 直接改 `database/001_initial.sql`；迁移 0001 原样执行它（`backend/app/migrations/sql/0001_initial.sql` 是指向它的链接），`schema_metadata` 仍是 `0001`。
+   - 照 M1 的里程碑报告在本机试用时建好的库，结构里没有 `ai`，有两种办法：重建；或者由迁移角色执行一句：
+     ```sql
+     ALTER TABLE content_versions DROP CONSTRAINT content_versions_author_kind_check, ADD CONSTRAINT content_versions_author_kind_check CHECK (author_kind IN ('parser','user','ai'));
+     ```
+     约束名是 PostgreSQL 给列上的 CHECK 起的默认名。
+3. 不改接口（OpenAPI 里没有这一列）、命令、`contracts/enums.json`（没有作者的枚举）。
+
+**代价。** 已经按 M1 建好的试用库要手动执行上面那一句，或者重建；否则写 `ai` 版本的任务会因 CHECK 失败。
+
+**验收。** `validation/test_database_live.py`（规格校验的 db 档，PostgreSQL 17 实机）：`parser`、`user`、`ai` 都能写；`model`、`AI`、空串仍被拒绝。
+
+**影响的文件。** `database/001_initial.sql`、`validation/test_database_live.py`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。
