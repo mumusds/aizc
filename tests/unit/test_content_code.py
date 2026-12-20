@@ -555,6 +555,110 @@ def test_a_label_keeps_only_its_own_classes_from_decoration(named: str) -> None:
     assert codes(f'<pre><span class="{named}">复制</span>x</pre>') == [{"language": "js", "code": "x"}]
 
 
+@pytest.mark.parametrize(
+    "page",
+    [
+        '<table><tr><td class="code"><div class="no-gutters"><pre>42</pre></div></td></tr></table>',
+        '<table><tr><td class="gutter">1</td>'
+        '<td class="code"><div class="line-numbers"><pre>42</pre></div></td></tr></table>',
+    ],
+)
+def test_what_wraps_code_in_a_cell_classed_code_is_no_column(page: str) -> None:
+    """T046 review round 5 F01: an element in a cell classed code, the wrapper of its code, is code too, whatever its
+    class says: not a column taken out with the code in it; the gutter cell beside is still the code's column."""
+    assert [(b["type"], b["text"]) for b in blocks(f"<article>{page}</article>")] == [("code", "42")]
+
+
+@pytest.mark.parametrize("pre", ['<pre class="line-numbers">{}</pre>', "<pre>{}</pre>"])
+def test_highlighted_tables_with_a_pre_are_no_paragraphs_that_pick_the_body(pre: str) -> None:
+    """T046 review round 5 F02: a highlighter's <pre> in its cell classed code is none of the page's paragraphs either
+    (as one step 0 puts in a cell with none, round 1 F02): with no article or main, the first example is not the body,
+    and the heading, the text and every example are read."""
+    table = '<table><tr><td class="gutter"><pre class="lineno">1</pre></td><td class="code"><div class="highlight">{}'
+    table = table.format(pre) + "</div></td></tr></table>"
+    page = f"<h1>示例</h1>{table.format('a = 1')}<p>再</p>{table.format('b = 2')}"
+    found = [(b["type"], b["text"]) for b in blocks(page)]
+    assert found == [("heading", "示例"), ("code", "a = 1"), ("paragraph", "再"), ("code", "b = 2")]
+
+
+@pytest.mark.parametrize(
+    ("page", "found"),
+    [
+        (
+            '<pre class="line-numbers">42</pre><pre class="line-numbers"><script type="math/tex">z</script></pre>',
+            [("code", "42")],
+        ),
+        ('<div class="lineno"><template><math><mn>2</mn></math></template>1</div><pre>x</pre>', [("code", "x")]),
+    ],
+)
+def test_a_formula_in_code_or_in_what_no_page_shows_is_none(page: str, found: list[tuple[str, str]]) -> None:
+    """T046 review round 5 F03: a TeX script in a <pre> is code's, dropped as a script (ADR-057 point 6), and math in
+    a template is not shown: neither makes what holds it a formula. A <pre> of numbers whose script is code's is a
+    column of nothing, not code that takes the code of numbers beside it; numbers with math in a template beside them
+    are the column of the code after them."""
+    assert [(b["type"], b["text"]) for b in blocks(f"<article>{page}</article>")] == found
+
+
+@pytest.mark.parametrize(
+    ("page", "found"),
+    [
+        (
+            '<div class="row no-gutters"><img src="https://blog.example/a.png" alt="架构图"></div><pre>x</pre>',
+            [("image", "", "架构图"), ("code", "x", None)],
+        ),
+        (
+            '<table><tr><td class="gutter"><img src="https://blog.example/a.png" alt="图"></td><td><pre>x</pre></td>'
+            "</tr></table>",
+            [("table", "图\tx", None)],
+        ),
+        ('<hr class="gutter"><pre>x</pre>', [("divider", "", None), ("code", "x", None)]),
+        (
+            '<img class="gutter" src="https://blog.example/a.png" alt="图"><pre>x</pre>',
+            [("image", "", "图"), ("code", "x", None)],
+        ),
+    ],
+)
+def test_an_image_or_a_rule_is_in_no_column(page: str, found: list[tuple[str, str, str | None]]) -> None:
+    """T046 review round 5 F04: an element with no text is no column when it is, or holds, an image or a rule the page
+    shows: the image is read, with its alt text, before the code (a WeChat snippet's empty items are still a column)."""
+    read = [(b["type"], b["text"], b["attrs"].get("alt")) for b in blocks(f"<article>{page}</article>")]
+    assert read == found
+
+
+@pytest.mark.parametrize("label", ["language-js;brush: copybook", "lang-js;brush: gutter"])
+def test_a_brush_label_in_a_language_s_class_is_still_a_label(label: str) -> None:
+    """T046 review round 5 F05: a `brush:` that starts in the class of a language label is a label too, its value in
+    the next class: no decoration, the code kept."""
+    assert codes(f'<pre><code class="{label}">x</code></pre>') == [{"language": "js", "code": "x"}]
+
+
+def test_a_cell_is_none_across_a_table_of_its_own() -> None:
+    """T046 review round 5 F06: what is in a table in a cell classed code but in none of its cells (its caption) is not
+    in the code cell: line numbers there are no code, but the column of the code beside them."""
+    page = '<table><tr><td class="code"><table><caption><pre class="lineno">1</pre><pre>x</pre></caption>'
+    page += "<tr><td>a</td><td>b</td></tr></table></td></tr></table>"
+    (table,) = blocks(f"<article>{page}</article>")
+    assert (table["type"], table["text"], table["attrs"]["caption"]) == ("table", "a\tb", "x")
+
+
+@pytest.mark.parametrize(
+    "pre",
+    [
+        '<pre class="line-numbers" data-lang="">42</pre>',
+        '<pre class="line-numbers" data-language="">42</pre>',
+        '<pre class="line-numbers"><code class="language-{.line-numbers}">42</code></pre>',
+        '<pre class="line-numbers"><code class="lang-{x}">42</code></pre>',
+    ],
+)
+def test_a_label_no_language_reads_still_says_numbers_are_code(pre: str) -> None:
+    """T046 review round 5 F07: code of numbers in a class of line numbers that labels a language, whatever the label
+    says (empty, or no language set_code_language could set), says it is code: no column of the code beside it."""
+    assert codes(f"<article>{pre}<pre>x</pre></article>") == [
+        {"language": None, "code": "42"},
+        {"language": None, "code": "x"},
+    ]
+
+
 def test_whether_an_element_is_a_column_is_read_once(monkeypatch: pytest.MonkeyPatch) -> None:
     """T046 review round 3 F07: a gutter beside many containers is read once, not once for each (that was the square
     of the page's lines)."""

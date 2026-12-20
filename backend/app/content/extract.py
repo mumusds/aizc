@@ -747,7 +747,7 @@ class _Cleaner:
         self.made: set[int] = set()  # <math> made from a TeX script: no MathML of the page's
         self.kept: list[PageElement] = []  # what they replaced or code first took out, kept so that no id is reused
         self.codes: dict[int, tuple[str, str | None, Tag]] = {}  # by step 0's <pre>: its code, language, origin
-        self.cells: set[int] = set()  # step 0's <pre>s in cells classed code: none of the page's paragraphs
+        self.cells: set[int] = set()  # step 0's <pre>s in cells classed code (a highlighter's too): no paragraphs
         # each table of data's rows, what is in no cell, how many rows its cells span
         self.data: dict[int, tuple[list[list[Tag]], list[PageElement], dict[int, int]]] = {}
         self.unread: set[int] = set()  # what a table of data reads as text (a cell, its caption) or leaves out
@@ -860,13 +860,14 @@ class _Cleaner:
             made = self.soup.new_tag("pre")  # with no code, empty: it parts the text around it as the page's did
             if text:
                 made.string = text
+            if container.name != "pre" or code_blocks.in_code_cell(container):
+                self.cells.add(id(made))  # a highlighter's <pre> in its cell too (review round 5 F02)
             if container.name == "pre":
                 # with the page's attributes: one it hides or marks as advertising is dropped (review round 1 F01)
                 made.attrs = dict(container.attrs)  # the page's is kept unchanged, taken out (self.kept)
                 self.replace(container, made)
             else:
                 container.append(made)
-                self.cells.add(id(made))
             self.codes[id(made)] = (text, language, made if container.name == "pre" else container)
 
     def cut(self, node: PageElement) -> None:

@@ -20,7 +20,10 @@ LANGUAGE_CLASS = re.compile(r"(?:^|\s)(?:language|lang)-([A-Za-z0-9+#_.\-]+)")
 BRUSH = re.compile(r"brush:\s*([A-Za-z0-9+#]+)")  # SyntaxHighlighter's class
 # Where the classes, written out, label a language, whatever its value (one set_code_language could not set too, as a
 # Markdown fence's info string `{.line-numbers}` writes it: `language-{.line-numbers}`): no decoration, nor a column.
-LABELLED = re.compile(r"(?:(?<=\s)|^)(?:language|lang)-\S*|brush:\s*\S*")
+# A class that starts one, and a `brush:` anywhere, each found on its own: the two may overlap (`language-js;brush: x`,
+# review round 5 F05).
+LABELLED = (re.compile(r"(?:(?<=\s)|^)(?:language|lang)-\S*"), re.compile(r"brush:\s*\S*"))
+CONTENT = frozenset({"img", "hr"})  # what a page shows with no text: no line-number column holds it (round 5 F04)
 LANGUAGE = re.compile(r"[a-z0-9+#.-]{1,30}")  # set_code_language's (contracts/structure_ops.schema.json)
 NUMBERS = re.compile(r"[0-9\s]*")  # all a line-number column says
 NEAR = 3  # a line-number column is right beside the code or one of its 3 nearest ancestors, or one of these
@@ -35,11 +38,12 @@ def classes(tag: Tag) -> list[str]:
 def _named(tag: Tag) -> list[str]:
     """`tag`'s classes that may name decoration: none that labels a language, whatever it says; a class labels one
     when a label (LABELLED) found in the classes written out is in it, in part or whole (`language-x`, `lang-x`,
-    `brush:x`, `brush:` and the `x` after it, `toolbar:false;brush:x`, `language-{.line-numbers}`: review round 1 F05,
-    rounds 2 to 4 F04, F06 and F04). The labels and the classes are each in order: one pass over both (review round 4
-    F05: each class looked through every label)."""
-    names = classes(tag)
-    spans = [found.span() for found in LABELLED.finditer(" ".join(names))]
+    `brush:x`, `brush:` and the `x` after it, `toolbar:false;brush:x`, `language-{.line-numbers}`, the `brush:` in
+    `language-js;brush: x` and the `x` after it: review round 1 F05, rounds 2 to 5 F04, F06, F04 and F05). The labels,
+    by where each starts, and the classes are each in order: one pass over both (review round 4 F05: each class looked
+    through every label); a class is in a label that has not ended before it and starts before it ends."""
+    names, joined = classes(tag), " ".join(classes(tag))
+    spans = sorted(found.span() for label in LABELLED for found in label.finditer(joined))  # by where each starts
     named, start, at = [], 0, 0
     for name in names:
         end = start + len(name)
@@ -81,23 +85,37 @@ def _strings(tag: Tag) -> Iterator[str]:
             yield str(node)
 
 
+def in_code_cell(tag: Tag) -> bool:
+    """Whether the cell `tag` is in is classed `code`: the nearest cell, none when a table comes first (a caption's, or
+    a table of its own in the cell: review round 5 F06)."""
+    for parent in tag.parents:
+        if parent.name in ("td", "th"):
+            return "code" in classes(parent)
+        if parent.name == "table":
+            return False
+    return False
+
+
 def _coded(tag: Tag) -> bool:
-    """Whether `tag` says it is code: it is classed `code`, or it is a <pre> whose cell (the nearest, none of an outer
-    table) is; or it or one of its 4 first elements the page shows labels a language (no ancestor). Such an element is
-    no line-number column, whatever it says (review round 3 F02: a <pre> of JSON `42`, classed line-numbers, beside a
-    gutter cell; round 4 F01: one wrapped in the cell)."""
-    if "code" in classes(tag):
-        return True
-    cell = tag.find_parent(["td", "th"]) if tag.name == "pre" else None
-    if cell is not None and "code" in classes(cell):
+    """Whether `tag` says it is code: it, or its cell (in_code_cell), is classed `code`; or it or one of its 4 first
+    elements the page shows labels a language (no ancestor). Such an element is no line-number column, whatever it
+    says (review round 3 F02: a <pre> of JSON `42`, classed line-numbers, beside a gutter cell; round 4 F01: one
+    wrapped in the cell; round 5 F01: the wrapper itself)."""
+    if "code" in classes(tag) or in_code_cell(tag):
         return True
     return any(_labelled(found) for found in [tag, *itertools.islice(_shown(tag), 4)])
 
 
 def _numbers(tag: Tag) -> bool:
-    """Whether `tag` is a line-number column: decoration (a DECOR class) that says nothing but numbers and does not say
-    it is code (_coded); read no further than that."""
-    return _decor(tag) and not _coded(tag) and all(NUMBERS.fullmatch(string) for string in _strings(tag))
+    """Whether `tag` is a line-number column: decoration (a DECOR class) that says nothing but numbers, does not say it
+    is code (_coded) and holds no image or rule the page shows (CONTENT: review round 5 F04, an image in a layout row
+    `no-gutters` was taken out); read no further than that."""
+    return (
+        _decor(tag)
+        and not _coded(tag)
+        and all(NUMBERS.fullmatch(string) for string in _strings(tag))
+        and not any(found.name in CONTENT for found in [tag, *_shown(tag)])
+    )
 
 
 def _eligible(found: Tag) -> bool:
@@ -132,7 +150,9 @@ def plan(root: Tag, dropped: Callable[[Tag], bool], formula: Callable[[Tag], boo
       cleaning drops (review round 3 F03, round 4 F02: a hidden <pre> took the text around it as its column).
     - What holds none of a page's content (SILENT) is not beside anything, but for a `formula` (math a page writes as a
       TeX script, which cleaning makes a formula in its place: review round 3 F05). A formula, or an element with one
-      in it (a TeX script, MathML), is no column (round 4 F03).
+      in it the page shows (a TeX script, MathML), is no column (round 4 F03); one in a <pre> (cleaning drops a script
+      there as a script, ADR-057 point 6) or in what holds none of a page's content is none (round 5 F03: a <pre> of
+      numbers whose script is code's took the code beside it).
     Whether an element is a column is read once, whatever asks (review round 3 F07: a column beside many containers
     was read whole for each)."""
     told: dict[int, bool] = {}
@@ -143,7 +163,14 @@ def plan(root: Tag, dropped: Callable[[Tag], bool], formula: Callable[[Tag], boo
         return told[id(tag)]
 
     def _formula(tag: Tag) -> bool:
-        return tag.name == "math" or formula(tag) or tag.find("math") is not None or any(map(formula, tag("script")))
+        stack = [tag]
+        while stack:
+            found = stack.pop()
+            if found.name == "math" or formula(found):
+                return True
+            if found.name != "pre" and found.name not in SILENT:
+                stack.extend(child for child in found.contents if isinstance(child, Tag))
+        return False
 
     def column(container: Tag) -> Tag | None:
         if dropped(container):
@@ -201,8 +228,10 @@ def _given(tag: Tag) -> str | None:
 
 
 def _labelled(tag: Tag) -> bool:
-    """Whether `tag` labels a language, whatever its value: a `data-lang` or `data-language`, or a class LABELLED."""
-    return bool(tag.get("data-lang") or tag.get("data-language")) or LABELLED.search(" ".join(classes(tag))) is not None
+    """Whether `tag` labels a language, whatever its value: a `data-lang` or `data-language`, an empty one too (review
+    round 5 F07), or a class LABELLED."""
+    joined = " ".join(classes(tag))
+    return tag.has_attr("data-lang") or tag.has_attr("data-language") or any(label.search(joined) for label in LABELLED)
 
 
 def _label(value: str) -> str | None:
