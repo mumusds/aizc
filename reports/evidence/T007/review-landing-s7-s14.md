@@ -144,3 +144,31 @@ dd3f6ebf66eca504afab3cb8108f66c11f61579e6a5ac75524fa2e0513cffeb8  mutants-r1fix.
 c5d15a210a4b2414dadb57d91fbe7450d01ab99bd968858cd081668d9ae36c65  r1fix-a5aa2ac0/mutants-2.log
 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  r1fix-a5aa2ac0/status-after.txt
 ```
+
+## 合并审核第 2 轮：0 高 0 中 0 低；通过（2026-12-20）
+
+**审核。** Codex（`gpt-6.3-astra`，xhigh，只读）审 `583c603d..32fced34`，只看第 1 轮的修复 `a5aa2ac0` 与记录 `32fced34`。启动脚本 `reports/runtime/t007-s7-s14-land/review-r2.sh`，原始结果的副本在 `review-r2/`。
+
+**结论：可以合并。** F01–F04 都已修复：
+- main 在行锁里看心跳的检查保留，第 13 片的检查顺序也保留；
+- 在现有夹具下，`StepClock` 只在受测的那次尝试里触发；
+- 两个新用例分别截住变异体 #4 和 #3；
+- 文档与修复后的行为一致。
+
+**没有核对的（Codex 的 `not_checked`）。**
+- 审核是只读的，所以没有跑 PostgreSQL 集成测试、完整变异与静态检查。控制流靠读代码和在内存里挂回调核对：用 `git show` 配 `python3 -I -B -S -c`（Python 3.14.4），在 `6597abdd`、`7cf70ce5`、`32fced34` 上跑，都以 0 退出。
+- `reports/runtime/` 不在工作树里，原始审核结果、341 个用例的运行记录、4 个变异体的实际输出及它们的 SHA-256 没有独立核对。
+- 按本轮范围，各切片与落地的其他改动没有再审。
+
+本轮计数（高加中）是 0，按 codex-review 第 3 条通过。第 6 片的 PR 合并以后，把它合进本分支，再跑最终检查。
+
+原始结果的 SHA-256（`reports/runtime/t007-s7-s14-land/r2-hashes.txt`）：
+
+```
+341b4c8602c3311b2316bb59e31276ccf3fe48d223eb888f0dcc4956f9d2148d  review-r2.sh
+84acf6b9c98c57c88109c55a352b2177d1c162d7b450b9592293f4190920ebd3  review-r2.out
+222e755b69b48d602919454e572b4c435f95a0af9e63a7990ef9c7a4f1deb41f  review-r2/review.json
+a94ccf3cfe8b5fd3227ef356dde2448e544703add8593b3043ed2552af88a51a  review-r2/codex.log
+71daf52dcc33e363fca408b153a4f4bae7c93d022a28b1a5b7ea33212fabebbc  review-r2/prompt.md
+b155c02a9a0291dae6499f66931d7b0fe3da77c02749bae6ca364f28a125ac40  review-r2/meta.txt
+```
