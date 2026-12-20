@@ -337,14 +337,16 @@ def test_decoration_beside_a_language_label_is_still_decoration(label: str) -> N
     assert codes(page) == [{"language": "js", "code": "x"}]
 
 
+@pytest.mark.parametrize(("label", "language"), [(" language-json", "json"), ("", None)])
 @pytest.mark.parametrize("order", [("42", "43"), ("43", "42"), ("1", "2", "3")])
-def test_code_made_already_is_no_column_of_the_code_after_it(order: tuple[str, ...]) -> None:
+def test_code_made_already_is_no_column_of_the_code_after_it(
+    order: tuple[str, ...], label: str, language: str | None
+) -> None:
     """T046 review round 2 F01: what is a line-number column is told on the page as written, before step 0 changes
-    it: code it has made already, numbers in a <pre> that keeps the page's classes, is no column of the next code."""
-    page = "".join(
-        f'<pre class="line-numbers language-json"><button>复制</button><code>{n}</code></pre>' for n in order
-    )
-    assert codes(page) == [{"language": "json", "code": n} for n in order]
+    it: code it has made already, numbers in a <pre> that keeps the page's classes, is no column of the next code
+    (with no language given too: one that gives it says it is code, round 3 F02)."""
+    page = "".join(f'<pre class="line-numbers{label}"><button>复制</button><code>{n}</code></pre>' for n in order)
+    assert codes(page) == [{"language": language, "code": n} for n in order]
 
 
 @pytest.mark.parametrize(
@@ -406,6 +408,23 @@ def test_code_that_says_it_is_code_takes_its_gutter_whatever_it_says(pre: str, l
     page = f'<table><tr><td class="gutter">1</td><td class="code">{pre}</td></tr></table>'
     found = blocks(f"<article>{page}</article>")
     assert [(b["type"], b["text"], b["attrs"].get("language")) for b in found] == [("code", "42", language)]
+
+
+@pytest.mark.parametrize(
+    "numbers",
+    [
+        '<pre class="line-numbers language-json"><code>42</code></pre>',
+        '<pre class="line-numbers"><code class="language-json">42</code></pre>',
+        '<pre class="line-numbers" data-lang="json">42</pre>',
+    ],
+)
+@pytest.mark.parametrize("after", [False, True])
+def test_code_that_gives_its_language_is_no_column_of_code_beside_it(numbers: str, after: bool) -> None:
+    """T046 review round 3 F02: numbers in a numbered <pre> that give their language, on the <pre> or on an element
+    in it, are code, not the column of the code beside them."""
+    page = f"<pre>x</pre>{numbers}" if after else f"{numbers}<pre>x</pre>"
+    code, json = {"language": None, "code": "x"}, {"language": "json", "code": "42"}
+    assert codes(f"<article>{page}</article>") == ([code, json] if after else [json, code])
 
 
 @pytest.mark.parametrize(
