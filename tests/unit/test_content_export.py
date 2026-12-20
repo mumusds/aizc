@@ -217,7 +217,7 @@ def test_marks_are_written_as_they_nest_and_one_that_crosses_another_is_left_out
         {"type": "del", "start": 14, "end": 18},
         {"type": "code", "start": 15, "end": 16},
         {"type": "del", "start": 19, "end": 21},
-        {"type": "code", "start": 20, "end": 23},  # crosses the deletion's end
+        {"type": "sub", "start": 20, "end": 23},  # crosses the deletion's end (code would be cut there: R3-03)
     ]
     shown = written(block("paragraph", "x2 y1 a^2 a$b uvwx de fg", marks=marks))
     assert shown == "# T\n\nx<sup>2</sup> y<sub>1</sub> $a^2$ a\\$b ~~u`v`wx~~ ~~de~~ fg\n"
@@ -693,7 +693,8 @@ def test_checking_a_table_for_gfm_reads_each_cell_once_whatever_its_code_ranges(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """R2-10: a cell's code ranges are looked up among its line breaks, not each read: n ranges [0, 1) to [0, n) over
-    n characters cost no more than a few times n characters read, not n(n+1)/2."""
+    n characters cost no more than a few times n characters read, not n(n+1)/2: those given to NEWLINE, and (R3-08)
+    those read from the cell's text itself."""
     n = 5000
     marks = [{"type": "code", "start": 0, "end": end} for end in range(1, n + 1)]
     cells = [[{"text": "x" * n, "header": False, "marks": marks}]]
@@ -713,6 +714,39 @@ def test_checking_a_table_for_gfm_reads_each_cell_once_whatever_its_code_ranges(
     monkeypatch.setattr(export, "NEWLINE", Counted())
     assert export.markdown(document(table)) == f"# T\n\n|  |\n| --- |\n| `{'x' * n}` |\n"
     assert seen[0] <= 4 * n
+    # R3-08: the cell's own text, what is read from it counted (a slice, a look for a part, a walk over it): the check
+    # reads it once, whatever reads each code's range again would read n(n+1)/2 characters
+    read = [0]
+
+    class Read(str):
+        def __getitem__(self, at: Any) -> str:
+            got = str.__getitem__(self, at)
+            read[0] += len(got)
+            return got
+
+        def __iter__(self) -> Any:
+            read[0] += len(self)
+            return str.__iter__(self)
+
+        def __contains__(self, part: object) -> bool:
+            read[0] += len(self)
+            return str.__contains__(self, part)  # type: ignore[operator]
+
+        def find(self, *args: Any) -> int:
+            read[0] += len(self)
+            return str.find(self, *args)
+
+        def count(self, *args: Any) -> int:
+            read[0] += len(self)
+            return str.count(self, *args)
+
+        def index(self, *args: Any) -> int:
+            read[0] += len(self)
+            return str.index(self, *args)
+
+    seen[0] = 0
+    assert export._flat({"text": Read("x" * n), "header": False, "marks": marks})
+    assert read[0] + seen[0] <= 4 * n
 
 
 @pytest.mark.parametrize(
@@ -754,3 +788,186 @@ def test_a_document_at_the_reader_s_bounds_reads_back_only_within_them() -> None
         else:
             read = [(b["type"], b["text"]) for b in parsed(written_)]
             assert read == [("heading", "T"), ("code", "x" * length + "\n")]
+
+
+@pytest.mark.parametrize(
+    ("markdown", "shown"),
+    [
+        (
+            "- x `a|b`\n  | &#58;---: | &#58;---: |\n  | --- | --- |\n  | c | d |\n",
+            "- x `a|b`\n  | \\:---: | \\:---: |\n  | --- | --- |\n  | c | d |\n",
+        ),
+        ("x|y  \n&#58;-&#58;\n", "x\\|y\\\n\\:-:\n"),
+        ("x|y  \n  &#58;-- | &#58;--\n", "x\\|y\\\n\\:-- \\| :--\n"),
+    ],
+)
+def test_a_line_that_would_be_a_table_s_delimiter_row_is_escaped_at_its_start(markdown: str, shown: str) -> None:
+    """R3-01: a line written with `:` first could be a delimiter row, which makes the line before it with a pipe in it
+    a table's header (a tight item's text before a table whose header cells are `:---:`; a paragraph's line before a
+    hard broken `:-:`): its `:` is escaped, as `-` is."""
+    source, again = read_back(markdown)
+    assert source == again
+    assert written(*parsed("# T\n\n" + markdown)) == "# T\n\n" + shown
+
+
+def test_a_level_2_setext_heading_writes_its_pipes_as_references() -> None:
+    """R3-02: a setext heading's last line over `---` (a delimiter row of one cell) would be a table's header if the
+    table rule split it into one cell: its text's pipes are written as `&#124;`, at the top, in an item and in a
+    quote. A pipe of code or of an address that still makes it one cell writes the heading on one line, as any other
+    heading with a line break (its breaks as spaces); a pipe that splits it in two does not."""
+    for markdown in ("a  \nb&#124;c\n---\n", "- a  \n  b&#124;c\n  ---\n", "> a  \n> b&#124;c\n> ---\n"):
+        source, again = read_back(markdown)
+        assert source == again
+    assert written(block("heading", "a\nb|c", level=2)) == "# T\n\na\\\nb&#124;c\n---\n"
+    assert written(block("heading", "a\nb|c", level=1)) == "# T\n\na\\\nb&#124;c\n===\n"
+    code = [{"type": "code", "start": 4, "end": 8}]
+    assert written(block("heading", "a\nb x\\|y", level=2, marks=code)) == "# T\n\n## a b `x\\|y`\n"
+    link = [{"type": "link", "href": "https://e.org/a|b", "start": 4, "end": 5}]
+    assert written(block("heading", "a\nb l", level=2, marks=link)) == "# T\n\n## a b [l](https://e.org/a\\|b)\n"
+    split = [{"type": "code", "start": 6, "end": 9}]
+    assert written(block("heading", "a|b\nc x|y", level=2, marks=split)) == "# T\n\na&#124;b\\\nc `x|y`\n---\n"
+
+
+def test_code_is_cut_where_any_other_mark_begins_or_ends_in_it() -> None:
+    """R3-03: code holds no mark, so a deletion, a superscript or a link that begins or ends in it cuts it there, each
+    piece written within the marks of its range (pieces with nothing written between them are one span again); a
+    formula's range is the formula's, written between $ (the code of its range is not written) or, where $ would not
+    hold it, as its text with its code. A safe HTML table's code is cut the same."""
+
+    def marked(text: str, *marks: dict[str, Any]) -> str:
+        return written(block("paragraph", text, marks=list(marks)))
+
+    code = {"type": "code", "start": 0, "end": 9}
+    assert marked("cmd --old", code, {"type": "del", "start": 4, "end": 9}) == "# T\n\n` cmd  `~~`--old`~~\n"
+    assert marked("cmd x2", {"type": "code", "start": 0, "end": 6}, {"type": "sup", "start": 5, "end": 6}) == (
+        "# T\n\n`cmd x`<sup>`2`</sup>\n"
+    )
+    assert marked("ab cd", {"type": "code", "start": 0, "end": 5}, {"type": "link", "href": "ftp://x", "start": 1,
+                                                                    "end": 4}) == "# T\n\n`ab cd`\n"  # fmt: skip
+    tex = {"type": "math", "notation": "tex", "start": 0, "end": 2, "tex": "x^2"}
+    assert marked("x2", {"type": "code", "start": 0, "end": 2}, tex) == "# T\n\n$x^2$\n"
+    assert marked("x2", tex, {"type": "code", "start": 0, "end": 2}) == "# T\n\n$x^2$\n"
+    assert marked("a|b", {"type": "math", "notation": "tex", "start": 0, "end": 3},
+                  {"type": "code", "start": 0, "end": 3}) == "# T\n\n`a|b`\n"  # fmt: skip
+    read = parsed(marked("cmd --old", code, {"type": "del", "start": 4, "end": 9}))[1]
+    assert read["text"] == "cmd --old" and {"type": "del", "start": 4, "end": 9} in read["attrs"]["marks"]
+    cells = [[{"text": "cmd --old", "colspan": 2, "marks": [code, {"type": "del", "start": 4, "end": 9}]}]]
+    assert written(block("table", "cmd --old", cells=cells)) == (
+        '# T\n\n<table>\n<tr><td colspan="2"><code>cmd </code><del><code>--old</code></del></td></tr>\n</table>\n'
+    )
+
+
+@pytest.mark.parametrize(
+    ("raw", "item", "quote"),
+    [
+        ("abc\r", "  abc\r  ```", "> abc\r> ```"),
+        ("abc\r\n", "  abc\r\n  ```", "> abc\r\n> ```"),
+        ("abc\r\r", "  abc\r\r  ```", "> abc\r>\r> ```"),
+    ],
+)
+def test_code_that_ends_with_a_carriage_return_ends_its_last_line_with_it(raw: str, item: str, quote: str) -> None:
+    """R3-04: a lone carriage return is a line's end (R2-01): code that ends with one ends its last line with it, the
+    closing fence right after, alone, in an item and in a quote (an empty line there as R2-01 writes one)."""
+    code = block("code", raw, raw_code=raw)
+    assert written(code) == f"# T\n\n```\n{raw}```\n"
+    assert written(block("list", "", block("list_item", "x", code), ordered=False)) == f"# T\n\n- x\n  ```\n{item}\n"
+    assert written(block("quote", "", code)) == f"# T\n\n> ```\n{quote}\n"
+
+
+def test_an_image_written_as_its_text_alone_counts_in_an_item() -> None:
+    """R3-05: an image not archived, with no address, alt or caption, writes its text (read from it): it is a block
+    that writes something, so the item is loose; after a table its text is a paragraph, not a row of the table or a
+    line of the HTML block."""
+    image = block("image", "识别文字", image_state="missing", artifact_id=None, alt="", src=None)
+    gfm = block("table", "a\tb", cells=[[{"text": "a", "header": True}, {"text": "b", "header": True}],
+                                        [{"text": "c"}, {"text": "d"}]])  # fmt: skip
+    html = block("table", "a", cells=[[{"text": "a", "colspan": 2}]])
+    for before in ([], [gfm], [html]):
+        shown = written(block("list", "", block("list_item", "x", *before, image), ordered=False))
+        assert shown.endswith("\n\n  识别文字\n") and shown.startswith("# T\n\n- x\n\n")
+        (item,) = parsed(shown)[1]["children"]
+        assert [(b["type"], b["text"]) for b in item["children"]][-1] == ("paragraph", "识别文字")
+
+
+@pytest.mark.parametrize(
+    "markdown",
+    [
+        "- a\n- b  \n  c\n  ---\n",
+        "- a\n  ## h\n  3. x\n  4. y\n",
+        "- a\n  ```\n  x\n  ```\n  3. y\n",
+        "- a\n  ***\n  3. y\n",
+        "- b  \n  c\n  ---\n  - d\n",
+    ],
+)
+def test_a_block_after_no_text_a_heading_a_fence_or_a_divider_keeps_an_item_tight(markdown: str) -> None:
+    """R3-06: only a block after a line of text must interrupt a paragraph: a setext heading first in an item with no
+    text, an ordered list from 3 after a heading, a fence or a divider keep the list tight, every item as written."""
+    source, again = read_back(markdown)
+    assert source == again
+    assert written(*parsed("# T\n\n" + markdown)) == "# T\n\n" + markdown.replace("  \n", "\\\n")
+
+
+@pytest.mark.parametrize(
+    ("before", "shown"),
+    [
+        (block("quote", "q"), "> q"),
+        (block("list", "", block("list_item", "b"), ordered=False), "- b"),
+        (block("table", "b\tc", cells=[[{"text": "b", "header": True}, {"text": "c", "header": True}]]),
+         "| b | c |\n  | --- | --- |"),
+    ],
+)  # fmt: skip
+def test_a_block_after_a_quote_a_list_or_a_table_is_after_text(before: dict[str, Any], shown: str) -> None:
+    """R3-06: after a quote, a list or a table (the last line of each may be a paragraph's, or a row), an ordered list
+    from 3 would be its lazy line or its row: the item is loose, and reads back with the list of its own."""
+    later = block("list", "", block("list_item", "x"), ordered=True, start=3)
+    shown_ = written(block("list", "", block("list_item", "a", before, later), ordered=False))
+    assert shown_ == f"# T\n\n- a\n\n  {shown}\n\n  3. x\n"
+    (item,) = parsed(shown_)[1]["children"]
+    assert [(b["type"], b["attrs"].get("start")) for b in item["children"]][-1] == ("list", 3)
+
+
+def test_a_list_with_an_empty_first_item_after_a_heading_keeps_an_item_tight() -> None:
+    """R3-06: a list whose first item is empty may not interrupt a paragraph, but after a heading none is open."""
+    held = block("list", "", block("list_item", ""), block("list_item", "b"), ordered=False)
+    shown = written(block("list", "", block("list_item", "a", block("heading", "h", level=2), held), ordered=False))
+    assert shown == "# T\n\n- a\n  ## h\n  -\n  - b\n"
+    (item,) = parsed(shown)[1]["children"]
+    assert [(b["type"], [c["text"] for c in b["children"]]) for b in item["children"]] == [
+        ("heading", []),
+        ("list", ["", "b"]),
+    ]
+
+
+def test_a_crlf_a_mark_ends_or_begins_within_is_one_line_break() -> None:
+    """R3-07: a mark's edge between a CR and its LF moves to the CR: the break is written whole, once (a link written
+    as its text, a deletion, in a paragraph, a GFM cell and a safe HTML table); code keeps its CRLF."""
+    link = {"type": "link", "href": "ftp://x", "start": 0, "end": 2}
+    assert written(block("paragraph", "a\r\nb", marks=[link])) == "# T\n\na\\\nb\n"
+    assert written(block("paragraph", "a\r\nb", marks=[dict(link, start=2, end=4)])) == "# T\n\na\\\nb\n"
+    assert written(block("paragraph", "a\r\nb", marks=[{"type": "del", "start": 0, "end": 2}])) == "# T\n\n~~a~~\\\nb\n"
+    assert written(block("table", "a", cells=[[{"text": "a\r\nb", "marks": [link]}]])) == (
+        "# T\n\n|  |\n| --- |\n| a<br>b |\n"
+    )
+    assert written(block("table", "a", cells=[[{"text": "a\r\nb", "colspan": 2, "marks": [link]}]])) == (
+        '# T\n\n<table>\n<tr><td colspan="2">a<br>b</td></tr>\n</table>\n'
+    )
+    code = {"type": "code", "start": 0, "end": 4}
+    assert written(block("table", "a", cells=[[{"text": "a\r\nb", "colspan": 2, "marks": [code]}]])) == (
+        '# T\n\n<table>\n<tr><td colspan="2"><pre><code>a&#13;&#10;b</code></pre></td></tr>\n</table>\n'
+    )
+
+
+def test_read_back_is_within_the_reader_s_and_the_extractor_s_bounds() -> None:
+    """R3-09 (ADR-072 point 6): escaping makes more tokens than the text it escapes (`\\!` is one each): ten
+    paragraphs of 49,999 `a!` read (44 tokens) and are written, but what is written is refused (more than TOKENS_MAX).
+    A table with a cell of more than 1,000 characters lays out a page (ADR-056, extract.LAYOUT_TEXT): the source is
+    not read as a table, nor what is written from it; of 1,000 it is a table both ways."""
+    source = parsed("# T\n\n" + "\n\n".join(["a!" * 49_999] * 10))
+    assert [b["type"] for b in source] == ["heading", *["paragraph"] * 10]
+    with pytest.raises(canonical.Invalid, match=canonical.LIMIT):
+        parsed(written(*source))
+    for length, table in ((1_000, True), (1_001, False)):
+        markdown = f"| a | b |\n| --- | --- |\n| {'x' * length} | d |\n"
+        before, again = read_back(markdown)
+        assert before == again
+        assert ("table" in [b[0] for b in before]) is table
