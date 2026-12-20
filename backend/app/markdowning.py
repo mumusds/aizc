@@ -31,7 +31,9 @@ The lease lost (the `lost` event: the database may still hold it), nothing is wr
 it came to (an error it raised too), and a write-back that sees it last, under the locks it waited for (the job's row
 the last of them), rolls back (ADR-058 point 4, as extracting's), as does one that raises once it is lost, the one with
 nothing to write too (R3-F01; the worker, too, writes no handler_error once it is lost). Once the job is being failed
-(jobs.fail), only the database's lease fences it (ADR-058's cost).
+(jobs.fail), the worker's last check under the job's row lock looks at the heartbeat as for every write-back, and the
+database's lease fences it: lost, the failure and the article's ending roll back together (ADR-050 point 2, ADR-058's
+costs).
 """
 
 import hashlib

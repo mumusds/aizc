@@ -362,12 +362,29 @@ def _before_commit(deadline: float, lost: threading.Event) -> jobs.BeforeCommit:
     return check
 
 
+def _unless_lost(last: jobs.BeforeCommit, lost: threading.Event) -> jobs.BeforeCommit:
+    """A success's last check: `last`, then the attempt's heartbeat, once the job is marked succeeded, right before
+    the commit: the lease lost (the database may still hold it), everything rolls back (LeaseLost). A write-back's
+    own last check comes before the job's own statements, and the heartbeat may find the lease lost as they run
+    (ADR-066 point 2, R6-F01). `last` looks at the heartbeat too, before it reads the step clock; this looks once
+    more after it, so the heartbeat is the last thing looked at before the commit (the T007 S7-S14 landing kept it,
+    review F01). A failure's write-back looks in `last` (ADR-050 point 2, ADR-058's costs) and at the database's
+    fence."""
+
+    def check() -> None:
+        last()
+        if lost.is_set():
+            raise jobs.LeaseLost("lease lost before the success was committed")
+
+    return check
+
+
 def _write(
     engine: Engine, job: jobs.Claimed, outcome: Done | Retry | Fail | Block, deadline: float, lost: threading.Event
 ) -> None:
     last = _before_commit(deadline, lost)  # every write-back's last check, under the job's row lock
     if isinstance(outcome, Done):
-        jobs.complete(engine, job, _within(outcome.write, deadline), before_commit=last)
+        jobs.complete(engine, job, _within(outcome.write, deadline), before_commit=_unless_lost(last, lost))
     elif isinstance(outcome, Retry):
         jobs.fail(engine, job, outcome.code, retryable=True, before_commit=last, not_before=outcome.after)
     elif isinstance(outcome, Fail):

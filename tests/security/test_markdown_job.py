@@ -5,6 +5,7 @@ conversion that fails leaves the article failed, its Markdown kept."""
 
 import copy
 import hashlib
+import inspect
 import json
 import threading
 import time
@@ -1514,6 +1515,104 @@ def test_a_success_with_nothing_to_write_is_rolled_back_with_its_record_once_the
         admin(saver, "UPDATE jobs SET state = 'cancelled', lease_token = NULL, lease_expires_at = NULL"
               " WHERE workspace_id = %s AND type = %s AND state = 'running'", ws, ENDS_MARKED)  # fmt: skip
     assert (ran, found) == ([when], [("to end", "running", 1, None)])
+
+
+class StepClock:
+    """The worker's `time` while a test runs (every name the real module's): once `armed`, reading the step clock in
+    the last check of a write-back (worker._before_commit's), which has looked at the lease just before, sets the
+    attempt's own event, as if its heartbeat found the lease lost right then; once (`set`)."""
+
+    def __init__(self, armed: Callable[[], bool], events: list[threading.Event]) -> None:
+        self.armed, self.events, self.set = armed, events, list[str]()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(time, name)
+
+    def monotonic(self) -> float:
+        frame = inspect.currentframe()
+        caller = frame.f_back if frame is not None else None
+        in_check = caller is not None and caller.f_code.co_qualname == "_before_commit.<locals>.check"
+        if in_check and self.armed() and not self.set:
+            self.set.append("set")
+            self.events[0].set()  # the worker's own event: its heartbeat finds the lease lost as the clock is read
+        return time.monotonic()
+
+
+def test_a_lease_lost_as_the_success_s_last_check_reads_the_step_clock_writes_nothing(
+    saver: Saver, agent: Agent, run: Callable[..., None], engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T007 S7-S14 landing review F01 (ADR-066 point 2, R6-F01): once the job is marked succeeded, the worker's last
+    check under the job's row lock (worker._before_commit) looks at the heartbeat and then reads the step clock; the
+    heartbeat finds the lease lost as the clock is read (the database still holds it). The heartbeat is looked at
+    once more after that check, the last thing before the commit: the write-back rolls back, the job left running
+    with no error code, the versions and the article's whole row as they were."""
+    ingestion = save(agent)
+    run(converts_run=0)
+    resource = article_of(saver, ingestion)[0]
+    before = (versions(saver), whole(saver, resource))
+    events, marked = list[threading.Event](), list[str]()
+
+    def handled(claimed: jobs.Claimed, lost: threading.Event) -> worker.Outcome:
+        events.append(lost)
+        return markdowning.run(engine, claimed, lost)
+
+    def statement(conn: Any, cursor: Any, statement: str, parameters: Any, context: Any, executemany: bool) -> None:
+        if events and "UPDATE jobs SET state = 'succeeded'" in statement:
+            marked.append("succeeded")
+
+    clock = StepClock(lambda: bool(marked), events)
+    monkeypatch.setattr(worker, "time", clock)
+    event.listen(engine, "after_cursor_execute", statement)
+    try:
+        worker.cycle(engine, {markdowning.MARKDOWN: worker.Handler(handled)}, timedelta(seconds=30))
+    finally:
+        event.remove(engine, "after_cursor_execute", statement)
+    assert (marked, clock.set, job_of(saver)[:3]) == (["succeeded"], ["set"], ("running", 1, None))
+    assert (versions(saver), whole(saver, resource)) == before
+
+
+def test_a_lease_lost_as_the_last_check_before_failing_reads_the_step_clock_begins_no_failure(
+    saver: Saver, agent: Agent, run: Callable[..., None], engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T007 S7-S14 landing review F02 (ADR-066 point 2, R3-F01, R4-F01): the attempt raises (the child cannot be
+    started) while the lease is still held; the worker logs it and makes its last check (worker._before_commit: the
+    lease, then the step clock), and the heartbeat finds the lease lost as the clock is read. The worker looks at the
+    heartbeat once more right before jobs.fail and does not begin it (no jobs.fail, so no connection for it nor wait
+    for the article's row), at the job's last attempt too: the job left running with no error code, the article's
+    whole row as it was."""
+    ingestion = save(agent)
+    run(converts_run=0)
+    resource = article_of(saver, ingestion)[0]
+    admin(saver, "UPDATE jobs SET attempt = max_attempts - 1 WHERE workspace_id = %s AND type = 'markdown'",
+          saver.account.workspace_id)  # fmt: skip
+    left = whole(saver, resource)
+    events, logged, failing = list[threading.Event](), list[str](), list[str]()
+    real_warning, real_fail = worker.log.warning, jobs.fail
+
+    def warning(message: str, *args: Any) -> None:
+        if message.startswith("job %s: handler raised"):
+            logged.append(str(args[1]))
+        real_warning(message, *args)
+
+    def fail(*args: Any, **kwargs: Any) -> Any:
+        failing.append("jobs.fail")
+        return real_fail(*args, **kwargs)
+
+    def unstartable(entry: str, data: bytes, wall_s: float) -> Any:
+        raise OSError("the child cannot be started")
+
+    def handled(claimed: jobs.Claimed, lost: threading.Event) -> worker.Outcome:
+        events.append(lost)
+        return markdowning.run(engine, claimed, lost)
+
+    clock = StepClock(lambda: bool(logged), events)
+    monkeypatch.setattr(sandbox, "run", unstartable)
+    monkeypatch.setattr(worker.log, "warning", warning)
+    monkeypatch.setattr(jobs, "fail", fail)
+    monkeypatch.setattr(worker, "time", clock)
+    assert worker.cycle(engine, {markdowning.MARKDOWN: worker.Handler(handled)}, timedelta(seconds=30))
+    assert (logged, clock.set, failing) == (["OSError"], ["set"], [])
+    assert (job_of(saver)[:3], whole(saver, resource)) == (("running", 3, None), left)
 
 
 OTHER_VERSION = """INSERT INTO content_versions(workspace_id, resource_id, canonical_ast, content_hash, source_hash,
