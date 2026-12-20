@@ -1,12 +1,13 @@
 """Code made whole before a page is cleaned (T046, ADR-068; docs/36 section 3): where a page's code is, what in and
 beside it is decoration, its lines and its language. As validation/reference_v2.py `normalize_code_blocks`, but for
-what ADR-068 lists: a line-number column is one that says nothing but numbers, found near the code; decoration beside
-the code goes too, not only within it; text that no page shows (SILENT) is no code; a language is set_code_language's.
+what ADR-068 lists: a line-number column is one that says nothing but numbers and does not say it is code, found near
+the code; decoration beside the code goes too, not only within it; text that no page shows (SILENT) is no code; a
+language is set_code_language's.
 """
 
 import itertools
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 
 from bs4.element import NavigableString, PageElement, PreformattedString, Tag
 
@@ -20,7 +21,7 @@ BRUSH = re.compile(r"brush:\s*([A-Za-z0-9+#]+)")  # SyntaxHighlighter's class
 LANGUAGE = re.compile(r"[a-z0-9+#.-]{1,30}")  # set_code_language's (contracts/structure_ops.schema.json)
 NUMBERS = re.compile(r"[0-9\s]*")  # all a line-number column says
 NEAR = 3  # a line-number column is right beside the code or one of its 3 nearest ancestors, or one of these
-LABEL = re.compile(r"(?:language-|lang-|brush:)")  # a class that labels the code's language: no decoration
+Part = tuple[Tag, Tag | None, list[Tag]]  # a container, the column it is in, the columns its code takes out
 
 
 def classes(tag: Tag) -> list[str]:
@@ -29,10 +30,20 @@ def classes(tag: Tag) -> list[str]:
 
 
 def _named(tag: Tag) -> list[str]:
-    """`tag`'s classes that may name decoration: not one that labels a language, whatever it says (`language-x`,
-    `lang-x`, `brush:x`, or `x` after `brush:`: review round 1 F05, round 2 F04)."""
+    """`tag`'s classes that may name decoration: none that labels a language, whatever it says; a class labels one
+    when a language label (LANGUAGE_CLASS, BRUSH: what language() reads) found in the classes written out is in it, in
+    part or whole (`language-x`, `lang-x`, `brush:x`, `brush:` and the `x` after it, `toolbar:false;brush:x`: review
+    round 1 F05, rounds 2 and 3 F04 and F06)."""
     names = classes(tag)
-    return [name for i, name in enumerate(names) if not LABEL.match(name) and (i == 0 or names[i - 1] != "brush:")]
+    joined = " ".join(names)
+    spans = [found.span() for pattern in (LANGUAGE_CLASS, BRUSH) for found in pattern.finditer(joined)]
+    named, start = [], 0
+    for name in names:
+        end = start + len(name)
+        if not any(start < right and left < end for left, right in spans):
+            named.append(name)
+        start = end + 1
+    return named
 
 
 def _decor(tag: Tag) -> bool:
@@ -65,50 +76,81 @@ def _strings(tag: Tag) -> Iterator[str]:
             yield str(node)
 
 
+def _coded(tag: Tag) -> bool:
+    """Whether `tag` says it is code: it, or the cell it is in, is classed `code`, or it or one of its 4 first
+    elements the page shows gives a language (as language() reads it, no ancestor). Such an element is no line-number
+    column, whatever it says (review round 3 F02: a <pre> of JSON `42`, classed line-numbers, beside a gutter cell)."""
+    if "code" in classes(tag) or (tag.parent is not None and tag.parent.name == "td" and "code" in classes(tag.parent)):
+        return True
+    return any(_labelled(found) for found in [tag, *itertools.islice(_shown(tag), 4)])
+
+
 def _numbers(tag: Tag) -> bool:
-    """Whether `tag` is a line-number column: decoration that says nothing but numbers (read no further than that)."""
-    return _decor(tag) and all(NUMBERS.fullmatch(string) for string in _strings(tag))
+    """Whether `tag` is a line-number column: decoration (a DECOR class) that says nothing but numbers and does not say
+    it is code (_coded); read no further than that."""
+    return _decor(tag) and not _coded(tag) and all(NUMBERS.fullmatch(string) for string in _strings(tag))
+
+
+def _eligible(found: Tag) -> bool:
+    """Whether code in `found` is a page's: not in a formula (MathML: no HTML element there, and a formula is read
+    whole, as the page wrote it, ADR-057 points 6 and 7), nor in what holds none of a page's content (SILENT: review
+    round 2 F03, a <pre> in a template took the column of code the page shows)."""
+    return found.find_parent("math") is None and found.find_parent(list(SILENT)) is None
 
 
 def containers(root: Tag) -> list[Tag]:
-    """Where code is, in document order (section 3.1): each <pre>, and each cell classed `code` with no <pre> in it (a
-    table that highlights without one); none in a formula (MathML: no HTML element there, and a formula is read whole,
-    as the page wrote it, ADR-057 points 6 and 7), nor in what holds none of a page's content (SILENT: review round 2
-    F03, a <pre> in a template took the column of code the page shows)."""
+    """Where code is, in document order (section 3.1): each <pre>, and each cell classed `code` with no such <pre> in
+    it (a table that highlights without one; a <pre> in a template is none: review round 3 F04); only a page's
+    (_eligible)."""
     return [
         found
         for found in root.find_all(["pre", "td"])
-        if (found.name == "pre" or ("code" in classes(found) and found.find("pre") is None))
-        and found.find_parent("math") is None
-        and found.find_parent(list(SILENT)) is None
+        if (found.name == "pre" or ("code" in classes(found) and not any(map(_eligible, found.find_all("pre")))))
+        and _eligible(found)
     ]
 
 
-def column(container: Tag) -> Tag | None:
-    """The line-number column `container` is in, if it is in one: one of its NEAR nearest ancestors (a <pre> of line
-    numbers in a highlighter's gutter cell)."""
-    return next((tag for tag in itertools.islice(container.parents, NEAR) if _numbers(tag)), None)
+def plan(root: Tag, dropped: Callable[[Tag], bool], formula: Callable[[Tag], bool]) -> list[Part]:
+    """What each container is, told on the page as written before step 0 changes it (review round 2 F01): the
+    line-number column it is in, if it is in one (one of its NEAR nearest ancestors: a <pre> of line numbers in a
+    highlighter's gutter cell), and the columns its code takes out: the elements right before and after it, or one of
+    its NEAR nearest ancestors, that are columns.
+    - A container in a column, or one itself, takes none: it is no code that a column is beside (review round 2 F02: a
+      <pre> of numbers took a table of numbers; round 3 F01: one in a gutter took code beside the gutter, and the code
+      was neither read nor taken out).
+    - None across what cleaning drops (`dropped`: a container, or the ancestor whose neighbour it would be, hidden or
+      an advert: review round 3 F03).
+    - What holds none of a page's content (SILENT) is not beside anything, but for a `formula` (math a page writes as a
+      TeX script, which cleaning makes a formula in its place: review round 3 F05).
+    Whether an element is a column is read once, whatever asks (review round 3 F07: a column beside many containers
+    was read whole for each)."""
+    told: dict[int, bool] = {}
 
+    def numbers(tag: Tag) -> bool:
+        if id(tag) not in told:
+            told[id(tag)] = _numbers(tag)
+        return told[id(tag)]
 
-def columns(container: Tag) -> list[Tag]:
-    """The line-number columns beside `container`: the elements right before and after it, or one of its NEAR
-    nearest ancestors, that are; what holds none of a page's content (SILENT) is not beside anything (review round 2
-    F03: the reference removes scripts and styles first)."""
-    found: list[Tag] = []
-    for tag in [container, *itertools.islice(container.parents, NEAR)]:
-        for siblings in (tag.previous_siblings, tag.next_siblings):
-            shown = (sibling for sibling in siblings if isinstance(sibling, Tag) and sibling.name not in SILENT)
-            beside = next(shown, None)
-            if beside is not None and _numbers(beside):
-                found.append(beside)
-    return found
+    def silent(tag: Tag) -> bool:
+        return tag.name in SILENT and not formula(tag)
 
+    def beside(container: Tag) -> list[Tag]:
+        found: list[Tag] = []
+        for tag in [container, *itertools.islice(container.parents, NEAR)]:
+            if dropped(tag):
+                break  # its neighbours are outside what cleaning drops
+            for siblings in (tag.previous_siblings, tag.next_siblings):
+                shown = (sibling for sibling in siblings if isinstance(sibling, Tag) and not silent(sibling))
+                near = next(shown, None)
+                if near is not None and numbers(near):
+                    found.append(near)
+        return found
 
-def claimed(container: Tag) -> list[Tag]:
-    """The line-number columns `container`'s code takes out (columns), told on the page as written; none when it says
-    nothing but numbers itself: a column beside code takes no column of its own (review round 2 F02: it took a table
-    of numbers), and two side by side, with no code, are both read."""
-    return [] if _numbers(container) else columns(container)
+    parts: list[Part] = []
+    for container in containers(root):
+        column = next((tag for tag in itertools.islice(container.parents, NEAR) if numbers(tag)), None)
+        parts.append((container, column, [] if column is not None or numbers(container) else beside(container)))
+    return parts
 
 
 def language(container: Tag) -> str | None:
@@ -117,14 +159,25 @@ def language(container: Tag) -> str | None:
     `language-x`, `lang-x` or `brush: x`; the first found, lower-cased, if set_code_language could set it, else none.
     Never guessed."""
     for tag in [container, *itertools.islice(_shown(container), 4), *itertools.islice(container.parents, 6)]:
-        for name in ("data-lang", "data-language"):
-            if tag.get(name):
-                return _label(str(tag[name]).strip())
-        joined = " ".join(classes(tag))
-        found = LANGUAGE_CLASS.search(joined) or BRUSH.search(joined)
-        if found:
-            return _label(found.group(1))
+        found = _given(tag)
+        if found is not None:
+            return _label(found)
     return None
+
+
+def _given(tag: Tag) -> str | None:
+    """The language `tag` itself gives, as written: its `data-lang`, `data-language`, then a class `language-x`,
+    `lang-x` or `brush: x`."""
+    for name in ("data-lang", "data-language"):
+        if tag.get(name):
+            return str(tag[name]).strip()
+    joined = " ".join(classes(tag))
+    found = LANGUAGE_CLASS.search(joined) or BRUSH.search(joined)
+    return found.group(1) if found else None
+
+
+def _labelled(tag: Tag) -> bool:
+    return _given(tag) is not None
 
 
 def _label(value: str) -> str | None:

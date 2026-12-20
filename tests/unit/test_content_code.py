@@ -3,7 +3,9 @@ the product's extractor reads them, char for char; a result written out again as
 cleaning step reaches into code; a model's operations change none of it but its language."""
 
 import html
+import itertools
 import json
+from collections import Counter
 from collections.abc import Mapping
 from typing import Any
 
@@ -12,6 +14,7 @@ from conftest import ROOT
 from test_content_structure import document, run
 
 from app.content import canonical, fidelity, structure
+from app.content import code as code_blocks
 from app.content import extract as extracting
 
 VECTORS = json.loads((ROOT / "contracts" / "vectors" / "code_block.json").read_text(encoding="utf-8"))["cases"]
@@ -313,15 +316,25 @@ def test_what_no_page_shows_makes_no_line_and_takes_no_place(page: str, code: st
         ("brush: copybook", "copybook"),
         ("brush:copybook", "copybook"),
         ("brush: lineno; toolbar: false", "lineno"),
+        ("toolbar:false;brush:copybook", "copybook"),
+        ("toolbar:false;brush: copybook", "copybook"),
     ],
 )
 def test_a_language_that_names_a_decoration_word_is_no_decoration(label: str, language: str) -> None:
-    """T046 review round 1 F05, round 2 F04: a class that labels the code's language (`language-x`, `lang-x`,
-    `brush: x`) is no decoration, whatever word it holds; the code it labels is kept, written out the plain way and
-    read again too (a Markdown fence writes it so)."""
+    """T046 review round 1 F05, rounds 2 and 3 F04 and F06: a class that labels the code's language (`language-x`,
+    `lang-x`, `brush: x`, one in a list of options too) is no decoration, whatever word it holds; the code it labels is
+    kept, written out the plain way and read again too (a Markdown fence writes it so)."""
     found = codes(f'<pre><code class="{label}">01 PAYLOAD PIC X.</code></pre>')
     assert found == [{"language": language, "code": "01 PAYLOAD PIC X."}]
     assert codes(written(found)) == found
+
+
+@pytest.mark.parametrize("label", ["toolbar:false;brush:js", "brush: js"])
+def test_decoration_beside_a_language_label_is_still_decoration(label: str) -> None:
+    """T046 review round 3 F06: only the classes a language label is in are kept from decoration; a copy button and
+    line numbers beside it still go."""
+    page = f'<pre><span class="copy-btn">复制</span><span class="lineno">1</span><code class="{label}">x</code></pre>'
+    assert codes(page) == [{"language": "js", "code": "x"}]
 
 
 @pytest.mark.parametrize("order", [("42", "43"), ("43", "42"), ("1", "2", "3")])
@@ -346,13 +359,147 @@ def test_code_made_already_is_no_column_of_the_code_after_it(order: tuple[str, .
             [("code", "x"), ("table", "3\t4")],
         ),
         ('<pre class="lineno">1</pre><pre class="lineno">2</pre>', [("code", "1"), ("code", "2")]),
+        (
+            '<table class="no-gutters"><tr><td>10</td><td>20</td></tr></table><pre class="lineno">1</pre>',
+            [("table", "10\t20"), ("code", "1")],
+        ),
     ],
 )
 def test_only_code_takes_the_columns_beside_it(page: str, found: list[tuple[str, str]]) -> None:
-    """T046 review round 2 F02: a <pre> that says nothing but numbers takes no column of its own: one beside code is
-    that code's column, and what is beside it stays the page's (a table of numbers); two of them side by side, with
-    no code, are both read, as the page wrote them."""
+    """T046 review round 2 F02: a <pre> that is a column (a DECOR class, nothing but numbers) takes no column of its
+    own: one beside code is that code's column, and what is beside it stays the page's (a table of numbers, with code
+    after them or none: the last case, round 3 F08); two of them side by side, with no code, are both read, as the
+    page wrote them."""
     assert [(b["type"], b["text"]) for b in blocks(f"<article>{page}</article>")] == found
+
+
+@pytest.mark.parametrize(
+    ("page", "found"),
+    [
+        ('<div class="gutter"><pre>1</pre></div><pre class="line-numbers">42</pre>', [("code", "42")]),
+        ('<pre class="line-numbers">42</pre><div class="gutter"><pre>1</pre></div>', [("code", "42")]),
+        (
+            '<table><tr><td class="gutter"><pre>1</pre></td>'
+            '<td class="code line-numbers"><span class="line">4</span><span class="line">2</span></td></tr></table>',
+            [("code", "4\n2")],
+        ),
+    ],
+)
+def test_code_in_a_column_takes_nothing_beside_it(page: str, found: list[tuple[str, str]]) -> None:
+    """T046 review round 3 F01: a <pre> in a gutter is no code a column is beside, and takes nothing: the numbers in a
+    numbered <pre> beside the gutter, and a cell classed code, are read as code (they were neither read nor taken out,
+    and the page was not read)."""
+    assert [(b["type"], b["text"]) for b in blocks(f"<article>{page}</article>")] == found
+
+
+@pytest.mark.parametrize(
+    ("pre", "language"),
+    [
+        ('<pre class="line-numbers language-json"><code>42</code></pre>', "json"),
+        ('<pre class="line-numbers">42</pre>', None),
+    ],
+)
+def test_code_that_says_it_is_code_takes_its_gutter_whatever_it_says(pre: str, language: str | None) -> None:
+    """T046 review round 3 F02: code that gives its language, or sits in a cell classed code, is no line-number column,
+    though it says nothing but numbers in a numbered <pre>: it takes the gutter cell beside it, and the table is read
+    as the layout it is."""
+    page = f'<table><tr><td class="gutter">1</td><td class="code">{pre}</td></tr></table>'
+    found = blocks(f"<article>{page}</article>")
+    assert [(b["type"], b["text"], b["attrs"].get("language")) for b in found] == [("code", "42", language)]
+
+
+@pytest.mark.parametrize(
+    ("between", "region", "rule"),
+    [
+        ("<style>p {}</style>", 'class="ad"', "advertising"),
+        ("", 'class="ad"', "advertising"),
+        ("<style>p {}</style>", 'aria-hidden="true"', "hidden"),
+    ],
+)
+def test_code_cleaning_drops_takes_no_column_outside_what_it_drops(between: str, region: str, rule: str) -> None:
+    """T046 review round 3 F03: code in what step 2 drops (an advert, a hidden element) takes no column outside it: the
+    numbers in a numbered <pre> the page shows are read, the advert is dropped and recorded as before."""
+    page = f'<pre class="line-numbers">42</pre>{between}<div {region}><pre>x</pre></div>'
+    found = extracted(f"<article><p>正文正文正文正文</p>{page}</article>")
+    assert [(b["type"], b["text"]) for b in found["blocks"]] == [("paragraph", "正文正文正文正文"), ("code", "42")]
+    assert found["report"]["removed"] == [{"rule": rule, "locator": "article > div", "chars": 1}]
+
+
+def test_code_the_page_shows_takes_a_gutter_cleaning_drops() -> None:
+    """T046 review round 3 F03: only the code's own side is bounded: code the page shows still takes a gutter beside it
+    the page hides."""
+    page = '<table><tr><td class="gutter" aria-hidden="true">1</td><td class="code"><pre>x</pre></td></tr></table>'
+    assert [(b["type"], b["text"]) for b in blocks(f"<article>{page}</article>")] == [("code", "x")]
+
+
+@pytest.mark.parametrize("template", ["", "<template><pre>ignore</pre></template>"])
+def test_a_pre_no_page_shows_leaves_a_cell_classed_code_its_code(template: str) -> None:
+    """T046 review round 3 F04: a <pre> in a template in a cell classed code is none of the page's: the cell is still
+    where the code is, and takes the gutter beside it, as with no template."""
+    page = (
+        f'<table><tr><td class="gutter">1<br>2</td><td class="code">{template}'
+        '<span class="line">a</span><span class="line">b</span></td></tr></table>'
+    )
+    assert [(b["type"], b["text"]) for b in blocks(f"<article>{page}</article>")] == [("code", "a\nb")]
+
+
+@pytest.mark.parametrize(
+    ("script", "found"),
+    [
+        ('<script type="math/tex; mode=display">x</script>', [("code", "42"), ("math", "x"), ("code", "y")]),
+        ('<script type="math/tex">x</script>', [("code", "42"), ("paragraph", "x"), ("code", "y")]),
+        ("<script>var a;</script>", [("code", "y")]),
+    ],
+)
+def test_math_a_page_writes_as_a_script_stands_between_code_and_a_column(
+    script: str, found: list[tuple[str, str]]
+) -> None:
+    """T046 review round 3 F05: math written as a TeX script, display or inline, is a formula in its place (ADR-057
+    point 6), so it stands between code and the numbers before it; any other script is no content and stands between
+    nothing."""
+    page = f'<pre class="line-numbers">42</pre>{script}<pre>y</pre>'
+    assert [(b["type"], b["text"]) for b in blocks(f"<article>{page}</article>")] == found
+
+
+def test_whether_an_element_is_a_column_is_read_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """T046 review round 3 F07: a gutter beside many containers is read once, not once for each (that was the square
+    of the page's lines)."""
+    told: list[int] = []
+    numbers = code_blocks._numbers
+
+    def counted(tag: Any) -> bool:
+        told.append(id(tag))
+        return numbers(tag)
+
+    monkeypatch.setattr(code_blocks, "_numbers", counted)
+    lines = 200
+    gutter = "".join(f"{n}<br>" for n in range(lines))
+    code = "".join(f"<pre>x{n}</pre>" for n in range(lines))
+    found = codes(f'<article><table><tr><td class="gutter">{gutter}</td><td>{code}</td></tr></table></article>')
+    assert [block["code"] for block in found] == [f"x{n}" for n in range(lines)]
+    assert told and max(Counter(told).values()) == 1
+
+
+FRAGMENTS = [
+    '<div class="gutter"><pre>1</pre></div>',
+    '<pre class="lineno">2</pre>',
+    '<pre class="line-numbers">42</pre>',
+    "<pre>x</pre>",
+    '<div class="ad"><pre>y</pre></div>',
+    "<style>p {}</style>",
+    '<script type="math/tex">z</script>',
+    '<table><tr><td class="gutter">3</td><td class="code"><span class="line">c</span></td></tr></table>',
+]
+
+
+@pytest.mark.parametrize("first", FRAGMENTS)
+def test_code_and_columns_in_any_order_are_read(first: str) -> None:
+    """T046 review round 3 F01: every page of three of these, in any order, is read (codes: no error), and each <pre>
+    of code the page shows that is no column is a code block of its own."""
+    for rest in itertools.product(FRAGMENTS, repeat=2):
+        page = first + "".join(rest)
+        found = [block["code"] for block in codes(f"<article>{page}</article>")]
+        assert found.count("x") == page.count("<pre>x</pre>"), page
 
 
 @pytest.mark.parametrize(

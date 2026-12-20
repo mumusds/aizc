@@ -4,13 +4,14 @@ Deterministic, no model; run in the parsing child (child.py). In order:
 
 0. Code first (docs/36 section 2, ADR-068; code.py), once step 1 has built the tree as a browser does, before the page
    is cleaned or its body read (the page's title, language, base, author and date are read before, and where each
-   element is, for its locator: none of it code): each code container (a <pre>, a cell classed `code` with no <pre>;
-   none in a formula, none in what no page shows) is told, on the page as written, from the line-number column it is in
-   or those beside it, then read: its language, its lines, the decoration in it and those columns taken out. It gives
-   way to a <pre> of its code alone, with the page's attributes (one hidden or marked as advertising is dropped in step
-   2), which no later step reads into; one with no code to an empty <pre>, no block, that parts the text around it as
-   the page's did (a cell with no code is left empty); a <pre> of line numbers in a highlighter's gutter goes. The <pre>
-   put in a cell is none of the page's paragraphs (step 3).
+   element is, for its locator: none of it code): each code container (a <pre>, a cell classed `code` with no <pre> of
+   the page's; none in a formula, none in what no page shows) is told, on the page as written, from the line-number
+   column it is in or those beside it (only code that is read takes those, none across what step 2 drops), then read:
+   its language, its lines, the decoration in it and those columns taken out. It gives way to a <pre> of its code
+   alone, with the page's attributes (one hidden or marked as advertising is dropped in step 2), which no later step
+   reads into; one with no code to an empty <pre>, no block, that parts the text around it as the page's did (a cell
+   with no code is left empty); a <pre> of line numbers in a highlighter's gutter goes. The <pre> put in a cell is
+   none of the page's paragraphs (step 3).
 1. The tree as a browser builds it where html.parser does not: an element a browser closes when the next of its kind
    starts (`<p>a<p>b`, `<li>a<li>b`, a <dt> or <dd> in another, a cell in a cell, a row in a row or a cell; a group of
    rows, a caption or columns in a group, a row or a cell) is moved out of the one it was parsed into, with what follows
@@ -830,14 +831,17 @@ class _Cleaner:
 
     def code_first(self) -> None:
         """Step 0 (see the module's docstring). What each container is, the column it is in or those its code takes
-        out, is told on the page as written, before step 0 changes it (review round 2 F01: code made already, keeping
-        the page's classes, was taken for the next code's column). A column some code takes out is not read as a
-        container (round 2 F02: a <pre> of numbers took a table beside it), nor is one taken out already (a column,
-        decoration, or in one taken out: round 1 F03, it broke the page)."""
-        parts = [
-            (found, code_blocks.column(found), code_blocks.claimed(found))
-            for found in code_blocks.containers(self.soup)
-        ]
+        out, is told on the page as written, before step 0 changes it (code_blocks.plan; review round 2 F01: code made
+        already, keeping the page's classes, was taken for the next code's column); no code takes a column across what
+        step 2 drops (round 3 F03), and math a page writes as a TeX script stands between code and what is beside it
+        (round 3 F05). A column some code takes out is not read as a container: that code takes it out (round 2 F02: a
+        <pre> of numbers took a table beside it; only code that is read takes any, round 3 F01); nor is one taken out
+        already (a column, decoration, or in one taken out: round 1 F03, it broke the page)."""
+        parts = code_blocks.plan(
+            self.soup,
+            dropped=lambda tag: _why_dropped(tag) is not None,
+            formula=lambda tag: _tex_script(tag) is not None,
+        )
         beside = {id(tag) for _, _, claimed in parts for tag in claimed}
         for container, numbers, claimed in parts:
             if id(container) in beside or not _in(container, self.soup):
