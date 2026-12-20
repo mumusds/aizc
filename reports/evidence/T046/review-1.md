@@ -554,3 +554,104 @@ a79e6af755e3411657d09cc48c44127ad52fb58a6cb6a7f250736dfd0bc006ec  review-r5.sh
 38bbff7f3415ba0a4429ef60630ca7592162dfdebb0a6cf5f25ed87d2d0cfbe5  review-r5/prompt.md
 d9f73163aefd22b30397b1dee11281df2db2e98c60d3b52db73ae14d91c169b0  review-r5/review.json
 ```
+
+
+## 审核第 6 轮（2026-12-20）
+
+Codex（`gpt-6.3-astra`，xhigh，读自 `codex.log`）审第 5 轮的修复（`eceb9861`、`471bb094`、`f2204565`），本轮重点只列这几个提交（`review-r6.sh`）：4 高 2 中，没有低级，高、中级合计 6（第 1–5 轮 6、4、7、6、7）。按收敛检查不停：6 < 7。六条都成立：每条先用产品的抽取（BeautifulSoup，锁定的依赖）对照了受审代码、`9a10f961` 与落地基线 `3a365cd4`（`reports/runtime/t046-land/r6-verify/`），再写会失败的用例、再修。
+
+| 编号 | 级别 | 问题 | 修复 |
+|---|---|---|---|
+| R6-F01 | 高 | 第 5 轮把 `code` 单元格里原有的 `<pre>` 一律登记为“不算段落”，没分高亮表格与数据表：`<td class="code"><pre>404</pre></td><td>Not Found</td>` 的数据表旁边有 `aside` 时，唯一的段落被排除，正文选成了 `aside`，标题与整张表都丢了。第 5 轮的回归 | 还原的 `<pre>` 所在的表格是数据表时照样算正文选择的段落（`_found` 收到数据表的清单） |
+| R6-F02 | 高 | 类名含 `no-gutters` 的数据行（`<td class="code">404</td><td>2</td>`）只有数字，整行被当成行号列去掉，`code` 单元格也跟着去掉。T046 原有的，`9a10f961` 也一样 | 里面有说自己是代码的 `<pre>`、单元格（`_coded`）的元素不是行号列 |
+| R6-F03 | 高 | 空的 `data-lang` 让一个去掉装饰以后什么也没有的 `<pre>` 也去掉旁边的 `pre.line-numbers`（`42`），结果什么都不剩。第 5 轮 F07 的回归 | 容器去掉装饰以后还有字（`_says`），才去掉旁边的行号列 |
+| R6-F04 | 高 | 第 5 轮的“含图片的元素不是行号列”也数了 `<pre>` 里的图片与清洗要删的图片（宽 1 的追踪像素）：`pre.line-numbers` 里一张追踪像素让它去掉旁边的 `42`；`td.gutter` 里的像素让高亮表格成了数据表。第 5 轮的回归 | 找图片、分隔线时不进 `<pre>`，跳过清洗要删的元素 |
+| R6-F05 | 中 | 第 5 轮 F01 把“在 `code` 单元格里”用到了单元格里的任何元素，公众号的行号 `ul` 包在单格 `td.code` 里也成了代码，多出一个列表与三个空列表项。第 5 轮的回归 | 单元格里只有原有的 `<pre>` 与包着代码的元素算代码，代码旁边的行号列照样去掉 |
+| R6-F06 | 中 | `brush:js;brush: copybook`：一个 `brush:` 匹配到 `;` 以后的 `brush:`，第二个标记的 `copybook` 被当成装饰词，代码整段去掉。T046 原有的 | 一个 `brush:` 标记到 `;` 为止 |
+
+后续待办（Codex 的 `follow_ups`，与第 4、5 轮的同一件事）：页面的标题、`meta`、`base` 的查找也会读到代码容器里的同名元素，ADR-068 第 1 条与 `extract.py` 模块说明里“读页面的范围”要另行核对，不在本轮改。
+
+提交：`5541883a`（ADR-068 第 1、2 条，docs/29 第五十批，MANIFEST）、`b05138bb`（`backend/app/content/code.py`、`backend/app/content/extract.py`、`tests/unit/test_content_code.py`）。
+
+**复现。** 新用例写好、修复还没写进代码时（受审的代码 `f2204565`），新用例 11 个失败，都是断言失败（`reports/runtime/t046-land/r6-repro/before.out`：11 failed，184 passed）；F06 的两个对照（`brush: js;brush:copybook`、`brush:js; brush:copybook`）修复以前也通过。
+
+**新用例**（`tests/unit/test_content_code.py`，按块的种类核对的 `kinds` 助手）：
+- `test_code_in_a_table_of_data_counts_for_the_body`（2 个，F01：单元格里有没有 `<pre>`）；
+- `test_a_row_of_numbers_with_code_in_it_is_no_column`（2 个，F02：单元格里有没有 `<pre>`）；
+- `test_a_container_with_no_code_takes_no_column`（2 个，F03：标着行号与空 `data-lang` 的、只有复制按钮的）；
+- `test_an_image_in_code_or_one_cleaning_drops_is_no_content_of_a_column`（2 个，F04：`<pre>` 里的追踪像素、gutter 单元格里的追踪像素）；
+- `test_line_numbers_in_a_cell_classed_code_are_still_a_column`（2 个，F05：公众号的行号 `ul`，空的与写着数字的）；
+- `test_each_brush_label_in_the_classes_is_one`（3 个，F06 与两个对照）。
+
+**变异与检查。** `MUT=mutants-t046land-r6.py check.sh b05138bb`：上一轮的 93 个（15 个按修复后的写法改了匹配的文字，去掉的规则不变），加本轮 10 个：
+- 数据表的 `<pre>` 不算段落（F01）；
+- 只看单元格不看 `<pre>`、不管里面有没有代码（F02）；
+- 没有代码的容器也去掉行号列、装饰算代码（F03）；
+- `<pre>` 里的图片算、清洗要删的图片算（F04）；
+- 单元格里一切都算代码、单元格里的 `<pre>` 不算代码（F05）；
+- `brush:` 越过 `;`（F06）。
+
+**第一次检查**（`reports/runtime/t046-land/check-b05138bb/`，2026-12-20 20:09–20:51Z），每项都在有内存上限的作用域里，没有 OOM，开始与结束时树干净：ruff、格式、mypy 通过；单元、合同与内容安全用例 3138 个通过（`-W error`）。变异体 103 个中 101 个以断言失败杀死，每个都跑完内容的单元用例 957 个；两个存活：
+- “第 5 轮 F03：`<pre>` 里的公式”（找公式时不在 `<pre>` 停下）；
+- “第 6 轮 F04：`<pre>` 里的图片算”（找图片时不在 `<pre>` 停下）。
+两个规则都没有错。本轮 F03（没有代码的容器不取行号列）与 F04（清洗要删的图片不算）以后，原来的用例分不出它们：第 5 轮 F03 的用例里那个 `<pre>` 只有脚本、没有数字，变异以后它不算行号列，可它也没有代码，照样不取旁边的；第 6 轮 F04 的用例里 `<pre>` 中是追踪像素，先被“清洗要删”挡掉。补用例、不改产品代码（`5cf0d934`）：两个用例各加两个参数，`<pre>` 里有数字，带一个清洗留下的 TeX 脚本或图片，一个排在另一个行号 `<pre>` 旁边（两个都读成代码），一个排在代码后面（是它的行号列，去掉）。提交以前在本机用探针核对过：未变异时 8 个参数都通过；每个变异体只让它对应的两个新参数以断言失败。
+
+**第二次检查**（`check-survivors.sh 5cf0d934`，`reports/runtime/t046-land/check-5cf0d934/`，2026-12-20 23:26–23:28Z，只改了用例，所以只跑这些项）：ruff、格式、mypy 通过；内容的单元用例 961 个通过（`-W error`，比第一次多出新加的 4 个参数）；两个存活的变异体（`mutants-t046land-r6s.py`：第 6 轮的脚本只留这两个，判定不变）都以断言失败杀死，每个都跑完 961 个用例：“第 5 轮 F03：`<pre>` 里的公式”让两个新参数都错：两个行号 `<pre>` 并排时 `42` 不见了，只剩 `[('code', '43')]`；排在代码后面的那个行号 `<pre>` 没有去掉，多出 `('code', '1')`。“第 6 轮 F04：`<pre>` 里的图片算”让两个新参数读出的段落与代码都和预期不同。开始与结束时树干净。其余 101 个在第一次检查里已经以断言失败杀死；这次改的两个用例只加了参数，没有去掉原来的断言。
+
+**审核没有核对的。** Codex 的环境只有 Python 3.14，没有 BeautifulSoup 与 Pydantic；它用标准库 `HTMLParser` 搭的简化节点树对照，输出只在它那次会话里。上面的六条都在本机用锁定的依赖复核过。`reports/runtime` 在它的读取范围之外。
+
+原始结果的 SHA-256（`reports/runtime/t046-land/r6-hashes.txt`）：
+
+```
+79a3d62cb1a380ae9f2fa7f884130ae8fb85a500fc99baa1c4dca38f2d6936e5  check-b05138bb/exits.txt
+02eae0eec614f7dd9e5ec647c9e728a9b5668c203cb5bb4f7227070524c44795  check-b05138bb/format.out
+6ee0c1339b311e74cee742bca1bf75f19a832af12e2a2620fb6372ea18690b7d  check-b05138bb/format.result
+9fa0d6d00f484b3e39cef2c4cf03a39207231ca634fbf9f473e1d569bfd3a643  check-b05138bb/head.txt
+0d524f73ea85e767bada7fff16179c36e893974678f2f1cc4b40d5b55dd23adf  check-b05138bb/mutants.log
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-b05138bb/mutants.out
+5bcf815fe9af9ea906ddba0fc0f71111d80e330c67d4f1bc1f2b4e47c0ba442c  check-b05138bb/mutants.result
+aa3f3fffc890fbcbb1d545ae3b1643de0f1d19181264830ef57f9f7f6e5a2ce4  check-b05138bb/mypy.out
+3c72f8c546930db177530df00307ee0f9416f09ac83396a35b60f17937521a8f  check-b05138bb/mypy.result
+82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18  check-b05138bb/ruff.out
+fae714a78d2a6db246a514b9d71520f26aeaef88892927a7643acebf555729d4  check-b05138bb/ruff.result
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-b05138bb/status-after.txt
+1bf0672799e4adf5aab59d37bb5693d4bc48ca59456e62dc9995bcc7e1df7af6  check-b05138bb/tests.out
+d7ac9725be068830af89c1885bc7fb896556fe9d08cc9a637b43c00836da811d  check-b05138bb/tests.result
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-b05138bb.log
+2e37ed35b0019d9e51bffb109fefab96e4da1f347122ca72a8e9638c2ed4d880  check-5cf0d934/exits.txt
+02eae0eec614f7dd9e5ec647c9e728a9b5668c203cb5bb4f7227070524c44795  check-5cf0d934/format.out
+0a063cbbcd836a4037aa7727c47b97af25b6df111018f319eab10834616dbcbd  check-5cf0d934/format.result
+c04c6a78bb2e0738fd8925f7ffcc035d7cd56e8506a1614ccd31b793b9337210  check-5cf0d934/head.txt
+da253dd550f73f6b35b0fa0d713440d9e91d67b6f30f7b699a76c09cb4861ce9  check-5cf0d934/mutants.log
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-5cf0d934/mutants.out
+944845496e181eef12157156992c1e4069b06a93a9fd610312fdfa3b0b8c7d8e  check-5cf0d934/mutants.result
+aa3f3fffc890fbcbb1d545ae3b1643de0f1d19181264830ef57f9f7f6e5a2ce4  check-5cf0d934/mypy.out
+3596e1daa41ff123d55b7a56fe20c0657644f9bf543a156be761ec1c4f38be7f  check-5cf0d934/mypy.result
+82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18  check-5cf0d934/ruff.out
+d0cf7f2954361ada7840831926db51ea584ec85c37c6509e8dabe497c5c078f1  check-5cf0d934/ruff.result
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-5cf0d934/status-after.txt
+e7a07f7ebee742f2e9956df4eeea14eff04042453c65965d63c423195fdf1e21  check-5cf0d934/tests.out
+f85d6cca521816ec53498377ff7a85cd809013d74aee119726774034638aaa55  check-5cf0d934/tests.result
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-5cf0d934.log
+d822f843eb10b33b73e9927261dc98bdcae118cd8db1382f25b3817e0f47a6e4  mutants-t046land-r6.py
+928c019a1b88c5d94d68edb857e6119117aeb9dc046cbcc66f048d82ecdea9af  mutants-t046land-r6s.py
+92a35255fb3abded01068a2445caaaed7d1b09268585110adebddfd6113ea398  r6-repro/before.out
+a649916b173223730c9416e003e0e48a0efbdaea3093b9c476ae5037e38f155c  r6-repro/before.result
+7f0cb3dcb41d913647413a8e6a9c41321198ae5e42f527ae77ecd62fb879178e  r6-repro/exits.txt
+f088f476d73cfe423fa4263a3f960de7283ddb6377b907e58522a44a5050d6b5  r6-repro/tree.txt
+9aa70e8781a6246a0543c3e78c4b00c87891e9293c2621177711c608c8862226  r6-repro.sh
+406d0e353c05064e9c65c6c73c898e399af7a75ae006ad4acd2b8d2facbd9606  r6-verify/3a365cd4.out
+6e71489d9cc2ab2670854a39fdc246ed4beb99664e8116e754f3a0d7f3b9ee2d  r6-verify/9a10f961.out
+c0de08c70cfa7495c7419f2e7404c59df512fd7ef4ff395dcb297fc95f481eee  r6-verify/WORK.out
+5799a88e9b17c5f295ada733491635ca48437f52f69d7fa3d9301f0fdb29ec78  r6-verify/check.py
+762c8a96b3a6417307e66bf9f233d8b66b5202403ecef898480fe0951a776806  r6-verify/f2204565.out
+6381fdad0610510c683eab57270264deac58f088667f1d7e2fa72fedb7ea5ca2  r6-verify/run.sh
+240a9da806762169b2ee74f4575743f74a760446cc4ed7a5f8125b182dc9a96a  check.sh
+906f6249ffb9e2fcbae382fc3c8076603ee3360e2c06270858da8e1fc525bda0  check-survivors.sh
+c40cd1cf5d06e52aa21d27f5d2066e61e1f3ceb16288d73c3c911e3080ebf92b  review-r6.out
+ac2515f0f1eb329786ec7c7e870bde8d6ec77425a7b5d6fc6134eea2b2ad9f9d  review-r6.sh
+c1613605939836c10b4819faccdd0f264df6681da5ca782ba3f9939870d4f8cf  review-r6/codex.log
+289ebf8f7d15a43fe5f7f6cd2376eeb9475bdc9bba6912ed9ab61dff260817f6  review-r6/meta.txt
+119b8b46fe868c7400ef5bda862d75a24447e53217a59724da52a37a186601e3  review-r6/prompt.md
+d89aaad7b7b8be95558e95f22a458285eb457a108f81a0cdf93691b654254546  review-r6/review.json
+```
