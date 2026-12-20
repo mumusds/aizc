@@ -876,8 +876,9 @@ def test_cdata_is_text_in_xhtml_only() -> None:
     assert [(b["type"], b["text"]) for b in found] == [("code", "if (a < b) f();"), ("paragraph", "正文")]
     assert found[0]["attrs"]["raw_code"] == "if (a < b) f();"
     assert "if (a" not in json.dumps(extracting.extract(html, URL), ensure_ascii=False)
-    # nor does XML drop a <pre>'s first newline, which only the HTML parser does
-    assert extracting.extract("<pre>\nx</pre>", URL, xhtml=True)["blocks"][0]["attrs"]["raw_code"] == "\nx"
+    # a <pre>'s first newline, which only the HTML parser drops, is a blank line before the code in XML: no code's
+    # either way (ADR-068 point 1)
+    assert extracting.extract("<pre>\nx</pre>", URL, xhtml=True)["blocks"][0]["attrs"]["raw_code"] == "x"
     assert extracting.extract("<pre>\nx</pre>", URL)["blocks"][0]["attrs"]["raw_code"] == "x"
 
 
@@ -1024,21 +1025,24 @@ def test_what_is_not_in_an_item_in_a_marked_element_keeps_where_it_was() -> None
         ("<pre class='x language-ts'><code class='language-js'>t</code></pre>", "t", "ts"),
         ("<pre><code class='language-c++'>c 关注我们</code></pre>", "c 关注我们", "c++"),
         ("<pre><code class='language-a_b'>t</code></pre>", "t", None),
-        # nothing in a <pre> is cleaned away but what holds none of the page's content (R1-F04)
+        # nothing in a <pre> is cleaned away but what holds none of the page's content (R1-F04), and since ADR-068
+        # point 1 the decoration in it (a button)
         ("<pre>if <span class='ad'>not </span>ready:</pre>", "if not ready:", None),
-        ("<pre>a<span aria-hidden='true'> // b</span><button>c</button><img src=/i.png width=1>d</pre>", "a // bcd",
+        ("<pre>a<span aria-hidden='true'> // b</span><button>c</button><img src=/i.png width=1>d</pre>", "a // bd",
          None),
         ("<pre>a<script>x()</script><style>p{}</style>b</pre>", "ab", None),
-        # one newline, as written (LF, CRLF or CR), right after <pre> and only there (R1-F10)
-        ("<pre>\r\n  code\r\n</pre>", "  code\r\n", None),
+        # one newline, as written (LF, CRLF or CR), right after <pre> and only there (R1-F10); since ADR-068 point 1
+        # every line end is a line feed, and blank lines before the code and space after it are no code's
+        ("<pre>\r\n  code\r\n</pre>", "  code", None),
         ("<pre>\rcode</pre>", "code", None),
-        ("<pre>\n\ncode</pre>", "\ncode", None),
-        ("<pre><button>copy</button>\ncode</pre>", "copy\ncode", None),
-        ("<pre><!-- c -->\ncode</pre>", "\ncode", None),
-        # what is dropped first in a <pre>: the newline after it is the code's (R2-F11)
-        ("<pre><script>x()</script>\ncode</pre>", "\ncode", None),
-        ("<pre><style>p{}</style>\r\ncode</pre>", "\r\ncode", None),
-        ("<pre><template>t</template>\rcode</pre>", "\rcode", None),
+        ("<pre>\n\ncode</pre>", "code", None),
+        ("<pre>a\r\n\r\n  b\rc</pre>", "a\n\n  b\nc", None),
+        ("<pre><button>copy</button>\ncode</pre>", "code", None),
+        ("<pre><!-- c -->\ncode</pre>", "code", None),
+        # what is dropped first in a <pre>: the newline after it is the code's (R2-F11), a blank line before it
+        ("<pre><script>x()</script>\ncode</pre>", "code", None),
+        ("<pre><style>p{}</style>\r\ncode</pre>", "code", None),
+        ("<pre><template>t</template>\rcode</pre>", "code", None),
     ],
 )  # fmt: skip
 def test_code_is_kept_as_written(html: str, raw: str, language: str | None) -> None:
@@ -1498,8 +1502,8 @@ def test_a_paragraph_s_addresses_are_resolved_one_by_one_as_its_block_is_made(mo
     ]
     assert calls == ["/x"]
     calls.clear()
-    # nor a link around code of whitespace alone (R7-F02)
-    assert "marks" not in first("<a href='/unused'><pre>\u00a0</pre></a>")["attrs"]
+    # nor a link around code of whitespace alone (R7-F02): since ADR-068 point 1 no code, no block
+    assert blocks("<a href='/unused'><pre>\u00a0</pre></a>") == []
     assert calls == []
     # nor a link around U+00A0 or U+3000 alone: no text, no mark (R6-F03)
     for space in ("\u00a0", "\u3000"):

@@ -286,8 +286,9 @@ def test_a_part_of_no_table_dropped_leaves_nothing(html: str) -> None:
         ("<img src=/yes.png alt=' ✓ \n  yes '>", "✓ yes", []),
         ("<p> 10<sup>3</sup> </p>", "103", [{"type": "sup", "start": 2, "end": 3}]),
         ("说明 <pre>x</pre>结尾", "说明\nx\n结尾", [{"type": "code", "start": 3, "end": 4}]),  # code a line of its own
-        ("<pre>  f()\n</pre>", "  f()\n", [{"type": "code", "start": 0, "end": 6}]),  # as written, ends too
-        ("<pre>a </pre>b", "a \nb", [{"type": "code", "start": 0, "end": 2}]),
+        # as written, its indentation too; no space after it (ADR-068 point 1)
+        ("<pre>  f()\n</pre>", "  f()", [{"type": "code", "start": 0, "end": 5}]),
+        ("<pre>a </pre>b", "a\nb", [{"type": "code", "start": 0, "end": 1}]),
         (
             "<pre>a</pre><pre>b</pre>",
             "a\nb",
@@ -300,13 +301,13 @@ def test_a_part_of_no_table_dropped_leaves_nothing(html: str) -> None:
         ("<pre>\n</pre>b", "b", []),  # nor one of the newline a <pre> starts with
         (
             "<del><pre>  x </pre></del>",
-            "  x ",
-            [{"type": "del", "start": 0, "end": 4}, {"type": "code", "start": 0, "end": 4}],
+            "  x",
+            [{"type": "del", "start": 0, "end": 3}, {"type": "code", "start": 0, "end": 3}],
         ),
         (
             "<a href=/l><pre> y\n</pre></a>",
-            " y\n",
-            [{"type": "link", "start": 0, "end": 3, "href": "https://e.org/l"}, {"type": "code", "start": 0, "end": 3}],
+            " y",
+            [{"type": "link", "start": 0, "end": 2, "href": "https://e.org/l"}, {"type": "code", "start": 0, "end": 2}],
         ),
     ],
 )
@@ -1405,12 +1406,12 @@ def test_a_container_in_a_heading_is_its_text_in_a_link_around_blocks() -> None:
 
 @pytest.mark.parametrize(
     ("cell", "text"),
-    [("\u00a0", "\u00a0"), ("\u3000", "\u3000"), ("<pre>  </pre>", "  "), ("<del>\u00a0</del>", "\u00a0"), (" ", "")],
+    [("\u00a0", "\u00a0"), ("\u3000", "\u3000"), ("<pre>  </pre>", ""), ("<del>\u00a0</del>", "\u00a0"), (" ", "")],
     ids=["U+00A0", "U+3000", "code of spaces", "U+00A0 deleted", "an ASCII space"],
 )
 def test_a_cell_of_whitespace_alone_is_as_the_cell_has_it(cell: str, text: str) -> None:
     """ADR-057 points 3 and 7: whitespace alone is no paragraph's text, but a cell's text is as the cell has it: U+00A0
-    and U+3000 are text as any other (an ASCII space is not shown), code keeps its spaces as written; no mark is over
-    whitespace alone."""
+    and U+3000 are text as any other (an ASCII space is not shown); code of spaces alone is no code (ADR-068 point 1);
+    no mark is over whitespace alone."""
     entry = table(f"<table><tr><td>{cell}<td>乙</table>")["attrs"]["cells"][0][0]
     assert entry == {"text": text, "header": False}

@@ -456,7 +456,7 @@ def test_a_table_row_keeps_the_cells_past_its_header_s() -> None:
     ("markdown", "blocks"),
     [
         ('~~~md title="A|B"\n---|---\na*b*c|d\n~~~\n后文',
-         [("code", "---|---\na*b*c|d\n", {"raw_code": "---|---\na*b*c|d\n", "language": "md"}),
+         [("code", "---|---\na*b*c|d", {"raw_code": "---|---\na*b*c|d", "language": "md"}),
           ("paragraph", "后文", {})]),
         ("<!-- A|B\n---|---\n[示例](https://e.org/) | **文字**\n-->",
          [("paragraph", "<!-- A|B ---|--- [示例](https://e.org/) | **文字** -->", {})]),
@@ -683,8 +683,8 @@ def test_markdown_past_the_ast_s_bounds_is_refused(markdown: str) -> None:
     ("markdown", "texts"),
     [
         ("[a][r] [b][r]\n\n[r]: https://e.org/" + "x" * 100, ["a b"]),
-        ("```\n<a&b> " + "x" * 100 + "\n```", ["<a&b> " + "x" * 100 + "\n"]),
-        ("    <a&b> " + "x" * 100, ["<a&b> " + "x" * 100 + "\n"]),
+        ("```\n<a&b> " + "x" * 100 + "\n```", ["<a&b> " + "x" * 100]),  # no line end after code (ADR-068)
+        ("    <a&b> " + "x" * 100, ["<a&b> " + "x" * 100]),
         ("<div>\n" + "x" * 100 + "\n</div>", ["<div> " + "x" * 100 + " </div>"]),
         ("中文𝄞" * 40, ["中文𝄞" * 40]),
         ("a" * 100 + "\n\n" + "b" * 100, ["a" * 100, "b" * 100]),

@@ -5,7 +5,8 @@ Deterministic, no model; run in the parsing child (child.py). In order:
 0. Code first (docs/36 section 2, ADR-068; code.py): each code container (a <pre>, a cell classed `code` with no
    <pre>) is read before anything else reads the page: its language, its lines, the decoration in it and the
    line-number columns beside it taken out. It gives way to a <pre> of its code alone, which no later step reads into;
-   one with no code goes, and so does a <pre> of line numbers in a highlighter's gutter.
+   one with no code to an empty <pre>, no block, that parts the text around it as the page's did (a cell with no code
+   is left empty); a <pre> of line numbers in a highlighter's gutter goes.
 1. The tree as a browser builds it where html.parser does not: an element a browser closes when the next of its kind
    starts (`<p>a<p>b`, `<li>a<li>b`, a <dt> or <dd> in another, a cell in a cell, a row in a row or a cell; a group of
    rows, a caption or columns in a group, a row or a cell) is moved out of the one it was parsed into, with what follows
@@ -828,12 +829,11 @@ class _Cleaner:
             text = code_blocks.text(container)
             for child in [] if container.name == "pre" else list(container.contents):
                 self.cut(child)  # a cell keeps its place in its table; the code is in it
-            if not text:
-                if container.name == "pre":
-                    self.cut(container)
-                continue
-            made = self.soup.new_tag("pre")
-            made.string = text
+            if not text and container.name != "pre":
+                continue  # a cell with no code: left empty, in its place
+            made = self.soup.new_tag("pre")  # with no code, empty: it parts the text around it as the page's did
+            if text:
+                made.string = text
             if container.name == "pre":
                 self.replace(container, made)
             else:
@@ -1021,8 +1021,8 @@ class _Cleaner:
             return self.list_of(tag)
         if tag.name == "li":
             return [self.item(tag)]
-        if tag.name == "pre":
-            return [self.code(tag)]
+        if tag.name == "pre":  # step 0's: no block when it has no code
+            return [self.code(tag)] if self.codes[id(tag)][0] else []
         if tag.name == "table":
             return self.table_of(tag)
         if tag.name == "math":

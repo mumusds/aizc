@@ -119,6 +119,33 @@ def test_a_container_with_no_code_is_no_block(page: str) -> None:
     assert blocks(f"<p>a</p>{page}") == blocks("<p>a</p>")
 
 
+@pytest.mark.parametrize("empty", ["<pre></pre>", "<pre> \n\xa0</pre>", "<pre><button>复制</button></pre>"])
+@pytest.mark.parametrize(
+    ("page", "found"),
+    [
+        ("<div>前{}后</div>", [("paragraph", "前"), ("paragraph", "后")]),
+        ("<h2>前{}后</h2>", [("heading", "前"), ("heading", "后")]),
+        ("<ul><li>前{}后</li></ul>", [("list", ""), ("list_item", "前"), ("paragraph", "后")]),
+        ("<table><tr><td>前{}后<td>乙<tr><td>丙<td>丁</table>", [("table", "前\n后\t乙\n丙\t丁")]),
+    ],
+    ids=["in a container", "in a heading", "in a list item", "in a table's cell"],
+)
+def test_a_pre_with_no_code_still_parts_the_text_around_it(empty: str, page: str, found: list[tuple[str, str]]) -> None:
+    """The T046 landing (ADR-068 point 1): a <pre> with no code is no block, but the text before and after it is not
+    run together, as the page shows it on two lines."""
+    assert [(block["type"], block["text"]) for block in blocks(page.format(empty))] == found
+
+
+def test_code_in_a_formula_is_the_formula_s_as_written() -> None:
+    """The T046 landing (ADR-068 point 1, ADR-057 points 6 and 7): a <pre> in MathML is no container of code; the
+    formula's MathML is the page's, the decoration in it and the space after it too."""
+    written = (
+        '<math display="block"><mi>x</mi><annotation-xml><pre><button>复制</button>y </pre></annotation-xml></math>'
+    )
+    [math] = blocks(written)
+    assert (math["type"], math["attrs"]["mathml"]) == ("math", written)
+
+
 @pytest.mark.parametrize(
     ("page", "language"),
     [

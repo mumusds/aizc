@@ -385,7 +385,8 @@ def test_the_conversion_changes_only_the_article_s_body(
 # Leading indentation (an indented code block, its code indented within it too), spaces at a line's end (in the code
 # and in the text), a blank line inside the code, CRLF and a last newline (R4-F04, R5-F02).
 AS_WRITTEN = "    def 函数():  \r\n        return 1\r\n\r\n    # 空行以后\r\n\r\n正文行尾有空格  \r\n第二行\r\n"
-CODE = "def 函数():  \n    return 1\n\n# 空行以后\n"  # the code as written (the parser reads CRLF as a line end)
+# the code as written (the parser reads CRLF as a line end), but for the space after it (ADR-068 point 1)
+CODE = "def 函数():  \n    return 1\n\n# 空行以后"
 
 
 def test_the_markdown_is_taken_as_it_was_written(
@@ -447,7 +448,7 @@ NESTED_TREE = [
         ("list_item", "", {}, [("paragraph", "第一项", {}, []), ("paragraph", "第一项的第二段", {}, [])]),
         ("list_item", "", {}, [
             ("paragraph", "第二项", {}, []),
-            ("code", "列表里的代码  \n", {"language": "py", "raw_code": "列表里的代码  \n"}, []),
+            ("code", "列表里的代码", {"language": "py", "raw_code": "列表里的代码"}, []),  # no space after it (ADR-068)
         ]),
     ]),
     ("paragraph", "顶层的段落", {}, []),
