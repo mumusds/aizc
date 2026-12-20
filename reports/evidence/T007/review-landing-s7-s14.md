@@ -172,3 +172,43 @@ a94ccf3cfe8b5fd3227ef356dde2448e544703add8593b3043ed2552af88a51a  review-r2/code
 71daf52dcc33e363fca408b153a4f4bae7c93d022a28b1a5b7ea33212fabebbc  review-r2/prompt.md
 b155c02a9a0291dae6499f66931d7b0fe3da77c02749bae6ca364f28a125ac40  review-r2/meta.txt
 ```
+
+## 合入第 6 片的终版（2026-12-20）
+
+第 6 片的 C01、C02 修复单元第 2 轮通过以后，它的交付分支合入 main `7cf70ce5`，终版是 `a5c66978`（PR #124，交人合并）。本分支以前只含第 6 片到 `1c79244c` 为止的提交，现在把终版合进来：合并提交 `420d7b83`。
+
+**冲突与解决。**
+- 只有 `docs/26_ADR.md`、`docs/29_REVIEW_CHANGELOG.md` 与 `MANIFEST.json` 冲突。前两个文件各有一处，第 6 片那一侧是空的（它只改了冲突上方 ADR-086 的几行），所以保留本分支一侧：
+  - docs/26 是 ADR-060 到 ADR-067；
+  - docs/29 是第四十二到四十九批。
+- 核对：合并后 ADR-059 到 ADR-086 的全文与 `a5c66978` 逐字相同；main 的全文仍在前面；docs/29 相对 `a5c66978` 没有删掉一行。`MANIFEST.json` 重新生成。
+- `receipts.test.tsx` 与 `ingest.ts` 没有冲突，自动合并。但第 7–10 片也改过这两个文件（相对 `a5c66978`，回执用例多 116 行，`ingest.ts` 差 52 行），所以第 7–10 片的回执用例现在跑在第 6 片终版的替身下面，要重新跑一遍。
+- `.ai/state.json` 自动合并，取了第 6 片一侧；本节同一提交把它改写成真实状态。
+
+**检查。** `reports/runtime/t007-s7-s14-land/s6merge-check.sh 420d7b83`，每项都在有内存上限的作用域里一次跑一项，没有 OOM，开始与结束时工作区都干净。
+- 回执 380 个、前端 1016 个通过；
+- 种子 1–1000、1001–3000 通过；
+- tsc、prettier、eslint 通过。
+
+最终门禁在本节的提交上跑，结果写进 PR 描述。
+
+原始结果的 SHA-256（`reports/runtime/t007-s7-s14-land/s6merge-hashes.txt`）：
+
+```
+e5e89ee1f2419954a807504813f3d3e3095729813613df7137e6d3bce9d54253  s6merge-check.sh
+3549eca3ee148d4458bf0e212aa254e6bec2644720da0b2b257517aaad7a2059  s6merge-420d7b83/exits.txt
+16d93e73869bb5ca2364b847ad414a986bfdd0ef6876f2ef7041fb044318e235  s6merge-420d7b83/head.txt
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  s6merge-420d7b83/status-after.txt
+17aa973d3f004560237d9a95171210b0671deff23d61628eecf7322ff5938f20  s6merge-420d7b83/lint.out
+2d204e75070b62f08786139992b7f445f2b3c1c33894c23bdc5e0c4833ba5b98  s6merge-420d7b83/receipts.out
+28a3cb3fcf589ec71dad18653c5cab2effb621f824b7dfad4224f092d34f4761  s6merge-420d7b83/seeds-1-1000.out
+0d3804df85bd972b925377aee66f1c61e59ae36e95da8fce19d866af4a026354  s6merge-420d7b83/seeds-1001-3000.out
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  s6merge-420d7b83/typecheck.out
+263a8203ec7bdf513632793f2cdb6b703c928c61a18e6e4f96788ce32b633830  s6merge-420d7b83/web.out
+b77c3b08b924298cf6c2df926518c4efec5bd402689586dfffcada4f50872ded  s6merge-420d7b83/lint.result
+618067128bacd266cd5dff8b26971b8be0ae2239de203671578e1054b559950b  s6merge-420d7b83/receipts.result
+20f1e7c7bd418daf1d15710300d2314c5f9160997e2d7dd114f747fe02b65de9  s6merge-420d7b83/seeds-1-1000.result
+aeda026c699faffb86279b4422b80fcea121978d43f8304b8459d1b16a94e695  s6merge-420d7b83/seeds-1001-3000.result
+54644ecbcaf704c9ee5621cb7ba0b82d9c7e79e95ce5075f105e9377afbb9d9d  s6merge-420d7b83/typecheck.result
+406de97b3a9ad5bc0ea953621b4cbee1a7f83889deebc1f403a3eade52d1ed48  s6merge-420d7b83/web.result
+```
