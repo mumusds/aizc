@@ -384,7 +384,7 @@ def test_a_first_retry_after_an_administrator_cancelled_the_structure_job_is_of_
     run(structured=False, imaged=False)
     ((structure, *_),) = structure_jobs(saver)
     admin_job(saver, structure, "cancel")
-    made, _, version = resource(saver, url)
+    made, _, version, *_ = resource(saver, url)
     assert images_jobs(saver) == []
     assert refresh(saver, made).status_code == 202
     assert [(state, str(save)) for state, _, _, save, _ in images_jobs(saver)] == [("queued", ingestion)]
