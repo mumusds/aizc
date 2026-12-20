@@ -457,15 +457,32 @@ def test_at_most_max_images_addresses_are_fetched(
     assert requested(site) == ["/a.png", "/b.png"]
 
 
+def taken_of(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
+    """The addresses of the images each write-back is given, as they were taken: the images held in memory."""
+    seen: list[list[str]] = []
+    kept = imaging._kept
+
+    def recording(config: AppConfig, ws: Any, resource: Any, taken: Any) -> Any:
+        seen.append(sorted(taken))
+        return kept(config, ws, resource, taken)
+
+    monkeypatch.setattr(imaging, "_kept", recording)
+    return seen
+
+
 def test_the_images_kept_add_up_to_max_total_at_most(
     saver: Saver, site: Site, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """MAX_TOTAL bounds what is taken too (held until the write-back), not only what is kept: an image that does not
+    fit is not taken, a later one that fits is (review round 1 of the port: the write-back checks it again)."""
     sizes = {"a": 100, "b": 300, "c": 200}
     for name, size in sizes.items():
         site.routes[f"/{name}.png"] = reply(200, PNG + b"\0" * (size - len(PNG)), TEXT)
     monkeypatch.setattr(imaging, "MAX_TOTAL", 300)
     url = saved(saver, site, run, "/a.png", "/b.png", "/c.png")
+    taken = taken_of(monkeypatch)
     run()
+    assert taken == [sorted([link(site, "/a.png"), link(site, "/c.png")])]
     assert [image["image_state"] for image in images(current(saver, url)["ast"])] == ["archived", "missing", "archived"]
     assert requested(site) == ["/a.png", "/b.png", "/c.png"]
 
@@ -474,7 +491,7 @@ def test_the_images_a_version_archived_count_in_max_total(
     saver: Saver, site: Site, run: Callable[..., None], engine: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Review round 1 F06: MAX_TOTAL bounds a resource's images (docs/09 section 5): those its version has archived
-    already count, each once, with those taken now."""
+    already count, each once, with those taken now, at the attempt (what is taken) as at the write-back."""
     site.routes["/a.png"] = reply(200, PNG + b"\0" * (250 - len(PNG)), TEXT)
     url = saved(saver, site, run, "/a.png", "/a.png", "/b.png", "/c.png")
     run()
@@ -483,7 +500,9 @@ def test_the_images_a_version_archived_count_in_max_total(
     site.routes["/c.png"] = reply(200, JPEG + b"\0" * (50 - len(JPEG)), TEXT)
     monkeypatch.setattr(imaging, "MAX_TOTAL", 300)
     queued_again(saver, engine, made, middle)
+    taken = taken_of(monkeypatch)
     run()
+    assert taken == [[link(site, "/c.png")]]
     assert [image["image_state"] for image in images(current(saver, url)["ast"])] == [
         "archived", "archived", "missing", "archived"]  # fmt: skip
 
@@ -592,31 +611,34 @@ def test_a_lease_lost_while_fetching_writes_nothing(
 
     site.routes["/a.png"] = reply(200, JPEG, TEXT)
     site.routes[during] = losing
+    counted = fetch_count(saver)
     job = jobs.claim(engine, saver.account.workspace_id, [imaging.IMAGES])
     assert job is not None
     assert isinstance(imaging.run(engine, config, job, lost), worker.Drop)
     assert requested(site) == ["/a.png", "/b.png"][: ["/a.png", "/b.png"].index(during) + 1]
+    assert fetch_count(saver) == counted + len(requested(site))  # none counted after the loss
     assert image_artifacts(saver) == [] and resource(saver, url)[2:4] == before
 
 
-@pytest.mark.parametrize("how", ["taken over", "cancelled"])
+@pytest.mark.parametrize("how", ["taken over", "cancelled", "taken over, answered"])
 def test_a_lease_the_database_no_longer_holds_sends_no_request_more(
     saver: Saver, site: Site, run: Callable[..., None], engine: Engine, config: AppConfig, how: str
 ) -> None:
     """Review round 1 F02: the lease is the database's, checked before each count (as the page fetch's) and as each
     request is written, a redirect's too: taken over or cancelled while the first image is answered (a redirect to
-    the next), nothing more is asked or counted, nothing written."""
+    the next; or an image, and the next image's count finds the lease gone), nothing more is asked or counted,
+    nothing written."""
     url = saved(saver, site, run, "/a.png", "/b.png")
     before = resource(saver, url)[2:4]
     job = jobs.claim(engine, saver.account.workspace_id, [imaging.IMAGES])
     assert job is not None
     taken_over = "UPDATE jobs SET lease_token = gen_random_uuid() WHERE id = %s"
     cancelled = "UPDATE jobs SET state = 'cancelled', lease_token = NULL, lease_expires_at = NULL WHERE id = %s"
-    ending = taken_over if how == "taken over" else cancelled
+    ending = cancelled if how == "cancelled" else taken_over
 
     def lost_then_redirect(out: io.BufferedIOBase) -> None:
         admin(saver, ending, job.id)
-        out.write(reply(302, b"", ("Location", "/b.png")))
+        out.write(reply(200, JPEG, TEXT) if how.endswith("answered") else reply(302, b"", ("Location", "/b.png")))
 
     site.routes["/a.png"] = lost_then_redirect
     site.routes["/b.png"] = reply(200, PNG, TEXT)
@@ -671,6 +693,119 @@ def test_a_count_that_waits_past_fetch_time_counts_and_asks_nothing(
         holding.finish()
     assert requested(site) == [] and fetch_count(saver) == counted
     assert [image["image_state"] for image in images(current(saver, url)["ast"])] == ["missing"]
+
+
+def test_what_the_count_waited_is_off_the_image_s_time(
+    saver: Saver, site: Site, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review round 1 F09: the time the count waited for the counter's row is off what FETCH_TIME leaves the image:
+    counted and asked for within what is left, an image slower than that is not taken."""
+
+    def slow(out: io.BufferedIOBase) -> None:
+        time.sleep(1.0)  # longer than what the count's wait leaves of FETCH_TIME below
+        out.write(reply(200, PNG, TEXT))
+
+    site.routes["/p.png"] = slow
+    url = saved(saver, site, run, "/p.png")
+    monkeypatch.setattr(imaging, "FETCH_TIME", 2.0)
+    counted = fetch_count(saver)
+
+    def hold() -> None:
+        with saver.db.admin() as holder, holder.transaction():
+            holder.execute("SELECT 1 FROM usage_counters WHERE workspace_id = %s FOR UPDATE",
+                           (saver.account.workspace_id,))  # fmt: skip
+            ((pid,),) = holder.execute("SELECT pg_backend_pid()").fetchall()
+            wait_until(lambda: any(pid in blockers(saver, waiter) for waiter in waiting(saver)), "no count waited")
+            time.sleep(1.5)  # the count waits this long: 0.5 s at most of FETCH_TIME left
+
+    holding = Background(hold)
+    try:
+        run()
+    finally:
+        holding.finish()
+    assert requested(site) == ["/p.png"] and fetch_count(saver) == counted + 1
+    assert [image["image_state"] for image in images(current(saver, url)["ast"])] == ["missing"]
+
+
+def keyed_while_fetching(saver: Saver, site: Site, run: Callable[..., None], engine: Engine, status: str) -> Any:
+    """An article with a.png and b.png, its images archived once (a.png; the site has no b.png then), the version made
+    then hidden from the key, its first version current again and its images job queued; b.png, asked for, gives the
+    key back to that version, with `status`. Gives (resource, first version, that version, its revision, its images
+    registered, the images stored)."""
+    site.routes["/a.png"] = reply(200, PNG, TEXT)
+    url = saved(saver, site, run, "/a.png", "/b.png")
+    made, _, first, *_ = resource(saver, url)
+    run()
+    archived, revision = resource(saver, url)[2:4]
+    kept, pipeline = registered(saver, archived), version(saver, archived)["pipeline"]
+    admin(saver, "UPDATE content_versions SET pipeline_version = 'elsewhere' WHERE id = %s", archived)
+    admin(saver, "UPDATE resources SET current_version_id = %s WHERE id = %s", first, made)
+
+    def keyed_then_image(out: io.BufferedIOBase) -> None:
+        admin(saver, "UPDATE content_versions SET pipeline_version = %s, status = %s WHERE id = %s",
+              pipeline, status, archived)  # fmt: skip
+        out.write(reply(200, JPEG, TEXT))
+
+    site.routes["/b.png"] = keyed_then_image
+    queued_again(saver, engine, made, first)
+    return url, first, archived, revision, kept, image_artifacts(saver)
+
+
+def test_a_version_the_key_gets_while_fetching_is_made_current_as_it_was_made(
+    saver: Saver, site: Site, run: Callable[..., None], engine: Engine
+) -> None:
+    """Review round 1 F05, at the write-back: the version the result's key gets while the images are fetched (another
+    run's, validated) is made current as it was made: this run's images are neither stored nor registered with it."""
+    url, _, archived, revision, kept, stored_before = keyed_while_fetching(saver, site, run, engine, "validated")
+    run()
+    assert requested(site)[-2:] == ["/a.png", "/b.png"]  # fetched: the key had no version when the attempt looked
+    assert resource(saver, url)[2:4] == (archived, revision + 1)
+    assert registered(saver, archived) == kept and image_artifacts(saver) == stored_before
+
+
+def test_a_version_not_validated_the_key_gets_while_fetching_fails_the_job(
+    saver: Saver, site: Site, run: Callable[..., None], engine: Engine
+) -> None:
+    """Review round 1 F04, at the write-back: the version the result's key gets while the images are fetched, a
+    candidate, is never made current: the write-back is refused (the attempt tried again), and the next attempt fails
+    the job (version_not_validated); nothing stored, the resource as it was."""
+    url, first, _, _, _, stored_before = keyed_while_fetching(saver, site, run, engine, "candidate")
+    before, made = resource(saver, url)[2:4], len(versions(saver))
+    run()
+    assert [state for state, _ in images_jobs_coded(saver)] == ["succeeded", "retry_wait"]
+    due = "UPDATE jobs SET next_run_at = now() WHERE workspace_id = %s AND type = 'images' AND state = 'retry_wait'"
+    admin(saver, due, saver.account.workspace_id)
+    run()
+    assert images_jobs_coded(saver) == [("succeeded", None), ("failed", "version_not_validated")]
+    assert resource(saver, url)[2:4] == before and before[0] == first
+    assert len(versions(saver)) == made and image_artifacts(saver) == stored_before
+
+
+def test_the_write_back_counts_what_the_version_current_then_archived(
+    saver: Saver, site: Site, run: Callable[..., None], engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review round 1 F06, at the write-back: the version current when the images are written back has archived more
+    than the one the attempt read; what it archived counts, and an image taken that no longer fits is left."""
+    site.routes["/b.png"] = reply(200, JPEG + b"\0" * (200 - len(JPEG)), TEXT)
+    url = saved(saver, site, run, "/a.png", "/b.png")  # no a.png on the site yet
+    made, _, first, *_ = resource(saver, url)
+    run()
+    archived = resource(saver, url)[2]  # b.png archived, 200 bytes
+    admin(saver, "UPDATE resources SET current_version_id = %s WHERE id = %s", first, made)
+    monkeypatch.setattr(imaging, "MAX_TOTAL", 300)
+
+    def switched_then_image(out: io.BufferedIOBase) -> None:
+        admin(saver, "UPDATE resources SET current_version_id = %s WHERE id = %s", archived, made)
+        out.write(reply(200, PNG + b"\0" * (200 - len(PNG)), TEXT))
+
+    site.routes["/a.png"] = switched_then_image
+    queued_again(saver, engine, made, first)
+    stored_before, made_before = image_artifacts(saver), len(versions(saver))
+    run()
+    assert requested(site)[-2:] == ["/a.png", "/b.png"]  # a.png taken (it fit what the attempt read), b.png not
+    assert resource(saver, url)[2] == archived and len(versions(saver)) == made_before
+    assert image_artifacts(saver) == stored_before
+    assert [image["image_state"] for image in images(current(saver, url)["ast"])] == ["missing", "archived"]
 
 
 def test_the_write_back_waits_for_the_resource_and_reads_its_version_after(
