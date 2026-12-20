@@ -720,3 +720,87 @@ def test_spaces_within_code_are_kept_however_long() -> None:
     (the trimming is linear: a regular expression for the end tried every space as its start)."""
     code = "a" + " " * 100_000 + "b"
     assert codes(f"<pre>{code}  \n</pre>") == [{"language": None, "code": code}]
+
+
+def kinds(page: str) -> list[tuple[str, str]]:
+    return [(block["type"], block["text"]) for block in blocks(page)]
+
+
+@pytest.mark.parametrize("cell", ['<td class="code"><pre>404</pre></td>', '<td class="code">404</td>'])
+def test_code_in_a_table_of_data_counts_for_the_body(cell: str) -> None:
+    """T046 review round 6 F01: a <pre> step 0 puts in a cell classed code is a paragraph where its table holds data
+    (the table is read whole, as any part, ADR-057 point 2): with no article, the heading and the table are read, not
+    a note beside them only."""
+    page = f"<h1>状态码</h1><table><tr>{cell}<td>Not Found</td></tr></table><aside><p>注</p></aside>"
+    assert kinds(page) == [("heading", "状态码"), ("table", "404\tNot Found"), ("paragraph", "注")]
+
+
+@pytest.mark.parametrize("cell", ['<td class="code"><pre>404</pre></td>', '<td class="code">404</td>'])
+def test_a_row_of_numbers_with_code_in_it_is_no_column(cell: str) -> None:
+    """T046 review round 6 F02: a row of numbers classed no-gutters holds a code cell: it is no line-number column, and
+    the status code stays in its table (ADR-068 point 3)."""
+    page = f'<article><p>前</p><table><tr><th>状态</th><th>次数</th></tr><tr class="no-gutters">{cell}<td>2</td></tr>'
+    page += "</table><p>后</p></article>"
+    assert kinds(page) == [("paragraph", "前"), ("table", "状态\t次数\n404\t2"), ("paragraph", "后")]
+
+
+@pytest.mark.parametrize(
+    "empty",
+    ['<pre class="line-numbers" data-lang=""></pre>', '<pre data-lang="js"><button>复制</button></pre>'],
+)
+def test_a_container_with_no_code_takes_no_column(empty: str) -> None:
+    """T046 review round 6 F03: a container that says it is code but has none once its decoration is out (an empty one
+    labelled a language, one with a copy button only) takes no column beside it: the code of numbers is read."""
+    page = f'<article><p>前</p><pre class="line-numbers">42</pre>{empty}<p>后</p></article>'
+    assert kinds(page) == [("paragraph", "前"), ("code", "42"), ("paragraph", "后")]
+
+
+@pytest.mark.parametrize(
+    ("page", "found"),
+    [
+        (
+            '<pre class="line-numbers">42</pre><pre class="line-numbers">43<img src="t.gif" width="1"></pre>',
+            [("code", "42"), ("code", "43")],
+        ),
+        (
+            '<table><tr><td class="gutter"><pre>1</pre><img src="t.gif" height="1"></td>'
+            '<td class="code"><pre>x = 1</pre></td></tr></table>',
+            [("code", "x = 1")],
+        ),
+    ],
+)
+def test_an_image_in_code_or_one_cleaning_drops_is_no_content_of_a_column(
+    page: str, found: list[tuple[str, str]]
+) -> None:
+    """T046 review round 6 F04: what keeps an element from being a column is an image or rule cleaning keeps, not one in
+    code (its text is read, ADR-068 point 5) nor a tracking pixel (dropped, ADR-056): the two <pre>s of numbers are
+    both read; the gutter with a pixel in it is still the highlighter's column."""
+    assert kinds(f"<article><p>前</p>{page}<p>后</p></article>") == [("paragraph", "前"), *found, ("paragraph", "后")]
+
+
+@pytest.mark.parametrize(
+    "index",
+    [
+        '<ul class="code-snippet__line-index"><li></li><li></li><li></li></ul>',
+        '<ul class="code-snippet__line-index"><li>1</li><li>2</li><li>3</li></ul>',
+    ],
+)
+def test_line_numbers_in_a_cell_classed_code_are_still_a_column(index: str) -> None:
+    """T046 review round 6 F05: in a cell classed code, what wraps the code is no column (round 5 F01), but a column of
+    line numbers beside the code is: taken out, empty or not, as out of any cell (the WeChat snippet in a cell)."""
+    snippet = (
+        f'<section class="code-snippet__fix code-snippet__js">{index}<pre class="code-snippet__js" data-lang="python">'
+        '<code><span class="code-snippet_outer">import os</span></code><code><span class="code-snippet_outer"><br>'
+        '</span></code><code><span class="code-snippet_outer">    print(os.getcwd())</span></code></pre></section>'
+    )
+    page = f'<article><p>前</p><table><tr><td class="code">{snippet}</td></tr></table><p>后</p></article>'
+    assert kinds(page) == [("paragraph", "前"), ("code", "import os\n\n    print(os.getcwd())"), ("paragraph", "后")]
+    assert codes(page) == [{"language": "python", "code": "import os\n\n    print(os.getcwd())"}]
+
+
+@pytest.mark.parametrize("named", ["brush:js;brush: copybook", "brush: js;brush:copybook", "brush:js; brush:copybook"])
+def test_each_brush_label_in_the_classes_is_one(named: str) -> None:
+    """T046 review round 6 F06: a `brush:` label ends at a `;`: a second one after it is a label of its own, and the
+    word after it (copybook) no decoration that takes the code out."""
+    page = f'<article><p>前</p><pre><code class="{named}">x</code></pre><p>后</p></article>'
+    assert codes(page) == [{"language": "js", "code": "x"}]

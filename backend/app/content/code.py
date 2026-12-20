@@ -21,8 +21,8 @@ BRUSH = re.compile(r"brush:\s*([A-Za-z0-9+#]+)")  # SyntaxHighlighter's class
 # Where the classes, written out, label a language, whatever its value (one set_code_language could not set too, as a
 # Markdown fence's info string `{.line-numbers}` writes it: `language-{.line-numbers}`): no decoration, nor a column.
 # A class that starts one, and a `brush:` anywhere, each found on its own: the two may overlap (`language-js;brush: x`,
-# review round 5 F05).
-LABELLED = (re.compile(r"(?:(?<=\s)|^)(?:language|lang)-\S*"), re.compile(r"brush:\s*\S*"))
+# review round 5 F05). A `brush:` label ends at a `;`, where the next one may start (`brush:js;brush: x`, round 6 F06).
+LABELLED = (re.compile(r"(?:(?<=\s)|^)(?:language|lang)-\S*"), re.compile(r"brush:\s*[^\s;]*"))
 CONTENT = frozenset({"img", "hr"})  # what a page shows with no text: no line-number column holds it (round 5 F04)
 LANGUAGE = re.compile(r"[a-z0-9+#.-]{1,30}")  # set_code_language's (contracts/structure_ops.schema.json)
 NUMBERS = re.compile(r"[0-9\s]*")  # all a line-number column says
@@ -97,24 +97,32 @@ def in_code_cell(tag: Tag) -> bool:
 
 
 def _coded(tag: Tag) -> bool:
-    """Whether `tag` says it is code: it, or its cell (in_code_cell), is classed `code`; or it or one of its 4 first
-    elements the page shows labels a language (no ancestor). Such an element is no line-number column, whatever it
-    says (review round 3 F02: a <pre> of JSON `42`, classed line-numbers, beside a gutter cell; round 4 F01: one
-    wrapped in the cell; round 5 F01: the wrapper itself)."""
-    if "code" in classes(tag) or in_code_cell(tag):
+    """Whether `tag` says it is code: it is classed `code`; it is a <pre> in a cell classed `code` (in_code_cell); or
+    it or one of its 4 first elements the page shows labels a language (no ancestor). Such an element is no
+    line-number column, whatever it says (review round 3 F02: a <pre> of JSON `42`, classed line-numbers, beside a
+    gutter cell; round 4 F01: one wrapped in the cell)."""
+    if "code" in classes(tag) or (tag.name == "pre" and in_code_cell(tag)):
         return True
     return any(_labelled(found) for found in [tag, *itertools.islice(_shown(tag), 4)])
 
 
+def _holds_code(tag: Tag) -> bool:
+    """Whether `tag` holds code: a <pre> or a cell in it that says it is code (_coded). What holds code is no
+    line-number column (review round 5 F01: what wraps the code in its cell; round 6 F02: a row of numbers with a code
+    cell in it); a column of line numbers in a cell classed code, beside its code and not around it, still is one
+    (round 6 F05: round 5 took every element in such a cell for code)."""
+    return any(_coded(found) for found in tag.find_all(["pre", "td", "th"]))
+
+
 def _numbers(tag: Tag) -> bool:
-    """Whether `tag` is a line-number column: decoration (a DECOR class) that says nothing but numbers, does not say it
-    is code (_coded) and holds no image or rule the page shows (CONTENT: review round 5 F04, an image in a layout row
-    `no-gutters` was taken out); read no further than that."""
+    """Whether `tag` is a line-number column by what it says: decoration (a DECOR class) that says nothing but numbers,
+    does not say it is code (_coded) and holds none (_holds_code); read no further than that. What it shows besides
+    its text is plan's to tell (an image, a rule, a formula)."""
     return (
         _decor(tag)
         and not _coded(tag)
         and all(NUMBERS.fullmatch(string) for string in _strings(tag))
-        and not any(found.name in CONTENT for found in [tag, *_shown(tag)])
+        and not _holds_code(tag)
     )
 
 
@@ -137,6 +145,21 @@ def containers(root: Tag) -> list[Tag]:
     ]
 
 
+def _says(container: Tag) -> bool:
+    """Whether code is left in `container` once its decoration is out: a string of it that is not all whitespace (none
+    in what no page shows, SILENT, nor in its decorations)."""
+    out = {id(tag) for tag in decorations(container)}
+    stack: list[PageElement] = list(reversed(container.contents))
+    while stack:
+        node = stack.pop()
+        if isinstance(node, Tag):
+            if id(node) not in out and node.name not in SILENT:
+                stack.extend(reversed(node.contents))
+        elif isinstance(node, NavigableString) and not isinstance(node, PreformattedString) and node.strip():
+            return True
+    return False
+
+
 def plan(root: Tag, dropped: Callable[[Tag], bool], formula: Callable[[Tag], bool]) -> list[Part]:
     """What each container is, told on the page as written before step 0 changes it (review round 2 F01): the
     line-number column it is in, if it is in one (one of its NEAR nearest ancestors: a <pre> of line numbers in a
@@ -144,7 +167,12 @@ def plan(root: Tag, dropped: Callable[[Tag], bool], formula: Callable[[Tag], boo
     its NEAR nearest ancestors, that are columns.
     - A container in a column, or one itself, takes none: it is no code that a column is beside (review round 2 F02: a
       <pre> of numbers took a table of numbers; round 3 F01: one in a gutter took code beside the gutter, and the code
-      was neither read nor taken out).
+      was neither read nor taken out). Nor does one with no code once its decoration is out (_says: review round 6 F03,
+      an empty <pre> labelled a language took the code of numbers beside it, and nothing was read).
+    - An element that shows an image or a rule cleaning keeps (CONTENT; not one in a <pre>, whose text is read, nor one
+      cleaning drops, a tracking pixel) is no column (review round 5 F04: an image in a layout row `no-gutters` was
+      taken out; round 6 F04: a pixel in a gutter kept the highlighter's table, an image in a <pre> took the code
+      beside it).
     - Nothing across what cleaning drops (`dropped`, hidden or an advert): a container cleaning drops is in no column
       and takes none; the column it is in, or the columns beside it, are looked for no further up than an ancestor
       cleaning drops (review round 3 F03, round 4 F02: a hidden <pre> took the text around it as its column).
@@ -159,8 +187,20 @@ def plan(root: Tag, dropped: Callable[[Tag], bool], formula: Callable[[Tag], boo
 
     def numbers(tag: Tag) -> bool:
         if id(tag) not in told:
-            told[id(tag)] = _numbers(tag) and not _formula(tag)
+            told[id(tag)] = _numbers(tag) and not _formula(tag) and not _shows(tag)
         return told[id(tag)]
+
+    def _shows(tag: Tag) -> bool:
+        stack = [tag]
+        while stack:
+            found = stack.pop()
+            if dropped(found):
+                continue
+            if found.name in CONTENT:
+                return True
+            if found.name != "pre" and found.name not in SILENT:
+                stack.extend(child for child in found.contents if isinstance(child, Tag))
+        return False
 
     def _formula(tag: Tag) -> bool:
         stack = [tag]
@@ -200,7 +240,8 @@ def plan(root: Tag, dropped: Callable[[Tag], bool], formula: Callable[[Tag], boo
     parts: list[Part] = []
     for container in containers(root):
         found = column(container)
-        parts.append((container, found, [] if found is not None or numbers(container) else beside(container)))
+        takes = found is None and not numbers(container) and _says(container)
+        parts.append((container, found, beside(container) if takes else []))
     return parts
 
 

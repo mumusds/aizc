@@ -527,7 +527,7 @@ def _root(soup: BeautifulSoup, data: Container[int], made: Container[int] = ()) 
     a formula, read whole from its block as any formula is (ADR-057; landing review R1 F02)."""
     whole = soup  # the whole page, outside its <body> too, as its candidates are found in it (a browser moves what
     # follows </body> into the body)
-    found = _found(soup, whole, made)
+    found = _found(soup, whole, made, data)
     if _flows(found) and found.name != "math" and found.get("role") == "main" and found.find_parent("pre") is None:
         return found
     outer: Tag | None = None
@@ -542,9 +542,11 @@ def _root(soup: BeautifulSoup, data: Container[int], made: Container[int] = ()) 
     return root if isinstance(root, Tag) and not isinstance(root, BeautifulSoup) else whole
 
 
-def _found(soup: BeautifulSoup, whole: Tag, made: Container[int] = ()) -> Tag:
+def _found(soup: BeautifulSoup, whole: Tag, made: Container[int] = (), data: Container[int] = ()) -> Tag:
     """The part of the page with the most of its text (step 3); `made`: <pre>s step 0 put in cells classed code, none
-    of the page's paragraphs (review round 1 F02: a cell of code would be the body, and the rest of the page lost)."""
+    of the page's paragraphs where their table lays out the page (review round 1 F02 and round 5 F02: a cell of code
+    would be the body, and the rest of the page lost); in a table of data (`data`) they are, as any <pre>: the table is
+    read whole from outside it (_part; review round 6 F01: else a note beside the table was the body)."""
     read: dict[int, int] = {}
     half = _score(whole, read) / 2
     if not half:
@@ -564,7 +566,12 @@ def _found(soup: BeautifulSoup, whole: Tag, made: Container[int] = ()) -> Tag:
             if _score(best, read) >= half:
                 return best
     scores: dict[int, tuple[float, Tag]] = {}
-    for paragraph in (tag for tag in found(["p", "pre", "li"]) if id(tag) not in made):
+
+    def counted(tag: Tag) -> bool:
+        table = tag.find_parent("table") if id(tag) in made else None
+        return id(tag) not in made or (table is not None and id(table) in data)
+
+    for paragraph in (tag for tag in found(["p", "pre", "li"]) if counted(tag)):
         score = _score(paragraph, read)
         for parent, share in ((paragraph.parent, 1.0), (paragraph.parent.parent if paragraph.parent else None, 0.5)):
             if isinstance(parent, Tag):  # the page itself too: with no <body>, what is at its top is in it
