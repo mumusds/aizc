@@ -785,12 +785,15 @@ def test_the_write_back_counts_what_the_version_current_then_archived(
     saver: Saver, site: Site, run: Callable[..., None], engine: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Review round 1 F06, at the write-back: the version current when the images are written back has archived more
-    than the one the attempt read; what it archived counts, and an image taken that no longer fits is left."""
+    than the one the attempt read; what it archived counts, and an image taken that no longer fits is left. The version
+    the first run made (b.png archived, 200 bytes) is hidden from the key, so that the attempt on the first version
+    fetches; a.png, asked for, makes that version current again."""
     site.routes["/b.png"] = reply(200, JPEG + b"\0" * (200 - len(JPEG)), TEXT)
     url = saved(saver, site, run, "/a.png", "/b.png")  # no a.png on the site yet
     made, _, first, *_ = resource(saver, url)
     run()
-    archived = resource(saver, url)[2]  # b.png archived, 200 bytes
+    archived = resource(saver, url)[2]
+    admin(saver, "UPDATE content_versions SET pipeline_version = 'elsewhere' WHERE id = %s", archived)
     admin(saver, "UPDATE resources SET current_version_id = %s WHERE id = %s", first, made)
     monkeypatch.setattr(imaging, "MAX_TOTAL", 300)
 
@@ -799,10 +802,12 @@ def test_the_write_back_counts_what_the_version_current_then_archived(
         out.write(reply(200, PNG + b"\0" * (200 - len(PNG)), TEXT))
 
     site.routes["/a.png"] = switched_then_image
+    site.routes["/b.png"] = reply(404, b"", TEXT)
+    taken = taken_of(monkeypatch)
     queued_again(saver, engine, made, first)
     stored_before, made_before = image_artifacts(saver), len(versions(saver))
     run()
-    assert requested(site)[-2:] == ["/a.png", "/b.png"]  # a.png taken (it fit what the attempt read), b.png not
+    assert taken == [[link(site, "/a.png")]]  # it fit the 300 bytes of the version the attempt read
     assert resource(saver, url)[2] == archived and len(versions(saver)) == made_before
     assert image_artifacts(saver) == stored_before
     assert [image["image_state"] for image in images(current(saver, url)["ast"])] == ["missing", "archived"]
