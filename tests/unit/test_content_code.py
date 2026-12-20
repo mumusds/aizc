@@ -247,3 +247,67 @@ def test_a_model_changes_no_code_but_its_language() -> None:
     assert [b["attrs"].get("language") for b in canonical.walk(found.document["blocks"]) if b["type"] == "code"] == [
         "sql", "python", "sql", "console",
     ]  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    ("pre", "rule"),
+    [
+        ('<pre aria-hidden="true">隐藏</pre>', "hidden"),
+        ('<pre data-ad="1">广告</pre>', "advertising"),
+        ('<pre class="ad">广告</pre>', "advertising"),
+        ('<pre id="ads">广告</pre>', "advertising"),
+    ],
+)
+def test_a_pre_s_own_attributes_are_still_cleaned_by(pre: str, rule: str) -> None:
+    """T046 review round 1 F01: step 0's <pre> is where the page's was, with its attributes: one the page hides or
+    marks as advertising is dropped and recorded as before (ADR-056 point 3); only what is in it is code's."""
+    found = extracted(f"<article><p>正文正文正文正文</p>{pre}</article>")
+    assert [(b["type"], b["text"]) for b in found["blocks"]] == [("paragraph", "正文正文正文正文")]
+    assert found["report"]["removed"] == [{"rule": rule, "locator": "article > pre", "chars": 2}]
+
+
+@pytest.mark.parametrize("between", ["", "<p>中间</p>"])
+def test_highlighted_cells_with_no_pre_are_no_paragraphs_that_pick_the_body(between: str) -> None:
+    """T046 review round 1 F02: the <pre> step 0 puts in a cell classed code is none of the page's paragraphs: with no
+    article or main, a cell of code is not the body, and the heading and every example are read."""
+    table = next(case["html"] for case in VECTORS if case["name"] == "syntaxhighlighter_table_without_pre")
+    found = [(b["type"], b["text"]) for b in blocks(f"<h1>教程</h1>{table}{between}{table}")]
+    middle = [("paragraph", "中间")] if between else []
+    assert found == [("heading", "教程"), ("code", "a = 1\nb = a + 1"), *middle, ("code", "a = 1\nb = a + 1")]
+
+
+@pytest.mark.parametrize("page", ['<pre>x</pre><pre class="lineno">1</pre>', '<pre class="lineno">1</pre><pre>x</pre>'])
+def test_a_pre_of_numbers_beside_code_is_its_column_before_or_after_it(page: str) -> None:
+    """T046 review round 1 F03: which containers are line-number columns is told before step 0 changes the page: one
+    taken out is not read again (it broke the page), and one before the code is not made code first."""
+    assert codes(page) == [{"language": None, "code": "x"}]
+
+
+@pytest.mark.parametrize(
+    ("page", "code", "language"),
+    [
+        ('<pre>keep<script class="line">ignore</script></pre>', "keep", None),
+        ("<pre>keep<template><li>t</li></template></pre>", "keep", None),
+        ('<pre><script></script><style></style><i></i><b></b><code class="language-py">x</code></pre>', "x", "py"),
+    ],
+)
+def test_what_no_page_shows_makes_no_line_and_takes_no_place(page: str, code: str, language: str | None) -> None:
+    """T046 review round 1 F04: a line, an item or one of the first elements looked at for a language is one the page
+    shows: none in what holds none of its content (SILENT), as the reference removes scripts and styles first."""
+    assert codes(page) == [{"language": language, "code": code}]
+
+
+@pytest.mark.parametrize("label", ["language-copybook", "lang-copybook"])
+def test_a_language_that_names_a_decoration_word_is_no_decoration(label: str) -> None:
+    """T046 review round 1 F05: a class that labels the code's language is no decoration, whatever word it holds; the
+    code it labels is kept, written out the plain way and read again too (a Markdown fence writes it so)."""
+    found = codes(f'<pre><code class="{label}">01 PAYLOAD PIC X.</code></pre>')
+    assert found == [{"language": "copybook", "code": "01 PAYLOAD PIC X."}]
+    assert codes(written(found)) == found
+
+
+def test_spaces_within_code_are_kept_however_long() -> None:
+    """T046 review round 1 F06: the edges are trimmed and nothing within; a long run of spaces inside is kept whole
+    (the trimming is linear: a regular expression for the end tried every space as its start)."""
+    code = "a" + " " * 100_000 + "b"
+    assert codes(f"<pre>{code}  \n</pre>") == [{"language": None, "code": code}]

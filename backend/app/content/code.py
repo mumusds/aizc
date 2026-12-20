@@ -20,7 +20,7 @@ BRUSH = re.compile(r"brush:\s*([A-Za-z0-9+#]+)")  # SyntaxHighlighter's class
 LANGUAGE = re.compile(r"[a-z0-9+#.-]{1,30}")  # set_code_language's (contracts/structure_ops.schema.json)
 NUMBERS = re.compile(r"[0-9\s]*")  # all a line-number column says
 NEAR = 3  # a line-number column is right beside the code or one of its 3 nearest ancestors, or one of these
-EDGES = re.compile(r"^\n+|\s+\Z")  # blank lines before the code, any space after it (section 3.4)
+LABEL = re.compile(r"(?:language|lang)-")  # a class that labels the code's language: no decoration, whatever it says
 
 
 def classes(tag: Tag) -> list[str]:
@@ -28,8 +28,24 @@ def classes(tag: Tag) -> list[str]:
     return [str(c) for c in found] if isinstance(found, list) else str(found or "").split()
 
 
+def _named(tag: Tag) -> list[str]:
+    """`tag`'s classes that may name decoration: not one that labels a language (review round 1 F05)."""
+    return [name for name in classes(tag) if not LABEL.match(name)]
+
+
 def _decor(tag: Tag) -> bool:
-    return any(word in name for name in classes(tag) for word in DECOR)
+    return any(word in name for name in _named(tag) for word in DECOR)
+
+
+def _shown(container: Tag) -> Iterator[Tag]:
+    """The elements in `container` a page shows, in document order: none that holds none of its content (SILENT), nor
+    any in one (review round 1 F04: the reference removes scripts and styles first)."""
+    stack = [child for child in reversed(container.contents) if isinstance(child, Tag)]
+    while stack:
+        tag = stack.pop()
+        if tag.name not in SILENT:
+            yield tag
+            stack.extend(child for child in reversed(tag.contents) if isinstance(child, Tag))
 
 
 def _strings(tag: Tag) -> Iterator[str]:
@@ -83,10 +99,11 @@ def columns(container: Tag) -> list[Tag]:
 
 
 def language(container: Tag) -> str | None:
-    """The language the page gives (section 3.5): looked for on the container, its 4 first elements and its 6 nearest
-    ancestors, in that order, each its `data-lang`, `data-language`, then a class `language-x`, `lang-x` or
-    `brush: x`; the first found, lower-cased, if set_code_language could set it, else none. Never guessed."""
-    for tag in [container, *container.find_all(True, limit=4), *itertools.islice(container.parents, 6)]:
+    """The language the page gives (section 3.5): looked for on the container, its 4 first elements the page shows
+    (_shown) and its 6 nearest ancestors, in that order, each its `data-lang`, `data-language`, then a class
+    `language-x`, `lang-x` or `brush: x`; the first found, lower-cased, if set_code_language could set it, else none.
+    Never guessed."""
+    for tag in [container, *itertools.islice(_shown(container), 4), *itertools.islice(container.parents, 6)]:
         for name in ("data-lang", "data-language"):
             if tag.get(name):
                 return _label(str(tag[name]).strip())
@@ -109,7 +126,7 @@ def decorations(container: Tag) -> list[Tag]:
     stack = [child for child in reversed(container.contents) if isinstance(child, Tag)]
     while stack:
         tag = stack.pop()
-        if tag.name == "button" or _decor(tag) or any("copy" in name.lower() for name in classes(tag)):
+        if tag.name == "button" or _decor(tag) or any("copy" in name.lower() for name in _named(tag)):
             found.append(tag)
         else:
             stack.extend(child for child in reversed(tag.contents) if isinstance(child, Tag))
@@ -121,9 +138,9 @@ def _line(tag: Tag) -> str:
 
 
 def _top_lines(container: Tag) -> list[Tag]:
-    """The elements of `container` a LINES class names, none of them in another."""
+    """The elements of `container` the page shows that a LINES class names, none of them in another."""
     found: list[Tag] = []
-    for tag in container.find_all(True):
+    for tag in _shown(container):
         if LINES & set(classes(tag)) and not any(LINES & set(classes(above)) for above in _between(tag, container)):
             found.append(tag)
     return found
@@ -143,7 +160,7 @@ def text(container: Tag) -> str:
     and no space after it. Indentation and blank lines within are kept."""
     codes = container.find_all("code", recursive=False)
     lined = _top_lines(container)
-    items = container.find_all("li")
+    items = [tag for tag in _shown(container) if tag.name == "li"]
     if len(codes) > 1:
         lines = [_line(tag) for tag in codes]
     elif lined:
@@ -153,4 +170,4 @@ def text(container: Tag) -> str:
     else:
         lines = [_line(container)]
     code = "\n".join(lines).replace("\xa0", " ").replace("\r\n", "\n").replace("\r", "\n")
-    return EDGES.sub("", code)
+    return code.lstrip("\n").rstrip()  # linear (review round 1 F06); str.rstrip's whitespace is a pattern's \s

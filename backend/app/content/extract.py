@@ -2,11 +2,14 @@
 
 Deterministic, no model; run in the parsing child (child.py). In order:
 
-0. Code first (docs/36 section 2, ADR-068; code.py): each code container (a <pre>, a cell classed `code` with no
-   <pre>) is read before anything else reads the page: its language, its lines, the decoration in it and the
-   line-number columns beside it taken out. It gives way to a <pre> of its code alone, which no later step reads into;
-   one with no code to an empty <pre>, no block, that parts the text around it as the page's did (a cell with no code
-   is left empty); a <pre> of line numbers in a highlighter's gutter goes.
+0. Code first (docs/36 section 2, ADR-068; code.py), once step 1 has built the tree as a browser does and before
+   anything else reads the page: each code container (a <pre>, a cell classed `code` with no <pre>; none in a formula)
+   is read: its language, its lines, the decoration in it and the line-number columns beside it taken out (which
+   containers are such columns is told before any is changed). It gives way to a <pre> of its code alone, with the
+   page's attributes (one hidden or marked as advertising is dropped in step 2), which no later step reads into; one
+   with no code to an empty <pre>, no block, that parts the text around it as the page's did (a cell with no code is
+   left empty); a <pre> of line numbers in a highlighter's gutter goes. The <pre> put in a cell is none of the page's
+   paragraphs (step 3).
 1. The tree as a browser builds it where html.parser does not: an element a browser closes when the next of its kind
    starts (`<p>a<p>b`, `<li>a<li>b`, a <dt> or <dd> in another, a cell in a cell, a row in a row or a cell; a group of
    rows, a caption or columns in a group, a row or a cell) is moved out of the one it was parsed into, with what follows
@@ -431,6 +434,11 @@ def _laid_out(table: Tag, rows: list[list[Tag]], base: str) -> bool:
     )
 
 
+def _in(tag: Tag, root: Tag) -> bool:
+    """Whether `tag` is still in `root`: not taken out, nor in something taken out."""
+    return any(parent is root for parent in tag.parents)
+
+
 def _cell_text(cell: Tag, base: str) -> str:
     probe = _Inline(base, cell=True)
     probe.gather(cell)
@@ -508,7 +516,7 @@ def _score(tag: Tag, read: dict[int, int]) -> int:
     return count
 
 
-def _root(soup: BeautifulSoup, data: Container[int]) -> Tag:
+def _root(soup: BeautifulSoup, data: Container[int], made: Container[int] = ()) -> Tag:
     """Step 3 (see the module's docstring): the part found, read whole from outside the outermost list, table,
     paragraph, quote, code or heading it is in, through any wrapper (an article in a quote, a main that is a <pre>, a
     quote in a <div> in a heading); an inline element (a span around paragraphs) read whole from the block or container
@@ -517,7 +525,7 @@ def _root(soup: BeautifulSoup, data: Container[int]) -> Tag:
     a formula, read whole from its block as any formula is (ADR-057; landing review R1 F02)."""
     whole = soup  # the whole page, outside its <body> too, as its candidates are found in it (a browser moves what
     # follows </body> into the body)
-    found = _found(soup, whole)
+    found = _found(soup, whole, made)
     if _flows(found) and found.name != "math" and found.get("role") == "main" and found.find_parent("pre") is None:
         return found
     outer: Tag | None = None
@@ -532,7 +540,9 @@ def _root(soup: BeautifulSoup, data: Container[int]) -> Tag:
     return root if isinstance(root, Tag) and not isinstance(root, BeautifulSoup) else whole
 
 
-def _found(soup: BeautifulSoup, whole: Tag) -> Tag:
+def _found(soup: BeautifulSoup, whole: Tag, made: Container[int] = ()) -> Tag:
+    """The part of the page with the most of its text (step 3); `made`: <pre>s step 0 put in cells classed code, none
+    of the page's paragraphs (review round 1 F02: a cell of code would be the body, and the rest of the page lost)."""
     read: dict[int, int] = {}
     half = _score(whole, read) / 2
     if not half:
@@ -552,7 +562,7 @@ def _found(soup: BeautifulSoup, whole: Tag) -> Tag:
             if _score(best, read) >= half:
                 return best
     scores: dict[int, tuple[float, Tag]] = {}
-    for paragraph in found(["p", "pre", "li"]):
+    for paragraph in (tag for tag in found(["p", "pre", "li"]) if id(tag) not in made):
         score = _score(paragraph, read)
         for parent, share in ((paragraph.parent, 1.0), (paragraph.parent.parent if paragraph.parent else None, 0.5)):
             if isinstance(parent, Tag):  # the page itself too: with no <body>, what is at its top is in it
@@ -735,6 +745,7 @@ class _Cleaner:
         self.made: set[int] = set()  # <math> made from a TeX script: no MathML of the page's
         self.kept: list[PageElement] = []  # what they replaced or code first took out, kept so that no id is reused
         self.codes: dict[int, tuple[str, str | None, Tag]] = {}  # by step 0's <pre>: its code, language, origin
+        self.cells: set[int] = set()  # step 0's <pre>s in cells classed code: none of the page's paragraphs
         # each table of data's rows, what is in no cell, how many rows its cells span
         self.data: dict[int, tuple[list[list[Tag]], list[PageElement], dict[int, int]]] = {}
         self.unread: set[int] = set()  # what a table of data reads as text (a cell, its caption) or leaves out
@@ -817,8 +828,14 @@ class _Cleaner:
                 self.unread.update(id(tag) for tag in table.children if isinstance(tag, Tag) and tag.name in ASIDE)
 
     def code_first(self) -> None:
-        """Step 0 (see the module's docstring)."""
-        for container in code_blocks.containers(self.soup):  # one taken out with another before it changes nothing
+        """Step 0 (see the module's docstring). Which containers are line-number columns beside another is told before
+        any is changed; one taken out (as a column, or with another before it) is not read again (review round 1
+        F03)."""
+        found = code_blocks.containers(self.soup)
+        beside = {id(tag) for container in found for tag in code_blocks.columns(container)}
+        for container in found:
+            if id(container) in beside or not _in(container, self.soup):
+                continue
             numbers = code_blocks.column(container)
             if numbers is not None:
                 self.cut(numbers)
@@ -835,9 +852,12 @@ class _Cleaner:
             if text:
                 made.string = text
             if container.name == "pre":
+                # with the page's attributes: one it hides or marks as advertising is dropped (review round 1 F01)
+                made.attrs = dict(container.attrs)  # the page's is kept unchanged, taken out (self.kept)
                 self.replace(container, made)
             else:
                 container.append(made)
+                self.cells.add(id(made))
             self.codes[id(made)] = (text, language, made if container.name == "pre" else container)
 
     def cut(self, node: PageElement) -> None:
@@ -1280,7 +1300,7 @@ def _published(value: str) -> str | None:
 def extract(html: str, url: str, xhtml: bool = False) -> dict[str, Any]:
     """The page at `url` as blocks, with its title, language, author, publication time and what cleaning removed and
     folded (see the module's docstring); `xhtml`: the page is XHTML (application/xhtml+xml), read as XML reads it: a
-    CDATA section is text, a <pre>'s first newline is kept."""
+    CDATA section is text, a <pre>'s first newline is kept (a blank line before the code: step 0 drops it)."""
     sys.setrecursionlimit(max(sys.getrecursionlimit(), 4 * DOM_DEPTH + 1000))  # a block per element, nested
     # U+0000 as U+FFFD, before parsing: the HTML tokenizer writes it so in tag names, attributes, comments and raw text,
     # and replaced, not left out, it joins nothing into a tag or a character reference (ADR-058 point 4); a version's
@@ -1308,7 +1328,7 @@ def extract(html: str, url: str, xhtml: bool = False) -> dict[str, Any]:
     cleaner.drop()
     cleaner.formulas()
     cleaner.tables()
-    root = _root(soup, cleaner.data)
+    root = _root(soup, cleaner.data, cleaner.cells)
     cleaner.bounded(root)
     # the body the page names its main, an inline element in a list (around its items, or loose in it) with nothing
     # but inline elements between: read as the list's own, its items and what is not in one as the list reads them,
