@@ -305,13 +305,69 @@ def test_what_no_page_shows_makes_no_line_and_takes_no_place(page: str, code: st
     assert codes(page) == [{"language": language, "code": code}]
 
 
-@pytest.mark.parametrize("label", ["language-copybook", "lang-copybook"])
-def test_a_language_that_names_a_decoration_word_is_no_decoration(label: str) -> None:
-    """T046 review round 1 F05: a class that labels the code's language is no decoration, whatever word it holds; the
-    code it labels is kept, written out the plain way and read again too (a Markdown fence writes it so)."""
+@pytest.mark.parametrize(
+    ("label", "language"),
+    [
+        ("language-copybook", "copybook"),
+        ("lang-copybook", "copybook"),
+        ("brush: copybook", "copybook"),
+        ("brush:copybook", "copybook"),
+        ("brush: lineno; toolbar: false", "lineno"),
+    ],
+)
+def test_a_language_that_names_a_decoration_word_is_no_decoration(label: str, language: str) -> None:
+    """T046 review round 1 F05, round 2 F04: a class that labels the code's language (`language-x`, `lang-x`,
+    `brush: x`) is no decoration, whatever word it holds; the code it labels is kept, written out the plain way and
+    read again too (a Markdown fence writes it so)."""
     found = codes(f'<pre><code class="{label}">01 PAYLOAD PIC X.</code></pre>')
-    assert found == [{"language": "copybook", "code": "01 PAYLOAD PIC X."}]
+    assert found == [{"language": language, "code": "01 PAYLOAD PIC X."}]
     assert codes(written(found)) == found
+
+
+@pytest.mark.parametrize("order", [("42", "43"), ("43", "42"), ("1", "2", "3")])
+def test_code_made_already_is_no_column_of_the_code_after_it(order: tuple[str, ...]) -> None:
+    """T046 review round 2 F01: what is a line-number column is told on the page as written, before step 0 changes
+    it: code it has made already, numbers in a <pre> that keeps the page's classes, is no column of the next code."""
+    page = "".join(
+        f'<pre class="line-numbers language-json"><button>复制</button><code>{n}</code></pre>' for n in order
+    )
+    assert codes(page) == [{"language": "json", "code": n} for n in order]
+
+
+@pytest.mark.parametrize(
+    ("page", "found"),
+    [
+        (
+            '<table class="no-gutters"><tr><td>10</td><td>20</td></tr></table><pre class="lineno">1</pre><pre>x</pre>',
+            [("table", "10\t20"), ("code", "x")],
+        ),
+        (
+            '<pre>x</pre><pre class="lineno">1</pre><table class="gutter"><tr><td>3</td><td>4</td></tr></table>',
+            [("code", "x"), ("table", "3\t4")],
+        ),
+        ('<pre class="lineno">1</pre><pre class="lineno">2</pre>', [("code", "1"), ("code", "2")]),
+    ],
+)
+def test_only_code_takes_the_columns_beside_it(page: str, found: list[tuple[str, str]]) -> None:
+    """T046 review round 2 F02: a <pre> that says nothing but numbers takes no column of its own: one beside code is
+    that code's column, and what is beside it stays the page's (a table of numbers); two of them side by side, with
+    no code, are both read, as the page wrote them."""
+    assert [(b["type"], b["text"]) for b in blocks(f"<article>{page}</article>")] == found
+
+
+@pytest.mark.parametrize(
+    ("page", "code"),
+    [
+        ('<pre class="line-numbers">42</pre><template><pre>hidden</pre></template>', "42"),
+        ('<template><pre>hidden</pre></template><pre class="line-numbers">42</pre>', "42"),
+        ('<pre class="lineno">1</pre><script>var a;</script><pre>x</pre>', "x"),
+        ('<pre>x</pre><style>p {}</style><pre class="lineno">1</pre>', "x"),
+    ],
+)
+def test_code_no_page_shows_is_none_and_stands_beside_nothing(page: str, code: str) -> None:
+    """T046 review round 2 F03: a <pre> in what holds none of a page's content (SILENT: a template) is no code, and
+    takes no column of the code the page shows; nor does such an element stand between code and its column."""
+    assert codes(f"<article>{page}</article>") == [{"language": None, "code": code}]
 
 
 def test_spaces_within_code_are_kept_however_long() -> None:

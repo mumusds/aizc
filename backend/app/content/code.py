@@ -20,7 +20,7 @@ BRUSH = re.compile(r"brush:\s*([A-Za-z0-9+#]+)")  # SyntaxHighlighter's class
 LANGUAGE = re.compile(r"[a-z0-9+#.-]{1,30}")  # set_code_language's (contracts/structure_ops.schema.json)
 NUMBERS = re.compile(r"[0-9\s]*")  # all a line-number column says
 NEAR = 3  # a line-number column is right beside the code or one of its 3 nearest ancestors, or one of these
-LABEL = re.compile(r"(?:language|lang)-")  # a class that labels the code's language: no decoration, whatever it says
+LABEL = re.compile(r"(?:language-|lang-|brush:)")  # a class that labels the code's language: no decoration
 
 
 def classes(tag: Tag) -> list[str]:
@@ -29,8 +29,10 @@ def classes(tag: Tag) -> list[str]:
 
 
 def _named(tag: Tag) -> list[str]:
-    """`tag`'s classes that may name decoration: not one that labels a language (review round 1 F05)."""
-    return [name for name in classes(tag) if not LABEL.match(name)]
+    """`tag`'s classes that may name decoration: not one that labels a language, whatever it says (`language-x`,
+    `lang-x`, `brush:x`, or `x` after `brush:`: review round 1 F05, round 2 F04)."""
+    names = classes(tag)
+    return [name for i, name in enumerate(names) if not LABEL.match(name) and (i == 0 or names[i - 1] != "brush:")]
 
 
 def _decor(tag: Tag) -> bool:
@@ -71,12 +73,14 @@ def _numbers(tag: Tag) -> bool:
 def containers(root: Tag) -> list[Tag]:
     """Where code is, in document order (section 3.1): each <pre>, and each cell classed `code` with no <pre> in it (a
     table that highlights without one); none in a formula (MathML: no HTML element there, and a formula is read whole,
-    as the page wrote it, ADR-057 points 6 and 7)."""
+    as the page wrote it, ADR-057 points 6 and 7), nor in what holds none of a page's content (SILENT: review round 2
+    F03, a <pre> in a template took the column of code the page shows)."""
     return [
         found
         for found in root.find_all(["pre", "td"])
         if (found.name == "pre" or ("code" in classes(found) and found.find("pre") is None))
         and found.find_parent("math") is None
+        and found.find_parent(list(SILENT)) is None
     ]
 
 
@@ -88,14 +92,23 @@ def column(container: Tag) -> Tag | None:
 
 def columns(container: Tag) -> list[Tag]:
     """The line-number columns beside `container`: the elements right before and after it, or one of its NEAR
-    nearest ancestors, that are."""
+    nearest ancestors, that are; what holds none of a page's content (SILENT) is not beside anything (review round 2
+    F03: the reference removes scripts and styles first)."""
     found: list[Tag] = []
     for tag in [container, *itertools.islice(container.parents, NEAR)]:
         for siblings in (tag.previous_siblings, tag.next_siblings):
-            beside = next((sibling for sibling in siblings if isinstance(sibling, Tag)), None)
+            shown = (sibling for sibling in siblings if isinstance(sibling, Tag) and sibling.name not in SILENT)
+            beside = next(shown, None)
             if beside is not None and _numbers(beside):
                 found.append(beside)
     return found
+
+
+def claimed(container: Tag) -> list[Tag]:
+    """The line-number columns `container`'s code takes out (columns), told on the page as written; none when it says
+    nothing but numbers itself: a column beside code takes no column of its own (review round 2 F02: it took a table
+    of numbers), and two side by side, with no code, are both read."""
+    return [] if _numbers(container) else columns(container)
 
 
 def language(container: Tag) -> str | None:

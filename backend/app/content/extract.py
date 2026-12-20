@@ -2,13 +2,15 @@
 
 Deterministic, no model; run in the parsing child (child.py). In order:
 
-0. Code first (docs/36 section 2, ADR-068; code.py), once step 1 has built the tree as a browser does and before
-   anything else reads the page: each code container (a <pre>, a cell classed `code` with no <pre>; none in a formula)
-   is read: its language, its lines, the decoration in it and the line-number columns beside it taken out. It gives way
-   to a <pre> of its code alone, with the page's attributes (one hidden or marked as advertising is dropped in step 2),
-   which no later step reads into; one with no code to an empty <pre>, no block, that parts the text around it as the
-   page's did (a cell with no code is left empty); a <pre> of line numbers in a highlighter's gutter goes. The <pre> put
-   in a cell is none of the page's paragraphs (step 3).
+0. Code first (docs/36 section 2, ADR-068; code.py), once step 1 has built the tree as a browser does, before the page
+   is cleaned or its body read (the page's title, language, base, author and date are read before, and where each
+   element is, for its locator: none of it code): each code container (a <pre>, a cell classed `code` with no <pre>;
+   none in a formula, none in what no page shows) is told, on the page as written, from the line-number column it is in
+   or those beside it, then read: its language, its lines, the decoration in it and those columns taken out. It gives
+   way to a <pre> of its code alone, with the page's attributes (one hidden or marked as advertising is dropped in step
+   2), which no later step reads into; one with no code to an empty <pre>, no block, that parts the text around it as
+   the page's did (a cell with no code is left empty); a <pre> of line numbers in a highlighter's gutter goes. The <pre>
+   put in a cell is none of the page's paragraphs (step 3).
 1. The tree as a browser builds it where html.parser does not: an element a browser closes when the next of its kind
    starts (`<p>a<p>b`, `<li>a<li>b`, a <dt> or <dd> in another, a cell in a cell, a row in a row or a cell; a group of
    rows, a caption or columns in a group, a row or a cell) is moved out of the one it was parsed into, with what follows
@@ -827,19 +829,25 @@ class _Cleaner:
                 self.unread.update(id(tag) for tag in table.children if isinstance(tag, Tag) and tag.name in ASIDE)
 
     def code_first(self) -> None:
-        """Step 0 (see the module's docstring). A container taken out already (a column, decoration, or in one taken
-        out) is not read again (review round 1 F03: it broke the page); a <pre> of line numbers before the code gives
-        way to one with its attributes, still the column the code's turn takes out."""
-        for container in code_blocks.containers(self.soup):
-            if not _in(container, self.soup):
+        """Step 0 (see the module's docstring). What each container is, the column it is in or those its code takes
+        out, is told on the page as written, before step 0 changes it (review round 2 F01: code made already, keeping
+        the page's classes, was taken for the next code's column). A column some code takes out is not read as a
+        container (round 2 F02: a <pre> of numbers took a table beside it), nor is one taken out already (a column,
+        decoration, or in one taken out: round 1 F03, it broke the page)."""
+        parts = [
+            (found, code_blocks.column(found), code_blocks.claimed(found))
+            for found in code_blocks.containers(self.soup)
+        ]
+        beside = {id(tag) for _, _, claimed in parts for tag in claimed}
+        for container, numbers, claimed in parts:
+            if id(container) in beside or not _in(container, self.soup):
                 continue
-            numbers = code_blocks.column(container)
             if numbers is not None:
                 self.cut(numbers)
                 continue
             language = code_blocks.language(container)
-            for tag in [*code_blocks.decorations(container), *code_blocks.columns(container)]:
-                self.cut(tag)
+            for tag in [*code_blocks.decorations(container), *claimed]:
+                self.cut(tag)  # a column two codes take is taken out once (extract leaves one taken out as it is)
             text = code_blocks.text(container)
             for child in [] if container.name == "pre" else list(container.contents):
                 self.cut(child)  # a cell keeps its place in its table; the code is in it
