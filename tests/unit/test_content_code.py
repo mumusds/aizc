@@ -492,11 +492,17 @@ def test_math_a_page_writes_as_a_script_stands_between_code_and_a_column(
             '<td class="code"><div class="highlight"><pre class="line-numbers">42</pre></div></td></tr></table>',
             [("code", "42")],
         ),
+        (
+            '<table><tr><td class="code"><table><tr><td><pre class="lineno">1</pre><pre>x</pre></td></tr></table>'
+            "</td></tr></table>",
+            [("code", "x")],
+        ),
     ],
 )
 def test_code_wrapped_in_a_cell_classed_code_is_code(page: str, found: list[tuple[str, str]]) -> None:
     """T046 review round 4 F01: a <pre> whose cell is classed code is code however it is wrapped in the cell (Pygments'
-    div.highlight): no column of the code beside it, and it takes the gutter cell beside its own."""
+    div.highlight): no column of the code beside it, and it takes the gutter cell beside its own. Its cell is the
+    nearest: line numbers in a table of their own in such a cell are still the column of the code beside them."""
     assert [(b["type"], b["text"]) for b in blocks(f"<article>{page}</article>")] == found
 
 
