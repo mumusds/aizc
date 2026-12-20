@@ -486,14 +486,17 @@ def test_a_credential_ended_while_a_retry_waited_for_the_latest_images_job_queue
 
 
 @pytest.mark.parametrize("other", ["commits", "rolls back"])
+@pytest.mark.parametrize("ended", ["user", "workspace"])
 @pytest.mark.parametrize("via", ["session", "token"])
 def test_a_credential_ended_while_a_first_retry_s_insert_waited_queues_nothing(
-    saver: Saver, site: Site, run: Callable[..., None], via: str, other: str
+    saver: Saver, site: Site, run: Callable[..., None], via: str, ended: str, other: str
 ) -> None:
     """Review round 2 F01: a first retry (no images job: an administrator cancelled the structure job) locks no job's
     row, and its insert waits for another transaction that has a job with its key and has not committed (another retry
-    at once). The credential ends meanwhile: once the insert is through it is looked at again: 401, nothing queued by
-    this request, whether the other commits (its job left as it is) or rolls back (no job)."""
+    at once). The credential's user or workspace is disabled meanwhile: once the insert is through the credential is
+    looked at again: 401, nothing queued by this request, whether the other commits (its job left as it is) or rolls
+    back (no job). Not a revocation: the request has held the credential's row since it first looked at it after the
+    locks (auth.still_signed_in), so a revocation waits for the request's commit (end's lock_timeout would fail it)."""
     url = saved(saver, site, run, "/p.png", structured=False)
     ((structure, *_),) = structure_jobs(saver)
     admin_job(saver, structure, "cancel")
@@ -509,7 +512,7 @@ def test_a_credential_ended_while_a_first_retry_s_insert_waited_queues_nothing(
             (saver.account.workspace_id, payload, key),
         )
         (asked,) = held(saver, holder, [lambda: refresh(saver, made, headers=headers)])
-        end(saver, via)
+        end(saver, ended)
         if other == "commits":
             holder.commit()
         else:
