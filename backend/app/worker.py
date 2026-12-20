@@ -49,8 +49,10 @@ the reaper's wait (an AI probe's result on its entry): the next round ends it (j
 
 The handler returns what happened (Done, Retry, Fail, Block), or Drop to write nothing back; the write-back refuses the
 others with LeaseLost when the lease is no longer this worker's. An exception from the handler, or from the write-back
-it supplied (rolled back by then), is a retryable failure with error_code handler_error. If even that cannot be written,
-the lease runs out. Only job ids, codes and exception type names are logged.
+it supplied (rolled back by then), is a retryable failure with error_code handler_error, unless the attempt's heartbeat
+has found its lease lost (the `lost` event; ADR-058 point 4, ADR-066 R3-F01): then nothing is written. That is looked
+at once the error is logged and the last check made, right before jobs.fail, nothing that can wait between (R4-F01).
+If even that cannot be written, the lease runs out. Only job ids, codes and exception type names are logged.
 
 Stop signals (SIGTERM, SIGINT) are blocked before any thread starts and never caught by a signal handler (a handler
 that logs can interrupt a log write and fail; see tests/unit/test_cli.py). The worker checks for one before each
@@ -111,7 +113,10 @@ class Retry:
 
 @dataclass(frozen=True)
 class Fail:
+    """A failure for good; `write` (what it decided), when given, is written with it (jobs.fail)."""
+
     code: str
+    write: jobs.WriteBack | None = None
 
 
 @dataclass(frozen=True)
@@ -357,16 +362,34 @@ def _before_commit(deadline: float, lost: threading.Event) -> jobs.BeforeCommit:
     return check
 
 
+def _unless_lost(last: jobs.BeforeCommit, lost: threading.Event) -> jobs.BeforeCommit:
+    """A success's last check: `last`, then the attempt's heartbeat, once the job is marked succeeded, right before
+    the commit: the lease lost (the database may still hold it), everything rolls back (LeaseLost). A write-back's
+    own last check comes before the job's own statements, and the heartbeat may find the lease lost as they run
+    (ADR-066 point 2, R6-F01). `last` looks at the heartbeat too, before it reads the step clock; this looks once
+    more after it, so the heartbeat is the last thing looked at before the commit (the T007 S7-S14 landing kept it,
+    review F01). A failure's write-back looks in `last` (ADR-050 point 2, ADR-058's costs) and at the database's
+    fence."""
+
+    def check() -> None:
+        last()
+        if lost.is_set():
+            raise jobs.LeaseLost("lease lost before the success was committed")
+
+    return check
+
+
 def _write(
     engine: Engine, job: jobs.Claimed, outcome: Done | Retry | Fail | Block, deadline: float, lost: threading.Event
 ) -> None:
     last = _before_commit(deadline, lost)  # every write-back's last check, under the job's row lock
     if isinstance(outcome, Done):
-        jobs.complete(engine, job, _within(outcome.write, deadline), before_commit=last)
+        jobs.complete(engine, job, _within(outcome.write, deadline), before_commit=_unless_lost(last, lost))
     elif isinstance(outcome, Retry):
         jobs.fail(engine, job, outcome.code, retryable=True, before_commit=last, not_before=outcome.after)
     elif isinstance(outcome, Fail):
-        jobs.fail(engine, job, outcome.code, retryable=False, before_commit=last)
+        written = None if outcome.write is None else _within(outcome.write, deadline)
+        jobs.fail(engine, job, outcome.code, retryable=False, before_commit=last, write=written)
     else:
         jobs.block(engine, job, outcome.code, _within(outcome.write, deadline), before_commit=last)
 
@@ -410,6 +433,9 @@ def _write_back(
             # the handler, or its write-back (rolled back), or the database: record it if we can
             log.warning("job %s: handler raised %s", job.id, type(exc).__name__)
             last()  # no new transaction for what would be rolled back; checked again under the lock
+            if lost.is_set():  # the lease may be someone else's: nothing written (R3-F01); looked at last (R4-F01)
+                log.info("job %s: lease lost, result dropped (it raised %s)", job.id, type(exc).__name__)
+                return
             jobs.fail(engine, job, HANDLER_ERROR, retryable=True, before_commit=last)
     except _PastStep:
         log.warning("job %s: write-back past its step time, rolled back", job.id)

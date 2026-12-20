@@ -31,6 +31,7 @@ from test_cancel_retry_api import (
     blockers,
     cancel,
     code,
+    end,
     fail_for_good,
     issue,
     retry,
@@ -46,7 +47,8 @@ from app.db import create_db_engine
 
 sites = test_fetch.sites  # fixture
 certificate = test_fetch.certificate  # fixture
-PAGE = "<html><head><title>页</title></head><body><p>正文</p></body></html>".encode()
+# Body enough for an article once read (ADR-060: one with less is kept as a link).
+PAGE = f"<html><head><title>页</title></head><body><p>{'正文' * 250}</p></body></html>".encode()
 HTML = ("Content-Type", "text/html; charset=utf-8")
 ACCEPT = "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8"  # ADR-050 point 2, as written there
 WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
@@ -1057,6 +1059,96 @@ def test_a_cancel_by_a_caller_that_may_only_save_leaves_what_was_made(
     assert response.status_code == 200, response.text
     assert saver.status(ingestion)["items"][0]["status"] == "cancelled"
     assert resource_of(saver, url)[3:] == ("saved", None)
+
+
+ITEM_FREE = "SELECT id FROM ingestion_items WHERE ingestion_id = %s FOR NO KEY UPDATE SKIP LOCKED"  # none if taken
+
+
+@pytest.mark.parametrize("ending", ["its fetch", "a cancel"], ids=["its fetch, a video", "a cancel by one who saves"])
+def test_an_item_ended_while_a_request_carrying_its_resource_is_written_waits_for_it(
+    saver: Saver, site: Site, run: Callable[..., None], ending: str
+) -> None:
+    """R6-F01, ADR-031 point 2, ADR-060 point 7: while a request carrying a resource is written, the egress's last
+    decision holds the resource's row (FOR SHARE, egress.RESOURCES_FOR_SHARE: held here by another transaction), and
+    it read the resource's items as they were once it had the row: an item still processing makes an article's policy
+    the stricter of an article's and a website's (policy.SETTLING). A writer ending that item changes the policy the
+    request was let out under: its fetch (the reply a video: its link only, D09), or a cancel by a caller that may
+    only save (the resource left as it is). Each takes the resource's row before the item, so it waits until the
+    request is written; the item ends after it. R7-F02: while it waits, it has not taken the item's row (the holder
+    takes it without waiting)."""
+    site.routes["/v"] = reply(200, b"\0" * 1024, ("Content-Type", "video/mp4"))
+    url = link(site, "/v")
+    ingestion = str(saver.save(url)["ingestion_id"])
+    run(fetches=0)
+    made, *_ = resource_of(saver, url)
+    headers = issue(saver, ["ingest:write"])[1]
+    items = "SELECT state FROM ingestion_items WHERE ingestion_id = %s"
+    with saver.db.admin() as holder, holder.transaction():
+        holder.execute("SELECT id FROM resources WHERE id = %s FOR SHARE", (made,))
+        row = holder.execute("SELECT pg_backend_pid()").fetchone()
+        assert row is not None
+        asked = Background(run if ending == "its fetch" else lambda: cancel(saver, ingestion, headers))
+        wait_until(lambda: any(row[0] in blockers(saver, pid) for pid in waiting(saver)), "the item's end never waited")
+        assert len(holder.execute(ITEM_FREE, (ingestion,)).fetchall()) == 1, "the item was taken before its resource"
+        assert saver.rows(items, ingestion) == [("processing",)]
+    ended = asked.finish()
+    if ending == "a cancel":
+        assert ended.status_code == 200, ended.text
+    assert saver.rows(items, ingestion) == [("succeeded" if ending == "its fetch" else "cancelled",)]
+    assert resource_of(saver, url)[3:] == ("saved", None)
+
+
+@pytest.mark.parametrize("ended", ["user", "workspace", "ran out"])
+@pytest.mark.parametrize("caller", ["saves", "deletes"], ids=["one who saves", "one who may delete"])
+def test_a_cancel_whose_caller_ended_while_it_waited_for_a_resource_s_row_changes_nothing(
+    saver: Saver, site: Site, run: Callable[..., None], caller: str, ended: str
+) -> None:
+    """R7-F01 (auth.still_signed_in: a writer that waited checks its caller again before it writes): while a request
+    carrying the resource its save made is written (its row held FOR SHARE, egress.RESOURCES_FOR_SHARE), a cancel
+    waits on that row, a caller that may only save before it ends the items (api.ingestions.ENDING), one that may
+    delete before it sends what the save made to the trash (MADE). Its user or workspace is disabled meanwhile, or its
+    credential runs out: once the row is let go the cancel is refused 401, as a new request is, and nothing changed:
+    the save, its jobs, its item and the resource as they were."""
+    site.routes["/v"] = reply(200, b"\0" * 1024, ("Content-Type", "video/mp4"))
+    url = link(site, "/v")
+    ingestion = str(saver.save(url)["ingestion_id"])
+    run(fetches=0)
+    made, *_ = resource_of(saver, url)
+    headers = issue(saver, ["ingest:write"])[1] if caller == "saves" else None
+    table = "api_tokens" if headers else "sessions"
+    valid = f"SELECT 1 FROM {table} WHERE user_id = %s AND expires_at > clock_timestamp()"  # noqa: S608
+    if ended == "ran out":
+        with saver.db.admin() as su:
+            su.execute(
+                f"UPDATE {table} SET expires_at = clock_timestamp() + interval '3 seconds' WHERE user_id = %s",  # noqa: S608
+                (saver.account.user_id,),
+            )
+
+    def as_now() -> tuple[Any, ...]:
+        return (
+            saver.rows("SELECT state FROM ingestions WHERE id = %s", ingestion),
+            saver.rows("SELECT state, error_code FROM ingestion_items WHERE ingestion_id = %s", ingestion),
+            saver.rows("SELECT id, state, lease_token FROM jobs WHERE ingestion_id = %s ORDER BY id", ingestion),
+            resource_of(saver, url),
+        )
+
+    before = as_now()
+    with saver.db.admin() as holder, holder.transaction():
+        holder.execute("SELECT id FROM resources WHERE id = %s FOR SHARE", (made,))
+        row = holder.execute("SELECT pg_backend_pid()").fetchone()
+        assert row is not None
+        asked = Background(lambda: cancel(saver, ingestion, headers))
+        wait_until(lambda: any(row[0] in blockers(saver, pid) for pid in waiting(saver)), "the cancel never waited")
+        if ended == "ran out":
+            assert saver.rows(valid, saver.account.user_id), "the credential ran out before the cancel waited"
+            wait_until(lambda: not saver.rows(valid, saver.account.user_id), "the credential never ran out")
+        else:
+            end(saver, ended)
+    answer = asked.finish()
+    assert answer.status_code == 401, answer.text  # a cancel that went on answers 200
+    assert code(answer) == (401, "unauthenticated")
+    assert as_now() == before
+    assert code(cancel(saver, ingestion, headers)) == (401, "unauthenticated")  # as a new request
 
 
 def test_a_cancel_takes_back_everything_only_this_save_made_its_ended_items_kept(

@@ -318,7 +318,10 @@ def live_config(live_db: LiveDatabase) -> AppConfig:
     return AppConfig(database_url=live_db.app_url, public_origin=TEST_ORIGIN, bootstrap_secret=BOOTSTRAP_SECRET)
 
 
-PAGE = b"<!doctype html><html><head><title>page</title></head><body><p>page</p></body></html>"
+PAGE_TITLE = "page"  # the page's title, which becomes its article's (ADR-059)
+# Body enough for an article (ADR-060: one with less is kept as a link).
+PAGE_BODY = " ".join(["page"] * 120)
+PAGE = f"<!doctype html><html><head><title>{PAGE_TITLE}</title></head><body><p>{PAGE_BODY}</p></body></html>".encode()
 
 
 def page_double(config: AppConfig, url: str, **_how: Any) -> fetch.Page:

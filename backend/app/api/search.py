@@ -3,9 +3,10 @@
 Permission comes first: only the caller's workspace (also enforced by row security), never a deleted resource, and only
 the library states asked for (saved by default). Then every word of the query must appear, case aside, in the title or
 in the raw input the resource was saved from (resource_sources.raw_input); with scope=urls, only among resources with
-a link, in the title, the link or the user's note instead. A secret is found by its title (its label) alone: its
-snippet stays empty and its link is not shown. No model is asked. T012 widens the keyword search, T013 adds hybrid
-search and T014 answers; until then hybrid runs as keyword and an answer is not given, each said in degraded_reasons.
+a link, in the title, the link (each word as written, or escaped as the link holds it: ADR-059) or the user's note
+instead. A secret is found by its title (its label) alone: its snippet stays empty and its link is not shown. No model
+is asked. T012 widens the keyword search, T013 adds hybrid search and T014 answers; until then hybrid runs as keyword
+and an answer is not given, each said in degraded_reasons.
 
 The sources are read once per search, all of the workspace's in one pass, and only the page's snippets are cut. Pages
 go by the sort keys of the last result shown (docs/07: what is saved or deleted meanwhile neither repeats nor skips a
@@ -54,10 +55,42 @@ HOST = (
 
 # The words, numbered, lower-cased in the database as the texts are. Only fixed expressions go into the statements;
 # what the caller sent is always a bound parameter.
-# The words, lower-cased by the database as the texts are, each once (Go and go are one word), numbered in order.
-WORDS = """SELECT word, row_number() OVER (ORDER BY first) AS i
-           FROM (SELECT lower(w.word) AS word, min(w.n) AS first
-                 FROM unnest(CAST(:words AS text[])) WITH ORDINALITY w(word, n) GROUP BY lower(w.word)) d"""
+# The words, lower-cased by the database as the texts are, each once (Go and go are one word), numbered in order; and
+# each as a pattern of the link that holds it (links.openable), to match the link lower-cased, one per way the word was
+# written: a letter or digit of ASCII as it is (lower-cased); a character a URI holds as it is, as it is (in brackets: a
+# pattern's own characters are none); a [ or ] as it is (an IPv6 host's) or escaped; a # as it is or %23 (the first in a
+# link starts its fragment), one after a # in the word %23 alone; a ? as it is, or none where it may be the empty query
+# a link leaves out (the word's first ? and no # before it; in the link a # starting the fragment right after it, and
+# no ? before); a % that starts no escape as %25, as the link writes it, or as an escape's start (the word may end
+# within one; any % a link holds starts one); and any other character the UTF-8 escape of it as written, of its lower
+# case or of its upper case, a case that is a letter of ASCII also as it is (the link keeps the case it was written in,
+# and some lower cases lose a character: the Kelvin sign's is k). So an article's link is still found by the words in
+# its path once its title is no longer the link (ADR-059). The pattern repeats nothing but the look back from a # a ?
+# may be left out before (a link holds one # as it is at most): it takes time linear in the link.
+_ESCAPED = "regexp_replace(encode(convert_to({c}, 'UTF8'), 'hex'), '(..)', '%\\1', 'g')"
+_LETTER = f"""CASE WHEN t.c ~ '[A-Za-z0-9]' THEN lower(t.c)
+                    WHEN t.c = '[' THEN '(?:[[]|%5b)'
+                    WHEN t.c = ']' THEN '(?:[]]|%5d)'
+                    WHEN t.c = '#' THEN CASE WHEN strpos(left(w.word, t.k - 1), '#') > 0 THEN '%23' ELSE '(?:#|%23)' END
+                    WHEN t.c = '?' THEN CASE WHEN substr(w.word, t.k + 1, 1) = '#' AND left(w.word, t.k - 1) !~ '[?#]'
+                                             THEN '(?:[?]|(?=#)(?<=^[^?]*))' ELSE '[?]' END
+                    WHEN t.c ~ '[._~!$&''()*+,;=:@/-]' THEN '[' || t.c || ']'
+                    WHEN t.c = '%' THEN CASE WHEN substr(w.word, t.k + 1, 2) ~ '^[0-9A-Fa-f]{{2}}$' THEN '%'
+                                             ELSE '(?:%25|%)' END
+                    ELSE (SELECT '(?:' || string_agg(DISTINCT e.y, '|') || ')'
+                          FROM (SELECT {_ESCAPED.format(c="x")} AS y FROM unnest(ARRAY[t.c, lower(t.c), upper(t.c)]) x
+                                UNION ALL
+                                SELECT lower(x) FROM unnest(ARRAY[lower(t.c), upper(t.c)]) x
+                                WHERE x ~ '^[A-Za-z0-9]$') e)
+               END"""  # noqa: S608
+WORDS = f"""SELECT d.word, row_number() OVER (ORDER BY min(d.n)) AS i,
+                  '(?:' || string_agg(DISTINCT d.escaped, '|') || ')' AS escaped
+           FROM (SELECT lower(w.word) AS word, w.n,
+                        (SELECT string_agg({_LETTER}, '' ORDER BY t.k)
+                         FROM (SELECT s.c, CAST(s.k AS integer) AS k
+                               FROM regexp_split_to_table(w.word, '') WITH ORDINALITY s(c, k)) t) AS escaped
+                 FROM unnest(CAST(:words AS text[])) WITH ORDINALITY w(word, n)) d
+           GROUP BY d.word"""  # noqa: S608
 COUNT = "(SELECT count(*) FROM words)"
 # A link the response may show: absolute, a scheme and something after it (OpenAPI's uri); anything else is no link.
 # A link the response may show, and scope=urls may find: a URI by RFC 3986's grammar (scheme, then an authority with a
@@ -91,20 +124,31 @@ def _found_in(column: str) -> str:
     return f"ARRAY(SELECT words.i FROM words WHERE strpos(lower(coalesce({column}, '')), words.word) > 0)"  # noqa: S608
 
 
+def _found_in_link(column: str) -> str:
+    """The numbers of the words a link column holds, as written or escaped as the link holds them (WORDS)."""
+    lowered = f"lower(coalesce({column}, ''))"
+    return (
+        f"ARRAY(SELECT words.i FROM words"  # noqa: S608
+        f" WHERE strpos({lowered}, words.word) > 0 OR {lowered} ~ words.escaped)"
+    )
+
+
 # Where words are looked for besides the title, by scope; never in a secret, whose label alone is searched (its
 # sources are not read, and scope=urls leaves secrets out).
 FIELDS = {
     "all": {"raw_input": "coalesce(src.found, '{}')"},
-    "urls": {"original_url": _found_in("p.original_url"), "user_note": _found_in("p.user_note")},
+    "urls": {"original_url": _found_in_link("p.original_url"), "user_note": _found_in("p.user_note")},
 }
 
 
-def _excerpt(column: str, name: str) -> str:
-    """A window of a column of the page's rows, around the first word in it, or its start: `name_seen` says which."""
-    at = (
-        f"(SELECT min(x.at) FROM words, LATERAL (SELECT strpos(lower(coalesce({column}, '')), words.word) AS at) x"  # noqa: S608
-        f" WHERE x.at > 0)"
-    )
+def _excerpt(column: str, name: str, *, link: bool = False) -> str:
+    """A window of a column of the page's rows, around the first word in it, or its start: `name_seen` says which. In a
+    link (`link`), a word is found as _found_in_link finds it, as written or escaped, the earlier of the two."""
+    lowered = f"lower(coalesce({column}, ''))"
+    found = f"SELECT strpos({lowered}, words.word) AS at"
+    if link:
+        found += f" UNION ALL SELECT regexp_instr({lowered}, words.escaped)"
+    at = f"(SELECT min(x.at) FROM words, LATERAL ({found}) x WHERE x.at > 0)"  # noqa: S608
     return (
         f"{at} IS NOT NULL AS {name}_seen, substring(coalesce({column}, '')"
         f" from greatest(coalesce({at}, 1) - {SNIPPET_LEAD}, 1) for {SNIPPET_CHARS}) AS {name}_excerpt"
@@ -118,7 +162,7 @@ WINDOWS = {  # only the constants above are put in
     "all": """SELECT DISTINCT ON (m.resource_id) m.resource_id AS id, m.raw_input_seen, m.raw_input_excerpt
               FROM matched m JOIN page ON page.id = m.resource_id
               ORDER BY m.resource_id, m.raw_input_seen DESC, m.captured_at, m.id""",
-    "urls": f"""SELECT page.id, {_excerpt("page.original_url", "original_url")},
+    "urls": f"""SELECT page.id, {_excerpt("page.original_url", "original_url", link=True)},
                        {_excerpt("page.user_note", "user_note")}
                 FROM page WHERE page.type <> 'secret'""",  # noqa: S608
 }

@@ -3,7 +3,8 @@
 and loads all it runs, then seals itself before it parses (no file opened or looked up, none written, no socket, no
 process, no signal but to itself, no other process's clock), by the kernel (confine.py) and by an audit hook; it runs
 with none of the worker's environment, in a session of its own, and is held by a pidfd through which it is killed when
-it ends or its time is over and reaped; nothing is sent to a process id."""
+it ends or its time is over and reaped; nothing is sent to a process id. Its entries: a stored page (ADR-056) and
+Markdown (ADR-064)."""
 
 import contextlib
 import errno
@@ -17,7 +18,7 @@ import sys
 import textwrap
 import time
 import tracemalloc
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
@@ -938,9 +939,10 @@ def test_a_string_that_names_a_constant_is_a_string() -> None:
     assert sandbox.answer(b'{"ok": ["NaN", "Infinity"]}', frozenset()) == ["NaN", "Infinity"]
 
 
-def test_the_page_entry_answers_its_two_codes() -> None:
+def test_each_entry_answers_its_own_codes() -> None:
     assert {entry: set(codes) for entry, codes in child.ERRORS.items()} == {
-        "extract": {"WARC_INVALID", "NOT_HTML", "AST_LIMIT_EXCEEDED"}
+        "extract": {"WARC_INVALID", "NOT_HTML", "AST_LIMIT_EXCEEDED"},
+        "markdown": {"MARKDOWN_INPUT", "AST_LIMIT_EXCEEDED"},
     }
 
 
@@ -1087,3 +1089,199 @@ def test_a_page_that_is_not_html_is_not_parsed() -> None:
     with pytest.raises(Failed) as caught:
         sandbox.run("extract", stored(b"{}", media_type="application/json"))
     assert caught.value.code == "NOT_HTML"
+
+
+def test_markdown_is_made_blocks_in_the_child() -> None:
+    """The parser is imported under the child's bounds (its audit hook refuses no file it reads). The input as UTF-8,
+    not escaped to ASCII, with text outside the BMP: the title, the text and a mark's offsets after it (R1-F04)."""
+    written = "# 一\n\n<b>正文</b> 😀 `代码`\n\n```sh\nls -l\n```"
+    data = json.dumps({"title": " 𝄞 标题 ", "markdown": written}, ensure_ascii=False).encode()
+    found = sandbox.run("markdown", data)
+    assert found["title"] == "𝄞 标题"
+    assert [(block["type"], block["text"], block["attrs"]) for block in found["blocks"]] == [
+        ("heading", "一", {"level": 1}),
+        ("paragraph", "<b>正文</b> 😀 代码", {"marks": [{"type": "code", "start": 12, "end": 14}]}),
+        ("code", "ls -l\n", {"raw_code": "ls -l\n", "language": "sh"}),
+    ]
+
+
+def test_a_paragraph_of_many_dollars_is_made_blocks_in_the_child() -> None:
+    """R3-F03: a paragraph of prices (`$1 `), of dollars no formula closes (`$a `) and of formulas (`$a$ `), each in a
+    block's bound, is made blocks within the child's: no dollar is searched past the next one for a closing one, and
+    no formula costs the ones before it. The child's code, if any, is the value compared."""
+
+    def made(markdown: str) -> Any:
+        try:
+            found = sandbox.run("markdown", json.dumps({"title": "T", "markdown": markdown}).encode())
+        except sandbox.Failed as failed:
+            return failed.code
+        return [(block["type"], block["text"], len(block["attrs"].get("marks", []))) for block in found["blocks"]]
+
+    prices, unclosed, formulas = "$1 " * 65_536, "$a " * 65_536, "$a$ " * 50_000
+    assert [made(prices), made(unclosed), made(formulas)] == [
+        [("paragraph", prices.strip(), 0)],
+        [("paragraph", unclosed.strip(), 0)],
+        [("paragraph", " ".join(["a"] * 50_000), 50_000)],
+    ]
+
+
+def test_markdown_whose_html_would_outgrow_the_child_is_refused_as_past_its_bounds() -> None:
+    """R4-F04: a reference link writes its address each time it is used. 70,000 uses of a 4,090-character address
+    (with text outside the BMP, four bytes a character once joined) would render past the child's memory; they are
+    refused as past the bounds as they are rendered (ADR-064 point 4), not a crash. The child's code is the value."""
+    markdown = "😀 " + "[a][r] " * 70_000 + "\n\n[r]: https://e.org/" + "x" * 4_076
+    try:
+        sandbox.run("markdown", json.dumps({"title": "T", "markdown": markdown}, ensure_ascii=False).encode())
+    except Failed as failed:
+        code = failed.code
+    else:
+        code = "converted"
+    assert code == "AST_LIMIT_EXCEEDED"
+
+
+def test_markdown_whose_tables_would_outgrow_the_child_as_they_are_parsed_is_refused_as_past_its_bounds() -> None:
+    """R5-F02: 100 tables, each a 50-cell header and 500 rows of one pipe (129,100 characters), are 2.5 million cells
+    once the table rule fills each row in, 7.6 million tokens as they are parsed: past the child's memory before any
+    HTML is counted. They are refused as past the bounds (ADR-064 point 4) once the cells in all are past CELLS_MAX,
+    at the ninth table, not a crash. The child's code is the value."""
+    one = "|".join(f"h{n}" for n in range(50)) + "\n" + "|".join("-" * 50) + "\n" + "|\n" * 500 + "\n"
+    try:
+        sandbox.run("markdown", json.dumps({"title": "T", "markdown": one * 100}).encode())
+    except Failed as failed:
+        code = failed.code
+    else:
+        code = "converted"
+    assert code == "AST_LIMIT_EXCEEDED"
+
+
+# A table of 10 columns and 22,000 rows of one-letter cells: 220,010 cells, within CELLS_MAX (440,041 characters)
+TABLE_AT_THE_BOUND = "|".join("h" * 10) + "\n" + "|".join("-" * 10) + "\n" + ("|".join("a" * 10) + "\n") * 22_000 + "\n"
+
+
+@pytest.mark.parametrize(
+    "markdown",
+    [
+        (">" * 98 + "\n\n") * 15_000,
+        TABLE_AT_THE_BOUND + "-\n" * 525_000,
+        "|a|\n|-|\n" + "x\n" * 690_000,
+        "|a|\n|-|\n" + "|x" * 700_000 + "\n",
+        "*a* " * 375_000,
+        ("![" + "*a*" * 1000 + "](x) ") * 498,
+    ],
+    ids=["quotes in quotes", "empty list items after a table", "a column of 690,000 rows", "a row of 700,000 cells",
+         "single-letter emphasis", "images of long descriptions"],
+)  # fmt: skip
+def test_markdown_of_more_tokens_than_the_child_holds_is_refused_as_past_its_bounds(markdown: str) -> None:
+    """Within the input's bound (1,500,000 characters): 15,000 lines of 98 `>` (2,940,000 tokens), a table near the
+    cells' bound and 525,000 empty list items (about 1,750,000), one table of a column and 690,000 rows (3,450,000,
+    made by the table rule before it returns, R6-F02), one of a row of 700,000 cells (2,100,000 as its cells past the
+    header's are added), 375,000 single-letter emphases (1,500,000) and 498 images, each with 1000 emphases in its
+    description (about 1,500,000, R6-F04). Parsed whole, the first three are past the child's memory, which ends it
+    (PARSER_CRASHED); the tokens are counted before each is made and all are refused as past the bounds (ADR-064
+    point 4, TOKENS_MAX, CELLS_MAX), not a crash. The child's code is the value."""
+    assert len(markdown) <= 1_500_000
+    try:
+        sandbox.run("markdown", json.dumps({"title": "T", "markdown": markdown}).encode())
+    except Failed as failed:
+        code = failed.code
+    else:
+        code = "converted"
+    assert code == "AST_LIMIT_EXCEEDED"
+
+
+def test_markdown_with_a_host_not_in_ascii_is_made_blocks_in_the_child() -> None:
+    """markdown-it-py writes a link's host in punycode (its address) and an autolink's punycode host as Unicode (its
+    text), each through codecs, whose punycode module is imported on its first lookup: the entry looks it up before the
+    child is sealed (a sealed child opens no file)."""
+    written = "[看这里](https://例子.测试/页) 与 <https://xn--fsqu00a.xn--0zwm56d/>"
+    found = sandbox.run("markdown", json.dumps({"title": "T", "markdown": written}).encode())
+    assert [(block["type"], block["text"], block["attrs"]) for block in found["blocks"]] == [
+        (
+            "paragraph",
+            "看这里 与 https://例子.测试/",
+            {
+                "marks": [
+                    {"type": "link", "href": "https://xn--fsqu00a.xn--0zwm56d/%E9%A1%B5", "start": 0, "end": 3},
+                    {"type": "link", "href": "https://xn--fsqu00a.xn--0zwm56d/", "start": 6, "end": 20},
+                ]
+            },
+        )
+    ]
+
+
+def refusal(call: Callable[[], object]) -> str:
+    """The code `call` refuses with as `Invalid`, or `answered`, a value an assertion compares (a mutant counts as
+    killed only by a failed assertion). Any other exception passes through: a crash is no refusal, and no assertion."""
+    try:
+        call()
+    except Invalid as refused:
+        return refused.code
+    return "answered"
+
+
+def test_the_markdown_entry_checks_its_whole_answer_against_what_the_child_may_write(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """As the extract entry: up to OUTPUT_MAX bytes, answered; past it, AST_LIMIT_EXCEEDED before anything is written,
+    whatever markdown.blocks counted as it went (ADR-064 point 2, ADR-056 point 12)."""
+    from app.content import markdown
+
+    parse = child.ENTRIES["markdown"]()
+    found: dict[str, object] = {"title": "", "blocks": []}
+    monkeypatch.setattr(markdown, "blocks", lambda data: found)
+    data = json.dumps({"title": "T", "markdown": "x"}).encode()
+    found["title"] = "x" * (child.OUTPUT_MAX - len(json.dumps(parse(data))))
+    assert len(json.dumps(parse(data))) == child.OUTPUT_MAX
+    found["title"] = str(found["title"]) + "x"
+    assert refusal(lambda: parse(data)) == "AST_LIMIT_EXCEEDED"
+
+
+def test_the_markdown_entry_checks_what_its_answer_holds_outside_its_strings(monkeypatch: pytest.MonkeyPatch) -> None:
+    """What the worker reads (child.within): an answer whose bytes outside its strings are past SKELETON_MAX is
+    AST_LIMIT_EXCEEDED, at it answered (ADR-064 point 2)."""
+    from app.content import markdown
+
+    parse = child.ENTRIES["markdown"]()
+    found = {"title": "", "blocks": [0] * 10}
+    monkeypatch.setattr(markdown, "blocks", lambda data: found)
+    data = json.dumps({"title": "T", "markdown": "x"}).encode()
+    held = child.outside(json.dumps({"ok": found}))
+    assert held is not None
+    monkeypatch.setattr(child, "SKELETON_MAX", held)
+    assert parse(data) == {"ok": found}
+    monkeypatch.setattr(child, "SKELETON_MAX", held - 1)
+    assert refusal(lambda: parse(data)) == "AST_LIMIT_EXCEEDED"
+
+
+@pytest.mark.parametrize(
+    "data",
+    [b'{"title": "T"}', b"\xff{}", b"[]", b'"x"', b"null", b'{"title": null, "markdown": "x"}',
+     b'{"title": "T", "markdown": ["x"]}', b'{"title": "T", "markdown": "a\\ud800b"}',
+     b'{"title": "T", "markdown": ' + b"[" * 100_000 + b"]" * 100_000 + b"}"],
+    ids=["no Markdown", "not UTF-8", "a list", "a string", "null", "a title not a string", "Markdown not a string",
+         "a lone surrogate", "nested past Python's bound"],
+)  # fmt: skip
+def test_markdown_input_the_child_cannot_take_is_its_own_code(data: bytes) -> None:
+    """What the worker gets for input not of the entry's shape: MARKDOWN_INPUT, not a crash (ADR-064 point 2)."""
+    with pytest.raises(Failed) as caught:
+        sandbox.run("markdown", data)
+    assert caught.value.code == "MARKDOWN_INPUT"
+
+
+def test_run_takes_from_each_entry_only_its_own_codes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """ADR-055 point 4 through sandbox.run itself (R2-F06): a child's error code is taken only from its own entry's
+    list; another entry's code is PARSER_OUTPUT. The child's answer is given (spawn), so each entry meets every code."""
+    codes = sorted(set().union(*child.ERRORS.values()))
+    got: dict[tuple[str, str], str] = {}
+    for entry in child.ERRORS:
+        for code in codes:
+            written = json.dumps({"error": code}).encode()
+            monkeypatch.setattr(sandbox, "spawn", lambda command, data, wall_s=sandbox.WALL_S, w=written: w)
+            with pytest.raises(Failed) as caught:
+                sandbox.run(entry, b"{}")
+            got[entry, code] = caught.value.code
+    assert got == {
+        (entry, code): code if code in child.ERRORS[entry] else "PARSER_OUTPUT"
+        for entry in child.ERRORS
+        for code in codes
+    }

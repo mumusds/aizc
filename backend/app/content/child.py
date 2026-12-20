@@ -127,10 +127,35 @@ def _extract() -> Callable[[bytes], dict[str, Any]]:
     return parse
 
 
+def _markdown() -> Callable[[bytes], dict[str, Any]]:
+    """The markdown entry, loaded: what it runs imported, and the punycode codec looked up (markdown-it-py writes a
+    link's host not in ASCII in punycode and an autolink's punycode host as Unicode, through codecs, and swallows what
+    fails: unloaded, a sealed child would drop the link or leave its text in punycode, ADR-064 point 2). It makes a
+    title and its Markdown (an AI-written article's original, ADR-039) blocks (markdown.py): what extract.extract
+    gives."""
+    from app.content import markdown
+    from app.content.canonical import LIMIT, Invalid
+
+    codecs.lookup("punycode")
+
+    def parse(data: bytes) -> dict[str, Any]:
+        answer = {"ok": markdown.blocks(data)}
+        written = json.dumps(answer)
+        # past what the worker reads, or what the child may write: refused whole, not cut short (ADR-056 point 12)
+        if len(written) > OUTPUT_MAX or not within(written):
+            raise Invalid(LIMIT)
+        return answer
+
+    return parse
+
+
 # Each entry's loader: it imports what the entry runs and returns it, before the child is bounded.
-ENTRIES: dict[str, Callable[[], Callable[[bytes], dict[str, Any]]]] = {"extract": _extract}
+ENTRIES: dict[str, Callable[[], Callable[[bytes], dict[str, Any]]]] = {"extract": _extract, "markdown": _markdown}
 # What each entry may answer: a fixed code, no content.
-ERRORS: dict[str, frozenset[str]] = {"extract": frozenset({"WARC_INVALID", "NOT_HTML", "AST_LIMIT_EXCEEDED"})}
+ERRORS: dict[str, frozenset[str]] = {
+    "extract": frozenset({"WARC_INVALID", "NOT_HTML", "AST_LIMIT_EXCEEDED"}),
+    "markdown": frozenset({"MARKDOWN_INPUT", "AST_LIMIT_EXCEEDED"}),
+}
 
 
 def main(argv: list[str]) -> int:

@@ -1,11 +1,11 @@
 {
   "format_version": "2.0",
   "spec_version": "2.1",
-  "created_at": "2026-12-19T20:00:57Z",
+  "created_at": "2026-12-20T05:14:25Z",
   "root": "techvault-devkit",
   "self_hash_excluded": true,
   "file_count": 288,
-  "total_bytes": 14916629,
+  "total_bytes": 15101787,
   "files": [
     {
       "path": ".gitignore",
@@ -179,8 +179,8 @@
     },
     {
       "path": "database/001_initial.sql",
-      "bytes": 59187,
-      "sha256": "e8b925674004290a2d5c1ae2493dae6111bbbed2f916356f9b91f58ac50ad8ea"
+      "bytes": 59192,
+      "sha256": "fa7fff09ae6bd3694c9863f19a27d10d66b1a42241679fac33cdd5f7f3b0d4c6"
     },
     {
       "path": "database/README.md",
@@ -649,8 +649,8 @@
     },
     {
       "path": "docs/07_API.md",
-      "bytes": 27465,
-      "sha256": "1dbef196c4633e395bc7d062a6a54595fcbb67a6bcde65aeb82f6ab4a03690a0"
+      "bytes": 27575,
+      "sha256": "d68940babd4f6db57255a14c7e036724c0f8b3a08822a685375cdbf4d9055679"
     },
     {
       "path": "docs/08_MCP_INTEGRATION.md",
@@ -719,8 +719,8 @@
     },
     {
       "path": "docs/21_DEPLOYMENT.md",
-      "bytes": 19509,
-      "sha256": "6c0c7ab45c8d51bfb97da179973a3bd58aa990a17d58093d1ec907fbdd108a0e"
+      "bytes": 20405,
+      "sha256": "b4d67610afc13f48059b09ae484cb32398b589f28ee735a823d59a150850ba63"
     },
     {
       "path": "docs/22_OPERATIONS_BACKUP.md",
@@ -744,8 +744,8 @@
     },
     {
       "path": "docs/26_ADR.md",
-      "bytes": 485991,
-      "sha256": "a3216b0596f62adfedb86c8075ac0ff2904dae1685d503da5367224f6f8bfced"
+      "bytes": 652623,
+      "sha256": "f2c5b6ec1015be41522077f0e924d5d9eb0acbb6170e699076715b7ac9bbf932"
     },
     {
       "path": "docs/27_RELEASE_CHECKLIST.md",
@@ -759,8 +759,8 @@
     },
     {
       "path": "docs/29_REVIEW_CHANGELOG.md",
-      "bytes": 39280,
-      "sha256": "af4aa8467e36ddc0721e748bf9ff94cd2dc2b09829fd32685f5d3a9bce1ae8a9"
+      "bytes": 55518,
+      "sha256": "4b48f7e63ee1cde7f95e1d675a72ff3f122b5c36ae4b37bd6ce3b3885894d2d9"
     },
     {
       "path": "docs/30_SOURCES.md",
@@ -1399,8 +1399,8 @@
     },
     {
       "path": "validation/test_database_live.py",
-      "bytes": 41651,
-      "sha256": "ddf7040c3c3211a954738066dcd44e136592019d4b9c73d63b64d43fe1671ec5"
+      "bytes": 42928,
+      "sha256": "45c983dc0d3df79e5fabcca43d7575809f64152f6191e096197d51a3a2ad56ea"
     },
     {
       "path": "validation/test_design.py",

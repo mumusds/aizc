@@ -18,11 +18,18 @@ there), so the receipt follows the save until the page is read (ADR-058 point 2)
    checks it whole (canonical.checked), its images none the stage archived, and the cleaning report as ADR-056 point 4
    has it, nothing in either that jsonb cannot hold: the child's answer is not trusted;
 5. ends. The version is written (validated, by the parser), the original its source artifact, and made the resource's
-   current one, the resource ready, and the item ends, in the transaction that ends the job: the save's row first (the
-   order a fetch and a cancel take), then the resource's, which is checked again under its lock, and a version there
-   read under its own. A child out of time (PARSER_TIMEOUT) and a store that cannot be read are tried again; any other
-   failure fails the job with its code, and an extraction failed for good leaves the resource failed (when_failed),
-   its link and original kept, and ends the item.
+   current one, the resource ready and titled by the page (ADR-059: when its title is still the link the save gave
+   it), and its structure job queued, by who saved the page (app.structuring, ADR-062); a page with less body than
+   SHORT_CHARS is kept as a link instead, no version written, while its item is still
+   processing, no save of it named it an article and no version of it was written meanwhile (ADR-060; a version
+   there, made current at step 2, is not counted: the stage writes one only for a page long enough or saved as an
+   article), its AI policy kept as strict as it was (ADR-060 point 7). The item ends, in the transaction that ends
+   the job: the save's row first (the order a fetch and a cancel take), the workspace's FOR SHARE (the members'
+   preferences, which a page kept as a link takes its policy from: policy.HOLD_PREFERENCES), then the resource's,
+   which is checked again under its lock, and a version there read under its own. A child out of time
+   (PARSER_TIMEOUT) and a store that cannot be read are tried again; any other failure fails the job with its code,
+   and an extraction failed for good leaves the resource failed (when_failed), its link and original kept, and ends
+   the item.
 
 The lease lost (the `lost` event: the database may still hold it), nothing is written: the attempt is dropped whatever
 it came to (an error it raised too), and a write-back that sees it last, under the locks it waited for (the job's row
@@ -30,6 +37,7 @@ the last of them), rolls back (ADR-058 point 4).
 """
 
 import json
+import re
 import threading
 from collections.abc import Callable, Mapping
 from importlib.metadata import version
@@ -38,7 +46,8 @@ from uuid import UUID
 
 from sqlalchemy import Connection, Engine, text
 
-from app import jobs, pipeline, storage, worker
+from app import jobs, pipeline, storage, structuring, worker
+from app.ai import policy
 from app.config import AppConfig
 from app.content import canonical, extract, page, sandbox
 from app.content.canonical import Invalid
@@ -59,6 +68,8 @@ ANSWER = frozenset(
     {"url", "captured_at", "encoding", "title", "language", "author", "published_at", "blocks", "report"}
 )  # what child._extract answers
 REPORT = frozenset({"removed", "removed_more", "folded"})  # the cleaning report (ADR-056 point 4)
+# docs/09 2.0: a page with less body than this, in characters, is kept as a link (Readability's charThreshold; ADR-060)
+SHORT_CHARS = 500
 REMOVAL = frozenset({"rule", "locator", "chars"})
 LOCATOR_MAX = 2048  # extract keeps a locator's last 2048 characters (ADR-056 point 6, as an origin's)
 RULES = frozenset({f"tag:{name}" for name in extract.DROPPED - extract.SILENT} | {"hidden", "advertising",
@@ -68,6 +79,31 @@ RESOURCE = """SELECT type, source_artifact_id, current_version_id, source_kind F
               WHERE workspace_id = :ws AND id = :id"""
 READ = text(RESOURCE)
 LOCK_RESOURCE = text(RESOURCE + " FOR UPDATE")
+LINK = text("SELECT input_url FROM ingestion_items WHERE workspace_id = :ws AND id = :id")  # as written
+# Who saved the item's page (its save's creator: the structure job's calls are theirs), and that save (the structure
+# job is one of its jobs, cancelled with it: ADR-062); none for a cancelled save (its extraction an administrator
+# retried after the cancel: R5-F01).
+SAVER = text(
+    """SELECT g.created_by, g.id FROM ingestion_items i
+       JOIN ingestions g ON g.workspace_id = i.workspace_id AND g.id = i.ingestion_id
+       WHERE i.workspace_id = :ws AND i.id = :id AND g.state <> 'cancelled'"""
+)
+# Whether the page may still be kept as a link (ADR-060 points 2 and 3), read under the save's and the resource's locks:
+# its item still processing (its save not ended: an administrator's retry after that reads it as an article, ADR-058
+# point 3) and no save of the resource naming it an article, one merged into it while it was read too.
+LINKABLE = text(
+    f"""SELECT i.state = 'processing' AND NOT {policy.NAMED_ARTICLE}
+        FROM ingestion_items i JOIN resources r ON r.workspace_id = i.workspace_id AND r.id = :resource
+        WHERE i.workspace_id = :ws AND i.id = :item"""  # noqa: S608
+)
+# A version's title and source address, each only when it is a JSON string (->> writes any other value as text).
+TITLED = text(
+    """SELECT CASE WHEN jsonb_typeof(canonical_ast->'title') = 'string' THEN canonical_ast->>'title' END AS title,
+              CASE WHEN jsonb_typeof(canonical_ast->'source'->'url') = 'string' THEN canonical_ast->'source'->>'url'
+              END AS url
+       FROM content_versions WHERE workspace_id = :ws AND id = :id"""
+)
+CUT_ESCAPE = re.compile(r"%[0-9A-Fa-f]?\Z")  # what is left of an escape a title cut at its length split
 # A run again of the same original, parser and pipeline uses the version there (docs/06: the same content reuses it).
 ADD_VERSION = text(
     """INSERT INTO content_versions(workspace_id, resource_id, raw_artifact_id, canonical_ast, content_hash,
@@ -90,13 +126,29 @@ ADD_SOURCE = text(
        VALUES (:ws, :version, :artifact, 'source') ON CONFLICT DO NOTHING"""
 )
 # docs/06: a version made current in one transaction, the resource's revision one more, its language the version's
-# (none: the resource's as it was). Run once the resource's row is locked: its time is after whatever that waited for.
+# (none: the resource's as it was), its title the version's when the page gave one (`page`) and the resource's is
+# still the one the save gave it (`saved`, ADR-059). Run once the resource's row is locked: its time is after whatever
+# that waited for.
 MAKE_CURRENT = text(
     """UPDATE resources r SET current_version_id = v.id, processing_state = 'ready', revision = r.revision + 1,
                               content_language = COALESCE(NULLIF(v.canonical_ast->>'language', ''), r.content_language),
+                              title = CASE WHEN CAST(:page AS boolean) AND r.title = CAST(:saved AS text)
+                                           THEN v.canonical_ast->>'title' ELSE r.title END,
                               updated_at = statement_timestamp()
        FROM content_versions v
        WHERE r.workspace_id = :ws AND r.id = :id AND v.workspace_id = :ws AND v.id = :version"""
+)
+# A page with too little body (docs/09 2.0, ADR-060): a link, no version; ready, its revision one more, its language
+# the page's (none: the resource's as it was), its title the page's as MAKE_CURRENT has it, and its AI policy `pin`
+# when one is given (_pinned). Run once the resource's row is locked.
+AS_LINK = text(
+    """UPDATE resources SET type = 'website', subtype = 'bookmark', processing_state = 'ready', revision = revision + 1,
+                            ai_policy = COALESCE(CAST(:pin AS text), ai_policy),
+                            content_language = COALESCE(NULLIF(CAST(:language AS text), ''), content_language),
+                            title = CASE WHEN CAST(:page AS boolean) AND title = CAST(:saved AS text)
+                                         THEN CAST(:title AS text) ELSE title END,
+                            updated_at = statement_timestamp()
+       WHERE workspace_id = :ws AND id = :id"""
 )
 FAIL_RESOURCE = text(
     """UPDATE resources SET processing_state = 'failed', updated_at = statement_timestamp()
@@ -272,22 +324,135 @@ def _kept(
     item: UUID,
     resource: UUID,
     artifact: UUID,
-    version: Callable[[jobs.Writes], UUID],
+    keep: Callable[[jobs.Writes], None],
     held: Callable[[jobs.Writes], None],
 ) -> jobs.WriteBack:
-    """The version (`version` writes or finds it) made the resource's current one, the original its source, when the
-    resource still wants it (wanted); the item ends either way."""
+    """The resource given its body (`keep`: a version made current, or the page kept as a link) when it still wants it
+    (wanted); the item ends either way. The members' preferences are held before the resource's row is locked
+    (policy.HOLD_PREFERENCES): a page kept as a link takes its policy from them (_pinned)."""
 
     def write(w: jobs.Writes) -> None:
         pipeline.lock_save(w, ws, item)
+        w.execute(policy.HOLD_PREFERENCES, {"ws": ws})
         if wanted(w.execute(LOCK_RESOURCE, {"ws": ws, "id": resource}).one_or_none(), artifact):
-            current = version(w)
-            w.execute(ADD_SOURCE, {"ws": ws, "version": current, "artifact": artifact})
-            w.execute(MAKE_CURRENT, {"ws": ws, "id": resource, "version": current})
+            keep(w)
         pipeline.end_fetch(w, ws, item, resource, blocked=False)
         held(w)
 
     return write
+
+
+def _current(
+    ws: UUID, item: UUID, resource: UUID, artifact: UUID, version: Callable[[jobs.Writes], UUID]
+) -> Callable[[jobs.Writes], None]:
+    """The version (`version` writes or finds it) made the resource's current one, the original its source, and its
+    structure job queued by who saved the page, a job of that save (the next stage, ADR-062; none when the save is
+    gone or cancelled)."""
+
+    def keep(w: jobs.Writes) -> None:
+        current = version(w)
+        w.execute(ADD_SOURCE, {"ws": ws, "version": current, "artifact": artifact})
+        w.execute(MAKE_CURRENT, {"ws": ws, "id": resource, "version": current, **_titles(w, ws, item, current)})
+        saver = w.execute(SAVER, {"ws": ws, "id": item}).one_or_none()
+        if saver is not None:
+            structuring.queue(w, ws, resource, current, saver.created_by, saver.id)
+
+    return keep
+
+
+def _short(
+    ws: UUID, item: UUID, resource: UUID, artifact: UUID, made: dict[str, Any], version: Callable[[jobs.Writes], None]
+) -> Callable[[jobs.Writes], None]:
+    """A page with too little body (ADR-060 point 2), under the save's and the resource's locks: kept as a link
+    (_as_link) while it may still be (LINKABLE) and no version of the original, parser and pipeline is there (one
+    written since the attempt looked); otherwise given its version as an article is (`version`: _current, which uses a
+    validated one written meanwhile and tries again on one that is not, ADR-058 point 6)."""
+    link = _as_link(ws, item, resource, made)
+
+    def keep(w: jobs.Writes) -> None:
+        linkable = w.execute(LINKABLE, {"ws": ws, "item": item, "resource": resource}).scalar_one_or_none()
+        if linkable and w.execute(SAME_VERSION, _same(ws, resource, artifact)).one_or_none() is None:
+            link(w)
+        else:
+            version(w)
+
+    return keep
+
+
+def _as_link(ws: UUID, item: UUID, resource: UUID, made: dict[str, Any]) -> Callable[[jobs.Writes], None]:
+    """The page kept as a link (ADR-060): no version, the resource a website's bookmark, titled by the page as a
+    version would title it (ADR-059), its AI policy no looser than it was (_pinned)."""
+
+    def keep(w: jobs.Writes) -> None:
+        title = made["title"]
+        w.execute(
+            AS_LINK,
+            {"ws": ws, "id": resource, "language": made["language"], "title": title, "saved": _saved(w, ws, item),
+             "page": _paged(title, made["source"]["url"]), "pin": _pinned(w, ws, resource)},
+        )  # fmt: skip
+
+    return keep
+
+
+def _pinned(w: jobs.Writes, ws: UUID, resource: UUID) -> str | None:
+    """The AI policy a page kept as a link is given (ADR-060 point 7), read under the resource's lock, the members'
+    preferences held (_kept): while it might stay an article, the policy it inherited was the stricter of an article's
+    and a website's (policy.SETTLING); when that is stricter than a website's alone, it is written on it, explicit, as
+    merging a save of another type writes one (pipeline.merged_policy): no automatic rule leaves content easier to
+    send than before (docs/12 section 3). None: the policy stays as it is (its own, or inherited and no looser as a
+    website's)."""
+    row = w.execute(text(policy.READ_POLICIES), {"ws": ws, "ids": [resource]}).one()
+    had, has = (
+        policy.effective_from_rows([(row.id, kind, row.ai_policy, row.preferences, settling)], {row.id})[row.id].policy
+        for kind, settling in ((row.type, row.settling), ("website", False))
+    )
+    return had if policy.STRICTNESS[had] > policy.STRICTNESS[has] else None
+
+
+def _titles(w: jobs.Writes, ws: UUID, item: UUID, version: UUID) -> dict[str, Any]:
+    """MAKE_CURRENT's `saved` (_saved) and `page`, whether the version's title is the page's (ADR-059 point 1). A
+    version made current is read as it is (one there, only its status checked)."""
+    found = w.execute(TITLED, {"ws": ws, "id": version}).one()
+    return {"saved": _saved(w, ws, item), "page": _paged(found.title, found.url)}
+
+
+def _saved(w: jobs.Writes, ws: UUID, item: UUID) -> str | None:
+    """The title the save gave the resource (pipeline._resource: its item's link as written)."""
+    link = w.execute(LINK, {"ws": ws, "id": item}).scalar_one_or_none()
+    return None if link is None else pipeline.title_of({}, "", link)
+
+
+def _paged(title: Any, url: Any) -> bool:
+    """Whether a document's title is the page's (page_titled): one with no title a resource can take (a JSON string of
+    1 to TITLE_MAX characters) or no source address (a JSON string, not empty), as no version this stage writes is,
+    titles nothing."""
+    fit = isinstance(title, str) and 0 < len(title) <= extract.TITLE_MAX and isinstance(url, str) and url != ""
+    return fit and page_titled(title, url)
+
+
+def page_titled(title: str, url: str) -> bool:
+    """Whether a document's title is the page's: not the address cleaning gives a page with neither a title nor a
+    heading (ADR-056), which is the record's URI cut to extract.TITLE_MAX characters. `url` is the source's: that URI
+    with each lone % written %25 (page.source_uri), so the title is compared written so too. One of the full length is
+    the address when it is the source's start; or when it ends in a % or a % and one hex digit the cut split from an
+    escape: the title before it is the source's start, and the source goes on there so (its every % starts an escape:
+    a lone one is %25)."""
+    written = page.source_uri(title)
+    if len(title) < extract.TITLE_MAX:
+        return written != url
+    if url.startswith(written):
+        return False
+    cut = CUT_ESCAPE.search(title)
+    if cut is None:
+        return True
+    start = page.source_uri(title[: cut.start()])
+    return not (url.startswith(start) and url.startswith(cut.group(), len(start)))
+
+
+def body_length(made: Mapping[str, Any]) -> int:
+    """The characters of a checked document's body: every block's text, nested ones too; a container's is its own (a
+    quote's words before its first child), its children's are theirs (docs/10 section 8, ADR-056); ADR-060 point 1."""
+    return sum(len(block["text"]) for block in canonical.walk(made["blocks"]))
 
 
 def _content(made: dict[str, Any], report: dict[str, Any]) -> dict[str, Any]:
@@ -352,8 +517,8 @@ def _attempt(engine: Engine, config: AppConfig, job: jobs.Claimed, lost: threadi
         if there is not None:  # made before (docs/09 section 4): used as it is, or none is made
             if there.status != "validated":
                 return worker.Fail(NOT_VALIDATED)
-            used = _kept(ws, item, resource, artifact, lambda w: _validated(w, _same(ws, resource, artifact)), held)
-            return worker.Done(write=used)
+            used = _current(ws, item, resource, artifact, lambda w: _validated(w, _same(ws, resource, artifact)))
+            return worker.Done(write=_kept(ws, item, resource, artifact, used, held))
         try:
             original, data = storage.read(conn, config, ws, artifact)
         except storage.StorageUnavailable:
@@ -374,7 +539,10 @@ def _attempt(engine: Engine, config: AppConfig, job: jobs.Claimed, lost: threadi
         made, report = document(found, row.source_kind, record)
     except Invalid as wrong:
         return worker.Fail(wrong.code)
-    return worker.Done(write=_kept(ws, item, resource, artifact, _written(ws, resource, original, made, report), held))
+    keep = _current(ws, item, resource, artifact, _written(ws, resource, original, made, report))
+    if body_length(made) < SHORT_CHARS:
+        keep = _short(ws, item, resource, artifact, made, keep)
+    return worker.Done(write=_kept(ws, item, resource, artifact, keep, held))
 
 
 def handler(config: AppConfig, engine: Engine | None = None) -> worker.Handler:

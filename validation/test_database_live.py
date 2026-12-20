@@ -166,6 +166,29 @@ def test_current_version_must_belong_to_same_resource(db):
             c.execute('ROLLBACK')
 
 
+def test_a_version_s_author_is_the_parser_a_user_or_ai(db):
+    """ADR-065：ai 是正文由生成模型写成的版本（生成的文章，ADR-039）；别的值仍被拒。
+    每个作者写入的结果（写入了，或被 CHECK 拒绝）作为一个值来断言：哪个不对，都是这条断言失败。
+    只接住 CHECK 的拒绝；别的数据库错误（超时、锁、连接）照样抛出，不变成断言（第 1 轮 R1-F01）。"""
+    a = db['ids']['a']
+    c = db['conn']
+    r = new_resource(c, a['ws'], title='生成的文章')
+    insert = """INSERT INTO content_versions(workspace_id,resource_id,canonical_ast,content_hash,source_hash,parser_version,pipeline_version,status,author_kind)
+        VALUES (%s,%s,'{}',%s,%s,%s,'l1','validated',%s)"""
+
+    def written(author):
+        try:
+            c.execute(insert, (a['ws'], r, 'a' * 64, 'b' * 64, f'p-{author}', author))
+        except psycopg.errors.CheckViolation:
+            return 'CheckViolation'
+        return 'written'
+
+    authors = ('parser', 'user', 'ai', 'model', 'AI', '')
+    assert {author: written(author) for author in authors} == {
+        'parser': 'written', 'user': 'written', 'ai': 'written',
+        'model': 'CheckViolation', 'AI': 'CheckViolation', '': 'CheckViolation'}
+
+
 def test_type_subtype_and_secret_constraints(db):
     a = db['ids']['a']
     c = db['conn']

@@ -89,28 +89,29 @@ def takes(contract: Contract, where: str, name: str, value: str) -> bool:
 
 def saved(
     saver: Saver, site: Site, run: Callable[..., None], path: str, body: bytes, extracts_run: int,
-    later: bool = False, via: str | None = None,
+    later: bool = False, via: str | None = None, hints: dict[str, Any] | None = None,
 ) -> Any:  # fmt: skip
-    """An article saved (to read later, if `later`; at `via`, an address that redirects to it, if given) and its page
-    fetched, its extract job run `extracts_run` times at most: the resource's id."""
+    """An article saved (to read later, if `later`; at `via`, an address that redirects to it, if given; with
+    `hints`, if given) and its page fetched, its extract job run `extracts_run` times at most: the resource's id."""
     site.routes[path] = reply(200, body, HTML)
     if via is not None:
         site.routes[via] = reply(301, b"", ("Location", path))
     url = link(site, via or path)
+    fields: dict[str, Any] = {} if hints is None else {"hints": hints}
     if later:
-        saver.save(url, options={"read_later": True})
+        saver.save(url, options={"read_later": True}, **fields)
     else:
-        saver.save(url)
+        saver.save(url, **fields)
     run(extracts_run=extracts_run)
     return resource(saver, url)[0]
 
 
 def made(
     saver: Saver, site: Site, run: Callable[..., None], path: str = "/a", body: bytes = ARTICLE,
-    later: bool = False, via: str | None = None,
+    later: bool = False, via: str | None = None, hints: dict[str, Any] | None = None,
 ) -> tuple[Any, dict[str, Any]]:  # fmt: skip
     """An article with its first version (ADR-058), saved as `saved` says: the resource's id, the version's document."""
-    article = saved(saver, site, run, path, body, 10, later, via)
+    article = saved(saver, site, run, path, body, 10, later, via, hints)
     ((state, current),) = saver.rows(
         "SELECT processing_state, current_version_id FROM resources WHERE id = %s", article
     )
@@ -130,7 +131,7 @@ def another_version(
     changed["language"] = "en"
     changed["source"]["captured_at"] = f"2026-11-0{n}T08:00:00Z"
     assert changed["language"] != document["language"] and changed["source"] != document["source"]
-    (paragraph,) = [block for block in changed["blocks"] if block["type"] == "paragraph"]
+    paragraph = next(block for block in changed["blocks"] if block["type"] == "paragraph")  # the page's first
     paragraph["text"] = f"另一版的正文 {n}。"
     was, paragraph["content_hash"] = paragraph["content_hash"], canonical.block_hash(paragraph)
     assert paragraph["content_hash"] != was
@@ -202,9 +203,10 @@ def test_a_document_with_blocks_inside_blocks_comes_back_whole(
 def test_a_version_with_no_blocks_is_read_not_taken_for_none(
     saver: Saver, site: Site, run: Callable[..., None], contract: Contract
 ) -> None:
-    """A page with nothing to read still makes a version (ADR-058): it is read as it is, with no blocks; not the 404
-    of a resource with no version yet."""
-    resource, document = made(saver, site, run, "/e", EMPTY)
+    """A page with nothing to read still makes a version (ADR-058) when saved as an article (ADR-060 point 3; else a
+    body this short is kept as a link): it is read as it is, with no blocks; not the 404 of a resource with no version
+    yet."""
+    resource, document = made(saver, site, run, "/e", EMPTY, hints={"type_hint": "article"})
     assert document["blocks"] == []
     assert read(contract, content(saver, resource)) == exactly(document)
 
