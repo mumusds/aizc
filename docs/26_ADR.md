@@ -2446,7 +2446,7 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
      - 清洗记录是回答的记录；
      - 文章 `ready`、`revision` 加一，语言照设为当前的那个版本（空的不改），`updated_at` 是锁到文章以后那条语句的时间。
      同一份 Markdown、解析器与管线的版本已经有了（尝试开始以后别的运行写的，或上面找到的），在它那一行的锁下（`FOR SHARE`，到提交）读状态：已核对的用它，不多建；不是已核对的不激活，写回不成，下一次尝试照上面失败（`version_not_validated`）。
-   - **租约。** 同 ADR-058 第 4 条：心跳报告租约丢了（数据库可能还认它），这次尝试什么也不写，不论它得到什么（成功、失败、重试、抛出的异常；数据库角色不安全的错误照样抛出）；写回最后锁任务的行，锁到以后看到租约丢了，整个写回回滚。此后任务自己的语句（再读事务号、记为 `succeeded`）执行期间心跳报告租约丢了的，worker 在任务记为 `succeeded` 以后、提交以前再看一次这次尝试的心跳，丢了也整个回滚（`LeaseLost`；对所有任务的成功写回，第 6 轮 R6-F01）。写回在那以前抛出的（例如等锁期间它要用的版本被改为 `rejected`），心跳已经报告租约丢了的，也照租约丢失处理：不记 `handler_error`，最后一次尝试也不让文章失败（第 2 轮 R2-F01）；不必转换、只锁任务行的写回也一样（第 3 轮 R3-F01）。worker 把写回或处理函数抛出的异常记为 `handler_error` 以前，也看这次尝试的心跳：已经报告租约丢了的，什么也不写，留给回收（对所有任务，同 ADR-058 第 4 条；写回自己没有这样处理的、在进入写回以前设语句时限时抛出的，都由这一处挡住，R3-F01）。这一次看在记下异常的日志、做完最后的检查以后，紧接着开始 `jobs.fail`，中间没有会等待的操作（第 4 轮 R4-F01）。处理函数返回的失败与重试，尝试结束时看过（`markdowning.run` 的最后一步），此后到开始 `jobs.fail` 以前 worker 也不做会等待的事（不记日志、不连数据库）。任务开始失败（`jobs.fail`）以后，只靠数据库的租约围栏（同 ADR-058 的代价）。
+   - **租约。** 同 ADR-058 第 4 条：心跳报告租约丢了（数据库可能还认它），这次尝试什么也不写，不论它得到什么（成功、失败、重试、抛出的异常；数据库角色不安全的错误照样抛出）；写回最后锁任务的行，锁到以后看到租约丢了，整个写回回滚。此后任务自己的语句（再读事务号、记为 `succeeded`）执行期间心跳报告租约丢了的，worker 在任务记为 `succeeded` 以后、提交以前再看一次这次尝试的心跳，丢了也整个回滚（`LeaseLost`；对所有任务的成功写回，第 6 轮 R6-F01；第 7–14 片落地时，这次检查由 main 已有的 `worker._before_commit` 做，它对每个写回在任务行锁下、任务记为 `succeeded` 以后看心跳（ADR-050 第 2 条），第 6 轮另加的同一检查合并时去掉，行为不变）。写回在那以前抛出的（例如等锁期间它要用的版本被改为 `rejected`），心跳已经报告租约丢了的，也照租约丢失处理：不记 `handler_error`，最后一次尝试也不让文章失败（第 2 轮 R2-F01）；不必转换、只锁任务行的写回也一样（第 3 轮 R3-F01）。worker 把写回或处理函数抛出的异常记为 `handler_error` 以前，也看这次尝试的心跳：已经报告租约丢了的，什么也不写，留给回收（对所有任务，同 ADR-058 第 4 条；写回自己没有这样处理的、在进入写回以前设语句时限时抛出的，都由这一处挡住，R3-F01）。这一次看在记下异常的日志、做完最后的检查以后，紧接着开始 `jobs.fail`，中间没有会等待的操作（第 4 轮 R4-F01）。处理函数返回的失败与重试，尝试结束时看过（`markdowning.run` 的最后一步），此后到开始 `jobs.fail` 以前 worker 也不做会等待的事（不记日志、不连数据库）。任务开始失败（`jobs.fail`）以后，与别的写回一样，在任务行锁下、提交以前再看一次心跳（`worker._before_commit`，ADR-050 第 2 条、ADR-058 的代价），外加数据库的租约围栏；丢了整个回滚（第 7–14 片落地时与 main 对齐）。
 3. **不排结构任务。** Markdown 的标题、列表、代码围栏是作者给的结构，不是清洗丢掉以后要找回的结构；ADR-062 的结构任务只跟在网页的规则版本后面。
 4. **失败。**
    - 子进程超时（`PARSER_TIMEOUT`）照退避重试；别的错误代码对同一份 Markdown 再试也一样，任务直接失败，错误码就是它。
@@ -2476,7 +2476,7 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
 
 变更测试：去掉上面每一条规则，都有测试失败。
 
-**影响的文件。** `backend/app/markdowning.py`（新）、`backend/app/worker.py`（第 3 轮 R3-F01、第 6 轮 R6-F01）、`backend/app/pipeline.py`、`backend/app/cli.py`、`tests/e2e/backend.py`、`tests/security/test_markdown_job.py`（新）、`tests/unit/test_imports.py`（新）、`tests/security/test_generated_content_api.py`、`tests/unit/test_cli.py`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。
+**影响的文件。** `backend/app/markdowning.py`（新）、`backend/app/worker.py`（第 3 轮 R3-F01；第 6 轮 R6-F01 的检查落地时由 `_before_commit` 承担）、`backend/app/pipeline.py`、`backend/app/cli.py`、`tests/e2e/backend.py`、`tests/security/test_markdown_job.py`（新）、`tests/unit/test_imports.py`（新）、`tests/security/test_generated_content_api.py`、`tests/unit/test_cli.py`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。
 
 ## ADR-067｜T007 第十四片：迁移 0002，给 M1 建好的库补上 `ai` 与生成文章的任务｜接受
 
