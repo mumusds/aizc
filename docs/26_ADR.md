@@ -2553,7 +2553,7 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
 
 **决定。**
 
-1. **第 0 步：代码先行**（`backend/app/content/code.py`，在 `extract.py` 的第 1 步以前）。代码容器是每个 `<pre>`，以及类名有 `code`、里面没有 `<pre>` 的单元格；已经在别的容器里、或者在去掉的行号列里的不算；在公式（`math`）或 `svg` 里的也不算（T046 落地时补：那里没有 HTML 元素，公式照 ADR-057 第 6、7 条整体按页面写的读，它的 MathML 原样）。每个容器依次：
+1. **第 0 步：代码先行**（`backend/app/content/code.py`，在 `extract.py` 的第 1 步以前）。代码容器是每个 `<pre>`，以及类名有 `code`、里面没有 `<pre>` 的单元格；已经在别的容器里、或者在去掉的行号列里的不算；在公式（`math`）里的也不算（T046 落地时补：MathML 里没有 HTML 元素，公式照 ADR-057 第 6、7 条整体按页面写的读，它的 MathML 原样）。每个容器依次：
    1. 读语言（第 4 条）；
    2. 去掉里面的装饰：按钮、类名含 `gutter`、`lineno`、`linenos`、`line-number`、`line-numbers-rows`、`hljs-ln-numbers`、`code-snippet__line-index` 或 `copy` 的元素；
    3. 去掉旁边的行号列（第 2 条）；
