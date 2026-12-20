@@ -393,3 +393,77 @@ bbab76389e1481f48ec75492680900b8f8789a5131cccbb9c9f45ecba5fd1884  r3-repro2/tree
 607c93ed43cab6cb0c15c4dbce4079ec9b758fd7015e130846c8fc777ed083e9  review-r3/prompt.md
 4f4866286acdb18cad425d905e5ea891b6568e88a58dfd3b9f384d24cff0be74  review-r3/review.json
 ```
+
+## 审核第 4 轮（2026-12-20）
+
+Codex（`gpt-6.3-astra`，xhigh，读自 `codex.log`）审第 3 轮的修复（`6c7ed651`、`2cf970d5`、`6fc36137`、`626e013f`）：4 高 2 中，没有低级，高、中级合计 6（第 1–3 轮 6、4、7）。按收敛检查不停：6 < 7。六条都成立，先写会失败的用例再修。
+
+**审核合同的一处偏差。** 第 2、3 轮给 Codex 的“本轮重点”里概括了上一轮的意见（`review-r2.sh`、`review-r3.sh`），不合 codex-review 第 8 条（第 2 轮起只告诉它上一轮之后的修复提交是哪几个）。本轮起只列修复提交（`review-r4.sh`）。那两轮的意见照样逐条核实过，记录如上。
+
+| 编号 | 级别 | 问题 | 修复 |
+|---|---|---|---|
+| R4-F01 | 高 | `_coded` 只看直接父元素是不是 `td.code`：单元格里多包一层（`div.highlight`）的数字代码又被当成行号列，或旁边的 gutter 没去掉、读成表格 | `<pre>` 看它最近的单元格（不越过外层表格） |
+| R4-F02 | 高 | 找容器所在的行号列时没有清洗边界：隐藏的 `<pre>`、广告里的 `<pre>` 把外面只写着数字的 `no-gutters` 连同正文一起去掉 | 要删的容器不在行号列里；往上找到要删的祖先为止 |
+| R4-F03 | 高 | TeX 脚本不再被跳过以后，类名标着行号的公式本身会被当成行号列；包着公式的装饰元素也会（`_strings` 跳过脚本，只剩空白） | 公式（TeX 脚本、MathML）与里面有公式的元素不是行号列 |
+| R4-F04 | 高 | 第 3 轮的标记区间只认语言正则匹配得上的值：`language-{.line-numbers}`（markdown-it 照围栏信息串写出）的代码被当成装饰整段去掉 | 语言标记不论值（`LABELLED`），装饰与“说自己是代码”都用它 |
+| R4-F05 | 中 | `_named` 为每个类名把全部标记区间查一遍，平方级 | 类名与标记都按先后，一次走完；`r4-f05-timing.out`：16000 个类名从 1.94 秒降到 0.004 秒 |
+| R4-F06 | 中 | 用例没有守住“同一元素上只有标记落在的类名免于装饰判断” | 语言标记与复制按钮、行号同在一个元素上的 4 个用例 |
+
+后续待办（Codex 的 `follow_ups`）：页面元数据（title、meta）的查找也会读到 `<pre>` 里的同名元素。这是落地以前就有的行为（ADR-056 第 11 条），与 ADR-068 第 1 条“在它以前读页面的……都不进代码”的说法要另行核对，不在本轮改。
+
+提交：`ff4ba287`（ADR-068 第 1、2 条与 docs/29 第五十批）、`228e4b23`（`code.py`、`tests/unit/test_content_code.py`、`tests/unit/test_content_markdown.py`）、`2a0eebc8`（最近单元格的用例）。
+
+**复现。** 新用例（那时还没提交）对受审代码（`626e013f` 的 `backend/`，修复暂存在 stash，跑完还原；`r4-repro.sh`）：`reports/runtime/t046-land/r4-repro/before.out`，13 failed, 270 passed。11 个以断言失败；Markdown 的两个围栏以 `ValueError` 失败：代码块整个被当成装饰去掉，用例取唯一的代码块时解包落空，缺陷本身照样复现，但不是断言，F04 由下面的变异体再证一次。没有失败的：R4-F06 的 4 个（受审代码也对，它们守的是变异体“有标记的元素整个免于装饰判断”）。嵌套表格的那个用例（`2a0eebc8`）是复现以后加的，不在其中。
+
+**新用例**：
+- `test_code_wrapped_in_a_cell_classed_code_is_code`（3 个；第 3 个是嵌套表格，守“最近的单元格”，即下面的变异体“越过嵌套表格找 `code` 单元格”）；
+- `test_code_cleaning_drops_is_in_no_column_outside_what_it_drops`（2 个，连清洗记录一起核对）；
+- `test_a_formula_is_no_column_nor_what_holds_one`（4 个：行间 TeX、包着 TeX 的 `no-gutters`、MathML、包着行内 MathML 的元素）；
+- `test_a_label_no_language_reads_is_still_no_decoration`（3 个）与 Markdown 的两个围栏（`{.line-numbers}`、`{.python,linenos=true}`）；
+- `test_a_label_keeps_only_its_own_classes_from_decoration`（4 个）。
+
+**变异与检查。** `MUT=mutants-t046land-r4.py check.sh 2a0eebc8`：上一轮的 72 个（8 个按修复后的写法改了匹配的文字），加本轮 10 个：
+- 单元格只看直接父元素；越过嵌套表格找 `code` 单元格（F01，2 个）；
+- 要删的容器也找所在的行号列；越过要删的祖先找（F02，2 个）；
+- 公式也算行号列；里面的 TeX 脚本不算；MathML 不算；里面的 MathML 不算（F03，4 个）；
+- 语言标记只认语言正则匹配得上的值（F04）；
+- 有标记的元素整个免于装饰判断（F06）。
+
+R4-F05 是时间上的事，没有用例断言时间，也就没有变异体；计时见上。
+
+检查（`reports/runtime/t046-land/check-2a0eebc8/`，2026-12-20 10:41–11:16Z）：ruff、格式、mypy 通过；单元、合同与内容安全用例 3108 个通过；变异体 82 个全部以断言失败杀死，每个都跑满未变异时的 927 个用例（`ran=927/927`）；跑完树仍干净。
+
+**审核没有核对的。** Codex 的环境没有 Python 3.12、BeautifulSoup 与 Pydantic，markdown-it-py 是 3.0.0（锁定的是 4.3.0），它用简化的节点树对照；Markdown 路径的结论是它推断的，本机用锁定的 4.3.0 跑了上面的两个围栏用例。`reports/runtime` 在它的读取范围之外。
+
+原始结果的 SHA-256（`reports/runtime/t046-land/r4-hashes.txt`）：
+
+```
+7b94160d2e421cdeda89b8f2a02ab2379c020a1b83e83e09fe1d70d74506901c  check-2a0eebc8/exits.txt
+02eae0eec614f7dd9e5ec647c9e728a9b5668c203cb5bb4f7227070524c44795  check-2a0eebc8/format.out
+58e40d37aed3d5df277f5a0c0676b880ebdfb03384d4e35f8b6826e2172f4e80  check-2a0eebc8/format.result
+b03a086e2e1e079a833a409cc62418f9a4d6b7df7aaa553dbc4ddf6699075782  check-2a0eebc8/head.txt
+b415a341e887a07c82adb2de0cd2691cf0127d7c23d79016c6a63a7db9fd164c  check-2a0eebc8/mutants.log
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-2a0eebc8/mutants.out
+5b8fc6f5d487419c84622f9d0e5142d6e687378c7fd15eb58c790803a79348c3  check-2a0eebc8/mutants.result
+aa3f3fffc890fbcbb1d545ae3b1643de0f1d19181264830ef57f9f7f6e5a2ce4  check-2a0eebc8/mypy.out
+9fb99ba9ac10a3824a600083880d71aa2158f42d26d2b2fd794ada0aeb69fa9d  check-2a0eebc8/mypy.result
+82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18  check-2a0eebc8/ruff.out
+eba72d8cdefb462dd089849791664f847d12f39e6d64e31f71f1b9bec024ea1b  check-2a0eebc8/ruff.result
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-2a0eebc8/status-after.txt
+335302a00aabe701c4d9c98d3127bcea5be84172981917fe144c5c8fcaf0efee  check-2a0eebc8/tests.out
+c9aa4593fa37ba0f4365622729664b98b0b09127ffbd3b688a1e26c1957fa82d  check-2a0eebc8/tests.result
+24e8698af09ee3e6ccb31d2ec0564743798e7a61204105731576b7aefd027fdc  mutants-t046land-r4.py
+0b8e2b04aa6e197a3fb7fc87e19ba718b216e5c9a480073e50936a6956f1f82d  r4-repro.sh
+182e0f18a59ac3fb1c237398005d7beac66872f1e19d8fea3b0d7a5294d3fb98  r4-repro/before.out
+4d25007f46d4147a844d1289736f512f48b7bdb4d34e1e229a75993c123eb901  r4-repro/before.result
+4bf688674c9198d899a2d8c4e50926f8ea3c5a1b587ab3f9992ae18c24a7e4fb  r4-repro/exits.txt
+3de901392f23f6dd77c56c3b8b513966bce8e78bac65306cda669b3c5e9d141f  r4-repro/tree.txt
+34c4ac938c29ea073caecaa9933fed2f7789905dcf96b2283666544d461cd2d3  r4-f05-timing.py
+9bf844cc7753381990c7371739d8fca57f23e1b29d76f715645c47426264c19f  r4-f05-timing.out
+4cb16aede06108f702cc080d64a01dc4869b3477d7fb8d1b8b1eaf8c0608131a  review-r4.out
+b824156753c052eed4390249cafea4f55d676c4d33d9374b1e336fcccfd1e391  review-r4.sh
+02438d4afdabd174e2d358c8f411d3547ea9607ff932404185d1c8f66b74c7bb  review-r4/codex.log
+c13f4e25af299981c767cd85366c8b12668a2450d5cb77cee6bc97c7a09a52f6  review-r4/meta.txt
+00522aea32474d40e94d813c3aa69413ef2e03acbe971cc59192f9bdf3696419  review-r4/prompt.md
+ca749c30df360f478c5c5609a4e170697532b322607309b9e4f66a0170f2daf7  review-r4/review.json
+```
