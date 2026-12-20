@@ -480,6 +480,75 @@ def test_math_a_page_writes_as_a_script_stands_between_code_and_a_column(
     assert [(b["type"], b["text"]) for b in blocks(f"<article>{page}</article>")] == found
 
 
+@pytest.mark.parametrize(
+    ("page", "found"),
+    [
+        (
+            '<table><tr><td class="code"><div><pre class="line-numbers">42</pre><pre>x</pre></div></td></tr></table>',
+            [("code", "42"), ("code", "x")],
+        ),
+        (
+            '<table><tr><td class="gutter">1</td>'
+            '<td class="code"><div class="highlight"><pre class="line-numbers">42</pre></div></td></tr></table>',
+            [("code", "42")],
+        ),
+    ],
+)
+def test_code_wrapped_in_a_cell_classed_code_is_code(page: str, found: list[tuple[str, str]]) -> None:
+    """T046 review round 4 F01: a <pre> whose cell is classed code is code however it is wrapped in the cell (Pygments'
+    div.highlight): no column of the code beside it, and it takes the gutter cell beside its own."""
+    assert [(b["type"], b["text"]) for b in blocks(f"<article>{page}</article>")] == found
+
+
+@pytest.mark.parametrize(
+    ("pre", "rule", "locator"),
+    [
+        ('<pre aria-hidden="true">1</pre>', "hidden", "article > div > pre"),
+        ('<div class="ad"><pre>1</pre></div>', "advertising", "article > div > div"),
+    ],
+)
+def test_code_cleaning_drops_is_in_no_column_outside_what_it_drops(pre: str, rule: str, locator: str) -> None:
+    """T046 review round 4 F02: code that step 2 drops (hidden, or in an advert) is in no column outside what is
+    dropped: the text around it, numbers in a layout class, is read, and the drop recorded as before."""
+    found = extracted(f'<article><div class="no-gutters"><p>42</p>{pre}</div></article>')
+    assert [(b["type"], b["text"]) for b in found["blocks"]] == [("paragraph", "42")]
+    assert found["report"]["removed"] == [{"rule": rule, "locator": locator, "chars": 1}]
+
+
+@pytest.mark.parametrize(
+    ("before", "found"),
+    [
+        ('<script type="math/tex; mode=display" class="lineno">2</script>', [("math", "2"), ("code", "y")]),
+        (
+            '<div class="no-gutters"><script type="math/tex; mode=display">e=mc^2</script></div>',
+            [("math", "e=mc^2"), ("code", "y")],
+        ),
+        ('<math class="lineno" display="block"><mn>2</mn></math>', [("math", "2"), ("code", "y")]),
+        ('<div class="lineno"><math><mn>2</mn></math></div>', [("paragraph", "2"), ("code", "y")]),
+    ],
+)
+def test_a_formula_is_no_column_nor_what_holds_one(before: str, found: list[tuple[str, str]]) -> None:
+    """T046 review round 4 F03: math the page writes, as a TeX script or MathML, classed as line numbers or in an
+    element so classed, is a formula, not the column of the code after it."""
+    assert [(b["type"], b["text"]) for b in blocks(f"<article>{before}<pre>y</pre></article>")] == found
+
+
+@pytest.mark.parametrize("label", ["language-{.line-numbers}", "language-{.python,linenos=true}", "lang-{copy}"])
+def test_a_label_no_language_reads_is_still_no_decoration(label: str) -> None:
+    """T046 review round 4 F04: a class that labels a language set_code_language could not set (a Markdown fence's
+    info string, as written) is no decoration either: the code is kept, with no language."""
+    assert codes(f'<pre><code class="{label}">  f()\n</code></pre>') == [{"language": None, "code": "  f()"}]
+
+
+@pytest.mark.parametrize(
+    "named", ["brush: js copy-btn", "copy-btn brush: js", "toolbar:false;brush:js copy", "lineno language-js"]
+)
+def test_a_label_keeps_only_its_own_classes_from_decoration(named: str) -> None:
+    """T046 review round 4 F06: on one element, the classes a language label is in are kept from decoration, and no
+    other: a copy button or line numbers that also labels the language still goes."""
+    assert codes(f'<pre><span class="{named}">复制</span>x</pre>') == [{"language": "js", "code": "x"}]
+
+
 def test_whether_an_element_is_a_column_is_read_once(monkeypatch: pytest.MonkeyPatch) -> None:
     """T046 review round 3 F07: a gutter beside many containers is read once, not once for each (that was the square
     of the page's lines)."""

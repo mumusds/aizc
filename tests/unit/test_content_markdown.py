@@ -199,8 +199,18 @@ def test_a_footnote_s_definition_is_its_text_a_link_reference_still_a_link(
         ("````c++\n```\nnot closed\n````", "```\nnot closed", "c++"),
         ("    indented = 1\n      kept\n", "indented = 1\n  kept", None),
         ("```js\nunclosed", "unclosed", "js"),
+        ("```{.line-numbers}\n  f()\n```\n", "  f()", None),
+        ("```{.python,linenos=true}\n  f()\n```\n", "  f()", None),
     ],
-    ids=["info string", "tildes and HTML", "a fence in a fence", "indented", "closed by the end"],
+    ids=[
+        "info string",
+        "tildes and HTML",
+        "a fence in a fence",
+        "indented",
+        "closed by the end",
+        "an info string no language reads",
+        "one with a decoration word",
+    ],
 )
 def test_code_is_kept_as_written_but_for_blank_lines_before_and_space_after(
     markdown: str, raw: str, language: str | None
