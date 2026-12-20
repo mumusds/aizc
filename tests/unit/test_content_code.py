@@ -19,8 +19,17 @@ TUTORIAL = ROOT / "fixtures" / "code_blocks" / "tutorial_page.html"
 EXPECTED = json.loads((ROOT / "fixtures" / "code_blocks" / "tutorial_page.expected.json").read_text(encoding="utf-8"))
 
 
+def extracted(page: str) -> dict[str, Any]:
+    """The page as the product reads it. It must be read: an exception is this assertion's failure, its error chained
+    (the T046 landing: a step 0 that breaks the tree fails here as an assertion, not as an error of the run)."""
+    try:
+        return extracting.extract(page, "https://blog.example/post")
+    except Exception as error:
+        raise AssertionError(f"the page was not read: {error!r}") from error
+
+
 def blocks(page: str) -> list[Mapping[str, Any]]:
-    return list(canonical.walk(extracting.extract(page, "https://blog.example/post")["blocks"]))
+    return list(canonical.walk(extracted(page)["blocks"]))
 
 
 def codes(page: str) -> list[dict[str, Any]]:
@@ -67,10 +76,13 @@ def test_code_written_out_again_the_plain_way_reads_the_same(case: dict[str, Any
         ('<pre><span aria-hidden="true">$ </span>ls</pre>', "$ ls"),  # hidden from a screen reader, not the eye
         ("<pre><nav>a</nav>b<img src=t.gif width=1></pre>", "ab"),  # what cleaning drops
         ("<pre>扫码关注</pre>", "扫码关注"),  # a call to follow, kept as code, not folded
+        # a cell classed code with no <pre>: step 0 reads it before cleaning too (the T046 landing; one cell, a layout)
+        ('<table><tr><td class="code"><span class="ad">x</span> = 1</td></tr></table>', "x = 1"),
+        ('<table><tr><td class="code"><span aria-hidden="true">$ </span>ls</td></tr></table>', "$ ls"),
     ],
 )
 def test_cleaning_never_reaches_into_code(page: str, code: str) -> None:
-    found = extracting.extract(page, "https://blog.example/post")
+    found = extracted(page)
     assert [(b["type"], b["text"], b["attrs"]) for b in found["blocks"]] == [("code", code, {"raw_code": code})]
     assert found["report"]["removed"] == []
 
