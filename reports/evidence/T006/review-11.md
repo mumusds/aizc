@@ -249,3 +249,103 @@ d47d9b57e3bf45d6767931ecf28f283d7bca17000f0885b8a5f184e66012cc58  review-r1/code
 b4ace7b157e45661dd79da100599520057fba0d4fa71c62bdd0dc86ceb62983b  review-r1/codex-review-20261220T143017Z-r1.u60gFQ/prompt.md
 ed805d0f8272ad3fcd48e2c193bea4f31c93394377143e35ba7a009d9acc7939  review-r1/codex-review-20261220T143017Z-r1.u60gFQ/review.json
 ```
+
+
+## 移植分支的审核：第 2 轮（2026-12-20）
+
+`reports/runtime/t006s11-land/review-r2.sh ddeac16e`，基线 `e8fb99f0`，关注点只列第 1 轮以后的修复提交（规则 8）。模型 gpt-6.3-astra（推理 xhigh，取自 codex.log）。原始结果在 `reports/runtime/t006s11-land/review-r2/codex-review-20261220T172413Z-r2.zgHTgb/`。结论 changes_requested：7 高 7 中（高、中合计 14，第 1 轮 15），没有跟进项。审核自己写明它的探针用的是本地的 markdown-it-py 3.0.0，没能跑完整的 `content.markdown.blocks`；这里逐条用探针（`export.markdown` 写出，再用应用的读取器读回，锁定的 4.3.0）核实，14 条都成立：
+
+| 编号 | 级别 | 问题 | 核实 |
+|---|---|---|---|
+| R2-01 | 高 | 列表项、引用里的代码只按 `\n` 加前缀，单独的回车后面那一行没有前缀，围栏提前结束 | 成立：列表项里 `abc\rdef` 的代码，后面的项被吞进代码 |
+| R2-02 | 高 | 行首两个起止相同的删除写成 `~~~~a~~~~`，读成围栏，吞掉后面的段落 | 成立 |
+| R2-03 | 高 | 紧凑列表里，引用后的表格、两张 GFM 表格、HTML 表格后的代码连成一块 | 成立，三种都是 |
+| R2-04 | 高 | 项的文字后紧接 setext 标题，文字读进标题 | 成立 |
+| R2-05 | 高 | 只写文字的删除让前后两段拼出 `1.`、`23)`，读成有序列表 | 成立 |
+| R2-06 | 高 | `$x$` 后面紧接 ASCII 字母或数字，应用不读成公式；以数字开头、末尾反斜杠的 TeX 同样 | 成立 |
+| R2-07 | 高 | HTML 表格不写公式标记存着的 TeX | 成立：`a  b` 写成 `a b` |
+| R2-08 | 中 | 范围相同的链接总写在删除外面，读回顺序变了 | 成立 |
+| R2-09 | 中 | 代码块、公式块上的标记丢掉，ADR 没有说 | 成立（读代码） |
+| R2-10 | 中 | 判断 GFM 表格时逐段重读重叠的代码，平方级 | 成立（读代码，5000 字的格要读 1250 万字） |
+| R2-11 | 中 | 嵌套上限实际是 33 层；用例从常量推出预期 | 成立：32 个、33 个同范围的上标都写 33 层 |
+| R2-12 | 中 | 标题比较把回车换行当两个空格，标题写两遍 | 成立：`甲\r\n乙` 的标题与 `甲\n乙` 的一级标题 |
+| R2-13 | 中 | 能读回的说法没提读取器的界限：补上的标题、换行让正好在界限上的文档超限 | 成立：20,000 个块、200,000 个字符的代码，读回被拒 |
+| R2-14 | 中 | 接口用例删掉了 `format=markdown` 的合同断言 | 成立：合同去掉 `markdown` 时成功用例照样通过 |
+
+核实时另外发现两处，一并处理：
+- 起止不同的嵌套删除同样读错：`~~a~~b~~c~~` 读成并排的两个删除。所以 R2-02 的规则扩大成：删除里的删除（起点相同的也算），以及正好从前一个删除的终点开始的删除，都只写文字。
+- 只有一列、只有表头一行的 GFM 表格，应用的读取器读成一段文字；两列以上的、有表体的照样读成表格。导出照写 GFM：照 GFM 读的阅读器读得成表格。这一条写进 ADR-072 的代价。
+
+**修复**（`7692d248` ADR-072 就地修订、docs/29 第五十四批、MANIFEST；`edbfc27d` 代码与用例，`backend/app/content/export.py`、`tests/unit/test_content_export.py`、`tests/security/test_content_api.py`）：
+- R2-01：`_indented` 按 CommonMark 的三种换行分行，每行保留原来的换行，都加前缀。
+- R2-02：标记经 `_cut` 排好以后，`_apart` 去掉起点在前一个写出的删除里面、或正好在它终点上的删除，文字照留。
+- R2-03：紧凑的判断只算写出东西的块。相邻两块会连成一块时写成松散列表：两个引用；列表或表格后面的表格；HTML 表格后面的任何块。引用后面是表格时，引用以一行空的 `>` 结束，仍然紧凑。
+- R2-04：多行的一、二级标题（setext）不算能紧接文字；`_setext` 与 `_heading` 共用。
+- R2-05：行首的转义改在整行写好以后做（`_line_starts`）：标记的各段先拼起来，再看每一行的开头。代码片段、地址、TeX 里没有换行，所以写出的换行都是硬换行。
+- R2-06：公式成了一种片段，写的时候看后面：紧接的 ASCII 字母或数字写成字符引用（`&#116;`）。以数字开头的 TeX，以及末尾奇数个反斜杠的 TeX，只写文字。
+- R2-07：HTML 表格的公式写 `$…$`：TeX 照 Markdown 的取法，按 HTML 转义，有 `$` 或换行时只写文字。
+- R2-08：范围相同的标记照原来的先后里外嵌套，只有代码放在最里面。
+- R2-09：文字公式带上它的标记写成段落。代码块与 TeX 公式块上的标记写不出，列入 ADR-072 的代价。用例用抽取器的输入（包住 `<pre>` 的链接与删除）。
+- R2-10：每段代码的范围在格里换行的位置中二分查找，不再切片重读。
+- R2-11：深度从 0 起，到 32 就停（`>=`）。用例写死 31、32、33、1000 层的预期（31、32、32、32），Markdown 与 HTML 表格都测。
+- R2-12：比较与文档标题都用 `NEWLINE`，回车换行算一个空格。单行标题的回车换行折成一个空格时，标记跟着移位（`_one_line`）。
+- R2-13：ADR-072 第 6 条写明读回受读取器的界限（ADR-056 第 12 条），代价里也写。用例测界限上与少一个的两种：19,999 个块补上标题后读回 20,000 个，20,000 个块被拒；199,999 个字符的代码读回 200,000 个，200,000 个被拒。这条只改说法与用例，不改代码。
+- R2-14：成功用例先断言合同接受请求里的每个查询参数（`format=markdown`，给了 `version_id` 时也算）。
+
+**复现**（`reports/runtime/t006s11-land/r2-repro.sh edbfc27d`：用例照 `edbfc27d`，`backend/app/content/export.py` 退回 `7692d248` 时的样子，跑完还原，树干净）：`r2-repro/before.out` 23 failed, 93 passed，23 个都以断言失败：R2-01（列表项与引用里代码的单独回车）、R2-02 与另外发现的那一处（4 个：行首同范围的删除、相接的删除、删除里的删除两种）、R2-03 与 R2-04（2 个：引用后接表格的项读回、会连成一块的各种相邻块与 setext 标题）、R2-05（2 个：两段拼出的序号、写出的行首）、R2-06（2 个）、R2-07、R2-08（2 个：链接与删除的里外读回、范围相同的标记）、R2-09、R2-10（5000 字的格读了 12,507,502 个字，上限 20,000）、R2-11（33 层与 1000 层的两个；31、32 层原来就对）、R2-12（5 个：4 种回车换行的标题比较、单行标题跨回车换行的标记）。通过的 93 个里有 R2-13 与 R2-14 的用例：R2-13 只改说法，界限上的行为原来就如此；R2-14 是用例缺口，接口原来就对，由合同变异体证明。修复以后先跑了导出与内容接口的全部用例（`r2-after/`）：116 个通过。
+
+**变异**（`reports/runtime/t006s11-land/mutants-t006s11land-r2.py`，136 个；由 `s11mkr2.py` 从第 1 轮的脚本生成，生成后逐个核对过匹配的文字只出现一次、改动以后能编译）：
+- 第 1 轮的 101 个：79 个照旧；22 个按重写的代码改了匹配的文字，去掉的规则不变。行首转义的三个改成针对 `_line_starts`：只看第一行；不转义；按片段转义，也就是 R2-05 以前的写法。
+- 第 2 轮每条至少一个（R2-13 不改代码，没有），共 35 个。R2-14 的一个从合同里删掉 `format` 的 `markdown`。
+
+判定同前：同样的用例全部跑完，以断言失败才算杀死；超时是 ERROR，别的都是 INCONCLUSIVE。
+
+**第一次检查**（`MUT=mutants-t006s11land-r2.py check.sh edbfc27d`，`reports/runtime/t006s11-land/check-edbfc27d/`，2026-12-20 19:34–20:01Z），每项都在有内存上限的作用域里，没有 OOM，开始与结束时树干净：ruff、格式、mypy 通过；单元、合同与内容安全用例 3156 个通过（`-W error`）。变异体 136 个中 135 个以断言失败杀死（129 个跑完导出的单元用例与 getContent 的 Markdown 用例共 83 个，7 个跑完 getContent 的 37 个用例）。存活的是 R2-14 的合同变异体，原因在变异体脚本：它从 `contracts/openapi.yaml` 删掉 `markdown`，而用例读的是由它生成的 `contracts/openapi.json`（`tests/conftest.py`；两份由 `scripts/gen_docs.py --check` 保持一致），改了一个用例不读的文件，没有测到什么。改正变异体，改在 JSON 上（`mutants-t006s11land-r2s.py`：第 2 轮的脚本只留这一个，判定不变），树没有改动，单独再跑。
+
+**第二次检查**（`reports/runtime/t006s11-land/check-r2s.sh`，`check-r2s-edbfc27d/`，2026-12-20 20:51–20:52Z，树没有改动，只跑这一个变异体）：改正的变异体以断言失败杀死，跑完 83 个用例：getContent 的 Markdown 用例 4 个参数都在 R2-14 加的断言上失败，合同不再收这次请求带的 `format=markdown`（`['format'] == []`）。开始与结束时树干净，没有 OOM。其余 135 个在第一次检查里已经以断言失败杀死。
+
+**审核没有核对的。** Codex 按只读限制没有跑用例；`reports/runtime` 在它的读取范围之外。上面的检查在本机跑过。
+
+原始结果的 SHA-256（`reports/runtime/t006s11-land/r2-hashes.txt`）：
+
+```
+5ad2e618b0b0b96cf5f70b757059edc3b5088a802043d2bb443745cc79368549  check-edbfc27d/exits.txt
+c7a0bcb17dd5241a1dbb2b254c0354df368df4aaa0047285c2c961a709803a57  check-edbfc27d/format.out
+b99e2a554b49784cbc251ac968925214bb8974b8da41f6a4b591f945eaaea54b  check-edbfc27d/format.result
+6cec585c81bd94188b0f10ec50becfa172fec14c4503e7f28b1094cbbb005360  check-edbfc27d/head.txt
+f532f9fe4480be5539372b3a7cdcf4b719e70657decb6aa97840f56dcc292b4a  check-edbfc27d/mutants.log
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-edbfc27d/mutants.out
+46a221100bd6cf10b722ea5731f51b3b01aa47c50d99bea5e5ba8d5ed457e81e  check-edbfc27d/mutants.result
+a4be80670a49e40967d7663defa16bbef3d09cd6a5dbd3e7d61ae68cbaf7a2e4  check-edbfc27d/mypy.out
+a8b33b714d53188ac044d14a9d17ed88423a8e12c2e1f8b929f7b1bed78aab39  check-edbfc27d/mypy.result
+82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18  check-edbfc27d/ruff.out
+f21eacccf9152902ac9be6da0f791592ca6c5d8835053dba5c9660c77b370e7e  check-edbfc27d/ruff.result
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-edbfc27d/status-after.txt
+5e5c36cb4ec6fdae96fe5b7ff82bec244d935fbf028d9b4049e68cb4de355d21  check-edbfc27d/tests.out
+b8adface14a057197524b8694d9d845fec2447c97de62848aa4fb672996a7087  check-edbfc27d/tests.result
+a95ccfcb10429b359ee5aa88235d079019f1c0b407d00d83147a135870ae0e5e  check-r2s-edbfc27d/exits.txt
+ffb46bcd016add1069b32cad9529efe8863ba27411a0d516a530354a5b51cd05  check-r2s-edbfc27d/head.txt
+6d9770d2ef2ac8e5bbc8d8645f34696d9804b5682e1a9053e1903271648b5a87  check-r2s-edbfc27d/mutants.log
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-r2s-edbfc27d/mutants.out
+5fbf9033b227e40b0ed4654282ca9aa37df4afd143a980029e317512730e2a54  check-r2s-edbfc27d/mutants.result
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-r2s-edbfc27d/status-after.txt
+f20baf8c7103ecbdbc9177b66fa6421842c15a097b42ae489b21a63ae603df12  r2-after/after.out
+576e8df4a81182f0efca477b7e36ea8df33324a1e9f093e330773a2a45f718fe  r2-after/after.result
+7da510744cd73856efa4fdf894b22e6cffbef0e96e4410b8ec5a6018fe57f76b  r2-after/exits.txt
+e4850f033fb5e3f5c7f487919b554ea446ea25cac737ac4c1330f314d665d852  r2-repro/before.out
+9df4e416f4ba6085dc9d33c727a861304fd927a2efe7af3cd6e37e8907977212  r2-repro/before.result
+ced5f0a957179bbd0f4ebdf7603bcc0c5a5ab25759c4fabfd9cdfe8f7e242512  r2-repro/exits.txt
+f2aece0f44c686edcb76a41c0dc035a120d04241cb0f3f53f576fb9cb49c911c  r2-repro/tree.txt
+57796a90f1014dbd6d6915e605e998b6f36418c547f187e48fc6082c414e12a2  review-r2/codex-review-20261220T172413Z-r2.zgHTgb/codex.log
+cbf53b798783bd28d4ce04e0a7aec789cb62cbf750aa922bd173fd72f7dedb01  review-r2/codex-review-20261220T172413Z-r2.zgHTgb/meta.txt
+ff881070ae71d49be29b924fe7193b8b50f164da3b75e3eb5cdf7c4393af3f7f  review-r2/codex-review-20261220T172413Z-r2.zgHTgb/prompt.md
+a8149c4d2016f98b241ba0c93583d22f72974e106af977303c8d7e3640e620ef  review-r2/codex-review-20261220T172413Z-r2.zgHTgb/review.json
+09dec57f580a9b7c8186a0d2bbb373734f493226478d9961d0194c8843a79ab6  mutants-t006s11land-r2.py
+777021917cf8212b5ce311b78014c3ee4b84a74cb84788c810fc2eb4cda858a9  mutants-t006s11land-r2s.py
+5cf0940e37e9c20ad90144c77d5c099d1a49116a4bad66fb52305ea82142b620  r2-repro.sh
+7b88ece7501ce10a326074682b0e2e85bcec4a10f052428b9fea5f8e4706b017  r2-repro.log
+db99a627da5065fd6661f001e3e36087d96633ccf03a2dc477cdf52628918281  check.sh
+ce51acea723c6c43de8b26b0eb9008180ff7d94b6fd92177ef244b2890917ff4  check-r2s.sh
+f26f92426acaa70cd1a95e78675158f7925d580dc9921b86a90a7f7c9e00994f  review-r2.sh
+05d19000ceaae5e1922973d57f62a3d9d98439478690d023b3d1fae73bc47eb9  review-r2.out
+```
