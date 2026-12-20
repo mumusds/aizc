@@ -242,3 +242,101 @@ cf75f12aeda280c8cb1fbbfb72ae138d6a83275a4eeb0e87a401557fc4d6e365  review-r1/code
 7909d6fd8a7c5bb5d475419716d235ce68f0477e7e487d31d7af8b961a423d30  review-r1/prompt.md
 df9686b4f589ae26cee77b702cb8e34c9b909bac8a15aa52799bbba478aae0d7  review-r1/review.json
 ```
+
+
+## 落地分支审核第 2 轮（2026-12-20）
+
+Codex（`gpt-6.3-astra`，xhigh，读自 `codex.log`）审第 1 轮的修复 `dd49825e`、`5e969ac0`、`96687027`、`cfccc034` 与记录 `377254ba`：3 高 6 中，没有低级（第 1 轮 12 条高、中，这一轮 9 条）。九条都成立。F01–F06 先写会失败的用例再修；F07–F09 是用例缺口，原来的代码是对的，用例由变异体证明能分辨。
+
+| 编号 | 级别 | 问题 | 修复 |
+|---|---|---|---|
+| F01 | 高 | 撤销不动已失败到底的图片任务，管理员在撤销以后重试它，它照样抓取、计数，还可能给回收站里的资源写新版本 | 尝试一开始就看所属存入：已撤销时什么也不做，任务成功 |
+| F02 | 高 | 图片写回先锁资源、写完才锁任务的行；撤销先锁存入与全部任务、再锁资源，两边互等 | `jobs.JobType.first`：结束任务的事务一开始先锁所属存入的行（`FOR SHARE`），与撤销同一个顺序 |
+| F03 | 高 | 结构任务没有写回就结束时（没有模型、预算用完、最后一次尝试没有回答或抛错），先锁住自己的行，排图片任务时引用存入要等撤销，撤销在等这个任务的行 | 同上：结构任务也登记 `first`，无论怎样结束都先锁存入；回收进程也先锁（等待有 `REAP_LOCK_TIMEOUT` 的上限） |
+| F04 | 中 | 写回只读一次结构任务的状态，读过以后管理员还能重试失败的结构任务 | 写回在锁资源以前，先锁这份资源可能还在进行或被重试的结构任务的行（失败的也锁），持有到提交；锁到资源以后再读一次状态 |
+| F05 | 中 | 计数事务的 `lock_timeout` 只在进入时设一次，两次等待各自不超过它、合起来超过时照样计数 | 每一次等锁以前按那时还剩的时间重设上限 |
+| F06 | 中 | 计数事务只看数据库里的租约；心跳先放弃时照样计数、建连接 | 计数事务提交以前在任务行的锁下也看心跳；计数以后、请求以前再看一次 |
+| F07 | 中 | 结构任务重试的用例只测了排着的，没有运行中、等再试、等连接器的 | 三种状态，各在图片任务开始以前与抓取期间 |
+| F08 | 中 | “不写”的用例分不出写回抛错（任务改为再试）与正常结束 | 两个总额用例与计数超时用例断言任务成功、没有错误码；计数超时用例前面先收下一张图片，写回照样保留它 |
+| F09 | 中 | 视频用例的站点一次发出整份 PNG，分不出读了正文再丢掉的实现；没有核对请求顺序 | 新用例：站点只发回复头与正文开头，之后等抓取器继续读或断开，断言它在正文放出以前就断开；直达与重定向各自的请求顺序 |
+
+提交：`f5cdf7bc`（ADR-070 第 1–3 条、验收与代价，docs/29 第五十二批），`e1047606`（`jobs.py`、`imaging.py`、`structuring.py`、`tests/security/test_images_job.py`），`5d0800b5`（存活变异体的用例，见下面的检查）。
+
+**没有照做的建议。** F01 的建议里还有“写回时也在存入锁下复核”。没有加：所属存入撤销时，运行中的图片任务一起撤销、租约清空，写回的最后一步因此作废；撤销又在锁存入的行时等写回提交（第 1 条的顺序）。写回看到“已撤销、任务仍在运行”的情形不会出现，加了也没有用例能走到。
+
+**`jobs.py` 的改动。** `JobType.first` 只在结束任务的事务里取（`complete`、`fail`、`block` 经 `_write_then`，`fail` 原来不带写回时直接锁任务行的那条路也改走它；回收进程在 `REAP_LOCK_TIMEOUT` 之内取）。心跳（`renew`）不取，`_holding` 只剩心跳用。结构任务的写回原来在 `_noted` 里自己锁存入，现在由 `first` 统一取，`_noted` 只锁任务行。
+
+**复现**（`reports/runtime/t006s9-land/r2-repro/`，`imaging.py`、`jobs.py`、`structuring.py` 取 `f5cdf7bc` 时的样子，跑完还原，树干净）：`before.out` 12 failed, 14 passed，12 个都以断言失败：F01 两个（又请求了一次 `/p.png`）、F02（写回没有等存入的行）、F03 五个（结构任务的四种结束与回收进程都没有先取存入的行）、F04（管理员的重试没有等写回）、F05（两次等待合起来超过时限照样计数）、F06 两个（心跳放弃以后照样计数、照样请求）。通过的 14 个是 F07–F09 的用例与沿用的撤销用例：原来的代码就是对的，它们补的是用例缺口，由下面的变异体证明能分辨。
+
+**新用例与改写的用例**（`tests/security/test_images_job.py`）：
+- `test_an_images_job_of_a_cancelled_save_an_administrator_retries_does_nothing`（2 个：能删除与只能存入的调用方；F01）：一次存两篇，第一篇的图片任务因存储不可用、唯一一次尝试用完而失败到底，撤销，管理员重试它；不再请求、不计数、不存、版本数不变，资源照撤销以后的样子（能删除的调用方撤销时进了回收站），任务成功；
+- `test_the_images_write_back_takes_its_save_s_row_first_as_a_cancel_does`（F02）：抓图期间另一个事务锁住存入的行，写回等它；那时任务的行与资源都能不等待地锁到（`SKIP LOCKED`）；撤销提交以后写回作废；
+- `test_a_structure_job_s_end_takes_its_save_s_row_first_as_a_cancel_does`（4 个：没有模型、预算用完、最后一次尝试没有回答、最后一次尝试抛错；F03），`test_the_reaper_takes_a_structure_job_s_save_s_row_first`（F03，回收的锁等待上限在用例里放宽到 10 秒，让等待看得到）；
+- `test_images_write_nothing_while_the_retried_structure_job_is_under_way`（6 个：运行中、等再试、等连接器，各在开始以前与抓取期间；F07）；
+- `test_an_administrator_s_retry_of_the_structure_job_waits_for_the_images_write_back`（F04）：写回存图片时管理员重试结构任务，重试等写回提交，等的时候结构任务仍是失败；之后结构任务不问模型、不写版本；
+- `test_the_count_s_two_waits_together_are_within_fetch_time`（F05），`test_a_lease_given_up_while_the_count_waits_counts_nothing`、`test_a_lease_given_up_as_the_count_commits_asks_for_nothing`（F06）；
+- `test_a_video_s_body_is_not_read`（3 个：直达、重定向、视频网站的页面；F09）；原来一次发出整份 PNG 的视频用例保留；
+- 两个总额用例与 `test_a_count_that_waits_past_fetch_time_counts_and_asks_nothing` 断言任务成功、没有错误码，后者前面先收下一张图片（F08）；
+- 撤销的两个用例共用 `two_pages_one_failed`。
+
+**变异。** `reports/runtime/t006s9-land/mutants-t006s9land-r2.py`：第 1 轮的 63 个（6 个按这一轮改写的地方改了匹配的文字，去掉的规则不变：时限、两张之间的心跳、计数、计数事务的租约、计数的等待上限），加本轮 16 个，每条修复至少一个：撤销的存入照样抓（F01）；图片任务、结构任务不登记 `first`，结束任务的事务不先取，回收不先取（F02、F03）；不锁结构任务的行、不锁失败的、只读不锁（F04）；两次等待共用一个上限（F05）；计数事务不看心跳、计数以后不看心跳（F06）；只等排着的结构任务，运行中、等再试、等连接器的各去掉一个（F07）；计数等锁超时照样抛出（F08）；读了视频正文再按类型丢掉（F09）。检查脚本 `check-r2.sh` 比原来多跑任务队列、撤销、抓取网页与探测的用例（`jobs.py` 改了）。
+
+**第一次检查**（`reports/runtime/t006s9-land/check-e1047606/`，2026-12-20 14:30–16:23Z），每项都在有内存上限的作用域里，没有 OOM，开始与结束时树干净：ruff、格式、mypy 通过；3523 个用例通过（`-W error`）；变异体 79 个中 78 个以断言失败杀死，每个都跑完 74 个用例；“第 9 片：两张之间不看心跳”存活。原因：本轮 F06 让计数事务在任务行的锁下也看心跳，心跳已放弃就回滚；去掉两张之间那一次以后，下一张的计数照样开始、随即回滚，提交的计数、请求与写出的东西都和原来一样，用例只核对这些，分不出来。差别在于失租的任务还去等、去锁工作区的计数行与任务行（最多等到 `FETCH_TIME` 用完）。规则本身没有错，补用例、不改产品代码（`5d0800b5`）：失租的用例在引擎上挂 `before_cursor_execute`，断言心跳放弃以后没有执行任何读写 `usage_counters` 的语句。
+
+修复以后先跑了图片任务的用例（`r2-after/`）：74 个通过。
+
+**第二次检查**（`check-5d0800b5/`，2026-12-20 16:43–16:47Z，只改了用例，所以只跑这些项）：ruff、格式、mypy 通过；图片任务的 74 个用例通过；那个存活的变异体（`mutants-t006s9land-r2s.py`：第 2 轮的脚本只留这一个，判定不变）以断言失败杀死：心跳放弃以后执行了 `INSERT INTO usage_counters …`。开始与结束时树干净。其余 78 个在第一次检查里已经以断言失败杀死，那些用例没有改。
+
+**审核没有核对的。** Codex 按只读限制没有跑用例、数据库与本地站点；`reports/runtime` 在它的读取范围之外。上面的检查在本机跑过。
+
+原始结果的 SHA-256（`reports/runtime/t006s9-land/r2-hashes.txt`）：
+
+```
+c1473c4f58b968f53e07a8bfc1dbdf64f35f21451c12d386a070a36c95654db8  check-e1047606/exits.txt
+02eae0eec614f7dd9e5ec647c9e728a9b5668c203cb5bb4f7227070524c44795  check-e1047606/format.out
+16365648629f02805178db3636948f49fd6d0f176ad0e92c09fe6697041a29c7  check-e1047606/format.result
+009ef2e4e05c69859014154e0ee37d08ec7363a02ecb7444f6546089f9248723  check-e1047606/head.txt
+9e2ace69e212171411231990fa10b114dd2e28243e5f520668e0ed71d62b7e36  check-e1047606/mutants.log
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-e1047606/mutants.out
+dd9fea042abb950c19da897fabbef5689d7fae7ac6a72d85820d6d87a8b97f41  check-e1047606/mutants.result
+aa3f3fffc890fbcbb1d545ae3b1643de0f1d19181264830ef57f9f7f6e5a2ce4  check-e1047606/mypy.out
+cc6e1fc4244f722f923cb62c658a2b930531965c3ed1cb95c5bd652f3136c436  check-e1047606/mypy.result
+82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18  check-e1047606/ruff.out
+04394a4a1fe74da80bf7437b70154c3c4980c9eae53e1687ebecc0f9696d36df  check-e1047606/ruff.result
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-e1047606/status-after.txt
+cda372b49066114df2010f4e8c2c8c7d49fc9cd1f12b29fca007bff51c645d21  check-e1047606/tests.out
+c896f1748109d1a9d3ab3239930046a0db49ae8acff44ec565dc06da04b08690  check-e1047606/tests.result
+2fc413d17deae6e3545550746693e103ae684878fda3f7126c24c639a066b6e4  check-5d0800b5/exits.txt
+02eae0eec614f7dd9e5ec647c9e728a9b5668c203cb5bb4f7227070524c44795  check-5d0800b5/format.out
+2f87c44019054661e5f687575d73b0dc9ecc3670f6b7ec3d7c6475ec0eec148f  check-5d0800b5/format.result
+c840fa23bb5b13ddd87d7174de063df7f547588504e46d74999ce4506cabdffe  check-5d0800b5/head.txt
+8c8d153d3b12da47979ac5a27ce5dcc241fd36daa216028b91a713504316c81b  check-5d0800b5/mutants.log
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-5d0800b5/mutants.out
+e8e541de8a7d9854295035578f516f11ba24c4fbebccd5767355605b71437f92  check-5d0800b5/mutants.result
+aa3f3fffc890fbcbb1d545ae3b1643de0f1d19181264830ef57f9f7f6e5a2ce4  check-5d0800b5/mypy.out
+5a6f9f23450d3e29c2084235066de947983a2922130d1f64f231c05b7fa4ed83  check-5d0800b5/mypy.result
+82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18  check-5d0800b5/ruff.out
+0eec07912525d687f28724b4842e4002da34fb4f3c64732a0eced51cc5e9d6b0  check-5d0800b5/ruff.result
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-5d0800b5/status-after.txt
+8cc3d8012653194d6fcf061288ce2b70e917da67d2f80a5f074adef5728bde91  check-5d0800b5/tests.out
+abe4debf7d0346c38bf9514d0a2224c3f90c8a9dbd490f726465985cbd0e9055  check-5d0800b5/tests.result
+252a7e52842452ea80cd1a529d6eebc093ffa62fd815748b578d4dbcfb9bb6e2  r2-repro/before.out
+f43c83abee0d5f325687fa6552523c96a53f93b9cb3d64c4d5fbcf702060fc57  r2-repro/before.result
+5740efc0c4eafa6b4892e72d285d4c3c9df1728664e00cf7e0317722814a2de6  r2-repro/exits.txt
+3bbb47138e23e79fac8603eae357794349d1dbe7d0467d4553b4c43609b95349  r2-repro/tree.txt
+b8a6360b0a1dc9f98c6ce0d46e81d383f1d8007363e51c752da22bbcb28f932d  r2-after/after.out
+18f69a16ddef9abfb5db3aa3d89e50e07c6240a4a1d74bdf06360f0d559c4bb1  r2-after/after.result
+59bbf09ef7479e96a030d21c3f1fb2efc4d4f44bb3f8a864f7275999ec87f899  r2-after/exits.txt
+7d2cb799148f842fb0d37f7fe447c75a487b3549be2ba57b379e4acfc23bc3d0  mutants-t006s9land-r2.py
+7cee509a7042afbbc49d646f80e41987bcbc226c6f1aece9e930e69ecb3e1862  mutants-t006s9land-r2s.py
+0748a3b7349afd4d930494e6ca301f42fcac881cb5ec9745d7f7aa184e7d8abe  r2-repro.sh
+7b88ece7501ce10a326074682b0e2e85bcec4a10f052428b9fea5f8e4706b017  r2-repro.log
+f18211b3fb55158c1fa41af905e2cd7fe287a1fee7be96ecb3d1878dab008b2e  check-r2.sh
+70f9289fc843bd7a8a5406eaa4f45fd5a76358d5a0460245cc5d42aee82c0070  check-survivor.sh
+1cc2a2e6feb90e9ac277775e48740d68bf1ed3c1671f015ad885be20efcc064c  review-r2.out
+8b18e84787803faa36ee599589c593c85585805b44fb4204edf67aefc25321c2  review-r2.sh
+eda78fd720abc84a19b2c1c6320341a7bf5f226512de17474483408fd1284a59  review-r2/codex.log
+14c34380fc092b3c0b2713b82524d0c7f8d2222c9098f8f5fbb47b3971b2eb36  review-r2/meta.txt
+856409b03d8416010ea1dca103bf635321129bc740496cb7f1d9898af5971cbf  review-r2/prompt.md
+68e068d6f1f402410f924b4e7fb0fee48338059bc9743a4ddfe4e8de135b05ac  review-r2/review.json
+```
