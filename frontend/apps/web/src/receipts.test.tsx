@@ -7619,13 +7619,23 @@ test('ADR-086 G2 harness (fix unit round 3 R3-F02): a Request held past RUNAWAY 
   loop.runaway = false;
 });
 
-test('ADR-086 G2 harness (closing check C01): a case’s own fetch that holds each request unanswered: each counted as it is asked; past RUNAWAY, held before it reaches that fetch', async (t) => {
-  await home(t);
+test('ADR-086 G2 harness (closing check C01; C01/C02 unit round 1 F01-F03): a case’s own fetch that holds each request unanswered: each counted, from the page’s first, before it reaches that fetch; past RUNAWAY none reaches it, a millisecond on neither', async (t) => {
+  let opened = 0; // the page's own requests as it opened, seen apart from the harness's count (F01)
+  const page = await home(t, {
+    seen: () => {
+      opened += 1;
+    },
+  });
   const loop = loops.at(-1);
   assert.ok(loop, 'the page’s');
-  let reached = 0; // the requests that reached the case's fetch
+  // the clock not moved since the page opened: its own are this millisecond's, the count's start, taken before the
+  // case's fetch is put in front (F01)
+  const n = opened;
+  assert.ok(n > 0, 'the page asked as it opened');
+  assert.equal(loop.n, n, 'the page’s own counted');
+  const counts: number[] = []; // the count as each request reached the case's fetch (F02)
   const front = ((_input: string | URL | Request, init?: RequestInit) => {
-    reached += 1;
+    counts.push(loop.n);
     return new Promise<Response>((_, reject) =>
       init?.signal?.addEventListener('abort', () => reject(new DOMException('given up', 'AbortError'))),
     );
@@ -7634,25 +7644,40 @@ test('ADR-086 G2 harness (closing check C01): a case’s own fetch that holds ea
   const giving = new AbortController();
   t.after(() => giving.abort()); // what the case's fetch holds given up, whatever fails
   const ask = () => standing(fetch('/api/v1/search', { method: 'POST', body: '{}', signal: giving.signal }));
-  const n = loop.at === Date.now() ? loop.n : 0; // the requests in this millisecond so far
   const first = ask();
-  assert.deepEqual([loop.n, reached], [n + 1, 1], 'counted as it was asked, before any answer');
+  assert.deepEqual(
+    [loop.n, counts],
+    [n + 1, [n + 1]],
+    'counted as it was asked, before it reached the case’s fetch, before any answer',
+  );
   const upTo = Array.from({ length: RUNAWAY - n - 1 }, ask);
   assert.deepEqual(
-    [loop.n, loop.runaway, reached],
-    [RUNAWAY, false, RUNAWAY - n],
-    'RUNAWAY, each in front, unanswered',
+    [loop.n, loop.runaway, counts],
+    [RUNAWAY, false, Array.from({ length: RUNAWAY - n }, (_, i) => n + 1 + i)],
+    'RUNAWAY, each counted before it reached the case’s fetch, unanswered',
   );
   const next = ask();
   await settle();
   assert.deepEqual(
-    [first(), upTo.filter((one) => one() === 'held').length, next(), loop.runaway, reached],
+    [first(), upTo.filter((one) => one() === 'held').length, next(), loop.runaway, counts.length],
     ['held', upTo.length, 'held', true, RUNAWAY - n],
     'the next one held, never reaching the case’s fetch',
   );
+  await assert.rejects(page.later(1), { code: 'ERR_ASSERTION' }, 'the clock moved: an assertion fails');
+  const onwards = ask(); // a millisecond on (F03)
+  await settle();
+  assert.deepEqual(
+    [onwards(), loop.runaway, counts.length],
+    ['held', true, RUNAWAY - n],
+    'a millisecond on, still held, never reaching the case’s fetch',
+  );
   giving.abort();
   await settle();
-  assert.deepEqual([first(), next()], ['AbortError', 'AbortError'], 'each given up as its signal aborts');
+  assert.deepEqual(
+    [first(), next(), onwards()],
+    ['AbortError', 'AbortError', 'AbortError'],
+    'each given up as its signal aborts',
+  );
   loop.runaway = false;
 });
 
