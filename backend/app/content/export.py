@@ -32,9 +32,9 @@ document's size:
 - Tables: GFM when every cell is one (no span) and its code fits a GFM cell (no line break in it, no white space at
   the cell's edges): each row as long as it is; a header row from the first row when it is all header cells, else an
   empty one; a pipe escaped, a line break as <br> (docs/17). Any other table as a safe HTML table (docs/10 section 2):
-  its spans as attributes, its text escaped, its marks as code, a, del, sup and sub, code with a line break in it as
-  pre (its line breaks as character references, so that the table stays one HTML block). Its caption a paragraph
-  before it.
+  its spans as attributes, its text escaped, its marks as code, a, del, sup and sub (nested and cut as text's), code
+  with a line break in it as pre (its line breaks as character references, so that the table stays one HTML block).
+  Its caption a paragraph before it.
 - Images: an archived one points at its original (getAsset's path); a missing one at its address when http(s), else
   its alt text alone; an excluded one is left out. Its caption, then its text (read from the image), each a paragraph
   after it.
@@ -325,8 +325,7 @@ def _html(rows: list[list[Block]]) -> str:
             spans = "".join(f' {name}="{value}"' for name in ("colspan", "rowspan")
                             if isinstance(value := each.get(name), int) and value > 1)  # fmt: skip
             text = str(each.get("text", ""))
-            marks = _valid(each.get("marks"), 0, len(text))
-            marks.sort(key=lambda mark: (mark["start"], -mark["end"], mark.get("type") != "link"))
+            marks = _cut(_valid(each.get("marks"), 0, len(text)))  # as text's: code cut where a link is
             cells.append(f"<{tag}{spans}>{_html_marked(text, 0, len(text), marks, False, 0)}</{tag}>")
         lines.append("<tr>" + "".join(cells) + "</tr>")
     return "\n".join([*lines, "</table>"])

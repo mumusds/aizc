@@ -311,6 +311,13 @@ def test_a_table_gfm_cannot_hold_is_a_safe_html_table_one_block_whatever_its_spa
         "<td><pre><code>  f()&#13;&#10;</code></pre></td>"
         '<td>&lt;a&gt;<a href="https://e.org/?a=1&amp;b=&quot;2&quot;">&amp;<del>链</del></a></td></tr>\n</table>\n'
     )
+    cut = [[{"text": "a b c", "header": False, "colspan": 2,
+             "marks": [{"type": "code", "start": 0, "end": 5},
+                       {"type": "link", "start": 2, "end": 3, "href": "https://e.org"}]}]]  # fmt: skip
+    assert written(block("table", "", cells=cut)) == (  # R1-09: code cut where a link begins or ends in it
+        '# T\n\n<table>\n<tr><td colspan="2"><code>a </code><a href="https://e.org"><code>b</code></a>'
+        "<code> c</code></td></tr>\n</table>\n"
+    )
     wide = [[{"text": "大", "header": False, "colspan": 1000, "rowspan": 65534}], *([] for _ in range(19999))]
     shown = written(block("table", "大", cells=wide))
     assert shown.startswith('# T\n\n<table>\n<tr><td colspan="1000" rowspan="65534">大</td></tr>\n<tr></tr>\n')
