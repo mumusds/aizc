@@ -1918,3 +1918,44 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
 - **变更测试。** 去掉上面每一条规则，都有测试失败。
 
 **影响的文件。** `backend/app/extracting.py`（新，抽取任务）、`backend/app/fetching.py`（排任务，项留着）、`backend/app/pipeline.py`（`lock_save` 给出存入）、`backend/app/api/ingestions.py`（回执与撤销跟随抽取任务）、`backend/app/content/page.py` 与 `child.py`（`WARC-Date`）、`backend/app/content/extract.py`（U+0000）、`backend/app/content/sandbox.py`（嵌套过深的回答）、`backend/app/cli.py`、`tests/conftest.py`、`tests/e2e/backend.py`、测试（`tests/security/test_extract_job.py` 新，`test_fetch_job.py`、`test_refresh_api.py` 与别的跑全部阶段的测试按资源成为 `ready` 改）、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。不改接口、表、列、命令、枚举值。
+
+## ADR-069｜T006 第八片：`getContent` 读出正文版本｜接受
+
+**背景。**
+- R006 的接口是 `getAsset` 与 `getContent`。ADR-051 做了 `getAsset`，`getContent` 留到 T007 有了正文版本以后（ADR-051 第 6 条）。T006 的验收：原站失效后仍能阅读已归档的正文。
+- 合同（`contracts/openapi.yaml`）：
+  - 请求：`GET /api/v1/resources/{id}/content`，权限 `resource:read`，令牌或会话都可以；查询参数 `version_id`（UUID）与 `format`（`ast`、`markdown`，默认 `ast`）。
+  - 回复：200 是 `ContentDocument`（JSON）或 `text/markdown`；另有 401、403、404、422、429、503 与 default。
+- docs/07：返回指定版本，默认当前版本。
+- 本片原先叠在 T046 上（`agent/T006-content`）。它读的正文版本由 T007 第五片的抽取任务写下（ADR-058，已在 main），不用以后几片的代码，所以移到 main 上先交付（2026-12-19）；测试用抽取任务写下的版本。
+- 版本表 `content_versions`：一份资源可以有多个版本，状态为 `candidate`、`validated` 或 `rejected`；资源的 `current_version_id` 指向当前版本。
+
+**决定。**
+
+1. **谁能读什么。** 有 `resource:read` 的会话或令牌，只读自己工作区里的资源（行级安全之外，查询也写明工作区）：
+   - 给了 `version_id`：读这份资源的那个版本，不论状态（留下的版本是资源的历史；建版本的 `createContentVersion` 归 T007（R007），列出与切换版本的 `listContentVersions`、`activateContentVersion` 归 T027（R027））；
+   - 没给：读当前版本。
+
+   以下一律 404 `not_found`，回复相同，不说是哪一种：资源不存在或属于别的工作区；资源还没有版本；`version_id` 不是这份资源的版本。回收站里的资源照样能读（可以恢复，同 ADR-051）。`id` 或 `version_id` 不是 UUID、`format` 不是合同里的值，都是 422，字段写在 `details.fields`；合同以外的查询参数（例如拼错的 `versionId`）也是 422，字段是 `query.<参数名>`，不当作没给而读当前版本（docs/07 第 7 节：未知输入字段默认拒绝）。
+2. **回复。** 200，`application/json`：版本存着的文档原样返回。它写入时已整份核对（`canonical.checked`，ADR-054），所以就是合同的 `ContentDocument`。`Cache-Control: private, no-store`：私人的正文不留在途中的缓存里；本接口自己回的 404 与第 4 条的 422 也带它（同 ADR-051 第 3 条：缓存下来的 404 会在抽取写下版本以后还挡着正文）。
+3. 只读：不改资源（阅读状态、当前版本、修订号、更新时间都不变）、不改正文版本、不记审计事件，不记阅读进度（归阅读器 T008）。会话的最近使用时间照 ADR-016 照常更新，那是所有带会话的请求共有的。
+4. **不在本片。** `format=markdown`（把文档导出成 Markdown，docs/36 第 4 节的围栏规则等）归 T006 以后的一片（排在图片归档之后）；在那以前回 422，字段 `query.format`。
+
+**代价。** 在 `format=markdown` 做好以前，合同里的这个值回 422：本片先合并，这段时间里请求 Markdown 的会话与令牌都得到 422。
+
+**验收。** `tests/security/test_content_api.py`：
+- 当前版本原样返回，合乎合同的 `ContentDocument`，不缓存；
+- 原站失效以后（本地受控站点的文章改回 404）照样读到归档的正文，读时不去原站；
+- 当前版本换成另一个已核对的版本以后，不给 `version_id` 读到的是换上的那个；
+- 指定的版本（不是当前版本，状态为 `candidate`、`validated`、`rejected` 各一次，标题与块都与当前版本不同）整份原样返回；
+- 回收站里的照样读；
+- 令牌要有 `resource:read`：有时与会话读到同样的文档与头，没有时 403，不登录时 401；
+- 抽取失败、资源 `failed`、没有当前版本、版本是 `candidate` 或 `rejected` 的（ADR-058 第 4 条），指定版本照样整份读到，不指定是相同的 404；
+- 别的工作区的资源与版本、不存在的资源与版本、别的资源的版本、还没有版本的资源，都是 404，去掉追踪号以后整个错误对象相同，带 `no-store`；
+- 查询在行级安全不起作用的连接上，也只找到给定工作区的版本（第 1 条的另一道）：不指定版本、指定当前版本、指定别的版本都一样；
+- 读以后资源的整行、它的正文版本与工作区的审计事件都没有变；
+- 不合合同的路径与查询参数是 422，合同以外的查询参数也是（`format=markdown` 在本片也是，带 `no-store`）。
+
+变更测试：去掉上面每一条规则，都有测试失败。
+
+**影响的文件。** `backend/app/api/content.py`（新）、`backend/app/main.py`、`tests/security/test_content_api.py`（新）、`tests/contract/test_auth_contract.py`（R006 的两个接口 `getAsset`、`getContent` 都有了：R006 记为已提供，`getAsset` 不再是先于需求提供的接口）、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。
