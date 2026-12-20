@@ -727,6 +727,50 @@ def test_a_backoff_counts_from_when_the_failure_is_recorded(
     assert wait and wait[0] > jobs.backoff(1) - timedelta(seconds=1)
 
 
+def test_a_failure_with_no_write_back_waits_for_a_renew_under_way_and_is_recorded(
+    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID
+) -> None:
+    """The T006 slice 9 port's review round 3 F03: fail with no write-back, for a type that takes no rows first, takes
+    the job's row, then checks the lease under the lock (its final statement). A renew of the same lease has updated
+    the row and not committed as the old expiry passes: the failure waits for it and is recorded on the lease it
+    renewed. A check before the lock would read the old expiry and lose the failure (the job left running)."""
+    (job_id,) = queue(engine, workspace)
+    job = jobs.claim(engine, workspace, TYPES, lease=timedelta(seconds=2))
+    assert job is not None
+    outcome: list[object] = []
+
+    def failing() -> None:
+        try:
+            outcome.append(jobs.fail(engine, job, "upstream_timeout", retryable=True))
+        except BaseException as exc:  # inspected below
+            outcome.append(exc)
+
+    with live_db.admin() as holder:  # the renew: the row updated on the same lease, not committed yet
+        holder.autocommit = False
+        holder.execute(
+            "UPDATE jobs SET lease_expires_at = clock_timestamp() + interval '1 minute' WHERE id = %s", (job_id,)
+        )
+        while lease_left(live_db, job_id) > timedelta(0):  # the expiry committed before the renew passes
+            time.sleep(0.05)
+        thread = threading.Thread(target=failing)
+        thread.start()
+        deadline = time.monotonic() + 10
+        while thread.is_alive() and time.monotonic() < deadline:  # until it ends, or waits for the renew's row
+            with live_db.admin() as su:
+                found = su.execute(
+                    "SELECT count(*) FROM pg_stat_activity WHERE %s = ANY(pg_blocking_pids(pid))",
+                    (holder.info.backend_pid,),
+                ).fetchone()
+            if found and found[0] > 0:
+                break
+            time.sleep(0.02)
+        holder.commit()
+    thread.join(10)
+    assert outcome == ["retry_wait"]
+    stored = row(live_db, job_id)
+    assert (stored["state"], stored["error_code"], stored["lease_token"]) == ("retry_wait", "upstream_timeout", None)
+
+
 @pytest.mark.parametrize("how", ["taken_over", "left_running"])
 @pytest.mark.parametrize("name", ["complete", "block"])
 def test_the_writer_is_not_called_once_the_lease_is_gone(

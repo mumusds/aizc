@@ -211,29 +211,41 @@ def _got(config: AppConfig, src: str, timeout: float, sending: fetch.Sending) ->
     return Image(page.body, media_type) if media_type is not None else None
 
 
-def _counted(engine: Engine, job: jobs.Claimed, end: float, lost: threading.Event) -> bool:
+class _Late(Exception):
+    """The count's time ran out within its transaction (rolled back as it leaves): nothing counted."""
+
+
+def _counted(engine: Engine, job: jobs.Claimed, end: float, lost: threading.Event) -> float | None:
     """One request counted, in a transaction of its own that holds the job's row and finds the lease still held after
     the count, by the database and by the heartbeat (`lost`, review round 2 F06), as fetching._counted. Each of its
     waits, for the counter's row and for the job's, is within what is left until `end` (time.monotonic()) as it begins
     (review round 2 F05: a wait's lock_timeout is its own, and the first one's would let the two add up past `end`), so
-    together they end by `end`. False, nothing counted, when one outlasts it (review round 1 F09); LeaseLost, nothing
-    counted, when the lease is gone."""
+    together they end by `end`; and the time left is looked at before each wait and before the commit, a lock got at
+    once included (review round 3 F02). The seconds left as it commits; None, nothing counted, when one wait outlasts
+    them (review round 1 F09) or none is left; LeaseLost, nothing counted, when the lease is gone."""
     row = {"ws": job.workspace_id, "id": job.id}
     try:
         with engine.begin() as conn:
             _scope(conn, job.workspace_id)
             # the UTC month's count (review round 1 F10), then the job's row
             for statement, params in ((fetching.COUNT, {"ws": job.workspace_id}), (fetching.LOCK_JOB, row)):
-                left = max(1, int((end - time.monotonic()) * 1000))  # milliseconds, as this wait begins
-                conn.execute(fetching.LOCK_WAIT, {"left": f"{left}ms"})
+                left = end - time.monotonic()  # as this wait begins
+                if left <= 0:
+                    raise _Late
+                conn.execute(fetching.LOCK_WAIT, {"left": f"{max(1, int(left * 1000))}ms"})
                 conn.execute(statement, params)
             if conn.execute(jobs.STILL_HELD, row | {"token": job.lease_token}).one_or_none() is None or lost.is_set():
                 raise jobs.LeaseLost  # the transaction rolled back as it leaves
+            left = end - time.monotonic()  # as it commits
+            if left <= 0:
+                raise _Late
+    except _Late:
+        return None
     except OperationalError as error:
         if getattr(error.orig, "sqlstate", None) != jobs.LOCK_NOT_AVAILABLE:
             raise
-        return False
-    return True
+        return None
+    return left
 
 
 def _fetched(
@@ -250,13 +262,13 @@ def _fetched(
     for src in wanted:
         if lost.is_set():
             raise jobs.LeaseLost
-        if end - time.monotonic() <= 0 or not _counted(engine, job, end, lost):
+        # what the count's waits left (review round 1 F09), as it was committed: a request counted is asked for, the
+        # commit's own time not taken off (review round 3 F02)
+        left = _counted(engine, job, end, lost) if end - time.monotonic() > 0 else None
+        if left is None:
             break
         if lost.is_set():  # given up as the count was committed: not asked for (review round 2 F06)
             raise jobs.LeaseLost
-        left = end - time.monotonic()  # what the count's waits left (review round 1 F09)
-        if left <= 0:
-            break
         image = _got(config, src, min(TIMEOUT, left), sending)
         if image is not None and len(image.data) <= room:
             taken[src] = image

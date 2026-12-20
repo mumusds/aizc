@@ -10,6 +10,7 @@ import select
 import socket
 import threading
 import time
+import types
 import uuid
 from collections.abc import Callable
 from datetime import timedelta
@@ -300,18 +301,26 @@ def test_an_images_job_of_a_cancelled_save_an_administrator_retries_does_nothing
 
 
 def test_the_images_write_back_takes_its_save_s_row_first_as_a_cancel_does(
-    saver: Saver, site: Site, run: Callable[..., None]
+    saver: Saver, site: Site, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Review round 2 F02, ADR-040: every transition that ends an images job takes its save's row (FOR SHARE) first,
     before its write-back and its job's row, in the order a cancel takes its rows (the save's, its jobs', the resources
     it made). A cancel that holds the save's row as the write-back begins is waited for, the write-back holding nothing
     the cancel takes next (the job's row, the resource's: taken here without waiting); once the cancel committed, the
     job's lease cleared, the write-back is refused: the job cancelled, nothing stored, no version. Taking the resource
-    first, it would hold it while the cancel waited for it."""
+    first, it would hold it while the cancel waited for it. Review round 3 F01: the lease is checked again once the
+    save's row is taken, before the write-back: no image is put in storage (a rollback leaves what was put there)."""
     url = saved(saver, site, run, "/a.png")
     made, _, first, *_ = resource(saver, url)
     ingestion = save_of(saver)
     (job,) = images_job_ids(saver)
+    put, puts = storage.put, []
+
+    def counting(*args: Any, **kwargs: Any) -> Any:
+        puts.append(args[3:4])
+        return put(*args, **kwargs)
+
+    monkeypatch.setattr(storage, "put", counting)
     free: list[Any] = []
     locked = threading.Event()
     holding: list[Background] = []
@@ -343,6 +352,7 @@ def test_the_images_write_back_takes_its_save_s_row_first_as_a_cancel_does(
     assert free == [(job,), (made,)]
     assert images_jobs_coded(saver) == [("cancelled", None)]
     assert resource(saver, url)[2] == first and len(versions(saver)) == 1 and image_artifacts(saver) == []
+    assert puts == []  # nothing put in storage either
 
 
 @pytest.mark.parametrize("how", ["no model", "no budget", "no reply, its last attempt", "raised, its last attempt"])
@@ -521,6 +531,137 @@ def test_an_administrator_s_retry_of_the_structure_job_waits_for_the_images_writ
     run(asked=fake)
     assert [row[1:3] for row in structure_jobs(saver)] == [("succeeded", None)] and fake.calls == []
     assert resource(saver, url)[2] == archived
+
+
+def test_the_images_write_back_takes_the_structure_jobs_rows_before_the_resource_s(
+    saver: Saver, site: Site, run: Callable[..., None], fake: Model, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review round 3 F04: the write-back locks the resource's structure jobs that may be retried before the resource
+    (ADR-070 point 3; a structure job's own write-back locks its row, then the resource). Another transaction holds the
+    failed structure job's row as the image is fetched: the write-back waits for it, holding nothing of the resource
+    (taken here without waiting); once it is let go, the write-back goes on and the image is archived."""
+    site.routes["/p.png"] = reply(200, PNG, TEXT)
+    with monkeypatch.context() as patched:
+        patched.setattr(generate, "step", exhausted)
+        url = saved(saver, site, run, "/p.png", asked=fake)
+    made, _, first, *_ = resource(saver, url)
+    ((structure, *_),) = structure_jobs(saver)
+    free: list[Any] = []
+    locked = threading.Event()
+    holding: list[Background] = []
+
+    def holding_the_structure_job() -> None:
+        with saver.db.admin() as holder, holder.transaction():
+            holder.execute("SELECT 1 FROM jobs WHERE id = %s FOR UPDATE", (structure,))
+            ((pid,),) = holder.execute("SELECT pg_backend_pid()").fetchall()
+            locked.set()
+            wait_until(lambda: any(pid in blockers(saver, waiter) for waiter in waiting(saver)), "never waited")
+            free.extend(
+                holder.execute("SELECT id FROM resources WHERE id = %s FOR UPDATE SKIP LOCKED", (made,)).fetchall()
+            )
+
+    def image_while_held(out: io.BufferedIOBase) -> None:
+        holding.append(Background(holding_the_structure_job))
+        assert locked.wait(10)
+        out.write(reply(200, PNG, TEXT))
+
+    site.routes["/p.png"] = image_while_held
+    run(structured=False)
+    holding[0].finish()
+    assert free == [(made,)]
+    archived = resource(saver, url)[2]
+    assert archived != first and [image["image_state"] for image in images(current(saver, url)["ast"])] == ["archived"]
+
+
+def test_each_image_has_its_own_time_within_fetch_time(
+    saver: Saver, site: Site, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review round 3 F05, ADR-070 point 2 step 4: an image's request has TIMEOUT at most, whatever FETCH_TIME leaves.
+    TIMEOUT 1 s, FETCH_TIME 10 s: the first image answers after 2 s and is left missing; the next is asked for and
+    archived; both counted, the job succeeds."""
+
+    def slow(out: io.BufferedIOBase) -> None:
+        time.sleep(2)  # past TIMEOUT below, well within FETCH_TIME
+        out.write(reply(200, PNG, TEXT))
+
+    site.routes["/slow.png"] = slow
+    site.routes["/after.png"] = reply(200, JPEG, TEXT)
+    monkeypatch.setattr(imaging, "TIMEOUT", 1.0)
+    monkeypatch.setattr(imaging, "FETCH_TIME", 10.0)
+    url = saved(saver, site, run, "/slow.png", "/after.png")
+    counted = fetch_count(saver)
+    run()
+    assert [image["image_state"] for image in images(current(saver, url)["ast"])] == ["missing", "archived"]
+    assert requested(site) == ["/slow.png", "/after.png"]
+    assert fetch_count(saver) == counted + 2
+    assert images_jobs_coded(saver) == [("succeeded", None)]
+
+
+@pytest.mark.parametrize("after", ["the counter's row", "the job's row"])
+def test_the_time_running_out_within_the_count_counts_nothing(
+    saver: Saver, site: Site, run: Callable[..., None], engine: Engine, monkeypatch: pytest.MonkeyPatch, after: str
+) -> None:
+    """Review round 3 F02: the count looks at the time FETCH_TIME leaves before each wait and before it commits. The
+    time runs out just as the counter's row, or the job's, is taken (both free, so no wait times out): the count is
+    rolled back, nothing asked for, the image left missing, the job succeeds."""
+    site.routes["/p.png"] = reply(200, PNG, TEXT)
+    url = saved(saver, site, run, "/p.png")
+    counted = fetch_count(saver)
+    real, ahead = time.monotonic, [0.0]
+    monkeypatch.setattr(imaging, "time", types.SimpleNamespace(monotonic=lambda: real() + ahead[0]))
+    seen: list[str] = []
+
+    def running_out(conn: Any, cursor: Any, statement: str, *_: Any) -> None:
+        if "usage_counters" in statement:
+            seen.append("counter")
+        elif seen and statement.lstrip().startswith("SELECT 1 FROM jobs") and "FOR SHARE" in statement:
+            seen.append("job")
+        if seen and seen[-1] == ("counter" if after == "the counter's row" else "job") and not ahead[0]:
+            ahead[0] = imaging.FETCH_TIME + 1  # the time is up as this row is taken
+
+    event.listen(engine, "after_cursor_execute", running_out)
+    try:
+        run()
+    finally:
+        event.remove(engine, "after_cursor_execute", running_out)
+    assert ahead[0] > 0  # the time did run out there
+    assert requested(site) == [] and fetch_count(saver) == counted
+    assert [image["image_state"] for image in images(current(saver, url)["ast"])] == ["missing"]
+    assert images_jobs_coded(saver) == [("succeeded", None)]
+
+
+def test_a_count_committed_as_the_time_runs_out_is_asked_for(
+    saver: Saver, site: Site, run: Callable[..., None], engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review round 3 F02: a request counted is asked for, with what was left as the count was decided (its last look
+    before the commit). The time runs out as the count's transaction commits: the image is still asked for and kept,
+    counted once, the job succeeds."""
+    site.routes["/p.png"] = reply(200, PNG, TEXT)
+    url = saved(saver, site, run, "/p.png")
+    counted = fetch_count(saver)
+    real, ahead = time.monotonic, [0.0]
+    monkeypatch.setattr(imaging, "time", types.SimpleNamespace(monotonic=lambda: real() + ahead[0]))
+    seen: list[str] = []
+
+    def counting(conn: Any, cursor: Any, statement: str, *_: Any) -> None:
+        if "usage_counters" in statement:
+            seen.append(statement)
+
+    def committing(conn: Any) -> None:
+        if seen and not ahead[0]:
+            ahead[0] = imaging.FETCH_TIME + 1  # the time is up as the count commits
+
+    event.listen(engine, "after_cursor_execute", counting)
+    event.listen(engine, "commit", committing)
+    try:
+        run()
+    finally:
+        event.remove(engine, "after_cursor_execute", counting)
+        event.remove(engine, "commit", committing)
+    assert ahead[0] > 0  # the time did run out there
+    assert requested(site) == ["/p.png"] and fetch_count(saver) == counted + 1
+    assert [image["image_state"] for image in images(current(saver, url)["ast"])] == ["archived"]
+    assert images_jobs_coded(saver) == [("succeeded", None)]
 
 
 def images_job_ids(saver: Saver) -> list[Any]:
@@ -1142,7 +1283,7 @@ def test_a_lease_given_up_as_the_count_commits_asks_for_nothing(
     count, get = imaging._counted, imaging._got
     got: list[str] = []
 
-    def counted_then_lost(*args: Any, **kwargs: Any) -> bool:
+    def counted_then_lost(*args: Any, **kwargs: Any) -> float | None:
         done = count(*args, **kwargs)
         lost.set()
         return done
