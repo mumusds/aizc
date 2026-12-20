@@ -69,11 +69,56 @@ def read_back(markdown: str) -> list[Any]:
         "````python\nx = '```'\n````\n\n~~~\na\n~~~\n\n```\n```\n",
         "***\n\n---\n\n___\n\n- ***\n",
         "| 甲 | 乙\\|丙 |\n| --- | --- |\n| `x\\|y` | 2 |\n| 3 | [链](https://example.com/) |\n",
+        # review round 1
+        "\\![图](https://e.org/x) 与 \\![链](https://e.org/y)\n\n## \\![题](https://e.org/z)\n",
+        "| \\![格](https://e.org/w) |\n| --- |\n",
+        "字段|值\n---|---\n温度|20|单位是华氏度\n湿度|30",
+        "| $a$ | b |\n|---|---|\n| $c  d$ | e |\n\n$\\verb!a  b!$ 与 $x$",
+        "[键](https://e.org/?a=1\\&copy;=2) 与 [格](https://e.org/?q=1&r=2)",
+        "| [链](https://e.org/?a=\\&lt;) |\n| --- |\n",
+        "- A\n- 3. B\n",
+        "* + -\n",
+        "1. - + - x\n",
+        "- a\n  | x |\n  | --- |\n  | 1 |\n- b\n",
+        "a  \nb\n---\n\nc\\\nd\n===\n",
+        "a ~~.~~ b ~~删~~",
     ],
 )
 def test_markdown_the_reader_parses_reads_back_as_the_blocks_it_was_written_from(markdown: str) -> None:
     before, after = read_back(markdown)
     assert after == before
+
+
+@pytest.mark.parametrize(
+    ("markdown", "written_as", "read_as"),
+    [
+        (
+            "```js\nunclosed",
+            "```js\nunclosed\n```",
+            [("code", "unclosed\n", {"raw_code": "unclosed\n", "language": "js"}, [])],
+        ),
+        ("`a`*`b`*", "`ab`", [("paragraph", "ab", {"marks": [{"type": "code", "start": 0, "end": 2}]}, [])]),
+        ("*a*~~.~~*b*", "a.b", [("paragraph", "a.b", {}, [])]),
+        ("$![a](https://e.org/x)$", "\\!\\[a\\](https://e.org/x)", [("paragraph", "![a](https://e.org/x)", {}, [])]),
+    ],
+    ids=["a fence left open", "code spans that touch", "a deletion not read as one", "TeX that a reader would link"],
+)
+def test_markdown_the_reader_parses_that_markdown_cannot_write_as_it_was_reads_back_as_adr_072_says(
+    markdown: str, written_as: str, read_as: list[Any]
+) -> None:
+    """ADR-072 point 6's exceptions (review round 1 R1-04, R1-06, R1-07): code with no line break at its end gets one;
+    code spans that touch are one; a deletion ~~ would not be read as is its text; TeX with `](` (or `<` and a tag's
+    start) is its text: a reader that does not know $ would read a link or an image, or HTML, in it."""
+    blocks = parsed("# T\n\n" + markdown)
+    assert written(*blocks) == f"# T\n\n{written_as}\n"
+    assert shape(parsed(written(*blocks)))[1:] == read_as
+
+
+def test_markdown_with_no_heading_first_reads_back_with_the_title_added_first() -> None:
+    """ADR-072 point 6: the title the export adds is a heading more, first, when read back; the rest as it was."""
+    blocks = parsed("正文 `码`\n\n- 项\n")
+    assert [b["type"] for b in blocks] == ["paragraph", "list"]
+    assert shape(parsed(written(*blocks))) == [("heading", "T", {"level": 1}, []), *shape(blocks)]
 
 
 def test_the_title_comes_first_unless_the_first_block_shown_is_the_same_heading() -> None:
@@ -82,6 +127,11 @@ def test_the_title_comes_first_unless_the_first_block_shown_is_the_same_heading(
     hidden = block("heading", "题目", level=1, excluded=True)
     assert written(hidden, block("paragraph", "正文"), title="题目") == "# 题目\n\n正文\n"
     assert written(title="题目") == "# 题目\n"
+    # a line break in either is a space (R1-13); a heading of level 1 or 2 keeps its lines as a setext heading
+    assert written(block("heading", "甲\n乙", level=2), title="甲\n乙") == "甲\\\n乙\n---\n"
+    assert written(block("heading", "甲\n乙", level=1), title="甲 乙") == "甲\\\n乙\n===\n"
+    assert written(block("heading", "甲\n乙", level=3), title="甲\n乙") == "### 甲 乙\n"
+    assert written(block("paragraph", "正文"), title="甲\n乙") == "# 甲 乙\n\n正文\n"
 
 
 def test_an_excluded_block_is_left_out_with_what_is_in_it_and_a_folded_one_is_kept() -> None:
@@ -96,11 +146,13 @@ def test_an_excluded_block_is_left_out_with_what_is_in_it_and_a_folded_one_is_ke
 
 
 def test_text_is_escaped_where_it_could_start_markdown_and_a_line_break_is_a_hard_break() -> None:
-    text = "  a*b_c`d[e]f<g>h#i|j~k$l&m\\n\n- 甲\n+ 乙\n12. 丙\n3) 丁\n===\n---\n> 戊\n"
+    text = "  a*b_c`d[e]f<g>h#i|j~k$l&m\\n!o\n- 甲\n+ 乙\n12. 丙\n3) 丁\n===\n---\n> 戊\n"
     assert written(block("paragraph", text)) == (
-        "# T\n\na\\*b\\_c\\`d\\[e\\]f\\<g\\>h\\#i\\|j\\~k\\$l\\&m\\\\n\\\n\\- 甲\\\n\\+ 乙\\\n12\\. 丙\\\n3\\) 丁\\\n"
-        "\\===\\\n\\---\\\n\\> 戊\n"
+        "# T\n\na\\*b\\_c\\`d\\[e\\]f\\<g\\>h\\#i\\|j\\~k\\$l\\&m\\\\n\\!o\\\n"
+        "\\- 甲\\\n\\+ 乙\\\n12\\. 丙\\\n3\\) 丁\\\n\\===\\\n\\---\\\n\\> 戊\n"
     )
+    # a carriage return is a line break, as CommonMark reads one (R1-05): hard, or <br> in a cell, the next line escaped
+    assert written(block("paragraph", "a\r- b\r\n+ c")) == "# T\n\na\\\n\\- b\\\n\\+ c\n"
 
 
 def test_a_line_after_a_mark_is_escaped_at_its_start_too() -> None:
@@ -135,6 +187,72 @@ def test_marks_are_written_as_they_nest_and_one_that_crosses_another_is_left_out
     assert shown == "# T\n\nx<sup>2</sup> y<sub>1</sub> $a^2$ a\\$b ~~u`v`wx~~ ~~de~~ fg\n"
 
 
+def test_tex_is_written_as_its_mark_keeps_it_and_as_text_where_a_reader_could_link_it() -> None:
+    """R1-07: the mark's `tex` (ADR-057 point 5), not its shown text; text alone when a reader that does not know $
+    would read a link, an image or HTML in it."""
+
+    def math(text: str, tex: str) -> str:
+        return written(block("paragraph", text, marks=[{"type": "math", "start": 0, "end": len(text), "notation": "tex",
+                                                        "tex": tex}]))  # fmt: skip
+
+    assert math("c d", "c  d") == "# T\n\n$c  d$\n"
+    assert math("a b", " a b ") == "# T\n\n$a b$\n"
+    assert math("x", "![a](https://e.org/x)") == "# T\n\nx\n"
+    assert math("x", "a <img src=x>") == "# T\n\nx\n"
+    assert math("x", "a < b") == "# T\n\n$a < b$\n"
+    assert math("x", "a\nb") == "# T\n\nx\n"
+
+
+def test_code_spans_that_touch_are_one_and_code_is_cut_where_a_link_begins_or_ends_in_it() -> None:
+    """R1-06, R1-09: two code spans with nothing between are one (none could set them apart); a link in code, or on
+    the same range, is written around its part of the code."""
+
+    def marked(text: str, *marks: dict[str, Any]) -> str:
+        return written(block("paragraph", text, marks=list(marks)))
+
+    code = {"type": "code", "start": 0, "end": 2}
+    link = {"type": "link", "start": 0, "end": 2, "href": "https://e.org/a"}
+    assert (
+        marked("ab", {"type": "code", "start": 0, "end": 1}, {"type": "code", "start": 1, "end": 2}) == "# T\n\n`ab`\n"
+    )
+    assert marked("ab", code, link) == marked("ab", link, code) == "# T\n\n[`ab`](https://e.org/a)\n"
+    inside = {"type": "link", "start": 1, "end": 2, "href": "https://e.org/b"}
+    assert marked("abc", {"type": "code", "start": 0, "end": 3}, inside) == "# T\n\n`a`[`b`](https://e.org/b)`c`\n"
+    across = {"type": "link", "start": 2, "end": 4, "href": "https://e.org/c"}
+    assert marked("abcd", {"type": "code", "start": 0, "end": 3}, across) == "# T\n\n`ab`[`c`d](https://e.org/c)\n"
+    unsafe = {"type": "link", "start": 1, "end": 2, "href": "javascript:x"}  # its text: the code is one again
+    assert marked("abc", {"type": "code", "start": 0, "end": 3}, unsafe) == "# T\n\n`abc`\n"
+    struck = [{"type": "code", "start": 0, "end": 1}, {"type": "del", "start": 1, "end": 2},
+              {"type": "code", "start": 1, "end": 2}]  # fmt: skip
+    assert marked("ab", *struck) == "# T\n\n`ab`\n"  # ~~ next to a letter outside, punctuation inside: its text
+
+
+def test_a_deletion_is_written_as_its_text_where_tildes_would_not_be_read_as_one() -> None:
+    """R1-06: CommonMark's flanking. Punctuation just inside needs white space, punctuation or an edge just outside."""
+
+    def struck(text: str, start: int, end: int) -> str:
+        return written(block("paragraph", text, marks=[{"type": "del", "start": start, "end": end}]))
+
+    assert struck("a.b", 1, 2) == "# T\n\na.b\n"
+    assert struck("a . b", 2, 3) == "# T\n\na ~~.~~ b\n"
+    assert struck(".", 0, 1) == "# T\n\n~~.~~\n"
+    assert struck("a!b", 1, 3) == "# T\n\na\\!b\n"
+    assert struck("x.ab", 1, 4) == "# T\n\nx.ab\n"
+    assert struck("甲乙丙", 1, 2) == "# T\n\n甲~~乙~~丙\n"
+    assert struck("a b c", 1, 4) == "# T\n\na b c\n"  # white space just inside
+
+
+def test_marks_nest_as_deep_as_max_nesting_and_deeper_ones_are_their_text() -> None:
+    """R1-11: the recursion is bounded; a mark past MAX_NESTING within others is its text."""
+    deep = [{"type": "sup", "start": 0, "end": 10} for _ in range(1000)]
+    try:  # an unbounded recursion fails the assertion below, not the run
+        shown: str = written(block("paragraph", "x" * 10, marks=deep))
+    except RecursionError:
+        shown = "RecursionError"
+    kept = export.MAX_NESTING + 1
+    assert shown == "# T\n\n" + "<sup>" * kept + "x" * 10 + "</sup>" * kept + "\n"
+
+
 def test_a_link_is_written_only_for_http_https_and_mailto_and_its_address_reads_back_as_it_is() -> None:
     def link(href: str) -> str:
         return written(block("paragraph", "看这里", marks=[{"type": "link", "start": 0, "end": 3, "href": href}]))
@@ -142,8 +260,8 @@ def test_a_link_is_written_only_for_http_https_and_mailto_and_its_address_reads_
     assert link("javascript:alert(1)") == "# T\n\n看这里\n"
     assert link("data:text/html,x") == "# T\n\n看这里\n"
     assert link("mailto:a@example.com") == "# T\n\n[看这里](mailto:a@example.com)\n"
-    assert link("https://example.com/a b(c)|d\\e<f>\n") == (
-        "# T\n\n[看这里](https://example.com/a%20b\\(c\\)\\|d%5Ce%3Cf%3E%0A)\n"
+    assert link("https://example.com/a b(c)|d\\e<f>\n&copy;") == (
+        "# T\n\n[看这里](https://example.com/a%20b\\(c\\)\\|d%5Ce%3Cf%3E%0A\\&copy;)\n"
     )
     nested = [{"type": "link", "start": 0, "end": 3, "href": "https://a.example/"},
               {"type": "link", "start": 1, "end": 2, "href": "https://b.example/"}]  # fmt: skip
@@ -161,12 +279,44 @@ def test_a_table_keeps_its_grid_header_caption_pipes_and_line_breaks() -> None:
          {"text": "x|y", "header": False, "marks": [{"type": "code", "start": 0, "end": 3}]}],
         [{"text": "c", "header": False}, {"text": "d", "header": False}],
     ]  # fmt: skip
-    assert written(block("table", "表", cells=cells, caption="表一")) == (
-        "# T\n\n表一\n\n| 甲 |  | 乙 |\n| --- | --- | --- |\n| a\\|b | 一<br>二 | `x\\|y` |\n|  | c | d |\n"
+    assert written(block("table", "表", cells=cells, caption="表一")) == (  # spans: an HTML table (docs/10 section 2)
+        '# T\n\n表一\n\n<table>\n<tr><th colspan="2">甲</th><th>乙</th></tr>\n'
+        '<tr><td rowspan="2">a|b</td><td>一<br>二</td><td><code>x|y</code></td></tr>\n'
+        "<tr><td>c</td><td>d</td></tr>\n</table>\n"
     )
-    headless = [[{"text": "1", "header": False}, {"text": "2", "header": True}]]
-    assert written(block("table", "", cells=headless)) == "# T\n\n|  |  |\n| --- | --- |\n| 1 | 2 |\n"
+    flat = [[{"text": "甲", "header": True}, {"text": "乙", "header": True}],
+            [{"text": "a|b", "header": False}, {"text": "一\n二", "header": False},
+             {"text": "x|y", "header": False, "marks": [{"type": "code", "start": 0, "end": 3}]}],
+            [{"text": "c", "header": False}]]  # fmt: skip
+    assert written(block("table", "表", cells=flat)) == (  # each row as long as it is
+        "# T\n\n| 甲 | 乙 |\n| --- | --- |\n| a\\|b | 一<br>二 | `x\\|y` |\n| c |\n"
+    )
+    headless = [[{"text": "1", "header": False}, {"text": "2", "header": True}], [{"text": "3", "header": False}]]
+    assert written(block("table", "", cells=headless)) == "# T\n\n|  |  |\n| --- | --- |\n| 1 | 2 |\n| 3 |\n"
     assert written(block("table", "甲\t乙", cells=[])) == "# T\n\n甲\t乙\n"
+
+
+def test_a_table_gfm_cannot_hold_is_a_safe_html_table_one_block_whatever_its_spans() -> None:
+    """R1-02, R1-03, R1-05: a span, code with a line break or white space at the cell's edge: HTML, escaped, its code
+    as pre with its line breaks as character references; a link of http(s) or mailto only; the spans as attributes
+    (nothing laid out per spanned place: a span of 1000 columns and 65534 rows writes one cell)."""
+    pre = [[{"text": "x\n  y", "header": False, "marks": [{"type": "code", "start": 0, "end": 5}]},
+            {"text": "  f()\r\n", "header": False, "marks": [{"type": "code", "start": 0, "end": 7}]},
+            {"text": "<a>&链", "header": False,
+             "marks": [{"type": "link", "start": 3, "end": 5, "href": "https://e.org/?a=1&b=\"2\""},
+                       {"type": "link", "start": 0, "end": 1, "href": "javascript:x"},
+                       {"type": "del", "start": 4, "end": 5}]}]]  # fmt: skip
+    assert written(block("table", "", cells=pre)) == (
+        "# T\n\n<table>\n<tr><td><pre><code>x&#10;  y</code></pre></td>"
+        "<td><pre><code>  f()&#13;&#10;</code></pre></td>"
+        '<td>&lt;a&gt;<a href="https://e.org/?a=1&amp;b=&quot;2&quot;">&amp;<del>链</del></a></td></tr>\n</table>\n'
+    )
+    wide = [[{"text": "大", "header": False, "colspan": 1000, "rowspan": 65534}], *([] for _ in range(19999))]
+    shown = written(block("table", "大", cells=wide))
+    assert shown.startswith('# T\n\n<table>\n<tr><td colspan="1000" rowspan="65534">大</td></tr>\n<tr></tr>\n')
+    assert len(shown) == len("# T\n\n<table>\n</table>\n") + len(
+        '<tr><td colspan="1000" rowspan="65534">大</td></tr>\n'
+    ) + 19999 * len("<tr></tr>\n")
 
 
 def test_an_image_from_its_original_or_as_a_link_to_its_address_and_an_excluded_one_is_left_out() -> None:
@@ -183,6 +333,9 @@ def test_an_image_from_its_original_or_as_a_link_to_its_address_and_an_excluded_
         "# T\n\n[https://example.com/\\*.png](https://example.com/*.png)\n"
     )
     assert image(image_state="missing", src="ftp://example.com/a.png") == "# T\n\n图 \\*一\\*\n"
+    assert image(image_state="missing", src="mailto:a@example.com") == "# T\n\n图 \\*一\\*\n"  # http(s) only (R1-14)
+    read = written(block("image", "识别的 *字*", image_state="archived", artifact_id=ARTIFACT, alt="", caption="说明"))
+    assert read == f"# T\n\n![](/api/v1/assets/{ARTIFACT})\n\n说明\n\n识别的 \\*字\\*\n"  # its text, read from it
     assert image(image_state="missing") == "# T\n\n图 \\*一\\*\n"
     assert image(image_state="excluded", src="https://example.com/a.png", caption="说明") == "# T\n"
 
@@ -225,3 +378,26 @@ def test_an_item_stays_tight_only_when_what_follows_its_text_may_follow_a_line_o
     quotes = (block("quote", "", block("paragraph", "一")), block("quote", "", block("paragraph", "二")))
     assert written(item(*quotes)) == "# T\n\n- 甲\n\n  > 一\n\n  > 二\n"  # one quote, were it tight
     assert written(item(block("paragraph", "乙"))) == "# T\n\n- 甲\n\n  乙\n"
+    # an item with no text may start with any list (R1-12); a bullet list first in a `-` item with no text takes `+`
+    bare = block("list", "", block("list_item", "", ordered(3)), ordered=False)
+    assert written(bare) == "# T\n\n- 3. 乙\n"
+    nested = block("list", "", block("list_item", "", block("list", "", block("list_item", "", empty), ordered=False)))
+    assert written(nested) == "# T\n\n- + -\n"
+    table = block("table", "", cells=[[{"text": "x", "header": True}]])
+    assert written(item(table)) == "# T\n\n- 甲\n  | x |\n  | --- |\n"
+    assert (
+        written(item(block("heading", "乙", block("paragraph", "丙"), level=3))) == "# T\n\n- 甲\n\n  ### 乙\n\n  丙\n"
+    )
+
+
+def test_what_a_block_holds_follows_it_whatever_the_block() -> None:
+    """R1-08: a table's, a heading's, code's, math's, an image's and a divider's blocks are written after it."""
+    code = block("code", "x = 1", raw_code="x = 1")
+    assert written(block("table", "", code, cells=[])) == "# T\n\n```\nx = 1\n```\n"
+    assert written(block("heading", "题", code, level=2)) == "# T\n\n## 题\n\n```\nx = 1\n```\n"
+    held = block("paragraph", "附")
+    hidden = block("image", "", held, image_state="excluded", alt="", artifact_id=None)
+    assert written(hidden) == "# T\n\n附\n"
+    assert written(block("code", "y", held, raw_code="y")) == "# T\n\n```\ny\n```\n\n附\n"
+    assert written(block("math", "a", held, notation="tex")) == "# T\n\n```math\na\n```\n\n附\n"
+    assert written(block("divider", "", held)) == "# T\n\n***\n\n附\n"

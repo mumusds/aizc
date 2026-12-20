@@ -4,10 +4,11 @@ A session, or an access token with resource:read, reads a version of a resource 
 for (`version_id`, whatever its status: a version kept is the resource's history), else the resource's current one.
 A resource of another workspace or none, one with no version yet, an id of no version of it: the same 404 not_found,
 never saying which. A resource in the trash reads as any other (it may be restored; getAsset reads its original too).
-The document is sent as the version holds it (written checked, canonical.checked), not cached; nor are this
-operation's own 404 and 422 (the version may be written later, as ADR-051 point 3). A query parameter outside the
-contract is a 422, never read as none given (docs/07 section 7). `format=markdown` sends it as Markdown instead
-(content.export, ADR-072), `text/markdown` in UTF-8, not cached either. A read writes nothing (point 3).
+The document is sent as the version holds it (written checked, canonical.checked), not cached; nor is this
+operation's own 404 (the version may be written later, as ADR-051 point 3). A query parameter outside the contract,
+or a value outside it, is request validation's 422, as any operation's (a 422 is no response a cache keeps unless told
+to), never read as none given (docs/07 section 7). `format=markdown` sends it as Markdown instead (content.export,
+ADR-072), `text/markdown` in UTF-8, not cached either. A read writes nothing (point 3).
 """
 
 from typing import Annotated, Literal
