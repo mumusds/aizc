@@ -3201,3 +3201,63 @@ d7da996b3e3292ba186b53077155bf85b0befcf059291162740669dd6a13bf56  review/fu-clos
 ec1a84c7f38add7726b7676d02600a2893fdde9a9547f56297ea984a29b872dd  review/review-fu-closing.sh
 4cd147ebb15000816b4212ed5e979591ca90523988b97a8f96033e8228ef1548  review/review-fu-closing.out
 ```
+
+### 收口复核 C01、C02 的修复单元（所有者 2026-12-19 批准，第 1 轮以前）
+
+**授权与范围。** 所有者 2026-12-19 批准在 `ebe2fdbf` 上开一个修复单元，只修上节收口复核的 C01、C02：
+- 最多三轮审核加一次收口复核；
+- 不改产品代码，不重构回执状态机，不改 ADR-059、ADR-085 已定的规则；
+- 可以同步 ADR-086 G2 的验收说明；
+- 保留内存上限、超时、变异体单独判定与证据归属。
+
+**修复以前的复现（真实 React/jsdom）。** `fix-c/before.sh` 在 `ebe2fdbf` 上（临时工作树 `fu-wt`，停在该提交）只选替身自己的 7 个检查，跑两个替身变异体，判定照 G2，两个都存活，复现成立：
+- #216（C01）：这一关先 `await` 用例换上的 fetch，再计数和截住；
+- #217（C02）：只要有 `init` 就取 `init.signal`。
+
+**修复（只改测试与文字）。**
+- `a405aeab` 改 ADR-086 G2 与 docs/29：
+  - 以 Request 发出的请求，`init` 里没有信号时取 Request 自己的信号；
+  - 替身检查加两条（收口复核 C01、C02）。
+- `616a478d` 只改 `frontend/apps/web/src/receipts.test.tsx`，加两个替身检查：
+  - **`ADR-086 G2 harness (closing check C01)`**：
+    - 用例换上一个 fetch，把每个请求都挂起、不答复，并记下自己被调用的次数。
+    - 第一个请求发出后、没有任何答复以前，就断言已计数、已进入前层。
+    - 从这一毫秒起算，同一毫秒发满一千个请求后，断言计数是一千、没有超限、每个都进入了前层。
+    - 下一个请求被截住，前层的调用次数不变。
+    - 放弃以后，前层挂起的请求和被截住的请求都以 AbortError 失败。
+    - 不论用例在哪一步失败，`t.after` 都会放弃这些挂起的请求。
+  - **`ADR-086 G2 harness (closing check C02)`**：以 `fetch(request, { credentials: 'same-origin' })` 发出一个超限的 Request，它的 `init` 里没有信号；断言放弃以前是挂起，Request 自己的信号放弃以后以 AbortError 失败。原有的 `fetch(request)` 检查保留不动。
+- 复核提的后续建议（显式传入下层处理函数）没有做：它不在 C01、C02 的范围里，现有 17 处前层都原样转交 `init`，不受影响。
+
+**修复以后的证据。** `fix-c/run.sh 616a478d` 一次跑完，用了 1039 秒，每项都在有内存上限的作用域里，没有 OOM。开始与结束时工作区都干净。
+- 回执 376 个、前端 1012 个通过（各多 2 个，即新加的两个检查）；种子 1–1000、1–1000×80 步、1001–3000 通过；tsc、prettier、eslint、verify docs 与 manifest 通过。
+- 103 个页面变异体两种跑法：13 个不适用；适用的 90 个里杀死 88 个，#13、#43 两个等价。逐个与 `fix-r3/final-9f791fd3` 比较，判定完全一样，没有 ERROR，也没有 INCONCLUSIVE。
+- P、T 各条单独判定 71 对全部杀死；追踪 28 条 107 对，TRACE OK。
+- 替身变异体 17 个全部杀死：#201–#203、#206–#217 只跑替身检查，15 个；#204、#205 只跑交错用例，2 个。
+  - #216 由 C01 的检查以断言失败杀死：`counted as it was asked, before any answer`。
+  - #217 由 C02 的检查以断言失败杀死：`given up as the Request’s own signal aborts`。
+  - 9 个用例都跑完了。
+
+原始结果的 SHA-256（`reports/runtime/t007s6-p1/fix-c/hashes.txt`；各次运行的原始输出另列在 `final-616a478d/runs-sha256.txt`，共 861 个文件）：
+
+```
+167cc7d2471948292988f91c302576ecf161bcddbddfce8c5e5690f10f2e37fc  fix-c/mutants-fuc.py
+c227f092f9eb6d3aecb0de0dd1f2f78110327d11dc08db11edac55e00f2e3813  fix-c/mutants-judged.py
+93673c0b2fd40f2dfa49a788714bf9a47ff76609c9249c97f374c6eeeba9dc70  fix-c/before.sh
+a65b8f09dc9b1696e28343ade7d7ea6212bdfb2bb1b9f31c65ce7f77154eb916  fix-c/before-ebe2fdbf/exits.txt
+b0bf54deeeb47815996a7e93dba9dc8f868fc1912a3352dbfbe81993f397b093  fix-c/before-ebe2fdbf/harness/verdicts.log
+e0210143168cf01e0a1927c41021541fd7fada589060daedf80f130572e7e341  fix-c/quick-uncommitted/exits.txt
+9ec707bc5338ab1ea0ef2afc7be1bd81ba96ce9ca7240ec58e3fc9bbf9e96f58  fix-c/run.sh
+c5dfcb7bce471314cbaf6a47ba7d9a5c0ee59d0d5d14b657ac6a37f4182f1c4b  fix-c/final-616a478d/head.txt
+51fb282ee33cd97b35c0a46d9b144da7b9981a4a831e8cda8daf7f6d577bd2b7  fix-c/final-616a478d/exits.txt
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  fix-c/final-616a478d/status-after.txt
+40adf39879ed733e5429c13de3594636374b3530c0a1de0e32a8d153155d7a21  fix-c/final-616a478d/mutants-deterministic/verdicts.log
+17917fc9e7bbba4f1c75b0d8cbaa3b93c7f0fe581d90e1d9209a6364aa12d74f  fix-c/final-616a478d/mutants-interleaved/verdicts.log
+8dd2323681a6a69ce84f838d2e2cb176a67991529323614d362ada8b7bc58202  fix-c/final-616a478d/iso/summary.tsv
+f9faedd2077ceb0dada9f733243220460d9ab39f3f0b73012d74d52926bb6816  fix-c/final-616a478d/harness-g2/verdicts.log
+b4790f5ee23f0c079186678a7a548f91fe41be32c515ad7cfbeb2ff953937ed3  fix-c/final-616a478d/harness-i2/verdicts.log
+3270704d95d414ef0525a49929fbf07b744e9741ac1d5cf430ea386e7447b217  fix-c/final-616a478d/trace.out
+38bd6bed493b4a91bc5f3899a316501a6bb6947ba1a22c4affaafb028e184c3a  fix-c/final-616a478d/trace.md
+bcc089dc348ea3f7214dc51d22ffba62ae5e6bfaa6d8bf65c8aadf2826762154  fix-c/final-616a478d/runs-sha256.txt
+f84ac25055cd5e2eaac1aad06d0e92502f7fbfdb622ab85ce759a1331c2ecda1  review/review-fuc-r1.sh
+```
