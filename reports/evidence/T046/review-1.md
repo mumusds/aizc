@@ -173,7 +173,7 @@ Codex（`gpt-6.3-astra`，xhigh，读自 `codex.log`）审 `3a365cd4..32bf89d9`�
 
 提交：`91ee7564`（ADR-068，F01–F05、F07）、`d741f0b9`（代码与用例）、`b90a2ebb`（ADR-068 的 F03 按简化后的写）、`10ef4238`（F03 简化）。
 
-**F03 的简化。** `d741f0b9` 先在循环之前算出所有行号列（`beside`），又检查容器是否已经删掉。两个守卫的变异体都存活（`check-d741f0b9`：53 个里 51 个杀死）：第 0 步的 `<pre>` 带上页面的属性以后，行号 `<pre>` 无论在前在后都会被识别为行号列，预先算的列表不再挡住任何东西。`10ef4238` 去掉了它，只留“已经删掉的不再读”；这条检查由新用例 `<pre>x<pre class="copy">y</pre></pre>` 证明必要：没有它，装饰 `<pre>` 删掉以后再被替换，整页读不出。
+**F03 的简化。** `d741f0b9` 先在循环之前算出所有行号列（`beside`），又检查容器是否已经删掉。两个守卫的变异体都存活（`check-d741f0b9`：53 个里 51 个杀死）：第 0 步的 `<pre>` 带上页面的属性以后，行号 `<pre>` 无论在前在后都会被识别为行号列，预先算的列表不再挡住任何东西。`10ef4238` 去掉了它（第 2 轮订正：这个结论错了，见下一节 R2-F02），只留“已经删掉的不再读”；这条检查由新用例 `<pre>x<pre class="copy">y</pre></pre>` 证明必要：没有它，装饰 `<pre>` 删掉以后再被替换，整页读不出。
 
 **F06 的计时**（`r1-f06-timing.out`，CPU 时间，只作记录；不写成用例里的时间断言）：
 
@@ -233,4 +233,71 @@ ce52aafcef7533b00d823b418fc9e3fce3ad28b3fe84ec6348786338d62777cb  review-r1/code
 c09e79c1fc072112ffb6ec01ee0b3738fcb4cc860c5b6d2b2a201b05c20a6e92  review-r1/meta.txt
 847ad802c909b1b521fc2a48438eb09516ceca45614f2ec63f6c987594032c58  review-r1/prompt.md
 a05c504b02f73780059be5b9eb253315044cf65b2254809897eb2d3596b71a85  review-r1/review.json
+```
+
+## 审核第 2 轮（2026-12-20）
+
+Codex（`gpt-6.3-astra`，xhigh，读自 `codex.log`）审第 1 轮的修复（`91ee7564`、`b90a2ebb`、`d741f0b9`、`10ef4238`、`73d421dc`）：2 高 2 中 1 低，高、中级合计 4（第 1 轮 6）。五条都成立，先写会失败的用例再修，12 个用例在修复之前失败（`reports/runtime/t046-land/r2-repro-before.out`：12 failed, 100 passed）。
+
+| 编号 | 级别 | 问题 | 修复 |
+|---|---|---|---|
+| R2-F01 | 高 | 第 0 步的 `<pre>` 带着页面的类名（`line-numbers`）以后，已经还原、只剩数字的代码会被下一段代码当成行号列删掉 | 每个容器在哪个行号列里、它的代码要去掉旁边哪些行号列，都在第 0 步改动页面以前照页面原样定下 |
+| R2-F02 | 高 | 去掉预先认定的行号列（`10ef4238`）以后，行号 `<pre>` 轮到自己时把旁边一张写着数字的表格当成行号列删掉 | 被某段代码认作行号列的容器不当容器读；自己只写着数字的容器不去掉旁边的东西（两个这样的并排、旁边没有代码时，两个都读成代码） |
+| R2-F03 | 中 | `<template>` 里的 `<pre>` 仍是容器，把模板外显示着的代码当成自己的行号列删掉 | 页面不显示的内容（`SILENT`）里没有容器；找旁边的行号列时也跳过它们 |
+| R2-F04 | 中 | `brush: copybook` 的语言名含装饰词时代码被整段去掉（第 1 轮 F05 只排除了 `language-`、`lang-`） | `brush:x` 与 `brush:` 后面那个类名也算标语言，不算装饰 |
+| R2-F05 | 低 | 模块说明与 ADR-068 仍说第 0 步在别的步骤读页面以前 | 写明：第 1 步建好树以后、清洗与读正文以前；在它以前只读了标题、语言、`base`、作者、发布时间，并记下元素的位置 |
+
+**订正第 1 轮的结论。** 第 1 轮记录里说预先算的行号列列表“不再挡住任何东西”，所以 `10ef4238` 去掉了它。这个结论错了：两个守卫的变异体存活，只说明当时的用例看不出差别，不说明它多余。R2-F02 的反例就是它挡住的情形。本轮的写法不是加回原来的列表，而是把每个容器的角色都照页面原样先定下。
+
+提交：`3ca2ba58`（ADR-068 第 1、2 条与 docs/29 第五十批）、`3b89e11c`（`code.py`、`extract.py`、`tests/unit/test_content_code.py`）。
+
+**新用例**（`tests/unit/test_content_code.py`）：
+- `test_code_made_already_is_no_column_of_the_code_after_it`（3 个）；
+- `test_only_code_takes_the_columns_beside_it`（3 个；第 2 个在修复以前就通过：它挡的是“自己只写着数字的容器也去掉旁边的东西”，修复以前行号 `<pre>` 轮不到自己）；
+- `test_code_no_page_shows_is_none_and_stands_beside_nothing`（4 个）；
+- `test_a_language_that_names_a_decoration_word_is_no_decoration` 加 `brush: copybook`、`brush:copybook`、`brush: lineno; toolbar: false` 三个。
+
+**变异与检查。** `MUT=mutants-t046land-r2.py check.sh 3b89e11c`：上一轮的 52 个（4 个改了匹配的文字：装饰与行号列一起去掉的那一行、跳过容器的条件、标语言的类名），加本轮 7 个：
+- 行号列在轮到时才算；
+- 被认作行号列的容器也当容器读；
+- 只写着数字的容器也去掉旁边的东西；
+- 不显示的内容里也算容器；
+- 不显示的元素挡在代码与行号列之间；
+- `brush:x` 算装饰；
+- `brush:` 后面那个类名算装饰。
+
+R2-F05 是说明文字，没有变异体。
+
+结果（`check-3b89e11c`，每项都在有内存上限的作用域里，没有 OOM，开始与结束时工作区都干净，2026-12-20T08:38–09:05Z）：
+- ruff、ruff format、mypy 通过；
+- 同样范围的用例 3053 个通过（`-W error`）；
+- 变异体 59 个全部以断言失败杀死，每个都跑完 872 个用例。
+
+**审核没有核对的。** Codex 的环境没有 Python 3.12 与 BeautifulSoup，它用抽出来的第 0 步函数与简化的节点树对照了 R2-F01、F02、F03；`reports/runtime` 在它的读取范围之外。上面的检查在本机跑过。
+
+原始结果的 SHA-256（`reports/runtime/t046-land/r2-hashes.txt`）：
+
+```
+9f9b808cfe9142536be0b72a8f9b985d89a66fc894833a8e8cabcb38f79378f3  check-3b89e11c/exits.txt
+02eae0eec614f7dd9e5ec647c9e728a9b5668c203cb5bb4f7227070524c44795  check-3b89e11c/format.out
+ecae2006286232b27b4689606ca5e709940c8e5bc55390660a6abe2ad044e653  check-3b89e11c/format.result
+5902865f45510594cbc2e8dcbd0d55207cce80875cb54f4682edac04cdd084ca  check-3b89e11c/head.txt
+b63db9b90cabd5d9daf3d8f8ec33bebc76e4cdd7bf5be594e0e744de859a22dc  check-3b89e11c/mutants.log
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-3b89e11c/mutants.out
+d0d7770aa3056ac4fce3d7f8d769c394d7f370fd0ede5e91b5b6f92755d22fba  check-3b89e11c/mutants.result
+aa3f3fffc890fbcbb1d545ae3b1643de0f1d19181264830ef57f9f7f6e5a2ce4  check-3b89e11c/mypy.out
+2455fffd62fddb4171ef0b7c46bec827149f3afb5a4fb3cf7a62feb3c8500ec3  check-3b89e11c/mypy.result
+82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18  check-3b89e11c/ruff.out
+007e2a6bd8fd1fcce2198f07e294ab7b139f1d2d385d854813a201309ea93fcd  check-3b89e11c/ruff.result
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-3b89e11c/status-after.txt
+9d2279129f581656927e4f49211c338a13540f25c7dd4d83506057b1f59ed1ca  check-3b89e11c/tests.out
+280b63603a6e7184aaaa3e6a2b8ab387b92a938761d70ea42ab3fd03c9a2e994  check-3b89e11c/tests.result
+31a2b14b3f96c99394ecf1ba8a371cecbdbf72b826928668fe690888378c5ced  mutants-t046land-r2.py
+ba08c9a9d263b64e7367bc978288eb91e8a3cfdeb1bd5412464ffdcadb5238bd  r2-repro-before.out
+a661269f04b6c9cbe36d6fac591ad4e4578d69d2b1e07bb114085431b07aa883  review-r2.out
+5f1bf2cd883af6d32ce2208a003b1cef250adc999d8eb9027325c09099de1863  review-r2.sh
+0e3bc1ccaf079758d93b67752c065024a4421bbf45e7cd5b70754ed4ac9df4b6  review-r2/codex.log
+bf1a7ad40c93c3ec8ac6606eeff872099089a810d99178074e2edfc93826cd7a  review-r2/meta.txt
+7344455ebc8852bc0ffc7824d899f95ca3a05c1c4af68b64ad0a162ad9e4d592  review-r2/prompt.md
+530a09c57c0c30d21624e0ec57530c23036dc16c3024b2bfc8dc04c72b9acc5e  review-r2/review.json
 ```
