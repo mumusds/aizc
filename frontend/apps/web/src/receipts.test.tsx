@@ -7619,6 +7619,61 @@ test('ADR-086 G2 harness (fix unit round 3 R3-F02): a Request held past RUNAWAY 
   loop.runaway = false;
 });
 
+test('ADR-086 G2 harness (closing check C01): a case’s own fetch that holds each request unanswered: each counted as it is asked; past RUNAWAY, held before it reaches that fetch', async (t) => {
+  await home(t);
+  const loop = loops.at(-1);
+  assert.ok(loop, 'the page’s');
+  let reached = 0; // the requests that reached the case's fetch
+  const front = ((_input: string | URL | Request, init?: RequestInit) => {
+    reached += 1;
+    return new Promise<Response>((_, reject) =>
+      init?.signal?.addEventListener('abort', () => reject(new DOMException('given up', 'AbortError'))),
+    );
+  }) as typeof fetch;
+  globalThis.fetch = front;
+  const giving = new AbortController();
+  t.after(() => giving.abort()); // what the case's fetch holds given up, whatever fails
+  const ask = () => standing(fetch('/api/v1/search', { method: 'POST', body: '{}', signal: giving.signal }));
+  const n = loop.at === Date.now() ? loop.n : 0; // the requests in this millisecond so far
+  const first = ask();
+  assert.deepEqual([loop.n, reached], [n + 1, 1], 'counted as it was asked, before any answer');
+  const upTo = Array.from({ length: RUNAWAY - n - 1 }, ask);
+  assert.deepEqual(
+    [loop.n, loop.runaway, reached],
+    [RUNAWAY, false, RUNAWAY - n],
+    'RUNAWAY, each in front, unanswered',
+  );
+  const next = ask();
+  await settle();
+  assert.deepEqual(
+    [first(), upTo.filter((one) => one() === 'held').length, next(), loop.runaway, reached],
+    ['held', upTo.length, 'held', true, RUNAWAY - n],
+    'the next one held, never reaching the case’s fetch',
+  );
+  giving.abort();
+  await settle();
+  assert.deepEqual([first(), next()], ['AbortError', 'AbortError'], 'each given up as its signal aborts');
+  loop.runaway = false;
+});
+
+test('ADR-086 G2 harness (closing check C02): a Request asked with an init that has no signal, held past RUNAWAY, fails as given up once the Request’s own signal aborts', async (t) => {
+  await home(t);
+  const loop = loops.at(-1);
+  assert.ok(loop, 'the page’s');
+  const ask = () => standing(fetch('/api/v1/search', { method: 'POST', body: '{}' }));
+  Array.from({ length: RUNAWAY - (loop.at === Date.now() ? loop.n : 0) }, ask);
+  await settle();
+  const giving = new AbortController();
+  const request = new Request('http://localhost/api/v1/search', { method: 'POST', body: '{}', signal: giving.signal });
+  const held = standing(fetch(request, { credentials: 'same-origin' })); // an init, no signal in it
+  await settle();
+  assert.deepEqual([held(), loop.runaway], ['held', true], 'held');
+  giving.abort();
+  await settle();
+  assert.equal(held(), 'AbortError', 'given up as the Request’s own signal aborts');
+  loop.runaway = false;
+});
+
 /** GET /auth/me held while `holding()`: each such check answers once its release (in order) is called. */
 function heldChecks() {
   const releases: (() => void)[] = [];
