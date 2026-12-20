@@ -14,7 +14,7 @@
 
 按 [ADR-072](26_ADR.md)（T006 第十一片），`getContent` 的 `format=markdown` 把版本的文档导出成 Markdown：CommonMark，加 GFM 的表格与删除线，回 `text/markdown; charset=utf-8`，不缓存。查找与 `format=ast` 相同。
 
-- 代码块用围栏原样写出，围栏长度照 docs/36 第 4 节。
+- 代码块用围栏原样写出，围栏长度照 docs/36 第 4 节。代码以换行结尾时不再多加一个换行（移植补充）。
 - 文字里可能开始 Markdown 语法的字符都转义；表格里的管道与换行照 docs/17 第 7 节转义。
 - 排除的块不写，折叠的照写。
 - 链接只写 http、https、mailto 的。
