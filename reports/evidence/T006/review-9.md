@@ -434,3 +434,71 @@ bbfa8a1f96daa545b2cfaeb0f1e3b11272e1c57e0a65a566174be39d8b739edd  review-r3/meta
 e7ac8d4d114348411111a9ce9aa93c723a9fc44d5c2a0fa92743dbf24ba39c7d  review-r3/prompt.md
 530d729127c942a9ffa95c9df3d48933c3bb28793f07868f08949a402d69d056  review-r3/review.json
 ```
+
+
+## 落地分支审核第 4 轮（2026-12-20）
+
+`reports/runtime/t006s9-land/review-r4.sh c57c90e1`，基线 `3a365cd4`，模型 gpt-6.3-astra（推理 xhigh，取自 codex.log）。原始结果在 `reports/runtime/t006s9-land/review-r4/`。结论 changes_requested：1 高 3 中 1 低（高、中合计 4；前三轮 12、9、5），没有跟进项。五条都成立：
+
+| 编号 | 级别 | 问题 | 修复 |
+|---|---|---|---|
+| R4-F01 | 高 | 写回在 `LOCK_STRUCTURING` 或 `LOCK_RESOURCE` 上等待时，管理员单独撤掉图片任务（`admin_job_action` 只锁任务的行）并提交；写回放开以后不再核对租约，照样 `storage.put`，数据库事务回滚了，文件留在盘上 | 取完写回可能等的锁（结构任务、资源）以后、存任何东西以前，锁任务的行，核对数据库里的租约与心跳（`_still_held`：`jobs.LOCK`、`jobs.STILL_HELD`、`lost`），不在了就 `LeaseLost`，什么也不存 |
+| R4-F02 | 中 | 设 `lock_timeout` 本身是一次往返；回来时时间已经用完，照样开始等计数行或任务行 | 设好上限以后再看一次时间，用完就 `_Late` 回滚，不发取锁的语句；多等的最多是设上限那一次往返（写进 ADR-070 第 2 条第 3 步） |
+| R4-F03 | 中 | 提交时限的用例只在提交时拨钟，分不出请求拿到的是不是扣过任务行等待以后的余量 | 用例在任务行拿到以后拨钟，记录传给 `_got` 的 `timeout`：只有一个，大于 0、不超过余量，小于 `imaging.TIMEOUT`；提交时再拨钟不影响它 |
+| R4-F04 | 中 | 续租竞争的用例只用没有 `first`、`ends` 的类型 | 用例按 `test_fetch`、`test_first`（声明 `first`）、`test_first_ends`（`first` 与 `ends`）三种参数化，断言失败的事务确实在等续租持有的行，再核对失败的状态与 `first`、`ends` 被调的次数 |
+| R4-F05 | 低 | 第 3 轮记录说时间用完以后计数“不再发出任何语句”，用例只认设上限、计数、任务行三种语句 | 用例的注释已改；记录见下面的更正 |
+
+**更正第 3 轮记录。** 上面第 3 轮“第一次检查”里 `test_the_time_running_out_within_the_count_counts_nothing` 那一条说“时间用完以后计数不再发出任何语句”，说多了：用例只看设上限（`LOCK_WAIT`）、计数行（`COUNT`）、任务行（`LOCK_JOB`）三种语句；时间在任务行上用完的那一支照样发 `jobs.STILL_HELD`，不在断言里。准确的说法是：时间用完以后不再设新的上限、不再请求下一个行锁。第 3 轮的文字保持原样，以这里为准。
+
+**修复的提交**：`6c6b500e`（ADR-070 第 1、2、3 条与代价、验收、影响的文件，docs/29 第五十二批“审核第 4 轮补”，MANIFEST），`8a73d389`（`backend/app/imaging.py`、`tests/security/test_images_job.py`、`tests/integration/test_jobs.py`）。
+
+**新用例与改写的用例**：
+- `test_an_administrator_s_cancel_while_the_write_back_waits_for_the_resource_stores_nothing`（R4-F01）：另一个事务锁着资源的行，写回在等它；管理员撤掉图片任务并提交；放开以后 `storage.put` 一次都没调，版本不变；
+- `test_a_lease_given_up_while_the_write_back_waits_for_the_resource_stores_nothing`（R4-F01）：写回等资源时心跳放弃了租约（`lost`，数据库里租约还在）；写回抛 `LeaseLost`，什么也没存；
+- `test_the_time_running_out_within_the_count_counts_nothing` 改为 4 个参数（计数行的上限设好时、计数行拿到时、任务行的上限设好时、任务行拿到时，时间用完）：断言发出的语句正好到那一步，之后不再设上限、不再请求行锁（R4-F02，R4-F05 的注释）；
+- `test_a_count_committed_as_the_time_runs_out_is_asked_for`（R4-F03）：任务行拿到时把时钟拨到只剩 10 秒，提交时再拨过 `FETCH_TIME`；`_got` 只被调一次，`0 < timeout <= 10 < imaging.TIMEOUT`；
+- `tests/integration/test_jobs.py` 的 `test_a_failure_with_no_write_back_waits_for_a_renew_under_way_and_is_recorded` 按三种类型参数化（R4-F04），断言等过（`waited`）与 `first`、`ends` 的调用次数；
+- 撤销存入的用例（第 3 轮 F01）加一条：写回从没发出 `LOCK_STRUCTURING`。本轮 F01 以后，第 3 轮 F01 的变异体（写回不先等存入）会被后面的 `_still_held` 接住，结果相同；这条断言让它仍能分辨。
+
+**复现**（`reports/runtime/t006s9-land/r4-repro.sh 8a73d389`：用例照 `8a73d389`，`backend/app/imaging.py` 退回 `6c6b500e` 时的样子，只跑本轮新增与改动的用例，跑完还原，树干净）：`r4-repro/before.out` 4 failed, 11 passed，4 个都以断言失败：R4-F01 两个（管理员撤销时照样存了图片，`[(b'\x89PNG…',)] == []`；心跳放弃租约时没有抛 `LeaseLost`，`[] == [LeaseLost]`）、R4-F02 两个参数（计数行、任务行的上限设好时时间用完，照样请求了那一行的锁：`['wait', 'time up', 'counter']`）。通过的 11 个：R4-F02 另两个参数（拿到行以后时间用完，原来就对）；R4-F03 的用例（用例缺口：原来就把扣过两次等待的余量交给请求，由变异体证明）；R4-F04 的三个参数（用例缺口，`jobs.py` 本轮没改）；撤销存入的用例（加的断言原来就成立）。修复以后先跑了图片任务与任务队列的全部用例（`r4-after/`）：248 个通过。
+
+**检查**（`MUT=mutants-t006s9land-r4.py check-r3.sh 8a73d389`，`reports/runtime/t006s9-land/check-8a73d389/`，2026-12-20 20:54–23:26Z），每项都在有内存上限的作用域里，没有 OOM，开始与结束时树干净：ruff、格式、mypy 通过；3536 个用例通过（`-W error`）；变异体 93 个全部以断言失败杀死，每个都跑完它那组用例（图片任务的 84 个；F04 与第 3 轮 F03 那两个跑任务队列的 164 个），没有存活、没有出错。93 个是第 3 轮的 87 个（照本轮的代码改写了一处：设上限以前看时间的那一处，去掉的规则相同）加本轮 6 个：R4-F01 三个（写回在资源的锁以后不核对、只看心跳不看数据库里的租约、只看数据库里的租约不看心跳），R4-F02 一个（设上限以后不再看时间），R4-F03 一个（请求拿到的是任务行等待以前的余量），R4-F04 一个（有 `first` 的类型没有写回的失败先查租约再等锁）。
+
+**审核没有核对的。** Codex 按只读限制没有跑用例、数据库与本地站点；`reports/runtime` 在它的读取范围之外。上面的检查在本机跑过。
+
+原始结果的 SHA-256（`reports/runtime/t006s9-land/r4-hashes.txt`）：
+
+```
+4fba9527429651689198c3813c54aa5e7fdaedee5a78a0ffa45ad46da4421408  check-8a73d389/exits.txt
+02eae0eec614f7dd9e5ec647c9e728a9b5668c203cb5bb4f7227070524c44795  check-8a73d389/format.out
+9a4b0fd364de767c1998f158e1042c834f6342695ea44c24eb8faceefb01aa2f  check-8a73d389/format.result
+862d19c13b18c9bf1bffe6f35e40a43800379617b66ed4f80c7d3b8fbb94b68d  check-8a73d389/head.txt
+8846b1ecd025baac3bc7b1710b50baea3d3220c5928a3b03ae43114dc23796e4  check-8a73d389/mutants.log
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-8a73d389/mutants.out
+f3ad7fb4e87ab102c50069a056ccb38b7603d232fe19c2f33e604f0a8eefa921  check-8a73d389/mutants.result
+aa3f3fffc890fbcbb1d545ae3b1643de0f1d19181264830ef57f9f7f6e5a2ce4  check-8a73d389/mypy.out
+8e247849aea3d305ace039d46e6b1e978e08c36b6371ea0ea5d2b23cf4731a4f  check-8a73d389/mypy.result
+82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18  check-8a73d389/ruff.out
+b2b0c2b75f0ef2144718cc647ac1d2c9cbb4715ab016e5d53830343a6e8073f7  check-8a73d389/ruff.result
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-8a73d389/status-after.txt
+1180252e3cbb4b1e6ecc7a9f052f9d5cd82fd1560e5306de6c7e1d4b137647c0  check-8a73d389/tests.out
+c09984557f944b63f19ba85b0722db855fbbf17ab3d9f90968aa6f47be8a032f  check-8a73d389/tests.result
+bf4d7d1333c9d61c0b738e429cbfad0eefe5d96e15d78832f852b20fdf5acf81  r4-repro/before.out
+856d76309829fe8848e4324fc702cc36bd2c800d8cc627431014c3df10028a47  r4-repro/before.result
+d844932ab2986f9b70089786514ca310073c8288f01cae2a1f421a314df9b516  r4-repro/exits.txt
+00bc268fe097321454182f61bebacfff13c6d8e9ac1559e177cb940d37e49514  r4-repro/tree.txt
+1fa2238afaf142d7ec9ffbfce351b2c37e0b3f7b7bab2fb84584414eabf0c384  r4-after/after.out
+5bea5032828c106efa374999cc22e33dec3abf90a152ef5190cd04e1fac5a947  r4-after/after.result
+76cbde145ebc1aaccc335a9b6cc25360a7e38d8c85488bfddede967685fbe6e7  r4-after/exits.txt
+751ef2f68f2d3595d5b5bf8a4e1eab3b77a83cac563c5e6af10894125d4d5109  mutants-t006s9land-r4.py
+0848297d8f479eb6ec313063da630f4e3bf041ee89be9bde6e9680b8d00367bc  r4-repro.sh
+7b88ece7501ce10a326074682b0e2e85bcec4a10f052428b9fea5f8e4706b017  r4-repro.log
+3e8bd0e1de091c7b7fc12d91fd34243c49d085e82accbed3811531e700a97344  check-r3.sh
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-8a73d389.log
+270fe07e400f4f6ee4138b830976df85522e9959e3188988b16a9437e149b973  review-r4.out
+214736400af503477aba24400b3ea9da9a31507d9efbdbb3b947560b28d8fadd  review-r4.sh
+54edd296bdded66e4b5912224958b47959e71c517c1d867734be8c5453284c1b  review-r4/codex.log
+d03582cdc7dc951f94c52709a2f0240a20737bf9a870846bd1a382889a290d8b  review-r4/meta.txt
+f81fb4e65a820555cef6476c3520292131d2b1c5ab6bcf988e75c640e87644d6  review-r4/prompt.md
+1aa2c126e8d68331ec6a25dbaf64e74883c29d0d5bc00073d489cff6f7d3a36b  review-r4/review.json
+```
