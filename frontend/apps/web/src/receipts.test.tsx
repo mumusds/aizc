@@ -36,6 +36,7 @@ import { AUTH_TURN_MS } from './session.tsx';
 
 const { document } = dom.window;
 const original = globalThis.fetch;
+const FETCH = Object.getOwnPropertyDescriptor(globalThis, 'fetch'); // put back as each case ends
 const zh = catalogs['zh-CN'];
 const en = catalogs.en;
 const json = (status: number, body: unknown) =>
@@ -90,8 +91,21 @@ afterEach(async () => {
   forgetReceipts(); // the page's memory is the module's: each case starts without the last one's, its timers too
   await mounted?.();
   mounted = null;
-  globalThis.fetch = original;
+  // the requests held past RUNAWAY given up now, as the browser's fetch is when aborted: no turn of the next case (a
+  // sign-in waits for this page's session turns) waits on them
+  const ended = loops.splice(0);
+  for (const loop of ended) for (const giveUp of [...loop.stalled]) giveUp();
+  // the browser's own back (home put its guard in front of the case's fetches, R3-F01)
+  if (FETCH) Object.defineProperty(globalThis, 'fetch', FETCH);
+  else globalThis.fetch = original;
   Reflect.deleteProperty(dom.window.navigator, 'onLine'); // back to the browser's own (online)
+  // a case that moved the clock no more after its runaway fails as it ends, after its cleanups (this hook runs before
+  // the case's own t.after hooks, which run whatever it throws): a hook's failure, no pass, nor a kill (ADR-086 G2)
+  assert.equal(
+    ended.some((loop) => loop.runaway),
+    false,
+    `over ${RUNAWAY} requests in one millisecond, the case over`,
+  );
 });
 
 const item = (over: Partial<IngestionItem> = {}): IngestionItem => ({
@@ -133,9 +147,15 @@ interface Read {
 let users_ = 0;
 // More requests than this in one millisecond: the page asks again at once without end (ADR-086 G2, home: runaway)
 const RUNAWAY = 1000;
-/** The case's runaway check as it ends: the hook keeps only `loop`, not the page's scope (node:test keeps its hooks). */
-const endsWithoutRunaway = (loop: { runaway: boolean }) => () =>
-  assert.equal(loop.runaway, false, `over ${RUNAWAY} requests in one millisecond, the case over`);
+/**
+ * Each page of the case (home): the requests asked in the latest millisecond any was (the test's clock), whether they
+ * passed RUNAWAY, and how to give up each request held since. Small, so the module keeps none of a page's scope.
+ */
+type Loop = { at: number; n: number; runaway: boolean; stalled: Set<() => void> };
+const loops: Loop[] = [];
+/** A request a case's own fetch passes on (home): which fetch below it answers it. */
+const BELOW = Symbol('below');
+type Passed = RequestInit & { [BELOW]?: number };
 const LIN = { id: 'u-0', workspace_id: 'w-1', username: 'lin', csrf_token: 't' };
 const lin = () => ({ ...LIN, id: `u-${(users_ += 1)}` });
 
@@ -175,8 +195,9 @@ async function home(
     // each status read, answered as this settles, in place of `statuses`, `held`, `jobs` and `jobHeld`; with it, a read
     // or retry of any save's job is answered (its job id is the post's), not only of JOB's
     answer?: (read: Read) => Promise<IngestionStatus | Job | 'fail' | 'gone'>;
-    // each request once the page is up, its method and its url as the page asked it (the /api/v1 prefix included),
-    // before it is routed (an unknown one included)
+    // each request from the page's first (the session's, as it starts), its method and its url as the page asked it
+    // (the /api/v1 prefix included; a URL's or a Request's whole), before all else: before it is held past RUNAWAY,
+    // and before it is routed (an unknown one included) (fix unit round 2 R2-F03)
     seen?: (method: string, url: string) => void;
   } = {},
 ) {
@@ -185,10 +206,8 @@ async function home(
   let checksOut = 0; // GET /auth/me requests the page has not had answered nor given up
   let checks = 0; // GET /auth/me requests once the page is up
   let requests = 0; // every request once the page is up
-  // the requests asked in the latest millisecond any was (the test's clock), and whether they passed RUNAWAY
-  const loop = { at: Number.NaN, n: 0, runaway: false };
-  // a case that asks no more wait after a runaway fails too, as it ends (a hook's failure: no pass, nor a kill)
-  t.after(endsWithoutRunaway(loop));
+  const loop: Loop = { at: Number.NaN, n: 0, runaway: false, stalled: new Set() };
+  loops.push(loop); // checked, and what it holds given up, as the case ends (afterEach)
   let hangReads = false; // status reads that never answer (until given up)
   const posts: Sent[] = [];
   const gets: string[] = [];
@@ -222,20 +241,11 @@ async function home(
   const searches: unknown[] = []; // POST /search, the live search's included
   const tokens: (string | null)[] = []; // the CSRF token each save carried: whose session sent it
   const preferenceTokens: (string | null)[] = []; // the CSRF token each preferences write carried (the settings page)
-  globalThis.fetch = (async (url: string, init?: RequestInit) => {
-    const path = url.replace('/api/v1', '');
-    const method = init?.method ?? 'GET';
+  const stub = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    const method = init?.method ?? (input instanceof Request ? input.method : 'GET');
     if (started) requests += 1;
-    if (started) {
-      [loop.at, loop.n] = Date.now() === loop.at ? [loop.at, loop.n + 1] : [Date.now(), 1];
-      // asked again at once without end (each read made again as it fails), the case would never go on and the process
-      // would run out of memory: past RUNAWAY none is answered, and the case fails at its next wait, by an assertion
-      if (loop.n > RUNAWAY) {
-        loop.runaway = true;
-        return new Promise<Response>(() => {});
-      }
-    }
-    if (started) seen?.(method, url);
+    const path = url.replace('/api/v1', ''); // routed once seen (R2-F03)
     if (path === '/auth/me') {
       if (started) {
         const given = new Promise<never>((_, reject) =>
@@ -362,6 +372,48 @@ async function home(
     }
     throw new Error(`unexpected ${method} ${url}`);
   }) as typeof fetch;
+  // Every request the page makes passes this first, whatever fetch a case puts in front of the stub (fix unit round 3
+  // R3-F01): a case's `globalThis.fetch = …` goes between this and the stub; its call of the fetch it replaced (this,
+  // as read) goes on to the one below it, and putting that back (`globalThis.fetch = …` with it) takes the case's away.
+  const layers: (typeof fetch)[] = [stub];
+  const below = (input: string | URL | Request, init: Passed | undefined, at: number) =>
+    (layers[at] ?? stub)(input, at > 0 ? { ...init, [BELOW]: at - 1 } : init);
+  const guard = (async (input: string | URL | Request, init?: Passed) => {
+    const passed = init?.[BELOW];
+    if (passed !== undefined) return below(input, init, passed); // passed on by a case's fetch: seen, counted already
+    // the request as the page asked it, whatever it asked with (a URL or a Request too), seen before all else (R2-F03)
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    const method = init?.method ?? (input instanceof Request ? input.method : 'GET');
+    seen?.(method, url);
+    // counted from the page's first request, the session's as it opens included (fix unit round 2 R2-F02)
+    [loop.at, loop.n] = Date.now() === loop.at ? [loop.at, loop.n + 1] : [Date.now(), 1];
+    // asked again at once without end (each read made again as it fails), the case would never go on and the process
+    // would run out of memory: past RUNAWAY none is answered, from then on, and the case fails as its clock next moves
+    // (wait, later), by an assertion. One held is given up as the page aborts it (a session turn's limit too; the
+    // signal it was asked with, a Request's own included, R3-F02) and as the case ends; one asked with a signal aborted
+    // already is held till then, so none is asked again at once.
+    if (loop.runaway || loop.n > RUNAWAY) {
+      loop.runaway = true;
+      const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+      return new Promise<Response>((_, reject) => {
+        const giveUp = () => {
+          if (loop.stalled.delete(giveUp)) reject(new DOMException('given up', 'AbortError'));
+        };
+        loop.stalled.add(giveUp);
+        signal?.addEventListener('abort', giveUp);
+      });
+    }
+    return below(input, init, layers.length - 1);
+  }) as typeof fetch;
+  Object.defineProperty(globalThis, 'fetch', {
+    configurable: true,
+    enumerable: true,
+    get: () => guard,
+    set: (next: typeof fetch) => {
+      if (next !== guard) layers.push(next);
+      else if (layers.length > 1) layers.pop();
+    },
+  });
   dom.window.history.replaceState(null, '', '/');
   const container = document.body.appendChild(document.createElement('div'));
   const root = createRoot(container);
@@ -394,13 +446,19 @@ async function home(
     });
     await settle();
   };
+  // checked each time the clock moves (wait, later)
+  const noRunaway = () =>
+    assert.equal(loop.runaway, false, `over ${RUNAWAY} requests in one millisecond: asked again at once without end`);
   const wait = async (ms: number) => {
     await act(async () => t.mock.timers.tick(ms));
     await settle();
-    assert.equal(loop.runaway, false, `over ${RUNAWAY} requests in one millisecond: asked again at once without end`);
+    noRunaway();
   };
   /** The clock moved on, no timer run. */
-  const later = (ms: number) => act(async () => t.mock.timers.setTime(Date.now() + ms));
+  const later = async (ms: number) => {
+    await act(async () => t.mock.timers.setTime(Date.now() + ms));
+    noRunaway();
+  };
   const section = () => container.querySelector('section.receipts');
   /** Each receipt row as it reads: its mark's name, title, detail and state (or its button). */
   const rows = () =>
@@ -5674,6 +5732,12 @@ test('a retry queued (202) whose answer’s body did not come whole is followed 
   await page.wait(0);
   await act(async () => page.button(zh['error.retry'])?.click());
   await settle();
+  // still the answer retryJob has: not left retrying, its save to be read (ADR-086 T10, fix unit round 2 R2-F01)
+  assert.deepEqual(
+    [keptReceipts()[0]?.retrying, keptReceipts()[0]?.recheck],
+    [false, 'save'],
+    'answered 202: not left retrying',
+  );
   await page.wait(0);
   assert.equal(page.retries(), 1);
   assert.deepEqual([page.jobGets.length, page.gets.length], [1, 2], 'the save read at once');
@@ -7481,6 +7545,275 @@ const cached = (type: 'pagehide' | 'pageshow') =>
   act(async () => {
     dom.window.dispatchEvent(new dom.window.PageTransitionEvent(type, { persisted: true }));
   });
+
+/** How a request a check of the harness asked stands: held, answered, or the name of what it failed with (R3-F04). */
+const standing = <T,>(asked: Promise<T>) => {
+  let now = 'held';
+  asked.then(
+    () => {
+      now = 'answered';
+    },
+    (failure: unknown) => {
+      now = (failure as { name?: string } | null)?.name ?? String(failure);
+    },
+  );
+  return () => now;
+};
+
+// The harness's own checks (ADR-086 G2; fix unit round 1 R1-F02, R1-F03; round 2 R2-F02 to R2-F04; round 3 R3-F01 to
+// R3-F04), each named `ADR-086 G2 harness`: the first two run in this order.
+test('ADR-086 G2 harness (fix unit round 1 R1-F02, R1-F03): past RUNAWAY requests in one millisecond none is answered, from then on, a session check included; the clock then moved, by later or by wait, fails by an assertion', async (t) => {
+  const page = await home(t, { post: () => json(422, { error: { code: 'invalid_request' } }) });
+  const loop = loops.at(-1);
+  assert.ok(loop, 'the page’s');
+  await page.type(ARTICLE);
+  await page.enter(); // refused: a receipt kept, so the page coming back checks its session
+  await cached('pagehide');
+  const ask = () => fetch('/api/v1/search', { method: 'POST', body: '{}' });
+  await Promise.all(Array.from({ length: RUNAWAY - (loop.at === Date.now() ? loop.n : 0) }, ask));
+  assert.deepEqual([loop.n, loop.runaway], [RUNAWAY, false], 'RUNAWAY asked in one millisecond: each answered');
+  const checks = page.checks();
+  await cached('pageshow'); // whose session it is, asked in a session turn: past RUNAWAY, held
+  await settle();
+  assert.deepEqual([loop.runaway, page.checks()], [true, checks], 'none answered');
+  assert.ok(loop.stalled.size > 0, 'the check held');
+  await assert.rejects(page.later(1), { code: 'ERR_ASSERTION' }, 'the clock moved by later: an assertion fails');
+  let next = 'held';
+  void ask().then(
+    () => {
+      next = 'answered';
+    },
+    () => {
+      next = 'given up';
+    },
+  );
+  await settle();
+  assert.equal(next, 'held', 'a millisecond on, still none answered');
+  await assert.rejects(page.wait(0), { code: 'ERR_ASSERTION' }, 'the clock moved by wait: an assertion fails');
+  // so this check of the harness passes as it ends; what it holds is given up then (afterEach), as the next case shows
+  loop.runaway = false;
+});
+
+test('ADR-086 G2 harness (fix unit round 1 R1-F02): the case after one whose runaway held a session check starts as ever, and its own session checks are answered', async (t) => {
+  const page = await home(t, { post: () => json(422, { error: { code: 'invalid_request' } }) });
+  await page.type(ARTICLE);
+  await page.enter();
+  const checks = page.checks();
+  await cached('pagehide');
+  await cached('pageshow');
+  await settle();
+  assert.equal(page.checks(), checks + 1, 'asked as the page came back');
+  assert.ok(page.events.includes(`check ${checks + 1} answered`), 'answered: no session turn of the case before held');
+});
+
+test('ADR-086 G2 harness (fix unit round 2 R2-F02): the requests are counted from the page’s first, the session’s as it opens included: RUNAWAY in one millisecond with them, the next is held', async (t) => {
+  let asked = 0;
+  await home(t, {
+    seen: () => {
+      asked += 1;
+    },
+  });
+  const loop = loops.at(-1);
+  assert.ok(loop, 'the page’s');
+  assert.ok(asked > 0, 'the page asked as it opened');
+  const ask = () => fetch('/api/v1/search', { method: 'POST', body: '{}' });
+  await Promise.all(Array.from({ length: RUNAWAY - asked }, ask)); // the clock not moved since the page opened
+  assert.equal(loop.runaway, false, 'RUNAWAY in one millisecond, the page’s own included: each answered');
+  let next = 'held';
+  void ask().then(
+    () => {
+      next = 'answered';
+    },
+    () => {
+      next = 'given up';
+    },
+  );
+  await settle();
+  assert.deepEqual([next, loop.runaway], ['held', true], 'the next one held');
+  // so this check of the harness passes as it ends; what it holds is given up then (afterEach)
+  loop.runaway = false;
+});
+
+test('ADR-086 G2 harness (fix unit round 2 R2-F03): each request is seen as the page asked it before all else: a URL’s or a Request’s whole, its method too; past RUNAWAY, still seen', async (t) => {
+  const asked: string[] = [];
+  await home(t, { seen: (method, url) => asked.push(`${method} ${url}`) });
+  const loop = loops.at(-1);
+  assert.ok(loop, 'the page’s');
+  const unexpected = (what: string) => ({ message: `unexpected ${what}` });
+  await assert.rejects(
+    fetch(new URL('http://localhost/api/v1/search')),
+    unexpected('GET http://localhost/api/v1/search'),
+  );
+  const request = new Request('http://localhost/api/v1/search', { method: 'POST', body: '{}' });
+  await assert.rejects(fetch(request), unexpected('POST http://localhost/api/v1/search'));
+  assert.deepEqual(asked.slice(-2), ['GET http://localhost/api/v1/search', 'POST http://localhost/api/v1/search']);
+  const ask = () => fetch('/api/v1/search', { method: 'POST', body: '{}' });
+  await Promise.all(Array.from({ length: RUNAWAY - (loop.at === Date.now() ? loop.n : 0) }, ask));
+  const giving = new AbortController();
+  const nowhere = standing(fetch('/api/v1/nowhere', { signal: giving.signal })); // past RUNAWAY
+  await settle();
+  assert.deepEqual([loop.runaway, asked.at(-1), nowhere()], [true, 'GET /api/v1/nowhere', 'held'], 'held, and seen');
+  giving.abort();
+  await settle();
+  assert.equal(nowhere(), 'AbortError', 'given up as its signal aborts (fix unit round 3 R3-F04)');
+  loop.runaway = false;
+});
+
+test('ADR-086 G2 harness (fix unit round 3 R3-F03): as the checklist has it, counted from the page’s first, the 1000th request in one millisecond is answered and the 1001st held', async (t) => {
+  let asked = 0;
+  await home(t, {
+    seen: () => {
+      asked += 1;
+    },
+  });
+  const loop = loops.at(-1);
+  assert.ok(loop, 'the page’s');
+  const ask = () => standing(fetch('/api/v1/search', { method: 'POST', body: '{}' }));
+  const LIMIT = 1000; // ADR-086 G2, not the harness's RUNAWAY: a change of it is seen here
+  const opened = asked; // the page's own as it opened, in the same millisecond
+  // with the page's own, LIMIT; none awaited, so one held too soon does not keep the case waiting
+  const upTo = Array.from({ length: LIMIT - opened }, ask);
+  for (let turn = 0; turn < 3; turn += 1) await settle();
+  assert.deepEqual(
+    [upTo.filter((one) => one() === 'answered').length, loop.runaway],
+    [LIMIT - opened, false],
+    'the 1000th answered',
+  );
+  const next = ask();
+  await settle();
+  assert.deepEqual([next(), loop.runaway], ['held', true], 'the 1001st held');
+  loop.runaway = false;
+});
+
+test('ADR-086 G2 harness (fix unit round 3 R3-F01): a case’s own fetch in front of the stub: each request still counted, once though passed on below, and held past RUNAWAY though answered in front; put back, the stub answers again', async (t) => {
+  await home(t);
+  const loop = loops.at(-1);
+  assert.ok(loop, 'the page’s');
+  const below = globalThis.fetch;
+  const front = (async (url: string, init?: RequestInit) =>
+    url.endsWith('/search') ? json(503, { error: { code: 'unavailable' } }) : below(url, init)) as typeof fetch;
+  globalThis.fetch = front;
+  const search = () => fetch('/api/v1/search', { method: 'POST', body: '{}' });
+  const ask = () => standing(search());
+  const n = loop.n;
+  const inFront = ask();
+  const passedOn = standing(fetch('/api/v1/auth/me'));
+  await settle();
+  assert.deepEqual([inFront(), passedOn(), loop.n], ['answered', 'answered', n + 2], 'each counted once');
+  globalThis.fetch = below;
+  assert.equal((await search()).status, 200, 'put back: the stub answers');
+  globalThis.fetch = front;
+  assert.equal((await search()).status, 503, 'in front again');
+  const upTo = Array.from({ length: RUNAWAY - loop.n }, ask);
+  await settle();
+  assert.deepEqual(
+    [upTo.filter((one) => one() === 'answered').length, loop.runaway],
+    [upTo.length, false],
+    'answered in front, counted',
+  );
+  const next = ask();
+  await settle();
+  assert.deepEqual([next(), loop.runaway], ['held', true], 'the next one held, though answered in front');
+  loop.runaway = false;
+});
+
+test('ADR-086 G2 harness (fix unit round 3 R3-F02): a Request held past RUNAWAY fails as given up once its own signal aborts, before the case ends', async (t) => {
+  await home(t);
+  const loop = loops.at(-1);
+  assert.ok(loop, 'the page’s');
+  const ask = () => standing(fetch('/api/v1/search', { method: 'POST', body: '{}' }));
+  Array.from({ length: RUNAWAY - loop.n }, ask);
+  await settle();
+  const giving = new AbortController();
+  const request = new Request('http://localhost/api/v1/search', { method: 'POST', body: '{}', signal: giving.signal });
+  const held = standing(fetch(request));
+  await settle();
+  assert.deepEqual([held(), loop.runaway], ['held', true], 'held');
+  giving.abort();
+  await settle();
+  assert.equal(held(), 'AbortError', 'given up as its own signal aborts');
+  loop.runaway = false;
+});
+
+test('ADR-086 G2 harness (closing check C01; C01/C02 unit round 1 F01-F03): a case’s own fetch that holds each request unanswered: each counted, from the page’s first, before it reaches that fetch; past RUNAWAY none reaches it, a millisecond on neither', async (t) => {
+  let opened = 0; // the page's own requests as it opened, seen apart from the harness's count (F01)
+  const page = await home(t, {
+    seen: () => {
+      opened += 1;
+    },
+  });
+  const loop = loops.at(-1);
+  assert.ok(loop, 'the page’s');
+  // the clock not moved since the page opened: its own are this millisecond's, the count's start, taken before the
+  // case's fetch is put in front (F01)
+  const n = opened;
+  assert.ok(n > 0, 'the page asked as it opened');
+  assert.equal(loop.n, n, 'the page’s own counted');
+  const counts: number[] = []; // the count as each request reached the case's fetch (F02)
+  const front = ((_input: string | URL | Request, init?: RequestInit) => {
+    counts.push(loop.n);
+    return new Promise<Response>((_, reject) =>
+      init?.signal?.addEventListener('abort', () => reject(new DOMException('given up', 'AbortError'))),
+    );
+  }) as typeof fetch;
+  globalThis.fetch = front;
+  const giving = new AbortController();
+  t.after(() => giving.abort()); // what the case's fetch holds given up, whatever fails
+  const ask = () => standing(fetch('/api/v1/search', { method: 'POST', body: '{}', signal: giving.signal }));
+  const first = ask();
+  assert.deepEqual(
+    [loop.n, counts],
+    [n + 1, [n + 1]],
+    'counted as it was asked, before it reached the case’s fetch, before any answer',
+  );
+  const upTo = Array.from({ length: RUNAWAY - n - 1 }, ask);
+  assert.deepEqual(
+    [loop.n, loop.runaway, counts],
+    [RUNAWAY, false, Array.from({ length: RUNAWAY - n }, (_, i) => n + 1 + i)],
+    'RUNAWAY, each counted before it reached the case’s fetch, unanswered',
+  );
+  const next = ask();
+  await settle();
+  assert.deepEqual(
+    [first(), upTo.filter((one) => one() === 'held').length, next(), loop.runaway, counts.length],
+    ['held', upTo.length, 'held', true, RUNAWAY - n],
+    'the next one held, never reaching the case’s fetch',
+  );
+  await assert.rejects(page.later(1), { code: 'ERR_ASSERTION' }, 'the clock moved: an assertion fails');
+  const onwards = ask(); // a millisecond on (F03)
+  await settle();
+  assert.deepEqual(
+    [onwards(), loop.runaway, counts.length],
+    ['held', true, RUNAWAY - n],
+    'a millisecond on, still held, never reaching the case’s fetch',
+  );
+  giving.abort();
+  await settle();
+  assert.deepEqual(
+    [first(), next(), onwards()],
+    ['AbortError', 'AbortError', 'AbortError'],
+    'each given up as its signal aborts',
+  );
+  loop.runaway = false;
+});
+
+test('ADR-086 G2 harness (closing check C02): a Request asked with an init that has no signal, held past RUNAWAY, fails as given up once the Request’s own signal aborts', async (t) => {
+  await home(t);
+  const loop = loops.at(-1);
+  assert.ok(loop, 'the page’s');
+  const ask = () => standing(fetch('/api/v1/search', { method: 'POST', body: '{}' }));
+  Array.from({ length: RUNAWAY - (loop.at === Date.now() ? loop.n : 0) }, ask);
+  await settle();
+  const giving = new AbortController();
+  const request = new Request('http://localhost/api/v1/search', { method: 'POST', body: '{}', signal: giving.signal });
+  const held = standing(fetch(request, { credentials: 'same-origin' })); // an init, no signal in it
+  await settle();
+  assert.deepEqual([held(), loop.runaway], ['held', true], 'held');
+  giving.abort();
+  await settle();
+  assert.equal(held(), 'AbortError', 'given up as the Request’s own signal aborts');
+  loop.runaway = false;
+});
 
 /** GET /auth/me held while `holding()`: each such check answers once its release (in order) is called. */
 function heldChecks() {
@@ -9639,13 +9972,16 @@ async function interleaved(t: TestContext, seed: number, steps = 40): Promise<st
         begun.push({ kind: read.kind, n: n ?? 0 });
       }),
     meWait: () => (me === 'same' ? Promise.resolve() : Promise.reject(new Error('no answer'))),
-    // each request asked under /api/v1, once; one of a save or a job, wherever it names one, is one of the four the
-    // page makes, of a save made, its url whole (closing C01; final diff review F01: the url as asked, an id of no
-    // save made not taken for save 0's)
+    // each request, from the page's first, is one of those these cases have it make, its url as asked whole, under
+    // /api/v1 once: the session's, the settings page's, a save, and the four of a save made, which name a save made
+    // (closing C01; final diff review F01: the url as asked, an id of no save made not taken for save 0's; fix unit
+    // round 1 R1-F01: none other, a path not split from its id nor the first request let by)
     seen: (method, url) => {
       const n = saves.get(/^\/api\/v1\/(?:ingestions|jobs)\/([^/]+)/.exec(url)?.[1] ?? '');
       const known = [
-        `POST /api/v1/ingestions`,
+        'GET /api/v1/auth/me',
+        'GET /api/v1/settings/preferences',
+        'POST /api/v1/ingestions',
         ...(n === undefined
           ? []
           : [
@@ -9654,10 +9990,7 @@ async function interleaved(t: TestContext, seed: number, steps = 40): Promise<st
               `POST /api/v1/jobs/${jobOf(n)}/retry`,
             ]),
       ];
-      const fits = /\/(ingestions|jobs)\b/.test(url)
-        ? known.includes(`${method} ${url}`)
-        : url.startsWith('/api/v1/') && !url.slice('/api/v1'.length).includes('/api/');
-      if (!fits) broken.push(`a request ${method} ${url} (${log.join(' ')})`);
+      if (!known.includes(`${method} ${url}`)) broken.push(`a request ${method} ${url} (${log.join(' ')})`);
     },
     retried: (_, path) => {
       const status = pick([202, 202, 409, 404] as const);
@@ -10264,10 +10597,13 @@ for (const second of [202, 409] as const) {
   test(`ADR-086 (closing C04, plan one round 1 R1-F02): two failed saves each offer a retry; the one retried first rechecking, the other’s is still offered, and asks its own job; each answer (202, then ${second}) has its read made at once, the home page not shown again`, async (t) => {
     const paths: string[] = [];
     const { page, reply } = await byHand(t, {
+      // the first answered as the server answers (its JobReceipt, of the job asked); a second 202 with a body not come
+      // whole, still the answer retryJob has (fix unit round 1 R1-F04)
       retried: (_, path) => {
         paths.push(path);
+        const job = /^\/jobs\/([^/]+)\/retry$/.exec(path)?.[1] ?? '';
         return paths.length === 1
-          ? json(202, {})
+          ? json(202, { job_id: job, status_url: `/api/v1/jobs/${job}` })
           : second === 202
             ? json(202, {})
             : json(409, { error: { code: 'invalid_state' } });
