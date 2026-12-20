@@ -424,10 +424,13 @@ def test_two_first_retries_at_once_with_no_images_job_answer_one_job(
         while second.is_alive() and not waiting(saver):  # until the second's insert waits for the first's commit
             assert time.monotonic() < deadline, "the second retry neither ended nor waited"
             time.sleep(0.05)
+        go_on.set()
+        one, two = first.finish(), second.finish()
     finally:
         go_on.set()
+        # Removed once both have ended: removed while the first still runs the engine's listeners (it waited in this
+        # one), it changes their deque under that loop, a RuntimeError in the first's request (its 500).
         event.remove(live_app.state.engine, "after_cursor_execute", pausing)
-    one, two = first.finish(), second.finish()
     assert [one.status_code, two.status_code] == [202, 202]
     assert one.json() == two.json()
     assert [str(row[0]) for row in jobs_of(saver)] == [one.json()["job_id"]]
