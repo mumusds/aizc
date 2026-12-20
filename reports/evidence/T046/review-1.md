@@ -62,3 +62,97 @@
 | G6 | PASS（2148） |
 
 结果在 `reports/runtime/20261209T131209-gates/gates.json`（SHA-256 `2541e88de6f0035a22cbd0491513fa231b2aaeef848d38478959a556614964aa`），副本在 `reports/runtime/t046-gates-2a24a90/`（不入库）。
+
+## 落地到 T007 第 3–14 片（2026-12-20，审核以前）
+
+本任务原先叠在 T007 第 14 片的旧头 `agent/T007-markdown-backfill`（`0dc541b4`）上，一直没有审核。T007 第 6–14 片的交付分支 `agent/T007-s7-s14-land`（`3a365cd4`，PR #125）的抽取，已经由第 3、5 片的修复单元重写过。所以本任务落到那个分支上，新分支是 `agent/T046-code-blocks-land`。审核的基线是 `3a365cd4`；#125 合并以后，main 的文件树与它相同。
+
+**合并（`37e0f53a`，只解决冲突）。** `extract.py` 以落地的清洗为准：
+- 模块说明、导入、回答大小的计数（`BLOCK_SKELETON` 等）、表格的状态、代码块上外层的标记（`marks`）、清洗顺序（删除 → 公式 → 表格），都照落地的；
+- 第 0 步放在最前；
+- 语言改用 `code.py` 的，`CODE_LANGUAGE` 去掉；
+- 模块说明第 2、4 步的代码部分改成第 0 步的写法。
+
+`test_content_sandbox.py` 照落地的断言，只把代码末尾的换行去掉。ADR-068 接在 ADR-067 之后，docs/29 第五十批按批号排好。
+
+**合并以后发现的两个缺陷**（落地的已有用例先失败，再补了新用例）：
+1. **没有代码的 `<pre>` 连同位置一起去掉。** 前后的文字因此连成一片：`<div>前<pre></pre>后</div>` 成了一段“前后”，标题、列表项、单元格里也一样。只有空白或只有按钮的 `<pre>` 同样如此。落地的清洗把 `<pre>` 当块：单元格里是 `a<pre></pre>b` 得到 `a\nb`（`test_content_tables_math.py` 的已有用例因此失败）。
+   - 改为：让位给一个空的 `<pre>`，它不成块，但照样分开前后的文字；没有代码的单元格留空。
+2. **公式里的 `<pre>` 也被第 0 步改写。** MathML 的 `annotation-xml` 里的 `<pre>` 被换成第 0 步的代码，公式的 MathML 不再是页面写的样子，违反 ADR-057 第 6、7 条（`test_katex_in_a_formula_is_the_formula_s_mathml_as_written[in code]` 因此失败）。
+   - 改为：公式里的不算代码容器。
+   - 起初连 `svg` 也一并排除；但 `svg` 整个会被删掉，也没有用例能区分，所以收窄到公式（`36fded22`、`45209ba7`）。
+
+修复以前，新用例与这两个已有用例在 `0fc2816e` 的代码上共 15 个以断言失败（`reports/runtime/t046-land/repro-before-fix.out`）。
+
+**ADR-068 的补充**（`0fc2816e`、`36fded22`）：
+- 第 1 条写进上面两处。
+- 第 6 条的理由改成现在的情况：T007 的抽取已经合并进 main，但没有部署过。
+- 新增第 8 条，写明第 0 步与已有决定的关系。ADR-056 已经在 main 上，只能追加，所以这些说明写在本 ADR 里，原文不改：
+  - ADR-056 第 7 条 XHTML `pre` 开头的换行：在代码里是开头的空行，去掉；
+  - 第 8 条“原样”：指第 0 步还原以后的代码；
+  - 代价里 `pre` 中按钮的文字：按钮是装饰，去掉；
+  - ADR-057 第 2、3 条单元格里代码的空白：指第 0 步以后的；
+  - XHTML 的 CDATA：是文字，所以在代码里也是代码。
+
+**随第 1 条改的已有用例**（`1dfbee38`）。每一处只改代码首尾的空白、换行符与按钮的预期，原来守护的规则不变：
+- `test_content_extract.py`：R1-F04、R1-F10、R2-F11 的各例，XHTML 开头的换行，R7-F02 只有空白的代码（现在没有块，也不解析链接地址）；
+- `test_content_markdown.py`；
+- `test_content_tables_math.py`：单元格里的代码，只有空格的代码；
+- `tests/security/test_markdown_job.py`：CRLF 的缩进代码、列表里的围栏代码。
+
+**变异（新的判定）。** `reports/runtime/t046-land/mutants-t046land.py` 跑本任务原有的 40 个变异体，外加落地的 4 个：
+- 原有的 40 个从 `t046-mutants/mutants-t046.py`（SHA-256 `f12c9be3…ab34`）原样读进来；“清洗之后才还原”“不给语言”两个按落地的 `extract.py` 改写了匹配的文字。
+- 落地的 4 个：没有代码的 `<pre>` 照合并时的写法去掉；空 `<pre>` 成块；公式里的也算容器；代码块不带外层的标记（落地的规则）。
+- 判定照 `t007-s7-s14-land/mutants-r1fix.py`：同样的用例全部跑完，以断言失败才算杀死。原来的脚本凡退出码非零都算杀死。
+
+结果：
+- `45209ba7` 上：杀死 41 个，3 个没有杀死：
+  - “清洗之后才还原”存活：落地的删除本来就不进 `<pre>`，顺序只在没有 `<pre>` 的 `code` 单元格上看得出，没有用例；
+  - “有 `<pre>` 的 `code` 单元格也算”“代码块的位置记成新做的 `<pre>`”是 INCONCLUSIVE：两个都让抽取抛异常（`ValueError`、`KeyError`），不是断言失败。
+- `639a897a` 只改用例：
+  - 每页都断言读得出来（抛异常就是这条断言失败，原来的错误接在后面）；
+  - 清洗不进代码的用例加两个没有 `<pre>` 的 `code` 单元格（广告类名、`aria-hidden`）。
+- 改完以后，44 个全部以断言失败杀死，同样跑完 843 个用例。
+
+**检查。** `reports/runtime/t046-land/check.sh 639a897a`，每项都在有内存上限的作用域里，没有 OOM，开始与结束时工作区都干净：
+- ruff、ruff format、mypy 通过；
+- `tests/unit`、`tests/contract` 与内容有关的安全测试（`test_content_sandbox`、`test_extract_job`、`test_markdown_job`、`test_structure_job`、`test_generated_content_api`、`test_migration_0002`、`test_content_api`）共 3024 个通过（`-W error`）；
+- 变异体 44 个全部杀死。
+
+原始结果的 SHA-256（`reports/runtime/t046-land/hashes.txt`）：
+
+```
+faf184ae88c488d207d08f132fee21380fc865bba7ea4d06160f4cecc83c9dec  broad-uncommitted.out
+c5e41e3a6dcb58a550179b50b5bb3b1711abd2d058b3c05a3e9fc466c842fb9e  check-45209ba7/exits.txt
+02eae0eec614f7dd9e5ec647c9e728a9b5668c203cb5bb4f7227070524c44795  check-45209ba7/format.out
+4b8ca40cdce0c8274ad6224e5dae622659d4a60a665b18aded3ff88c1c59526f  check-45209ba7/format.result
+acd96a3e92fb37bc684b5783ea37c1242f76ea737156276a281975cfb623c28a  check-45209ba7/head.txt
+f64e990b163a3c270f25241c734aa447f4ef2c51f36d92f91d10e093fd7b4dd4  check-45209ba7/mutants.log
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-45209ba7/mutants.out
+907d69f85595c687a66aa0743694bec86797ba5527ebfa60b071df6167ebf4a8  check-45209ba7/mutants.result
+aa3f3fffc890fbcbb1d545ae3b1643de0f1d19181264830ef57f9f7f6e5a2ce4  check-45209ba7/mypy.out
+1b543d4962749e35374155442d7141730a990b2f049be2881797076ad961b49f  check-45209ba7/mypy.result
+82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18  check-45209ba7/ruff.out
+2882eb3c560588193def112650c6b6db81f529fb2a205eb717c6903733420177  check-45209ba7/ruff.result
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-45209ba7/status-after.txt
+12c3a7591fa7952580e2b24415ff7c4d736a5001db8f445b645ec6ed8ed08d91  check-45209ba7/tests.out
+35e15963ceb462c9e7a190bbeba7194d4bbd744219830245b0905728ecf7d366  check-45209ba7/tests.result
+9224a633a37704733c728fc5a1487e0bd85a42a21767548b45bdcc50540e054d  check-639a897a/exits.txt
+02eae0eec614f7dd9e5ec647c9e728a9b5668c203cb5bb4f7227070524c44795  check-639a897a/format.out
+04336bf7e0a2a5f3abf2ad5998807c51b77e88c7d3b2e77cc874a7e17d475143  check-639a897a/format.result
+dd96a3b9ccf018834071bc6ac3f1d6424e2ce586ed590b0f80a8da3fad072f1e  check-639a897a/head.txt
+a15bfea27ad83b8f8263be21bf4f130b0e6abfa9516f3c5f6c042eb2e0b2a084  check-639a897a/mutants.log
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-639a897a/mutants.out
+fc8ffc6497f2232ae9dcf8ee5a46f1aa8b9515f87413e38c9380cb98b0f00b6b  check-639a897a/mutants.result
+aa3f3fffc890fbcbb1d545ae3b1643de0f1d19181264830ef57f9f7f6e5a2ce4  check-639a897a/mypy.out
+09abe70c36a695b7fb5b4f85aef6fe127f5813d3ded16c54dcb1bb5e0ec646d8  check-639a897a/mypy.result
+82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18  check-639a897a/ruff.out
+c8fe5ed0844f8123f73a9d0ca01a1d8b1e6667d967366a96faa221fc25260292  check-639a897a/ruff.result
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-639a897a/status-after.txt
+1848991466e1f3ad36e73010eab0d49197ace88c513806343e59dee3277f2402  check-639a897a/tests.out
+6a5461737224b06d1e1ccd9bbce323a4af717800b9e1b865fb9268f19166a9d2  check-639a897a/tests.result
+e84e056951ee4add1780deb93dff00ed4df2d350d58b6310446766adfe511888  check.sh
+2082691dd4c3b45bf147facf52710f13cc5f8573dbcbba27f4ea7b6f930069fa  mutants-t046land.py
+5ccaebb2b936c6ae9f9ecb255eb237c829ba0dee9283d6f30f4e74efc42e3659  repro-before-fix.out
+629881f5c3e5dd423f5d98a211a21f615c91266dd50be869e62e17ddfb6d810e  unit-uncommitted.out
+```
