@@ -1,8 +1,10 @@
 """The extract job (ADR-058) against the live database, the parsing child and a local site the test controls: a fetched
 article's original becomes its resource's first content version (checked whole, validated, by the parser), the resource
-ready; the item waits for it and then ends succeeded, as the receipt shows; what the child or the store cannot do
-retries or fails the job, and a failure for good leaves the resource failed, its link and original kept."""
+ready and titled by its page when its title is still its link (ADR-059); the item waits for it and then ends succeeded,
+as the receipt shows; what the child or the store cannot do retries or fails the job, and a failure for good leaves the
+resource failed, its link and original kept."""
 
+import json
 import threading
 import uuid
 from collections.abc import Callable
@@ -19,7 +21,7 @@ from test_ingestions_api import Saver
 
 from app import extracting, fetching, jobs, pipeline, worker
 from app.config import AppConfig
-from app.content import canonical, page, sandbox
+from app.content import canonical, extract, page, sandbox
 from app.db import RuntimeRoleError
 
 __all__ = ["alone", "config", "dns", "engine", "saver", "site", "sites"]  # fixtures
@@ -151,9 +153,139 @@ def test_the_original_becomes_the_resource_s_first_version(
         (made_id, artifact, "source")
     ]
     _, state, current, now, language, title, _ = resource(saver, url)
-    assert (state, current, now, language, title) == ("ready", made_id, revision + 1, "zh-CN", url)  # title: slice 6
+    assert (state, current, now, language, title) == ("ready", made_id, revision + 1, "zh-CN", "页的标题")
     status = saver.status(receipt["ingestion_id"])
-    assert (status["status"], [item["status"] for item in status["items"]]) == ("completed", ["succeeded"])
+    assert [(item["status"], item["title"]) for item in status["items"]] == [("succeeded", "页的标题")]
+    assert status["status"] == "completed"
+
+
+@pytest.mark.parametrize(
+    ("body", "title"),
+    [
+        ("<html><body><p>x</p><h2> \n小标题 </h2><h1>later</h1></body></html>".encode(), "小标题"),
+        (b"<html><body><p>x</p></body></html>", None),
+    ],
+    ids=["first heading", "neither"],
+)
+def test_a_page_with_no_title_is_titled_by_its_first_heading_else_keeps_its_link(
+    saver: Saver, site: Site, run: Callable[..., None], body: bytes, title: str | None
+) -> None:
+    """ADR-059 point 1: the address cleaning puts there for a page with neither is not a title of the page's; the link
+    stays, not the address it led to."""
+    site.routes["/a"] = reply(301, b"", ("Location", "/final"))
+    site.routes["/final"] = reply(200, body, HTML)
+    url = link(site, "/a")
+    saver.save(url)
+    run()
+    ((made_id, _, _, ast, *_),) = versions(saver)
+    assert ast["title"] == (title or link(site, "/final"))  # cleaning's (ADR-056)
+    assert resource(saver, url)[1:3] + resource(saver, url)[5:6] == ("ready", made_id, title or url)
+
+
+def test_a_title_that_is_no_longer_the_link_is_kept(saver: Saver, site: Site, run: Callable[..., None]) -> None:
+    url = fetched(saver, site, run)
+    made, *_ = resource(saver, url)
+    admin(saver, "UPDATE resources SET title = %s WHERE id = %s", "使用者的标题", made)
+    run()
+    ((made_id, *_),) = versions(saver)
+    assert resource(saver, url)[1:3] + resource(saver, url)[5:6] == ("ready", made_id, "使用者的标题")
+
+
+@pytest.mark.parametrize(
+    ("path", "asked"), [("/a?x[]=1", "/a?x%5B%5D=1"), ("/a?#top", "/a?")], ids=["brackets", "empty query"]
+)
+def test_the_link_as_written_is_the_title_the_page_s_replaces(
+    saver: Saver, site: Site, run: Callable[..., None], path: str, asked: str
+) -> None:
+    """The save titled the resource by its link as written; its original_url is the link rewritten for browsers."""
+    site.routes[asked] = reply(200, ARTICLE, HTML)
+    url = link(site, path)
+    receipt = saver.save(url)
+    run()
+    ((resource_id,),) = [(item["resource_id"],) for item in saver.status(receipt["ingestion_id"])["items"]]
+    ((original_url, title, state),) = saver.rows(
+        "SELECT original_url, title, processing_state FROM resources WHERE id = %s", resource_id
+    )
+    assert original_url != url
+    assert (title, state) == ("页的标题", "ready")
+
+
+def _long(site: Site, escape: str, kept: int) -> str:
+    """A path whose address is cut at the title's length (extract.TITLE_MAX) inside `escape`, `kept` of its characters
+    left."""
+    return "/" + "a" * (extract.TITLE_MAX - kept - len(link(site, "/"))) + escape + "b" * 100
+
+
+@pytest.mark.parametrize(
+    ("final", "tail", "cut"),
+    [
+        (lambda site: "/b%zz?q=%", "?q=%", False),
+        (lambda site: _long(site, "%41", 1), "a%", True),
+        (lambda site: _long(site, "%41", 2), "a%4", True),
+        (lambda site: _long(site, "%zz", 1), "a%", True),
+    ],
+    ids=["a lone %", "cut in an escape after its %", "cut in an escape after a hex digit", "cut after a lone %"],
+)
+def test_a_page_with_neither_keeps_its_link_whatever_its_address(
+    saver: Saver, site: Site, run: Callable[..., None], final: Callable[[Site], str], tail: str, cut: bool
+) -> None:
+    """ADR-059 point 1: cleaning titles a page with neither a title nor a heading by the record's address, cut to the
+    title's length, and the source has that address with each lone % written %25: the title is still the address
+    then, and the link stays (merge of slice 5's source address)."""
+    path = final(site)
+    site.routes["/a"] = reply(301, b"", ("Location", path))
+    site.routes[path] = reply(200, b"<html><body><p>x</p></body></html>", HTML)
+    url = link(site, "/a")
+    saver.save(url)
+    run()
+    ((made_id, _, _, ast, *_),) = versions(saver)
+    assert ast["title"] == link(site, path)[: extract.TITLE_MAX]  # cleaning's (ADR-056)
+    assert (ast["title"].endswith(tail), len(ast["title"]) == extract.TITLE_MAX) == (True, cut)
+    assert ast["source"]["url"] == page.source_uri(link(site, path))
+    assert resource(saver, url)[1:3] + resource(saver, url)[5:6] == ("ready", made_id, url)
+
+
+@pytest.mark.parametrize(
+    ("title", "url", "page_s"),
+    [
+        ("页的标题", "http://e.org/a", True),
+        ("http://e.org/a", "http://e.org/a", False),
+        ("http://e.org/a%zz", "http://e.org/a%25zz", False),
+        ("http://e.org/a%25zz", "http://e.org/a%25zz", False),
+        ("http://e.org/b", "http://e.org/a", True),
+        ("http://e.org/" + "a" * 485 + "%4", "http://e.org/" + "a" * 485 + "%41b", False),
+        ("http://e.org/" + "a" * 486 + "%", "http://e.org/" + "a" * 486 + "%41b", False),
+        ("http://e.org/" + "a" * 485 + "%z", "http://e.org/" + "a" * 485 + "%25zz", False),
+        ("http://e.org/" + "a" * 487, "http://e.org/" + "a" * 490, False),
+        ("x" * 500, "http://e.org/" + "x" * 490, True),
+        ("http://e.org/a%4", "http://e.org/a%41b", True),
+        ("http://e.org/" + "a" * 485 + "%4", "http://e.org/" + "a" * 485, True),
+        ("http://e.org/" + "a" * 486 + "%", "http://e.org/" + "a" * 486, True),
+        ("http://e.org/" + "a" * 485 + "%4", "http://e.org/" + "a" * 485 + "article", True),
+        ("http://e.org/" + "a" * 485 + "%4", "http://e.org/" + "a" * 485 + "%5Ab", True),
+        ("http://e.org/" + "b" * 485 + "%4", "http://e.org/" + "a" * 485 + "%41b", True),
+    ],
+    ids=[
+        "the page's",
+        "the address",
+        "a lone %",
+        "an escape",
+        "another address",
+        "cut in an escape",
+        "cut after its %",
+        "cut after a lone %",
+        "cut",
+        "of the full length, not the address",
+        "short of the full length, a start of the address",
+        "of the full length, the address ending where the escape would be",
+        "of the full length after a %, the address ending there",
+        "of the full length, the address going on with no escape",
+        "of the full length, the address going on with another escape",
+        "of the full length, another address going on with the escape",
+    ],
+)
+def test_a_title_is_the_page_s_unless_it_is_the_address(title: str, url: str, page_s: bool) -> None:
+    assert extracting.page_titled(title, url) is page_s
 
 
 def test_a_run_again_makes_no_second_version(
@@ -255,7 +387,7 @@ def test_a_resource_changed_while_its_page_was_cleaned_gets_no_version(
     monkeypatch.setattr(sandbox, "run", meanwhile)
     run()
     assert ([row[1] for row in jobs_of(saver)], versions(saver)) == (["succeeded"], [])
-    assert resource(saver, url)[1:3] == ("partial", None)
+    assert resource(saver, url)[1:3] + resource(saver, url)[5:6] == ("partial", None, url)
     ended(saver)
 
 
@@ -267,10 +399,11 @@ def ended(saver: Saver) -> None:
 
 
 def failed_for_good(saver: Saver, url: str, code: str, state: str = "failed") -> None:
-    """The job failed with `code`, no version, the resource `state`; the item ended all the same (ended)."""
+    """The job failed with `code`, no version, the resource `state` and still titled by its link; the item ended all the
+    same (ended)."""
     ((_, job_state, _, job_code, *_),) = jobs_of(saver)
     assert (job_state, job_code, versions(saver)) == ("failed", code, [])
-    assert resource(saver, url)[1:3] == (state, None)
+    assert resource(saver, url)[1:3] + resource(saver, url)[5:6] == (state, None, url)
     ended(saver)
 
 
@@ -733,6 +866,61 @@ def test_the_receipt_and_the_cancel_find_an_extract_job_by_one_rule(
     assert (status["status"], [item["status"] for item in status["items"]]) == ("cancelled", ["cancelled"])
 
 
+UNUSABLE = {  # a version's document spoiled as no stage writes one: each a whole statement
+    "title false": "UPDATE content_versions SET canonical_ast = "
+    "jsonb_set(canonical_ast, '{title}', 'false') WHERE resource_id = %s",
+    "title an object": "UPDATE content_versions SET canonical_ast = "
+    "jsonb_set(canonical_ast, '{title}', '{}') WHERE resource_id = %s",
+    "title empty": "UPDATE content_versions SET canonical_ast = "
+    "jsonb_set(canonical_ast, '{title}', '\"\"') WHERE resource_id = %s",
+    "no title": "UPDATE content_versions SET canonical_ast = canonical_ast - 'title' WHERE resource_id = %s",
+    "url a number": "UPDATE content_versions SET canonical_ast = "
+    "jsonb_set(canonical_ast, '{source,url}', '7') WHERE resource_id = %s",
+    "url empty": "UPDATE content_versions SET canonical_ast = "
+    "jsonb_set(canonical_ast, '{source,url}', '\"\"') WHERE resource_id = %s",
+    "no source": "UPDATE content_versions SET canonical_ast = canonical_ast - 'source' WHERE resource_id = %s",
+    "title of 501 characters": "UPDATE content_versions SET canonical_ast = "
+    "jsonb_set(canonical_ast, '{title}', to_jsonb(repeat('题', 501))) WHERE resource_id = %s",
+}
+
+
+@pytest.mark.parametrize("spoil", UNUSABLE)
+def test_a_version_there_with_no_usable_title_titles_nothing(
+    saver: Saver, site: Site, run: Callable[..., None], spoil: str
+) -> None:
+    """R1-F05, R2-F05: the version there is made current as it is (only its status is checked), so its title is read as
+    JSON: one that is no text a resource can take, or no source address to tell it from, leaves the link (ADR-059 point
+    1); the version is made current all the same."""
+    url = fetched(saver, site, run)
+    run()
+    ((job, *_),) = jobs_of(saver)
+    ((made_id, *_),) = versions(saver)
+    made, *_ = resource(saver, url)
+    admin(saver, UNUSABLE[spoil], made)
+    admin(
+        saver,
+        "UPDATE resources SET current_version_id = NULL, processing_state = 'partial', title = %s WHERE id = %s",
+        url,
+        made,
+    )
+    revision = resource(saver, url)[3]
+    admin(saver, "UPDATE jobs SET state = 'queued', next_run_at = now() WHERE id = %s", job)
+    run()
+    assert [row[1:4] for row in jobs_of(saver)] == [("succeeded", 2, None)]
+    assert [row[0] for row in versions(saver)] == [made_id]
+    assert resource(saver, url)[1:4] + resource(saver, url)[5:6] == ("ready", made_id, revision + 1, url)
+
+
+def test_a_page_s_title_of_500_characters_is_the_resource_s_whole(
+    saver: Saver, site: Site, run: Callable[..., None]
+) -> None:
+    """A document's title is at most 500 characters, as a resource's is: one of the full length is taken whole."""
+    title = "题" * extract.TITLE_MAX
+    url = fetched(saver, site, run, f"<html><head><title>{title}</title></head><body><p>x</p></body></html>".encode())
+    run()
+    assert resource(saver, url)[5] == title
+
+
 def test_a_version_there_is_used_without_cleaning_the_page_again(
     saver: Saver,
     site: Site,
@@ -743,13 +931,18 @@ def test_a_version_there_is_used_without_cleaning_the_page_again(
 ) -> None:
     """R1-F04, R2-F08: the stage looks for the version of the same original, parser and pipeline first (docs/09
     section 4), and makes it current with neither the child nor the store (neither could be had now); the resource
-    takes that version's language."""
+    takes that version's language, and its title when its own is still the link (ADR-059)."""
     url = fetched(saver, site, run)
     run()
     ((job, *_),) = jobs_of(saver)
     ((made_id, *_),) = versions(saver)
     made, *_ = resource(saver, url)
-    admin(saver, "UPDATE resources SET current_version_id = NULL, content_language = 'en' WHERE id = %s", made)
+    admin(
+        saver,
+        "UPDATE resources SET current_version_id = NULL, content_language = 'en', title = %s WHERE id = %s",
+        url,
+        made,
+    )
     revision = resource(saver, url)[3]
 
     def unused(entry: str, data: bytes, wall_s: float) -> Any:
@@ -761,7 +954,7 @@ def test_a_version_there_is_used_without_cleaning_the_page_again(
     assert worker.cycle(engine, unstored, timedelta(seconds=30))
     assert [row[1:4] for row in jobs_of(saver)] == [("succeeded", 2, None)]
     assert [row[0] for row in versions(saver)] == [made_id]
-    assert resource(saver, url)[1:5] == ("ready", made_id, revision + 1, "zh-CN")
+    assert resource(saver, url)[1:6] == ("ready", made_id, revision + 1, "zh-CN", "页的标题")
 
 
 @pytest.mark.parametrize("status", ["candidate", "rejected"])
@@ -797,6 +990,27 @@ def test_the_write_back_checks_the_resource_under_its_lock(saver: Saver, site: S
     extraction.finish()
     assert ([row[1] for row in jobs_of(saver)], versions(saver)) == (["succeeded"], [])
     assert resource(saver, url)[1:3] == ("partial", None)
+    ended(saver)
+
+
+def test_a_title_changed_while_the_write_back_waits_is_kept(saver: Saver, site: Site, run: Callable[..., None]) -> None:
+    """R3-F06: another transaction holds the resource's row and changes only its title, as a user's edit does; the
+    write-back waits for it (FOR UPDATE), then compares the title as committed (MAKE_CURRENT): the version is made
+    current, revision one more than the edit left it, the title the user's."""
+    url = fetched(saver, site, run)
+    made, *_ = resource(saver, url)
+    revision = resource(saver, url)[3]
+    with saver.db.admin() as holder, holder.transaction():
+        holder.execute("SELECT 1 FROM resources WHERE id = %s FOR UPDATE", (made,))
+        holder.execute(
+            "UPDATE resources SET title = %s, revision = revision + 1, user_revision = user_revision + 1 WHERE id = %s",
+            ("使用者的标题", made),
+        )
+        extraction = behind(saver, holder, lambda: run(extracts_run=1))
+    extraction.finish()
+    ((made_id, *_),) = versions(saver)
+    assert [row[1] for row in jobs_of(saver)] == ["succeeded"]
+    assert resource(saver, url)[1:4] + resource(saver, url)[5:6] == ("ready", made_id, revision + 2, "使用者的标题")
     ended(saver)
 
 
@@ -1197,17 +1411,19 @@ def test_the_resource_is_never_dated_before_what_its_write_back_waited_for(
     assert (state, changed >= later[0]) == ("ready" if ends == "with its version" else "failed", True)
 
 
+@pytest.mark.parametrize("titled", [False, True], ids=["no title", "its own title"])
 def test_a_version_written_meanwhile_is_used(
-    saver: Saver, site: Site, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+    saver: Saver, site: Site, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch, titled: bool
 ) -> None:
     """R3-F08: while the child ran, another run wrote the validated version of the same original, parser and pipeline
     (its language another): the write-back finds it (the key's conflict) and makes it current at once. The job
     succeeds at its first attempt, no second version, the original its source once, the resource's revision one more,
-    its language that version's; the item ends."""
+    its language that version's, and its title (ADR-059: a version with none titles nothing); the item ends."""
     url = fetched(saver, site, run)
     made, *_ = resource(saver, url)
     revision = resource(saver, url)[3]
     real = sandbox.run
+    ast = {"language": "en"} | ({"title": "另一次的标题", "source": {"url": url}} if titled else {})
 
     def meanwhile(entry: str, data: bytes, wall_s: float) -> Any:
         found = real(entry, data, wall_s)
@@ -1215,9 +1431,10 @@ def test_a_version_written_meanwhile_is_used(
             saver,
             """INSERT INTO content_versions(workspace_id, resource_id, raw_artifact_id, canonical_ast, content_hash,
                                             source_hash, parser_version, pipeline_version, status, author_kind)
-               SELECT r.workspace_id, r.id, a.id, '{"language": "en"}', repeat('0', 64), a.sha256, %s, %s,
+               SELECT r.workspace_id, r.id, a.id, CAST(%s AS jsonb), repeat('0', 64), a.sha256, %s, %s,
                       'validated', 'parser'
                FROM resources r JOIN artifacts a ON a.id = r.source_artifact_id WHERE r.id = %s""",
+            json.dumps(ast),
             extracting.PARSER_VERSION,
             extracting.PIPELINE_VERSION,
             made,
@@ -1228,7 +1445,7 @@ def test_a_version_written_meanwhile_is_used(
     run(extracts_run=1)
     ((there, *_),) = versions(saver)
     assert [row[1:4] for row in jobs_of(saver)] == [("succeeded", 1, None)]
-    assert resource(saver, url)[1:5] == ("ready", there, revision + 1, "en")
+    assert resource(saver, url)[1:6] == ("ready", there, revision + 1, "en", "另一次的标题" if titled else url)
     sources = "SELECT version_id, artifact_id, role FROM version_artifacts WHERE workspace_id = %s"
     assert saver.rows(sources, saver.account.workspace_id) == [(there, resource(saver, url)[6], "source")]
     ended(saver)

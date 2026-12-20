@@ -154,6 +154,108 @@ def test_scope_urls_looks_in_the_title_the_link_and_the_note_not_the_raw_input(s
     assert searcher.ids("rawonlyword") == [linked]
 
 
+@pytest.mark.parametrize(
+    ("word", "found"),
+    [
+        ("中文手册", True),  # escaped as the link holds it, case aside
+        ("手册?q=值", True),  # what a URI holds as it is stays, the rest escaped
+        ("册 值", True),  # each word on its own
+        ("%E5%86%8C", True),  # the escapes themselves, as the link has them
+        ("例子", False),  # a host is in punycode, not escaped: not found by its words (ADR-059)
+        ("中文手冊", False),  # another character: other bytes
+    ],
+)
+def test_scope_urls_finds_a_link_by_the_words_it_holds_escaped(searcher: Searcher, word: str, found: bool) -> None:
+    """ADR-059: an article's title is its page's once read, so the words of its link written in another script are
+    found in its link, which holds them percent-escaped as UTF-8 (links.openable)."""
+    linked = searcher.seed(
+        "page",
+        type="article",
+        original_url="https://xn--fsqu00a.xn--0zwm56d/%E4%B8%AD%E6%96%87%E6%89%8B%E5%86%8C?q=%E5%80%BC",
+    )
+    hits = searcher.search(word, scope="urls")["results"]
+    assert [uuid.UUID(hit["resource_id"]) for hit in hits] == ([linked] if found else [])
+    assert all(hit["match_reasons"] == ["original_url"] for hit in hits)
+
+
+@pytest.mark.parametrize(
+    ("link", "word", "found"),
+    [
+        ("https://e.org/%C3%89cole", "école", True),  # the link keeps É as written: either case is looked for
+        ("https://e.org/%C3%89cole", "École", True),
+        ("https://e.org/%C3%A9cole", "ÉCOLE", True),
+        ("https://e.org/%C3%9Cber", "über", True),
+        ("https://e.org/100%25off", "100%off", True),  # a lone % is %25 in the link (links.openable)
+        ("https://e.org/100%25%E6%9C%89%E6%95%88", "100%有效", True),
+        ("https://e.org/a%41b", "a%41b", True),  # an escape is one as written
+        ("https://e.org/a%2541b", "a%41b", False),  # the link has "%41" as text: "%2541"
+        ("https://e.org/a%254z", "a%4z", True),  # one hex digit makes no escape
+        ("https://e.org/a.b(c)", "a.b(c)", True),  # a URI's own characters are as they are, not a pattern's
+        ("https://e.org/axb(c)", "a.b(c)", False),
+        ("https://e.org/abbc", "ab+c", False),
+        ("https://e.org/%E2%84%AAelvin", "\u212aelvin", True),  # as written: the Kelvin sign's lower case is k
+        ("https://e.org/%C4%B0stanbul", "\u0130stanbul", True),  # İ's lower case is i
+        ("https://e.org/%C7%85uro", "\u01c5uro", True),  # ǅ is neither its lower case nor its upper case
+        ("https://e.org/%E2%84%AAelvin", "KELVIN \u212aelvin", True),  # one word written two ways: each looked for
+        ("https://e.org/%6Belvin", "\u212aelvin", True),  # its lower case k escaped too
+        ("https://e.org/k%C3%B6", "\u212a\u00f6", True),  # and as it is, beside an escape
+        ("https://[2001:db8::1]/%E4%B8%AD%E6%96%87", "https://[2001:db8::1]/中文", True),  # a host's brackets as is
+        ("https://e.org/a?x=%5B1%5D", "x=[1]", True),  # in a query escaped
+        ("https://e.org/a1b", "a[1]b", False),
+        ("https://e.org/doc#C%23%E6%8C%87%E5%8D%97", "C#指南", True),  # a # in the fragment is %23
+        ("https://e.org/a#top", "a?#top", True),  # an empty query is left out
+        ("https://e.org/abc", "c#", False),  # a # the word ends with is not one left out
+        ("https://e.org/ab", "a?b", False),  # nor a ? before no #
+        ("https://e.org/a%23top", "a?#top", False),  # nor one before a # the fragment holds (%23)
+        ("https://e.org/a#p?%23top", "a#p?#top", True),  # in a fragment a ? stays, a later # is %23
+        ("https://e.org/a#p%23top", "a#p?#top", False),
+        ("https://e.org/a?q=p#top", "a?q=p?#top", False),  # in a query a ? stays
+        ("https://e.org/a?q=p#top", "p?#top", False),  # in the link's query too
+        ("https://e.org/a?q=p?#top", "p?#top", True),
+        ("https://e.org/p#top", "p?#top", True),
+        ("https://e.org/%E4%B8%AD%41", "中%4", True),  # a word may end within an escape
+        ("https://e.org/%E4%B8%AD%254", "中%4", True),  # or after a lone %
+        ("https://e.org/%E4%B8%AD%41", "中%", True),
+        ("https://e.org/%E4%B8%AD%2541", "中%41", False),  # %41 whole is an escape
+        ("https://e.org/x%23b#c", "x#b#c", False),  # a # after one is %23
+    ],
+)
+def test_scope_urls_finds_a_link_s_escaped_words_in_either_case_and_its_lone_percents(
+    searcher: Searcher, link: str, word: str, found: bool
+) -> None:
+    """R1-F01, R1-F02, R2-F02, R2-F03: a link holds a character as written, escaped as UTF-8 (its case kept), a lone %
+    as %25, a # after the fragment's first as %23, and no empty query."""
+    linked = searcher.seed("page", type="article", original_url=link)
+    assert searcher.ids(word, scope="urls") == ([linked] if found else [])
+
+
+def test_a_link_s_snippet_is_cut_around_the_first_word_found_escaped(searcher: Searcher) -> None:
+    """R1-F04: a link found by a word's escapes is shown around where they are, not from its start."""
+    link = "https://e.org/" + "a" * 170 + "/%E6%89%8B%E5%86%8C"
+    searcher.seed("page", type="article", original_url=link)
+    (hit,) = searcher.search("手册", scope="urls")["results"]
+    assert hit["match_reasons"] == ["original_url"]
+    assert hit["snippet"].endswith("/%E6%89%8B%E5%86%8C") and not hit["snippet"].startswith("https://")
+
+
+@pytest.mark.parametrize("escaped_first", [True, False], ids=["escaped first", "as written first"])
+def test_a_link_s_snippet_is_cut_at_the_earlier_of_a_word_s_two_hits(searcher: Searcher, escaped_first: bool) -> None:
+    """R2-F06: a word found in a link both as written (a%41 holds a%4) and escaped (a%254) is shown around the hit
+    nearer the link's start (ADR-059 point 3)."""
+    early, late = ("a%254", "a%41") if escaped_first else ("a%41", "a%254")
+    searcher.seed("page", type="article", original_url=f"https://e.org/{early}/{'b' * 200}/{late}")
+    (hit,) = searcher.search("a%4", scope="urls")["results"]
+    assert hit["match_reasons"] == ["original_url"]
+    assert early in hit["snippet"] and late not in hit["snippet"]
+
+
+def test_scope_urls_looks_for_the_escaped_words_in_the_link_alone(searcher: Searcher) -> None:
+    """A note is text as written: escapes in it are not the words they escape."""
+    noted = searcher.seed("备注", type="website", original_url="https://e.org/a", user_note="%E4%B8%AD%E6%96%87")
+    assert searcher.ids("中文", scope="urls") == []
+    assert searcher.ids("%e4%b8%ad", scope="urls") == [noted]  # as written, it is there
+
+
 def test_each_filter_narrows_the_results(searcher: Searcher) -> None:
     now = datetime.now(UTC)
     memo = searcher.seed("过滤 一", subtype="memo", content_language="zh-CN", created_at=now - timedelta(days=10))

@@ -18,11 +18,12 @@ there), so the receipt follows the save until the page is read (ADR-058 point 2)
    checks it whole (canonical.checked), its images none the stage archived, and the cleaning report as ADR-056 point 4
    has it, nothing in either that jsonb cannot hold: the child's answer is not trusted;
 5. ends. The version is written (validated, by the parser), the original its source artifact, and made the resource's
-   current one, the resource ready, and the item ends, in the transaction that ends the job: the save's row first (the
-   order a fetch and a cancel take), then the resource's, which is checked again under its lock, and a version there
-   read under its own. A child out of time (PARSER_TIMEOUT) and a store that cannot be read are tried again; any other
-   failure fails the job with its code, and an extraction failed for good leaves the resource failed (when_failed),
-   its link and original kept, and ends the item.
+   current one, the resource ready and titled by the page (ADR-059: when its title is still the link the save gave
+   it), and the item ends, in the transaction that ends the job: the save's row first (the order a fetch and a cancel
+   take), then the resource's, which is checked again under its lock, and a version there read under its own. A
+   child out of time (PARSER_TIMEOUT) and a store that cannot be read are tried again; any other failure fails the
+   job with its code, and an extraction failed for good leaves the resource failed (when_failed), its link and
+   original kept, and ends the item.
 
 The lease lost (the `lost` event: the database may still hold it), nothing is written: the attempt is dropped whatever
 it came to (an error it raised too), and a write-back that sees it last, under the locks it waited for (the job's row
@@ -30,6 +31,7 @@ the last of them), rolls back (ADR-058 point 4).
 """
 
 import json
+import re
 import threading
 from collections.abc import Callable, Mapping
 from importlib.metadata import version
@@ -68,6 +70,15 @@ RESOURCE = """SELECT type, source_artifact_id, current_version_id, source_kind F
               WHERE workspace_id = :ws AND id = :id"""
 READ = text(RESOURCE)
 LOCK_RESOURCE = text(RESOURCE + " FOR UPDATE")
+LINK = text("SELECT input_url FROM ingestion_items WHERE workspace_id = :ws AND id = :id")  # as written
+# A version's title and source address, each only when it is a JSON string (->> writes any other value as text).
+TITLED = text(
+    """SELECT CASE WHEN jsonb_typeof(canonical_ast->'title') = 'string' THEN canonical_ast->>'title' END AS title,
+              CASE WHEN jsonb_typeof(canonical_ast->'source'->'url') = 'string' THEN canonical_ast->'source'->>'url'
+              END AS url
+       FROM content_versions WHERE workspace_id = :ws AND id = :id"""
+)
+CUT_ESCAPE = re.compile(r"%[0-9A-Fa-f]?\Z")  # what is left of an escape a title cut at its length split
 # A run again of the same original, parser and pipeline uses the version there (docs/06: the same content reuses it).
 ADD_VERSION = text(
     """INSERT INTO content_versions(workspace_id, resource_id, raw_artifact_id, canonical_ast, content_hash,
@@ -90,10 +101,14 @@ ADD_SOURCE = text(
        VALUES (:ws, :version, :artifact, 'source') ON CONFLICT DO NOTHING"""
 )
 # docs/06: a version made current in one transaction, the resource's revision one more, its language the version's
-# (none: the resource's as it was). Run once the resource's row is locked: its time is after whatever that waited for.
+# (none: the resource's as it was), its title the version's when the page gave one (`page`) and the resource's is
+# still the one the save gave it (`saved`, ADR-059). Run once the resource's row is locked: its time is after whatever
+# that waited for.
 MAKE_CURRENT = text(
     """UPDATE resources r SET current_version_id = v.id, processing_state = 'ready', revision = r.revision + 1,
                               content_language = COALESCE(NULLIF(v.canonical_ast->>'language', ''), r.content_language),
+                              title = CASE WHEN CAST(:page AS boolean) AND r.title = CAST(:saved AS text)
+                                           THEN v.canonical_ast->>'title' ELSE r.title END,
                               updated_at = statement_timestamp()
        FROM content_versions v
        WHERE r.workspace_id = :ws AND r.id = :id AND v.workspace_id = :ws AND v.id = :version"""
@@ -283,11 +298,45 @@ def _kept(
         if wanted(w.execute(LOCK_RESOURCE, {"ws": ws, "id": resource}).one_or_none(), artifact):
             current = version(w)
             w.execute(ADD_SOURCE, {"ws": ws, "version": current, "artifact": artifact})
-            w.execute(MAKE_CURRENT, {"ws": ws, "id": resource, "version": current})
+            w.execute(MAKE_CURRENT, {"ws": ws, "id": resource, "version": current, **_titles(w, ws, item, current)})
         pipeline.end_fetch(w, ws, item, resource, blocked=False)
         held(w)
 
     return write
+
+
+def _titles(w: jobs.Writes, ws: UUID, item: UUID, version: UUID) -> dict[str, Any]:
+    """MAKE_CURRENT's `saved`, the title the save gave the resource (pipeline._resource: its item's link as written),
+    and `page`, whether the version's title is the page's (ADR-059 point 1). A version made current is read as it is
+    (one there, only its status checked): one with no title a resource can take (a JSON string of 1 to TITLE_MAX
+    characters) or no source address (a JSON string, not empty), as no version this stage writes is, titles nothing."""
+    link = w.execute(LINK, {"ws": ws, "id": item}).scalar_one_or_none()
+    found = w.execute(TITLED, {"ws": ws, "id": version}).one()
+    title, url = found.title, found.url
+    fit = isinstance(title, str) and 0 < len(title) <= extract.TITLE_MAX and isinstance(url, str) and url != ""
+    return {
+        "saved": None if link is None else pipeline.title_of({}, "", link),
+        "page": fit and page_titled(title, url),
+    }
+
+
+def page_titled(title: str, url: str) -> bool:
+    """Whether a document's title is the page's: not the address cleaning gives a page with neither a title nor a
+    heading (ADR-056), which is the record's URI cut to extract.TITLE_MAX characters. `url` is the source's: that URI
+    with each lone % written %25 (page.source_uri), so the title is compared written so too. One of the full length is
+    the address when it is the source's start; or when it ends in a % or a % and one hex digit the cut split from an
+    escape: the title before it is the source's start, and the source goes on there so (its every % starts an escape:
+    a lone one is %25)."""
+    written = page.source_uri(title)
+    if len(title) < extract.TITLE_MAX:
+        return written != url
+    if url.startswith(written):
+        return False
+    cut = CUT_ESCAPE.search(title)
+    if cut is None:
+        return True
+    start = page.source_uri(title[: cut.start()])
+    return not (url.startswith(start) and url.startswith(cut.group(), len(start)))
 
 
 def _content(made: dict[str, Any], report: dict[str, Any]) -> dict[str, Any]:
