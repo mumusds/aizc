@@ -38,7 +38,7 @@
 - **`tests/security/test_content_sandbox.py`（`b32fa396`）。** 导入两边的并集：第 11 片的 `Callable`，本分支的 `cast`。
 - **`backend/app/worker.py`（`f4891035`）。** 与试合记录（`reports/runtime/t007-land-trial-s13`）相同：
   - **保留本分支的 `_write`**：它用 main 的 `_before_commit(deadline, lost)`。这个检查对每个写回都在任务行锁下、任务标记为 `succeeded` 以后、提交以前看心跳（ADR-050 第 2 条、ADR-058 的代价）。
-  - **去掉第 13 片的 `_unless_lost`**：它是第 13 片第 6 轮（R6-F01）为成功写回加的同一检查，现在与 `_before_commit` 重复。
+  - **去掉第 13 片的 `_unless_lost`**：它是第 13 片第 6 轮（R6-F01）为成功写回加的同一检查，现在与 `_before_commit` 重复。（合并审核第 1 轮注：这个判断不对，已恢复，见文末。）
   - **`jobs.complete` 改传 `last`**。
   - **保留第 13 片其余的改动**：模块说明，以及 `_write_back` 里 `jobs.fail` 以前看 `lost` 的一句（R3-F01、R4-F01）。这样 `worker.py` 相对本分支的改动与试合记录逐行相同。
 - **`tests/security/test_markdown_job.py`（`f4891035`，语义冲突）。** 存入回滚的用例替换了 `worker._before_commit`，替身原来是一个参数的旧写法，合并后这个用例失败（试合时 `seen == []`，任务停在 running）。现在替身取 `(deadline, lost)`，并把两个参数都转给真的检查。
@@ -72,7 +72,7 @@
 |---|---|---|
 | main 的 `_before_commit` 不再看心跳 | 第 13 片 R6-F01，落地后由它承担 | 杀死：`test_a_lease_lost_once_the_write_back_s_last_check_is_done_writes_nothing` 等 6 个用例跑完，以 `AssertionError` 失败 |
 | 成功写回不带最后检查 | 第 13 片 R6-F01、R7-F01 | 杀死：同上 |
-| 去掉第 13 片在 `jobs.fail` 以前看 `lost` 的一句 | 第 13 片 R3-F01、R4-F01 | 存活，属于等价：紧挨在它前面的 `last()` 就是 `_before_commit`，同一个事件已经置位时它先抛出 `LeaseLost`，由外层按租约丢失处理，什么也不写；两者之间没有会等待的操作。保留这一句是为了不改第 13 片审核过的代码。 |
+| 去掉第 13 片在 `jobs.fail` 以前看 `lost` 的一句 | 第 13 片 R3-F01、R4-F01 | 存活（合并审核第 1 轮注：不等价，判断错了，见文末），原判为等价：紧挨在它前面的 `last()` 就是 `_before_commit`，同一个事件已经置位时它先抛出 `LeaseLost`，由外层按租约丢失处理，什么也不写；两者之间没有会等待的操作。保留这一句是为了不改第 13 片审核过的代码。 |
 
 原始结果的 SHA-256（`reports/runtime/t007-s7-s14-land/`）：
 
@@ -88,4 +88,59 @@ f8d65a7413baf30525c0c71847f622de0e36a5eb4e52d89ac6df860972bc506a  resolve_log.py
 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-6597abdd/status-after.txt
 530a347e99725ff5783b66ae0663f8af2e23b568956751903da0964f5b51a279  content-api-uncommitted/exits.txt
 491a32f17a5cea582435f30a8fd3143559b1a632508c950b7dfca69ea323298f  content-api-uncommitted/pytest.out
+```
+
+## 合并审核第 1 轮：0 高 2 中 2 低；全部成立，全部修复（2026-12-20）
+
+**审核。** Codex（`gpt-6.3-astra`，xhigh，只读）审 `583c603d..011cc660` 里本分支做的部分：各次合并的冲突解决、两次改动，以及两边相遇处自动合并的代码。启动脚本 `reports/runtime/t007-s7-s14-land/review-r1.sh`，原始结果的副本在 `review-r1/`。
+
+| 编号 | 级别 | 意见 | 核实 | 处理 |
+|---|---|---|---|---|
+| F01 | 中 | 去掉 `_unless_lost` 改变了成功写回最后两项检查的顺序。main 的 `_before_commit` 先看心跳、再读步长时钟；第 13 片在它之后再看一次心跳。心跳恰在读时钟时报告租约丢了，合并版照样提交，第 13 片会回滚。“行为不变”不成立。 | 成立：新用例在合并版的写法上失败（下表变异体 #4）。 | 恢复第 13 片的 `_unless_lost`，成功写回传 `_unless_lost(last, lost)`，并改写它的说明：`last` 已经看过一次心跳，它在读时钟以后再看一次，所以提交以前最后看的仍是心跳；失败的写回由 `last` 看（ADR-050 第 2 条）。ADR-066 改回第 13 片的说法，并写明这一点。新用例：成功写回在这时丢了租约，整个回滚。 |
+| F02 | 中 | 去掉 `jobs.fail` 以前看 `lost` 的那一句不是等价变异：心跳恰在 `last()` 读时钟时报告丢了，原代码不开始 `jobs.fail`，变异后会开始，会取连接，最后一次尝试还会等文章的行锁，虽然最后回滚。 | 成立：原来的“等价”判断错了。 | 更正上文的判定；新用例在同一时机断言不调用 `jobs.fail`，变异体 #3 被杀死。 |
+| F03 | 低 | `markdowning.py` 的模块说明仍写“任务开始失败以后只靠数据库的租约”。 | 成立。 | 改为：失败的写回在任务行锁下也看心跳，外加数据库的租约，丢了就连同文章的结束一起回滚。 |
+| F04 | 低 | ADR-064 第 2 条（空标题补资源的标题）与 ADR-066 第 5 条（worker 启动时补排）已被后面的决定改写，合并时没有标出。 | 成立：`review-13.md` 把这两处留给合并时统一。 | 两条原地注明以 ADR-066 第 2 条、ADR-067 第 2 条为准，原文保留。 |
+
+**提交 `a5aa2ac0`。**
+- `backend/app/worker.py`：恢复 `_unless_lost`。现在它相对第 13 片只多了 main 的改动和说明里的一句。
+- `backend/app/markdowning.py`：模块说明。
+- `docs/26_ADR.md`：ADR-064、ADR-066。
+- `tests/security/test_markdown_job.py`：
+  - 新的 `StepClock` 替换 worker 用的 `time`，其他名字仍是真的 `time` 模块。只有在 `_before_commit` 的检查里读步长时钟，并且已经到了用例设定的时机，它才把这次尝试自己的事件置位，而且只置位一次。
+  - 两个新用例：
+    - `test_a_lease_lost_as_the_success_s_last_check_reads_the_step_clock_writes_nothing`（F01）；
+    - `test_a_lease_lost_as_the_last_check_before_failing_reads_the_step_clock_begins_no_failure`（F02）。
+
+**检查。** `reports/runtime/t007-s7-s14-land/r1fix-check.sh a5aa2ac0`，在限内存的作用域里跑，开始与结束时工作区都干净。
+- 两个新用例通过。
+- `test_markdown_job.py`、`tests/integration/test_worker.py`、`tests/integration/test_jobs.py` 共 341 个通过。
+- ruff、ruff format、mypy 通过。
+
+**合并决议的变异体（`mutants-r1fix.py`，判定同前）。** 第一次运行（`r1fix-a5aa2ac0/mutants.log`）里，#1 只跑第 13 片的成功用例，结果存活：恢复 `_unless_lost` 以后，成功写回由它兜住。#1 撤掉的是 main 的规则（每个写回都看心跳，失败的也算，ADR-050 第 2 条），所以改成跑 main 那个“租约丢了以后写回失败”的用例，重跑全部 4 个（`mutants-2.log`）：
+
+| 变异体 | 撤掉的规则 | 结果（`mutants-2.log`） |
+|---|---|---|
+| #1 main 的 `_before_commit` 不再看心跳 | main 的 ADR-050 第 2 条 | 杀死：`test_a_failure_written_back_once_the_lease_was_lost_while_it_waited_writes_nothing`，以 `AssertionError` 失败 |
+| #2 成功写回不带任何最后检查 | 第 13 片 R6-F01、R7-F01 | 杀死：`test_a_lease_lost_once_the_write_back_s_last_check_is_done_writes_nothing` 等 6 个用例 |
+| #3 去掉第 13 片在 `jobs.fail` 以前看 `lost` 的一句 | 第 13 片 R3-F01、R4-F01（F02） | 杀死：F02 的新用例 |
+| #4 去掉 `_unless_lost`，成功写回只带 `last`（即 `6597abdd` 的写法） | 第 13 片 R6-F01（F01） | 杀死：F01 的新用例 |
+
+原始结果的 SHA-256（`reports/runtime/t007-s7-s14-land/r1fix-hashes.txt`）：
+
+```
+36c8fbe79a23cb0a304ca7c2eb264c75fc0e86a057b423f0c1ea5b4aa94b75a7  review-r1.sh
+35f52806d9c6619c1ea7cfb5c70df5105771f5c27d6f6e85ba9ab90eed8907d4  review-r1.out
+316fcc612c71452b12df398dcb453e8fff6386fa313ff27a9a39120a7d8e7a44  review-r1/review.json
+207d0a96f7588ed1e5818206026928e35bdb0d6b82fca5c6e8b4ad97bc73c91d  review-r1/codex.log
+31332d9e7f98b8e7d865e99b8734e2e50f981e982306ff970113ddd8fd162637  review-r1/prompt.md
+475bc092ea36d073971101c4ee967dd07f562bb9238a8224160c9c826b018555  review-r1/meta.txt
+dd3f6ebf66eca504afab3cb8108f66c11f61579e6a5ac75524fa2e0513cffeb8  mutants-r1fix.py
+3cf65b9c564ae6737e2e696eb9ba98e4f1e009a82a31e610d6bfc966fcceb888  r1fix-check.sh
+80ef39d17378593b7d053bb45a7d279453f5c9880bae0f06b1892ea6eced93c8  r1fix-a5aa2ac0/head.txt
+2f0a3ea91ddcac2d3453c1e9f430849e01ba325e4677a4f40834263388c2f813  r1fix-a5aa2ac0/exits.txt
+72fbac0bec34d21ce79c977b03cb216d985aff45bc5fec62ec79a4be2a40c512  r1fix-a5aa2ac0/new-tests.out
+48becc7a0489311a8bbd41d52f4e0132bd458957484ec6db4bb302a14be2ed2a  r1fix-a5aa2ac0/markdown-job.out
+51f8f8840b2cded5e461a71b70c99c8c1cc72d54d2c9b8f78a961aa097e341c3  r1fix-a5aa2ac0/mutants.log
+c5d15a210a4b2414dadb57d91fbe7450d01ab99bd968858cd081668d9ae36c65  r1fix-a5aa2ac0/mutants-2.log
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  r1fix-a5aa2ac0/status-after.txt
 ```
