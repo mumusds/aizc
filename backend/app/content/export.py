@@ -10,7 +10,9 @@ CommonMark, with GFM's tables and strikethrough. Deterministic, from the documen
 - Marks: code as a code span (as many backticks as it needs), links (http, https and mailto only; else their text; a
   link in a link is its text), deletions as ~~, superscripts and subscripts as <sup> and <sub>, TeX math between $.
   Marks nest as their ranges do; one that crosses another's boundary is left out (its text kept).
-- Code: fenced as written (docs/36 section 4: backticks, max(3, the longest run in it plus one)), with its language.
+- Code: fenced as written (docs/36 section 4: backticks, max(3, the longest run in it plus one)), with its language;
+  code that ends with a line break (as content.markdown reads a fence) ends its last line with it, the closing fence
+  right after (another would read back as an empty line more: the slice 11 port).
   TeX math the same, with the info string `math`; math as shown text is a paragraph.
 - Lists: an item's text and the lists in it stay tight; an item with other blocks in it, or a list whose items hold
   paragraphs, is loose. Two lists one after the other take turns between `-` and `+` (`.` and `)`), so they stay two.
@@ -121,7 +123,8 @@ def inline(text: str, marks: Any, *, cell: bool = False) -> str:
 
 def _fenced(content: str, info: str) -> str:
     fence = _ticks(content, 3)
-    return f"{fence}{info}\n{content}\n{fence}" if content else f"{fence}{info}\n{fence}"
+    ended = "" if content.endswith("\n") else "\n"  # its last line, ended (none when it is empty)
+    return f"{fence}{info}\n{content}{ended}{fence}" if content else f"{fence}{info}\n{fence}"
 
 
 def _indented(body: str, prefix: str, first: str | None = None) -> str:

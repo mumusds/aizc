@@ -112,6 +112,9 @@ def test_code_is_fenced_as_written_with_a_fence_longer_than_any_run_of_backticks
     code = block("code", "x", raw_code="a\n```\nb", language="python")
     assert written(code) == "# T\n\n````python\na\n```\nb\n````\n"
     assert written(block("code", "x", raw_code="``````")) == "# T\n\n```````\n``````\n```````\n"
+    # a line break that ends it ends its last line (the slice 11 port): none added, an empty line kept
+    assert written(block("code", "x", raw_code="a\n", language="py")) == "# T\n\n```py\na\n```\n"
+    assert written(block("code", "x", raw_code="a\n\n")) == "# T\n\n```\na\n\n```\n"
     assert written(block("code", "", raw_code="", language="c++ `x`")) == "# T\n\n```\n```\n"  # not a language
     assert written(block("math", "a_1^2", notation="tex")) == "# T\n\n```math\na_1^2\n```\n"
     assert written(block("math", "a1 * b", notation="text")) == "# T\n\na1 \\* b\n"
