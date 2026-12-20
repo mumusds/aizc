@@ -16,7 +16,7 @@ from datetime import timedelta
 from typing import Any, cast
 
 import pytest
-from sqlalchemy import Engine, text
+from sqlalchemy import Engine, event, text
 from test_cancel_retry_api import Background, behind, blockers, cancel, issue, waiting
 from test_egress import remote_allowed
 from test_extract_job import FILLER, admin, resource, versions
@@ -861,14 +861,26 @@ def test_a_lease_lost_while_fetching_writes_nothing(
         lost.set()
         out.write(reply(200, PNG, TEXT))
 
+    after: list[str] = []
+
+    def watching(conn: Any, cursor: Any, statement: str, *_: Any) -> None:
+        if lost.is_set():  # set as the image is answered, before the reply is read
+            after.append(statement)
+
     site.routes["/a.png"] = reply(200, JPEG, TEXT)
     site.routes[during] = losing
     counted = fetch_count(saver)
     job = jobs.claim(engine, saver.account.workspace_id, [imaging.IMAGES])
     assert job is not None
-    assert isinstance(imaging.run(engine, config, job, lost), worker.Drop)
+    event.listen(engine, "before_cursor_execute", watching)
+    try:
+        assert isinstance(imaging.run(engine, config, job, lost), worker.Drop)
+    finally:
+        event.remove(engine, "before_cursor_execute", watching)
     assert requested(site) == ["/a.png", "/b.png"][: ["/a.png", "/b.png"].index(during) + 1]
     assert fetch_count(saver) == counted + len(requested(site))  # none counted after the loss
+    # nor a count begun: the next image's is not tried, so no counter's row is waited for or locked (rolled back after)
+    assert [statement for statement in after if "usage_counters" in statement] == []
     assert image_artifacts(saver) == [] and resource(saver, url)[2:4] == before
 
 
