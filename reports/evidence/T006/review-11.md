@@ -123,3 +123,129 @@ ea106f22050fafc97674d0f6a4244218e4b2ee6a2a4262b6d87cfb65798827f4  t006s11-land/c
 ee2b1ffec9cc2e2272fc2f240e2b220b2f432532e01ba4a35dd14b10091d2277  t006s11-land/check-84341df7/tests.out
 dc1eb9a375e51fe8871e33f7f85de6545051095efe76d44c0a27c5224a539f12  t006s11-land/check-84341df7/mutants.log
 ```
+
+
+
+## 移植分支的审核：第 1 轮（2026-12-20）
+
+`reports/runtime/t006s11-land/review-r1.sh d9443721`，基线 `e8fb99f0`（第十片的移植分支），模型 gpt-6.3-astra（推理 xhigh，取自 codex.log）。原始结果在 `reports/runtime/t006s11-land/review-r1/codex-review-20261220T143017Z-r1.u60gFQ/`。结论 changes_requested：8 高 7 中（高、中合计 15），没有跟进项。逐条用探针核实（直接调用 `export.markdown`，再用应用的读取器 `content.markdown` 读回），15 条都成立：
+
+| 编号 | 级别 | 问题 | 核实 |
+|---|---|---|---|
+| R1-01 | 高 | 文字里的 `!` 紧挨链接，读成图片（会加载外部地址） | 成立：文字以 `!` 结尾、后面是链接时，读回是图片 |
+| R1-02 | 高 | 表格按跨格展开，没有总量限制 | 成立：8 KB 的文档峰值 317 MB |
+| R1-03 | 高 | 合并单元格摊平，违反 docs/10 第 2 节；格数不同的行被补齐 | 成立 |
+| R1-04 | 高 | 文末没关上的围栏读回时多一个换行 | 成立；按 CommonMark 无法写出，记为第 6 条的例外 |
+| R1-05 | 高 | 单元格里有换行的代码丢掉换行与缩进；单独的回车不算换行 | 成立 |
+| R1-06 | 高 | 相接的代码片段的反引号连在一起，改写了代码；`~~` 挨着标点读不成删除线 | 成立 |
+| R1-07 | 高 | 公式写显示的文字，不写标记存的 `tex`；TeX 可以拼出外部图片 | 成立 |
+| R1-08 | 高 | 标题、代码、公式、表格、图片、分隔线里的块不写 | 成立 |
+| R1-09 | 中 | 代码里的链接丢掉 | 成立 |
+| R1-10 | 中 | 地址里的 `&copy;` 读回时成了字符 | 成立 |
+| R1-11 | 中 | 512 层嵌套的标记递归出错；标记逐个扫描剩下的全部，2 万个用 6.8 秒 | 成立 |
+| R1-12 | 中 | 以 `- 3. 乙` 开头的项写成松散列表；`* + -` 成了分隔线 | 成立 |
+| R1-13 | 中 | 多行的标题写两遍 | 成立 |
+| R1-14 | 中 | 图片的文字不写；mailto 的图片地址写成链接 | 成立 |
+| R1-15 | 中 | 说 422 不缓存，可请求校验回的 422 不带 Cache-Control | 成立：校验的 422 由 `errors.py` 回；422 不是缓存默认会存的回复，改写说法 |
+
+**修复**（`6f6eb60b` ADR-072 就地修订与 docs/29 第五十四批、MANIFEST；`ec8acd2e` 代码与用例，`backend/app/content/export.py` 重写，`backend/app/api/content.py` 只改文档字符串；自查补的 `e71b5c34` ADR-072 与 `67e56255` 代码与用例，见下面“自查”；存活变异体的用例 `73c081e2`，见下面的检查）：
+- R1-01：`!` 加进 ESCAPED。
+- R1-02、R1-03：每格只占一格、代码放得进 GFM 格子的表格写 GFM，每行照自己的格数；别的写成安全的 HTML 表格，跨格是 `colspan`、`rowspan` 属性，不展开。
+- R1-04：照写并记为第 6 条的例外（只有文末没关上的围栏读得出没有结尾换行的代码）。
+- R1-05：换行按 CommonMark 读（`\r\n`、`\r`、`\n`）；HTML 表格里有换行的代码写成 `pre`，换行写成字符引用，整张表仍是一个 HTML 块。
+- R1-06：相接的代码片段写成一个（第 6 条的例外）；`~~` 只在按左右侧规则读得成删除线时写，否则只写文字。
+- R1-07：写标记的 `tex`；TeX 里有 `](`，或 `<` 后面是字母、`/`、`!`、`?` 时只写文字（UNSAFE_TEX）。
+- R1-08：每种块都在后面写它里面的块；紧凑列表的判断把有块的块当作不能紧接。
+- R1-09：代码在链接开始、结束的地方断开，链接写在外面。
+- R1-10：地址里的 `&` 加反斜杠。
+- R1-11：标记至多嵌套 32 层（MAX_NESTING），更深的只写文字；标记按下标扫描，每个标记只看一次。工作量线性没有按时间断言的用例（规则不许按墙钟断言），HTML 表格的用例按输出长度断言跨格不展开。
+- R1-12：没有文字的项第一个块可以是任何列表；`-` 项里第一个无序列表用 `+`。修这条时发现按旧写法检查第一项是否写出东西（`_item(items[0])`）随嵌套层数指数增长，改成只走一遍的 `_writes`。
+- R1-13：标题与第一个块比较时换行当空格；一、二级标题里有换行时写成 setext 标题，别的标题换行写成空格。
+- R1-14：图片后面写说明，再写图片块的文字；没归档的图片只认 http、https 的地址。
+- R1-15：ADR-072 第 1 条与 `content.py` 的文档字符串改成：本接口自己只回 404，不缓存；422 由请求校验回。
+
+**自查**（提交上面两个以后，送审以前）：
+- HTML 表格的路径没有照 R1-09 断开代码：格里代码中的链接照旧丢掉。`67e56255`：HTML 表格的标记也经 `_cut`，代码在链接开始、结束的地方断开；先加的断言在 `ec8acd2e` 上以断言失败（`a b c` 整段是代码、`b` 是链接的一格），修了以后通过。ADR-072 第 5 条 HTML 表格一项与验收同句（`e71b5c34`），docs/29 第五十四批同句。
+- GFM 表格每行照自己的格数写，比表头长的行：应用的读取器留下表头以后的格（ADR-064），照 GFM 规范读的阅读器丢掉它们；比表头短的行，阅读器（应用的也是）补上空的格（探针：`| c |` 读成 `['c', '']`）。保留这个写法（应用读得回），写进 ADR-072 的代价（`e71b5c34`）。
+
+**复现**（`reports/runtime/t006s11-land/r1-repro.sh 67e56255`：用例照 `67e56255`，`export.py` 与 `content.py` 退回 `6f6eb60b`，跑完还原，树干净）：`r1-repro/before.out` 25 failed, 64 passed。24 个以断言失败（读回的往返用例 10 个、照 ADR-072 读回的 3 个、其余 11 个各测一类写法），合起来覆盖 R1-01–R1-03、R1-05–R1-08、R1-10、R1-12–R1-14，每个用例对应哪条见各自的文档字符串与 `before.out` 的 FAILED 行。R1-11 的用例读 `export.MAX_NESTING`，修复以前没有这个常量，以 `AttributeError` 失败，不算复现；补跑 `r1-repro-f11.sh`：同样退回的 `export.py` 只加上这一个常量（不动别的行），用例以断言失败（`'RecursionError' == …`，`r1-repro-f11/before.out`）。没有失败用例复现的：R1-04 照写、记为例外，不改代码；R1-15 只改说法；R1-09 在相接代码的用例里排在先失败的断言后面，由“代码不在链接处断开”的变异体证明；R1-11 的线性扫描没有按时间断言的用例（规则不许按墙钟断言）。
+
+**变异**（`reports/runtime/t006s11-land/mutants-t006s11land-r1.py`，101 个）：移植时的 59 个，36 个照旧，23 个按重写的代码改了匹配的文字（去掉的规则不变）；每条审核意见至少一个（R1-15 只改说法，没有）；HTML 表格的转义、协议、表头、嵌套、代码在链接处断开各一个。判定同前：同样的用例全部跑完，以断言失败才算杀死；超时是 ERROR，别的都是 INCONCLUSIVE。
+
+**第一次检查**（`check.sh 67e56255`，`MUT=mutants-t006s11land-r1.py`，`reports/runtime/t006s11-land/check-67e56255/`，2026-12-20 16:25–16:43Z），每项都在有内存上限的作用域里，没有 OOM，开始与结束时树干净：ruff、格式、mypy 通过；单元、合同与内容安全用例 3129 个通过（`-W error`）。修复以后先跑过导出与 getContent 的用例（`r1-after/`）：89 个通过。变异体 101 个中 90 个以断言失败杀死，11 个存活。都是用例没有单独走到那条规则，规则本身没有错；补用例，不改产品代码（`73c081e2`）：
+
+| 变异体 | 为什么存活 | 补的用例 |
+|---|---|---|
+| R1-03：没有表头时空表头只照第一行宽 | 没有表头的用例里第一行最宽 | 第二行比第一行宽：空表头照最宽的一行（照 GFM 读的阅读器才留得下那一格） |
+| R1-05：GFM 收下有换行的代码 | 用例里同一张表还有边上带空白的代码，照样写成 HTML | 每个原因单独一张表（另一格是普通文字）：只有换行、只有边上的空白，各写成 HTML |
+| R1-05：GFM 收下边上带空白的代码 | 同上 | 同上 |
+| R1-06：结尾的 `~~` 不看外侧 | 只测了开头一侧 | `a.b` 删除 `a.`：里侧是标点、外侧是字母，只写文字 |
+| R1-06：不看里侧的空白 | 原来的用例外侧是字母，开头一侧的规则已经挡住 | 外侧是标点或边界、里侧是空白（`a, b` 删除 ` b`，`a ,` 删除 `a `）：只写文字 |
+| R1-09：与前面的代码重叠的代码不丢 | 重叠的代码在 `_marked` 里也被当成跨界的丢掉，只有被链接切开的那一段会回来 | 代码 0–2、代码 1–5、链接 3–5：后一段代码整个不写，链接里是文字 |
+| R1-11：HTML 表格不限嵌套层数 | 嵌套上限的用例只走 Markdown | 同样 1000 层的上标放进要写成 HTML 的格子：至多 33 层，没有 `RecursionError` |
+| R1-12：带说明的表格也算能紧接 | 列表项里的表格用例没有说明 | 带说明的表格跟在项的文字后面：松散（不然说明与项的文字读成一行） |
+| HTML：代码不转义 | HTML 的用例里代码没有要转义的字符 | 格里的代码是 `<b>&`：写成 `&lt;b&gt;&amp;` |
+| HTML：链接里的链接照写 | 只在 Markdown 的用例里测过 | HTML 格里的链接套链接：里面的只写文字 |
+| HTML：跨界的标记留下 | 同上 | HTML 格里删除 0–2、上标 1–4：上标不写，文字照写一次 |
+
+每个补的情形先用探针（`reports/runtime/t006s11-land/s11surv.py`，只在内存里套上变异体，不改文件）核对过：提交的代码与对应变异体的输出不同，读回的结果符合 ADR-072。
+
+**第二次检查**（`check-survivors.sh 73c081e2`，`check-73c081e2/`，2026-12-20 17:11–17:21Z，只改了用例，所以只跑这些项）：ruff、格式、mypy 通过；导出的 53 个单元用例通过；变异体 101 个全部以断言失败杀死（94 个跑完导出的用例与 getContent 的 Markdown 用例共 57 个，7 个跑完 getContent 的 37 个用例）。开始与结束时树干净。
+
+**审核没有核对的。** Codex 按只读限制没有跑用例；`reports/runtime` 在它的读取范围之外。上面的检查在本机跑过。
+
+原始结果的 SHA-256（`reports/runtime/t006s11-land/r1-hashes.txt`）：
+
+```
+3ea0f9593a6aee46cef2153ce86267ce01a4de3871935363379cea12965a2393  check-67e56255/exits.txt
+c7a0bcb17dd5241a1dbb2b254c0354df368df4aaa0047285c2c961a709803a57  check-67e56255/format.out
+8fb8238949e0810f74af2141cb09bd14132cd4a580815962101d1b5efa8536cb  check-67e56255/format.result
+d929de980432797003096b282501ca895c5e17b229445062760f37e6d328dbe3  check-67e56255/head.txt
+c4f07e9a0af470d334270c820bb6046f56b1fc9d99eb604dea8b517f5c56f053  check-67e56255/mutants.log
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-67e56255/mutants.out
+1859b4d5f30b02091bae2382a5ca47a8a001b7e42758882f51ba972ee2975894  check-67e56255/mutants.result
+a4be80670a49e40967d7663defa16bbef3d09cd6a5dbd3e7d61ae68cbaf7a2e4  check-67e56255/mypy.out
+5e04a84276ba68ded0d98f530831c98a6616a22b83727167fa3a0651c2de2837  check-67e56255/mypy.result
+82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18  check-67e56255/ruff.out
+530e269537b5ef2cf948a9bf2d638ad50d244defd0cfcf5cb5ccc21fd3315230  check-67e56255/ruff.result
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-67e56255/status-after.txt
+f0b549029aef8125f72d1c2f1d264094ed2ed5ea62ff1cbd0c17174cccb18e52  check-67e56255/tests.out
+d51afa214f954132d37db2fcb7f1fc7cec8e5ef1560d27421f03f2291d35fb1c  check-67e56255/tests.result
+928916e029434bb69502ec92645265be0c468bfd8c67b2c94179df51d6cb6684  check-73c081e2/exits.txt
+c7a0bcb17dd5241a1dbb2b254c0354df368df4aaa0047285c2c961a709803a57  check-73c081e2/format.out
+e5a76315cd2b3978628b2a10d91e9a0cccc4df782cbedea4a1b9a8e509dc4967  check-73c081e2/format.result
+12e52e38a2dacec970fcf60c3e01d6fc742bcb81605c413cdf5f2f520d394c6d  check-73c081e2/head.txt
+f427372ce3032ffc6e9b25e6080cd8792f68f5087575354ae3d8bce14fbb696a  check-73c081e2/mutants.log
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-73c081e2/mutants.out
+a88b6a770bc12a8fcc489aea3c1ffd8a9f2eb40733c1f5d83c9f9ee91b1ad486  check-73c081e2/mutants.result
+a4be80670a49e40967d7663defa16bbef3d09cd6a5dbd3e7d61ae68cbaf7a2e4  check-73c081e2/mypy.out
+3596e1daa41ff123d55b7a56fe20c0657644f9bf543a156be761ec1c4f38be7f  check-73c081e2/mypy.result
+82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18  check-73c081e2/ruff.out
+aefbe667575896944992e7e3ea68e15a70035e2a5802f0f0cd05c171c9024dcc  check-73c081e2/ruff.result
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-73c081e2/status-after.txt
+199487b79d92d9ce142106c55ffbddaedc1679ceb35912aad7cab2849a7e2609  check-73c081e2/tests.out
+071deff422834335da3d590047d9941bfd366fb6c074e73ba2eed3ba2abd2760  check-73c081e2/tests.result
+c7db441b324aababff6e89dd4d60bf7841adab99c9642593dbe93173d531beda  r1-repro/before.out
+321b559c81837e64987d1157d27de5adcdc1c8a3b4e19580d34d03950aad72e9  r1-repro/before.result
+7a6cd24e1d1f96ed700ad5da67e95d00b19c6d4dd3fa7c7f9da99e06da36fd8a  r1-repro/exits.txt
+ad22168ec28564a9cd5bd6533ca4e63fd7415e61667439684d3255d9f6cd9f61  r1-repro/tree.txt
+5f7bcf45e160f53371ccc4a54ce5fb9decdabd6f98a4068a3c40495d32304e28  r1-repro-f11/before.out
+0eadc5190f9955d5f64a1411a2b8968ef49d94ab2801219d46d838cff2bde39a  r1-repro-f11/before.result
+0998399e681649e2e920c1cbc084e691f77f8450a10d3d96973b5e7dda0d831a  r1-repro-f11/exits.txt
+a88f20d34d3015582c35695549f3cc0e294794b45da3795e463f5be516a0309f  r1-repro-f11/tree.txt
+2615af82d0f96c643a368a667709a52eb65e8f08b04e343f17093e62f781c082  r1-after/after.out
+92d53f04eeca7136a12d66a069cb772ccd8ceb5646d10c5af431d52ff7f1d580  r1-after/after.result
+f09b0d12c857c8b1dc80600ec75413ba1edd203c73629c1a3d5b4d0da25f9f48  r1-after/exits.txt
+9b5b53060cefa563fe8bf6c6153c5c37e9d3825d20e2b0cc127b7c84d8939b8e  mutants-t006s11land-r1.py
+bbdb510581c67a116c73c4b281c735936974efd6f63b665bbee410c61cbb67c0  r1-repro.sh
+7b88ece7501ce10a326074682b0e2e85bcec4a10f052428b9fea5f8e4706b017  r1-repro.log
+1c3fee9d72fe7a8772c2182fc984469de91a0d888511e3553d00ded1d1f8a105  r1-repro-f11.sh
+7fcb674ea4584e0a1ff2ab2596a7a12f2f5b2003cac0c3e34b0c436de9cc2f23  r1-repro-f11.log
+db99a627da5065fd6661f001e3e36087d96633ccf03a2dc477cdf52628918281  check.sh
+b603094bc184882a63252a3c0c21c60524d6b45bf3f4483eddb1cada88f4409b  check-survivors.sh
+86f8aa645d2c22693e0074a8e24aa2acfc3f953ece89239c3d7f401d792d1f0e  s11surv.py
+d47d9b57e3bf45d6767931ecf28f283d7bca17000f0885b8a5f184e66012cc58  review-r1/codex-review-20261220T143017Z-r1.u60gFQ/codex.log
+686bb82531f9b0f0467fb1a601431cc1873f1bccc12ec3a98eb00eb5e523438e  review-r1/codex-review-20261220T143017Z-r1.u60gFQ/meta.txt
+b4ace7b157e45661dd79da100599520057fba0d4fa71c62bdd0dc86ceb62983b  review-r1/codex-review-20261220T143017Z-r1.u60gFQ/prompt.md
+ed805d0f8272ad3fcd48e2c193bea4f31c93394377143e35ba7a009d9acc7939  review-r1/codex-review-20261220T143017Z-r1.u60gFQ/review.json
+```
