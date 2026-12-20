@@ -2417,3 +2417,113 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
 **验收。** `validation/test_database_live.py`（规格校验的 db 档，PostgreSQL 17 实机）：`parser`、`user`、`ai` 都能写；`model`、`AI`、空串仍被拒绝。
 
 **影响的文件。** `database/001_initial.sql`、`validation/test_database_live.py`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。
+
+## ADR-066｜T007 第十三片：生成文章的首个正文版本（`markdown` 任务）｜接受
+
+**背景。**
+- ADR-039：生成的文章存成 `article`（`source_kind` 为 `ai_generated`、`processing_state` 为 `partial`），Markdown 原样留在存入记录的原始载荷里（`ingestions.raw_payload` 的 `generated_content`），作为原件；它的正文版本由建立正文版本的阶段从这份原件做出，作者记为 AI。这一项在建好资源时就 `succeeded`。
+- ADR-064：解析子进程的 `markdown` 入口把标题与 Markdown 转成块。ADR-065：`content_versions.author_kind` 有了 `ai`。
+- ADR-058：网页的抽取任务怎样读原件、核对子进程的回答、在资源的锁下写版本并设为当前版本；ADR-062：网页的规则版本以后排结构任务。
+
+**决定。**
+
+1. **排队。** 存入任务建好生成的文章时，在同一个事务里排一个 `markdown` 任务：
+   - 载荷是 `{resource_id, ingestion_id}`；
+   - 去重键是 `markdown:<资源>:<Markdown 的 SHA-256>:1`（阶段、对象、输入的哈希、管线版本，docs/09 第 3 节）；
+   - 不挂在存入或项上（`ingestion_id`、`item_id` 为空）：项照 ADR-039 已经结束，回执不变。
+2. **一次尝试。**
+   - **读。** 读文章：不在了、不再是文章、不再是 `ai_generated`、已经有正文版本的，什么也不做，任务成功。回收站里的照样做，它可能被恢复。再从载荷里的存入读 `generated_content` 的 `markdown`、`title`、`producer`：读不到 Markdown 的，任务失败，`original_unavailable`。
+   - **转换。** 在事务之外交给解析子进程的 `markdown` 入口（ADR-064）。
+   - **核对。** 子进程的回答拼成文档以后整份核对（`canonical.checked`），不信子进程。文档的各项：
+     - 来源：`ai_generated`，没有地址；作者是 `producer`（没有时为空）；抓取时刻是存入的时刻（UTC，到秒）。
+     - 标题：回答的标题（存入的标题折叠空白，空的取第一个标题块）；还是空的，取第一个有字的块的第一行，最多 500 字。
+   - **写回。** 在文章的锁下，它仍然没有正文版本时，写版本并设为当前版本：
+     - 版本 `validated`，`author_kind` 为 `ai`；
+     - 没有原件行（`raw_artifact_id` 为空，不写 `version_artifacts`），`source_hash` 是 Markdown 的 SHA-256；
+     - 解析器版本 `markdown/1 markdown-it-py/<版本>`，管线版本 `rules/1`；
+     - 清洗记录是回答的记录；
+     - 文章 `ready`、`revision` 加一，语言照回答（空的不改）。
+     同一份 Markdown、解析器与管线再跑，用已有的那个版本，不多建。
+3. **不排结构任务。** Markdown 的标题、列表、代码围栏是作者给的结构，不是清洗丢掉以后要找回的结构；ADR-062 的结构任务只跟在网页的规则版本后面。
+4. **失败。**
+   - 子进程超时（`PARSER_TIMEOUT`）照退避重试；别的错误代码对同一份 Markdown 再试也一样，任务直接失败，错误码就是它。
+   - 失败到底（自己失败、次数用完、租约屡次丢失）时，文章还没有版本，就记为 `failed`（docs/09 第 2 节），Markdown 照旧留在存入记录里。
+   - 管理员可以重试这个任务（`admin_job_action`）。`refreshResource` 不重新转换生成的文章：同一份 Markdown 再转一次结果相同。
+5. M1 里已经存下、没有排过这个任务的生成文章，由下一片补排（worker 启动时）。不改接口、表、列、命令、枚举值。
+
+**代价。** 转换失败到底的生成文章只能由管理员重试；使用者在界面上只看到它“失败”，等资源页（T008）按任务的状态显示。
+
+**验收。** `tests/security/test_markdown_job.py`：
+- 存入排任务（载荷、去重键、不挂在存入上），任务写出 `ai` 的版本（各列与文档逐项核对，没有原件行），文章 `ready`，没有结构任务；
+- 没有 `producer` 时作者为空；标题的三种来源；
+- 版本已有时再跑不多建，当前版本丢了再跑用回同一个版本；
+- 有了版本、不再是生成的、不再是文章、不在了，都不转换；回收站里的照样转换；
+- 转换期间有了别的版本，不写；
+- 嵌套过深的 Markdown 立即失败（`AST_LIMIT_EXCEEDED`），文章 `failed`，Markdown 还在；
+- 超时重试三次后失败；
+- 存入里没有 Markdown 时失败（`original_unavailable`）；
+- 子进程的回答不合格（哈希不对、没有清洗记录、记录不是对象、多了键、没有标题）都不被采信；
+- 租约丢失时什么也不写。
+
+变更测试：去掉上面每一条规则，都有测试失败。
+
+**影响的文件。** `backend/app/markdowning.py`（新）、`backend/app/pipeline.py`、`backend/app/cli.py`、`tests/e2e/backend.py`、`tests/security/test_markdown_job.py`（新）、`tests/security/test_generated_content_api.py`、`tests/unit/test_cli.py`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。
+
+## ADR-067｜T007 第十四片：迁移 0002，给 M1 建好的库补上 `ai` 与生成文章的任务｜接受
+
+**背景。**
+- T007 的验收：M1 里按 ADR-039 存下、还没有正文版本的生成文章，从存入记录的原件补建首个正文版本，重跑不多建版本。
+- ADR-066 只给新的存入排 `markdown` 任务；M1 存下的生成文章没有这个任务，一直是 `partial`。ADR-066 第 5 条说由下一片在 worker 启动时补排。
+- ADR-065 直接改了 `database/001_initial.sql`。迁移 0001 原样执行这个脚本，但在 ADR-065 以前由 0001 建好的库不会再执行它，所以那样的库里 `author_kind` 仍没有 `ai`；ADR-065 第 2 条只给了手动的一句。
+- docs/06 第 7 节：迁移按 expand → backfill → validate → contract；docs/21：升级时执行一次性的 `migrate` 任务（迁移角色）。
+
+**决定。**
+
+1. **迁移 0002**（`backend/app/migrations/versions/v0002_generated_versions.py`）。由迁移角色（表的所有者）执行（`techvault migrate`；同一次执行的迁移在一个事务里）。它做两件事，重跑什么也不多做：
+   - **作者。** 删掉 `content_versions_author_kind_check`，再按 ADR-065 建回。在 ADR-065 以后由 0001 建的库上，这是同一个约束。ADR-065 第 2 条的手动一句因此不再需要：执行 `techvault migrate` 即可。
+   - **补排任务。** 逐个工作区（行级安全对所有者也是强制的，`app.workspace_id` 逐个设置，最后清空）给每篇这样的生成文章排 `markdown` 任务：
+     - 资源是 `article`、`ai_generated`，没有正文版本，`processing_state` 为 `partial`（回收站里的也算，任务照 ADR-066 处理它）；
+     - 它的存入的原始载荷里有字符串的 `generated_content.markdown`。
+     载荷与去重键照 ADR-066（`markdown:<资源>:<Markdown 的 SHA-256>:1`，不挂在存入或项上）；同一个键的任务已经在的不动（`ON CONFLICT DO NOTHING`）。之后 worker 照 ADR-066 运行这些任务。
+2. **放在迁移里，不在 worker 启动时。** 改 ADR-066 第 5 条：
+   - 补排是一次性的回填，docs/06 第 7 节的迁移步骤里有它（backfill）；放在 worker 启动时，每次启动都要逐个工作区再扫一遍，第一次以后扫到的都是空的。
+   - 改约束要表的所有者（迁移角色）；运行中的 worker 拿不到迁移角色的凭据（docs/21）。两件事放进同一个迁移，升级时执行一次 `migrate` 就都做完。
+3. **冻结的写法。** 迁移里的任务类型与去重键照 ADR-066 写出，不从 `app.markdowning` 读：迁移保持写成时的样子。测试核对两者一致。
+4. `schema_metadata` 仍是 `0001`（表结构与合同的 `001_initial.sql` 相同）；Alembic 的版本到 `0002`。不改接口、表、列、命令、枚举值。
+   - **适用的库。** 0002 与第 5 条的升级顺序针对由 `techvault migrate` 建好、服务停下以后仍在的库（docs/21 的部署）。M1 里程碑报告的试用方式（`tests/e2e/backend.py`）每次启动新建一个库，停下时删掉：不论按什么顺序升级，停下它就丢掉其中的内容；新代码的试用再启动时新建的库直接到 `0002`，没有要迁移的。ADR-065 第 2 条说的“照 M1 的里程碑报告在本机试用时建好的库”也是这样，只在那次试用开着时存在；要手动一句或 0002 的，只是服务停下仍在的库（第 3 轮 R3-F01）。
+5. **升级顺序：先停下 api 与 worker，再备份、迁移、启动。** docs/21 第 8 节原先的顺序是先备份、再 `migrate`、再重启，旧代码跑到重启完成为止。升级到 0002 时这有三个问题：
+   - 补排只扫一次。生成文章是旧 worker 的存入任务建的，它不排 `markdown` 任务；迁移提交以后、它停下以前建的文章永远没有任务（第 1 轮 R1-F01）。
+   - 迁移不可回退，回滚只能恢复迁移以前的备份。备份以后旧 api 还在收下存入（原件、存入记录、任务，回 202）；新版本起不来、从备份恢复时，这些已经确认的存入就没有了，包括 ADR-039 的唯一 Markdown 原件（第 2 轮 R2-F01）。
+   - 旧 api 与新 worker 同时运行时，旧 api 撤销存入只改还没有资源的项，不把资源移进回收站；新 worker 先建好的资源就留在主库（ADR-050 第 5 条，第 2 轮 R2-F02）。
+   所以升级到 0002（以及以后任何不可回退或回填的迁移）时：
+   - 先停掉 api 与所有 worker，等 worker 退出，这以后没有写入。停止信号让正在跑的任务在它的步长时间内做完，worker 不再取新的；没做完就被强行停下的，租约过期以后，还有尝试次数的由新的 worker 重做，已是最后一次的失败（`lease_expired`；存入任务这样失败的，存入与没做完的项也记为失败，第 3 轮 R3-F06）。这样失败的存入任务照 ADR-040 补救：使用者可以重试它（`retryJob`，一个任务一共至多做 12 次），管理员也可以重试；任务行按保留期清理以后才只能重新存一次（照原来的幂等键再存只回原来的回执）。不是要重新存入（收口复核 C-F02）；
+   - 再照 docs/22 第 3 节备份（服务已经停着，备份的最后一步不恢复服务）；
+   - 再执行 `migrate`；
+   - 再启动新的 worker 与 api。
+   docs/21 第 8 节照此改写。
+
+**代价。**
+- 补排的任务在迁移的事务里写进 `jobs`，大库上这一步与生成文章的数量成正比（每篇一行，M1 的试用库很小）。
+- 迁移不可回退（同 0001）：要回退就从迁移以前的备份恢复。
+- 升级期间 api 与 worker 都停着，存入与阅读都不可用，时长是备份加迁移（单机自托管，由使用者选维护的时候）。停下以前收下、还没有 worker 运行的存入排着队，新的 worker 起来以后再做；强行停下时正在做最后一次尝试的任务会失败（第 5 条）。
+- M1 报告那种试用库停下即删，其中的内容升级时保不住（第 4 条）。
+- 不照第 5 条的顺序升级：旧 worker 在迁移以后建的生成文章没有任务，要再执行一次补排（第 1 条第二步）才有；备份以后收下的存入，从备份恢复时会丢。新版本运行一段时间以后再回滚，从备份恢复同样丢掉其间的写入（不可回退的迁移都是这样）。
+
+**验收。** `tests/security/test_migration_0002.py`：
+- M1 那样的生成文章（建好、`partial`、没有任务）排上一个任务，载荷与去重键与 ADR-066 的相同；一个工作区里的两篇、另一个工作区里的一篇都排上，报的个数与所有工作区里新增的任务数相同；
+- 就绪的、失败的、不是 `ai_generated` 的、不是文章的、已有版本的、存入里没有 Markdown 的、Markdown 是数字或对象的，都不排；
+- 排上的任务除了编号与时间，各列与 ADR-066 存入时排的相同（排着、立即可运行、尝试 0 次、上限 3 次、优先级 0、没有租约与错误、不挂在存入或项上；第 3 轮 R3-F04）；
+- 回收站里的照样排，任务同样各列核对；已经有任务的不动（排着的、等重试的、正在跑的，整行的各列照旧）；同一个工作区里另一篇还没有任务的照样排上，是这个工作区唯一新增的任务，报的个数与全库新增的任务数相同（第 3 轮 R3-F03；会话共用的测试库可能有别的用例留下的文章，不把个数写死为 1，收口复核 C-F01）；
+- 迁移时还排着队的存入（停下以前收下、还没有 worker 运行的），迁移不为它排任务、也不因它失败（报的个数与新增的任务数相同），由新的 worker 建文章、排任务，文章 `ready`；
+- 重跑在任何工作区都不再排；
+- 任务运行以后文章 `ready`，版本作者为 `ai`；
+- 排完以后同一个事务里不再停在哪个工作区（`app.workspace_id` 为空）；
+- 照 M1 改回约束的库写不进 `ai`，执行第一步以后写得进（整个在回滚的事务里）；
+- 照 `techvault migrate` 的做法（Alembic、一个事务、迁移角色）把测试库退回 `0001` 与 M1 的约束再升级：约束与 ADR-065 的相同，文章排上任务，版本到 `0002`；之后不论成败，测试库复原（用测试自己的语句写回约束，不用被测的第一步；每一步单独提交）；
+- 同样退回以后，第二步在后一个工作区被数据库拒绝，或者补排做完以后 Alembic 记版本时被拒绝（第 3 轮 R3-F02）：整个迁移回滚，另开连接看到约束仍是 M1 的、版本仍是 `0001`、两个工作区都没有新任务；去掉故障再升级就成，约束与 ADR-065 的相同，两个工作区的文章都排上。
+
+`tests/integration/test_runtime_role.py`：迁移到 `0002`，再跑不变。
+
+变更测试：去掉上面每一条规则，都有测试失败。
+
+**影响的文件。** `backend/app/migrations/versions/v0002_generated_versions.py`（新）、`tests/security/test_migration_0002.py`（新）、`tests/integration/test_runtime_role.py`、`docs/21_DEPLOYMENT.md`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。
