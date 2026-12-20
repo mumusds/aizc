@@ -156,3 +156,81 @@ e84e056951ee4add1780deb93dff00ed4df2d350d58b6310446766adfe511888  check.sh
 5ccaebb2b936c6ae9f9ecb255eb237c829ba0dee9283d6f30f4e74efc42e3659  repro-before-fix.out
 629881f5c3e5dd423f5d98a211a21f615c91266dd50be869e62e17ddfb6d810e  unit-uncommitted.out
 ```
+
+## 审核第 1 轮（2026-12-20）
+
+Codex（`gpt-6.3-astra`，xhigh，读自 `codex.log`）审 `3a365cd4..32bf89d9`：4 高 2 中 1 低，结论 changes_requested。七条都成立，先写会失败的用例再修，13 个用例在修复之前失败（`reports/runtime/t046-land/r1-repro-before.out`：13 failed, 84 passed）。
+
+| 编号 | 级别 | 问题 | 修复 |
+|---|---|---|---|
+| F01 | 高 | 第 0 步做出的 `<pre>` 不带页面的属性，`aria-hidden`、`data-ad`、广告类名与 id 的 `<pre>` 不再被删除，报告里也没有 | 做出的 `<pre>` 带上页面那个的全部属性，删除规则照旧判断（ADR-056 第 3 条） |
+| F02 | 高 | 没有 `<pre>` 的 `code` 单元格里插入的 `<pre>` 成了选正文的段落，两个这样的示例并列时正文停在第一个单元格，标题与第二个示例丢失 | 插进单元格的 `<pre>` 记在 `cells` 里，`_found` 给正文打分时不算它 |
+| F03 | 高 | 已经作为行号列删掉的 `<pre>` 下一轮还被替换，`ValueError` 让整页读不出；行号 `<pre>` 在代码前面时先被当成代码 | 已经删掉的容器（行号列、装饰、在删掉的容器里）不再读；代码前面的行号 `<pre>` 带着属性让位，仍由代码那一轮当作行号列删掉 |
+| F04 | 高 | 页面不显示的元素（`script`、`style`、`template` 等）仍决定行与列表项，`<pre>keep<script class="line">…` 丢掉了 `keep` | 行、列表项与判断语言的前 4 个元素只数页面显示的元素 |
+| F05 | 中 | 语言名里含 `copy` 等装饰词（`language-copybook`）时整个代码被当装饰删掉，再归一化一次就没有代码 | 标语言的类名（`language-`、`lang-`）不算装饰 |
+| F06 | 中 | 去掉首尾空白的正则在代码内部的长空白上是平方时间 | 改成 `lstrip("\n")` 与 `rstrip()`：与原正则的 `\s` 在全部码位上一致，2 万个随机串结果相同 |
+| F07 | 低 | ADR-068 与模块说明说第 0 步在第 1 步之前，实际在 `_pre_newlines`、`_unnest`、`_bounded` 之后；入口说明说 XHTML 的首个换行保留 | ADR-068 第 1 条、模块与入口说明按代码的实际顺序改写 |
+
+提交：`91ee7564`（ADR-068，F01–F05、F07）、`d741f0b9`（代码与用例）、`b90a2ebb`（ADR-068 的 F03 按简化后的写）、`10ef4238`（F03 简化）。
+
+**F03 的简化。** `d741f0b9` 先在循环之前算出所有行号列（`beside`），又检查容器是否已经删掉。两个守卫的变异体都存活（`check-d741f0b9`：53 个里 51 个杀死）：第 0 步的 `<pre>` 带上页面的属性以后，行号 `<pre>` 无论在前在后都会被识别为行号列，预先算的列表不再挡住任何东西。`10ef4238` 去掉了它，只留“已经删掉的不再读”；这条检查由新用例 `<pre>x<pre class="copy">y</pre></pre>` 证明必要：没有它，装饰 `<pre>` 删掉以后再被替换，整页读不出。
+
+**F06 的计时**（`r1-f06-timing.out`，CPU 时间，只作记录；不写成用例里的时间断言）：
+
+| 内部空格 | 原正则 | `lstrip`/`rstrip` |
+|---|---|---|
+| 10000 | 0.166 s | 0.000002 s |
+| 50000 | 3.770 s | 0.000003 s |
+| 100000 | 15.095 s | 0.000002 s |
+
+用例 `test_spaces_within_code_are_kept_however_long` 断言 10 万个内部空格原样留下。
+
+**新用例**（`tests/unit/test_content_code.py`）：
+- `test_a_pre_s_own_attributes_are_still_cleaned_by`（4 个）；
+- `test_highlighted_cells_with_no_pre_are_no_paragraphs_that_pick_the_body`（2 个，向量 `syntaxhighlighter_table_without_pre` 放两次，中间有无段落）；
+- `test_a_pre_taken_out_is_not_read_again_nor_one_of_numbers_made_code`（4 个，含嵌套的装饰与行号 `<pre>`）；
+- `test_what_no_page_shows_makes_no_line_and_takes_no_place`（3 个）；
+- `test_a_language_that_names_a_decoration_word_is_no_decoration`（2 个，写回 HTML 再读一次）；
+- `test_spaces_within_code_are_kept_however_long`。
+
+**变异与检查。** `MUT=mutants-t046land-r1b.py check.sh 10ef4238`，每项都在有内存上限的作用域里，没有 OOM，开始与结束时工作区都干净（2026-12-20T07:45–08:09Z）：
+- ruff、ruff format、mypy 通过；
+- 同样范围的用例 3040 个通过（`-W error`）；
+- 变异体 52 个（原有 44 个加本轮 8 个，F03 的两个合成一个）全部以断言失败杀死，每个都跑完 859 个用例。
+
+**后续（只记录）。** 审核提到 `validation/reference_v2.py` 与本实现去开头空行时都保留只有空格或制表符的开头行；docs/36 第 3.4 节的“空行”是否包含这种行，留给合同统一，不在本任务改。
+
+**审核没有核对的。** Codex 的环境没有 Python 3.12 与依赖，没有运行用例与向量；`reports/runtime` 在它的读取范围之外。上面的检查在本机跑过。
+
+原始结果的 SHA-256（`reports/runtime/t046-land/r1-hashes.txt`；`check.sh` 加了 `MUT=` 选项，哈希与审核前不同）：
+
+```
+42e7187e9d11f8ff0a90f1b6193b2865221ed68dca3fc4df799522d41d75c1c5  check-10ef4238/exits.txt
+02eae0eec614f7dd9e5ec647c9e728a9b5668c203cb5bb4f7227070524c44795  check-10ef4238/format.out
+2ee2ad19df37a47f67d675172da85aa3e6fcb8c6c98b134f5a326e5153da6100  check-10ef4238/format.result
+c82d742fa11f146ad038f9bd9c7458890b3c280770779e751e21b2b5cd6c5483  check-10ef4238/head.txt
+07790179a68eb17faae1410604db854c5055a8a66e6d5612cbaf42bb86b42e04  check-10ef4238/mutants.log
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-10ef4238/mutants.out
+35be4f604c4bc08cda2fa82df476f2c6361c4d48e5cf5523fc585ba9d0a200d3  check-10ef4238/mutants.result
+aa3f3fffc890fbcbb1d545ae3b1643de0f1d19181264830ef57f9f7f6e5a2ce4  check-10ef4238/mypy.out
+a9f2536f029bbef15093e474a2c8f7450d17c6095ce5a16be0d1e6a820a9281a  check-10ef4238/mypy.result
+82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18  check-10ef4238/ruff.out
+a32037e21d8e523966640837967adf9f7f66d7b05935ac9df85dd8b01c3d8fb1  check-10ef4238/ruff.result
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-10ef4238/status-after.txt
+ae2e34410254db7a25a91ac4851b06935dea325993aaaf3b3b1182da84997f31  check-10ef4238/tests.out
+2b3597afde426504104a64b964f54b195ebc4c6f1260f61da55b4f422c0a0d5d  check-10ef4238/tests.result
+0a6c93af5d99a9995936179cfdc4cc80c29153c1376340324cfa5e6bad1c2eac  check-d741f0b9/exits.txt
+ac1fc4dba15b909d7713d5e83da43c8463faf2f7a97c5362b4def6bae846d231  check-d741f0b9/mutants.log
+dcd69baddce55262da169cd22e16810454398dbc7eb0c443523a6be9f1a16775  check-d741f0b9/tests.out
+240a9da806762169b2ee74f4575743f74a760446cc4ed7a5f8125b182dc9a96a  check.sh
+cd1803a6ee51fe6f2738f48cede907c394de1102db080474d48517fbc677c6d4  mutants-t046land-r1.py
+7614124098e2a2dfb5af62cd9fcddf746eeac171150e93f2116f9a4fc65ddbe0  mutants-t046land-r1b.py
+8c8c498a3a11012be98ee83417bca346c3f651aeb82b9a9154688e9e7979c6da  r1-f06-timing.out
+544cdf0e57bd6029348bb737eee07ff73788905cc4c6a3d5e2f723b32d55f0b0  r1-repro-before.out
+1b5ce006c99409e28526524a32e2f65cfed2de6e29669fadbfa4db6812a706f1  review-r1.out
+e88d6bfcf0af6153cca61fd797ea43cb0496cbb50fa5f1fd3c9e116806d35241  review-r1.sh
+ce52aafcef7533b00d823b418fc9e3fce3ad28b3fe84ec6348786338d62777cb  review-r1/codex.log
+c09e79c1fc072112ffb6ec01ee0b3738fcb4cc860c5b6d2b2a201b05c20a6e92  review-r1/meta.txt
+847ad802c909b1b521fc2a48438eb09516ceca45614f2ec63f6c987594032c58  review-r1/prompt.md
+a05c504b02f73780059be5b9eb253315044cf65b2254809897eb2d3596b71a85  review-r1/review.json
+```
