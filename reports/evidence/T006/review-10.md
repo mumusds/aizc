@@ -51,3 +51,56 @@
 | G6 | PASS（2197） |
 
 结果在 `reports/runtime/20261209T152640-gates/gates.json`（SHA-256 `89e704167afd3062a8f89409b1a5d962ea2d493676a6c0543e29c96bdb4aa89d`），副本在 `reports/runtime/t006s10-gates-b5a89cd/`（不入库）。
+
+
+## 移到第九片移植分支第 1 轮修复以后（2026-12-20，审核以前）
+
+原分支 `agent/T006-images-retry` 叠在旧的第九片 `agent/T006-images` 上。第九片另在 `agent/T006-images-land` 上移植，审核第 1 轮 12 条都成立，修复（`dd49825e` ADR-070，`5e969ac0` `imaging.py`）改了本片依赖的几处：图片任务带上存入（`ingestion_id`），去重键接在最新的图片任务后面，结构任务还在进行时图片任务等它。所以本片的 3 个提交挑到 `5e969ac0` 上，新分支 `agent/T006-images-retry-land`，再按第九片修复以后的规则改：
+
+| 原提交 | 新提交 | 冲突与解决 |
+|---|---|---|
+| `ed82aec` ADR-071 | `85aa4a7e` | `docs/29`：第五十三批按批次号排 |
+| `b5a89cd` 代码与用例 | `086d53d4` | 无 |
+| `e3c3f37` 记录 | `d060c1a6` | 无 |
+| — | `6df422ba` | `MANIFEST.json`（挑过来的提交带的是旧链的） |
+| — | `58c65007` | ADR-071 移植补充（下面），docs/29 第五十三批补一句，`MANIFEST.json` |
+| — | `e8fb99f0` | `backend/app/api/resources.py`、`tests/security/test_images_retry.py` |
+| — | `d09e6dac` | `tests/security/test_images_retry.py`（检查以后补的用例，见下） |
+
+**移植补充**（ADR-071，`58c65007`；代码与用例 `e8fb99f0`）：
+- 重试的条件要满足下面每一条，加了两条：不是生成文章（ADR-066 的生成文章不排结构任务，也不排图片任务；图片任务写的版本作者是 `parser`）；没有还在进行的结构任务（图片任务会等它，ADR-070 第 1 条）。
+- 重试排的图片任务挂在最新的图片任务所属的存入上，那个存入已撤销时不挂（它的任务已随存入撤销）。撤销存入时，挂在上面的重试任务一起撤销。
+- 加锁的顺序与撤销相同：先锁存入的行（`FOR KEY SHARE`），再锁最新的图片任务（`FOR UPDATE`）。等锁以后重新读资源，再按上面的条件判断；键已有任务时，回那个任务。
+- 凭据在锁以后再看一次（原来就有，照旧）。
+
+**复现。** 移植的用例写好、`resources.py` 还是挑过来的样子（`6df422ba`，移植的改动暂存起来）时，`tests/security/test_images_retry.py` 16 个用例里 9 个失败，都是断言失败（`reports/runtime/t006s10-land/port-repro/before.out`）：重试排的任务带上存入；没有可归档的图片是 409；结构任务排队、运行、等重试、受阻时都是 409（4 个）；存入还在进行时重试，撤销存入一起撤销（2 个）；重试等存入的锁时撤销提交了，是 409。另外 2 个（等最新图片任务的锁时凭据结束，会话与令牌各一）在移植以前就通过：原来的代码在锁以后已经再看凭据，这两个用例守住这一条不在移植中丢掉。
+
+移植以后先跑过一次快的检查（`port-quick/retry.out`）：`test_images_retry`、`test_refresh_api` 共 88 个通过。
+
+**变异（新的判定）。** `reports/runtime/t006s10-land/mutants-t006s10land.py`：本片原有的 12 个（`t006-mutants/mutants-t006s10.py`，原来只看退出码）按移植以后的写法改了匹配的文字，去掉的规则不变；加移植的 8 个：生成文章也重试；结构任务进行时也重试；任务不挂存入；存入已撤销也挂上；不锁存入；锁以后不重新读资源；键已有任务时不回那个任务；锁以后不再看凭据。判定同第九片：同样的用例全部跑完，以断言失败才算杀死；超时是 ERROR，别的都是 INCONCLUSIVE。
+
+**检查（`e8fb99f0`，2026-12-20 13:39–13:54Z，`reports/runtime/t006s10-land/check-e8fb99f0/`）。** ruff、ruff format、mypy 通过；单元、合同测试与正文、抽取、结构、图片任务、重试、`refreshResource` 等安全测试 3076 个通过。变异 20 个，18 个以断言失败杀死，2 个 INCONCLUSIVE：
+- “不看有没有版本”：`test_nothing_left_to_archive_is_409` 里服务端抛出 `NoResultFound`，测试客户端把它直接抛进测试，不是断言失败；
+- “键已有任务时不回那个任务”：`test_two_retries_at_once_queue_one` 里回答不合 `JobReceipt`，服务端抛出 `ValidationError`，也不是断言失败。
+
+两处都是变异让服务端出错，而用例没有把出错当成一个回答来断言。
+
+**补的用例（`d09e6dac`）。** 这两个用例改用像浏览器那样把服务端错误当成 500 回答的客户端（`test_content_api.as_a_browser_sees_it`），服务端出错时由回答的断言失败。
+
+**复查（`d09e6dac`，14:04–14:12Z，`check-d09e6dac/`）。** ruff、ruff format、mypy 通过；`test_images_retry` 与 `test_refresh_api` 88 个通过；变异 20/20 以断言失败杀死。前面两个：409 的断言得到 500；`[202, 500] == [202, 202]`。
+
+原始结果的 SHA-256（`reports/runtime/t006s10-land/port-hashes.txt`）：
+
+```
+a2f0ad7b5dc88e7a0b0379fca2caf7708f2a99962622ba3df77ddfddf92d92e8  t006s10-land/mutants-t006s10land.py
+4c3cc38ad603a4cfda5542109fd720acae0c6583cea4ce3fc0302dba96fe1e14  t006s10-land/port-repro/before.out
+7a181063de67a8cb135a29744ad73bd2e986a1509a01bd906430bece03ae7581  t006s10-land/port-quick/retry.out
+b648bb8d911d60eeadf55c06d480e9baa1a0872813596a0d90820789b5cce88d  t006s10-land/check-e8fb99f0/head.txt
+f8cda27248e413af80fc609ef2c23a1c36b634a953f73cfc44263c30597f5c03  t006s10-land/check-e8fb99f0/exits.txt
+32623744fb48b93b9a464ffbd09d55391ebc0cf5f03152277674d95f16eb6cf9  t006s10-land/check-e8fb99f0/tests.out
+a2c9cb216e73f1fee4ee5db944399849088f1522792da3468ddb6e9fa559233f  t006s10-land/check-e8fb99f0/mutants.log
+df4f3a9f8285d7eb2a6971f3f21959a9f4e5945e1ee95e234e561a0c15267dec  t006s10-land/check-d09e6dac/head.txt
+29f601a8f76f1b0615c129587c868ee0995696225f85b611a266330d5609baba  t006s10-land/check-d09e6dac/exits.txt
+10942d6731909e68c7fd77d464f1b53252e81c735e915fdfd23e658655004021  t006s10-land/check-d09e6dac/tests.out
+2ac696abfd37bd6aa08922ff71350bc3e68e3c015fda8277c8caf9d14f18dd9f  t006s10-land/check-d09e6dac/mutants.log
+```
