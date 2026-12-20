@@ -32,7 +32,9 @@ resource, which that save's cancel takes after it set its jobs cancelled). An at
    faithful, ai_runs.result.faithful, committed before the failure: whoever ends the job after, the lease lost in
    between, ends it so too, point 1; and written again with the failure, which carries it: worker.Fail.write);
 5. ends, under the locks of the job's save (FOR SHARE), of the job's row, of the call's run and of the resource,
-   taken in that order (every write-back of the job takes the first three so: _noted): a cancel takes its save's row,
+   taken in that order (every transition that ends the job takes its save's row first, whatever ends it, with a
+   write-back or none, the worker or the reaper: _save_first, jobs.JobType.first; every write-back then the job's row
+   and the run's: _noted): a cancel takes its save's row,
    its jobs' and the resources it made, an egress the job's row and the resources it asks about, an intent job's
    write-back its save's row, then its run's and its resources' (a cancel that came first is waited for, and the
    write-back then refused; the next attempt's egress, the lease taken over, is waited for holding nothing of the
@@ -57,8 +59,10 @@ up after that, the egress fences the request by the database's lease alone, as f
 A result not faithful whose mark the database refused twice still fails the job (REVIEW), its failure written back
 under the lease with the mark.
 A structure job ended for good, succeeded or failed, queues the resource's images job in that transaction, a job of its
-save (app.imaging, ADR-070); an images job waits for a structure job of its resource under way, so the two never
-race for the current version.
+save (app.imaging, ADR-070): the save's row is taken before the job's (_save_first), as a cancel takes them, so the
+images job's reference to the save never waits for a cancel that waits for the job's row (the T006 slice 9 port's
+review round 2, F03). An images job waits for a structure job of its resource under way, so the two never race for
+the current version.
 """
 
 import functools
@@ -120,7 +124,9 @@ VERSION_STATE = text("SELECT " + VERSION)  # as the reaper reads it: no body
 # jobs' and the resources it made, so the write-back waits for a cancel that came first (then refused: the job's lease
 # cleared) and never holds the resource while a cancel holds the job. The job's row before the resource's (R5-F03), as
 # an egress takes them: an egress's last check holds the job's row while it locks the resources it asks about. Both
-# before the call's run (R6-F02), as an intent job's write-back takes its save's row before its run's: _noted.
+# before the call's run (R6-F02), as an intent job's write-back takes its save's row before its run's: _noted. Taken
+# first by every transition that ends the job (_save_first), with a write-back or none: its end queues the images job,
+# whose reference to the save waits for a cancel holding the save's row (the slice 9 port's review round 2, F03).
 LOCK_SAVE = text(
     """SELECT g.id FROM ingestions g JOIN jobs j ON j.workspace_id = g.workspace_id AND j.ingestion_id = g.id
        WHERE j.workspace_id = :ws AND j.id = :job FOR SHARE OF g"""
@@ -197,6 +203,11 @@ def _ends(w: jobs.Writes, ws: UUID, job: UUID, payload: Mapping[str, Any]) -> jo
     return None if decided in (None, REUSE) else jobs.Verdict("failed", decided)
 
 
+def _save_first(w: jobs.Writes, ws: UUID, job: UUID) -> None:
+    """The job's save's row, locked first by every transition that ends the job (jobs.JobType.first, LOCK_SAVE)."""
+    w.execute(LOCK_SAVE, {"ws": ws, "job": job})
+
+
 def _ended(w: jobs.Writes, ws: UUID, job: UUID, payload: Mapping[str, Any], end: str) -> jobs.AfterCommit | None:
     """A structure job ended for good queues the resource's images job, a job of its own save (ADR-070 point 1); one
     failed for good with invalid_output says so in a warning with its id alone, once committed."""
@@ -211,7 +222,7 @@ def _ended(w: jobs.Writes, ws: UUID, job: UUID, payload: Mapping[str, Any], end:
 jobs.register(
     jobs.JobType(
         STRUCTURE, {"resource_id": "uuid", "version_id": "uuid", "requested_by": "uuid"},
-        frozenset({"resource_id", "version_id", "requested_by"}), ends=_ends, ended=_ended,
+        frozenset({"resource_id", "version_id", "requested_by"}), ends=_ends, ended=_ended, first=_save_first,
     )
 )  # fmt: skip
 
@@ -335,9 +346,9 @@ def _checked(w: jobs.Writes | Connection, ws: UUID, run: UUID | None, valid: boo
 
 
 def _noted(w: jobs.Writes, ws: UUID, job: UUID, run: UUID | None, valid: bool, faithful: bool = True) -> None:
-    """The call's run marked (_checked) in a write-back of the job, its save's row and then its job's locked first
-    (module docstring, point 5), held to the commit: the job's end takes the job's again at once."""
-    w.execute(LOCK_SAVE, {"ws": ws, "job": job})
+    """The call's run marked (_checked) in a write-back of the job, its save's row (taken before the write-back:
+    _save_first) and then its job's locked first (module docstring, point 5), held to the commit: the job's end takes
+    the job's again at once."""
     w.execute(jobs.LOCK, {"ws": ws, "id": job})
     _checked(w, ws, run, valid, faithful)
 

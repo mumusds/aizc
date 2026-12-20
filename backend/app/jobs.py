@@ -37,6 +37,9 @@ The transitions, each one short transaction timed by the database clock:
   probe's result on its entry), written by complete, fail and reap in the transaction that ends the job, under the
   job's row lock, once the job's row has its end; and what it returns (an intent job's warning) runs once that
   transaction is committed, never when it rolls back.
+- A job type may name rows its jobs take before their own (`JobType.first`: an images or structure job's save, ADR-070),
+  taken first thing in every transaction of complete, fail, block and reap, before the write-back and the job's row:
+  what a write-back or an `ended` record then locks comes after them, whichever way the job ends.
 
 Payloads hold references only (T019): every job type declares the fields its payload may carry, each a uuid, an
 integer, a fingerprint (64 lowercase hex digits, a SHA-256: an AI probe's model entry version, ADR-036 point 6), or one
@@ -147,6 +150,14 @@ Ends = Callable[["Writes", UUID, UUID, Mapping[str, Any]], Verdict | None]
 AfterCommit = Callable[[], None]
 Ended = Callable[["Writes", UUID, UUID, Mapping[str, Any], str], AfterCommit | None]
 
+# Rows a type's jobs take before their own (ADR-070; the T006 slice 9 port's review round 2, F02 and F03: an images or
+# structure job's save, which a cancel of the save takes before its jobs' rows and the resources it made): asked with
+# the workspace and the job's id first thing in each transaction of complete, fail, block and reap, before the
+# write-back and the job's row, so what a write-back or an `ended` record locks after them (the job's row, the
+# resource, a next job's reference to the save) is taken in that order too, whichever way the job ends. It writes
+# nothing; what it locks is held to the commit. Not for renew: the heartbeat takes the job's row alone.
+First = Callable[["Writes", UUID, UUID], None]
+
 
 @dataclass(frozen=True)
 class JobType:
@@ -156,6 +167,7 @@ class JobType:
     when_failed: WhenFailed | None = None
     ends: Ends | None = None
     ended: Ended | None = None
+    first: First | None = None
 
 
 @dataclass(frozen=True)
@@ -192,7 +204,7 @@ def register(job_type: JobType) -> None:
         raise ValueError(f"job type {job_type.name!r}: ended only with ends")
     frozen = JobType(
         job_type.name, MappingProxyType(dict(job_type.fields)), frozenset(job_type.required), job_type.when_failed,
-        job_type.ends, job_type.ended,
+        job_type.ends, job_type.ended, job_type.first,
     )  # fmt: skip
     if _TYPES.setdefault(frozen.name, frozen) != frozen:  # a copy: later changes to the caller's dict do not count
         raise ValueError(f"job type {job_type.name!r} is already declared differently")
@@ -531,7 +543,8 @@ def reap(engine: Engine, workspace_id: UUID) -> list[UUID]:
     REAP_LOCK_TIMEOUT, or a job row held at all, leaves the job to the next round, its record rolled back with it; so
     does a job that finished, was renewed or was reaped meanwhile. A job type with `ends` is asked first, holding the
     job's row (one held elsewhere is left to the next round): succeeded or failed as its records say, a job they say
-    is still under way (`waiting`, or a failure `under_way`) left to the next round, else failed lease_expired.
+    is still under way (`waiting`, or a failure `under_way`) left to the next round, else failed lease_expired. The
+    rows a type takes first (`JobType.first`) come before all of that, within the same timeout.
     """
     with engine.begin() as conn:
         _scope(conn, workspace_id)
@@ -546,6 +559,7 @@ def reap(engine: Engine, workspace_id: UUID) -> list[UUID]:
                 conn.execute(REAP_LOCK_TIMEOUT)
                 params = {"id": row.id, "ws": workspace_id, "token": row.lease_token, "code": LEASE_EXPIRED}
                 declared = _TYPES.get(row.type)
+                _first(conn, row.type, workspace_id, row.id)  # within REAP_LOCK_TIMEOUT too
                 verdict = None
                 if declared is not None and declared.ends is not None:
                     if conn.execute(LOCK_EXPIRED, params).scalar_one_or_none() is None:
@@ -590,6 +604,13 @@ def _when_failed(conn: Connection, job_type: str, workspace_id: UUID, payload: M
         declared.when_failed(Writes(conn), workspace_id, payload, code)
 
 
+def _first(conn: Connection, job_type: str, workspace_id: UUID, job_id: UUID) -> None:
+    """The rows the job type takes before the job's own (`JobType.first`), if it names any."""
+    declared = _TYPES.get(job_type)
+    if declared is not None and declared.first is not None:
+        _plain(declared.first(Writes(conn), workspace_id, job_id))
+
+
 def _ended(
     conn: Connection, job_type: str, workspace_id: UUID, job_id: UUID, payload: Mapping[str, Any], end: str
 ) -> AfterCommit | None:
@@ -614,23 +635,30 @@ def _scoped(engine: Engine, job: Claimed) -> Iterator[Connection]:
 
 
 @contextmanager
-def _holding(engine: Engine, job: Claimed, write: WriteBack | None = None) -> Iterator[Connection]:
-    """A transaction scoped to the job's workspace that holds the job's row lock; `write`, when given, run first, the
-    lease checked before it and the row taken after it (_write_then)."""
+def _holding(engine: Engine, job: Claimed) -> Iterator[Connection]:
+    """A transaction scoped to the job's workspace that holds the job's row lock (the heartbeat's)."""
     with _scoped(engine, job) as conn:
-        if write is None:
-            conn.execute(LOCK, _held(job))
-        else:
-            _write_then(conn, job, write)
+        conn.execute(LOCK, _held(job))
+        yield conn
+
+
+@contextmanager
+def _ending(engine: Engine, job: Claimed, write: WriteBack | None = None) -> Iterator[Connection]:
+    """A transaction scoped to the job's workspace for a transition that ends the job: the rows its type takes first,
+    `write`, then the job's row lock (_write_then)."""
+    with _scoped(engine, job) as conn:
+        _write_then(conn, job, write)
         yield conn
 
 
 def _write_then(conn: Connection, job: Claimed, write: WriteBack | None) -> None:
-    """Check the lease, run `write` without holding the job's row, then take the row lock for the final check.
+    """Check the lease, take the rows the job's type takes first (`JobType.first`), run `write` without holding the
+    job's row, then take the row lock for the final check.
 
     A lease already gone never reaches `write`; the caller's final statement checks the lease again under the lock.
     """
     _transition(conn, STILL_HELD, _held(job))
+    _first(conn, job.type, job.workspace_id, job.id)
     if write is not None:
         before = conn.execute(TRANSACTION_ID).scalar_one()
         _plain(write(Writes(conn)))
@@ -713,7 +741,7 @@ def fail(
     if declared is not None and declared.ends is not None:
         ends = declared.ends
         after = None
-        with _holding(engine, job, write) as conn:
+        with _ending(engine, job, write) as conn:
             verdict = ends(Writes(conn), job.workspace_id, job.id, job.payload)
             ended = "succeeded"
             if verdict is not None and verdict.state == "succeeded":
@@ -746,7 +774,7 @@ def fail(
             if before_commit is not None:
                 before_commit()
         return state
-    with _holding(engine, job, write) as conn:
+    with _ending(engine, job, write) as conn:
         state = _transition(conn, FAIL, params)
         if before_commit is not None:
             before_commit()
