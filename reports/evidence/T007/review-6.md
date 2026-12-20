@@ -3436,3 +3436,28 @@ e737d6a355679ec27e0e44c3f36d0dca9ff0f179c39dd5e818fc4a9533c37125  fix-c/r1/final
 05aa246cd235fbe97000ab49756bcb05aaa1889f46c1893c9abf2f277e2a2e55  fix-c/r1/final-e1e0552b/trace.md
 e38c676f9624c9b7c6da89078446d1e69ef2e7e746dc3cbe48bf37e28bab33f2  fix-c/r1/final-e1e0552b/runs-sha256.txt
 ```
+
+### 收口复核 C01、C02 的修复单元第 2 轮：0 高 0 中 0 低；通过（2026-12-20）
+
+**审核。** Codex（`gpt-6.3-astra`，xhigh，只读）审 `ebe2fdbf..ff2d226b`，只看第 1 轮的修复：`4dfa29c9`（ADR-086 G2）与 `e1e0552b`（C01 的检查）。原始结果在 `codex-review-20261220T042350Z-r2.FWchra/review.json`，副本 `t007s6-p1/review/fuc-r2-review.json`；启动脚本 `review/review-fuc-r2.sh`。
+
+**结论：通过。** 第 1 轮的 F01–F04 都已落实，C02 的检查与原有断言都保留，没有产品代码改动。Codex 按记录重建了 #218–#220，三个都由 C01 的检查以预期的断言截获。28 条规则、107 对映射、71 对单独判定，以及可复算的 SHA-256，都与记录一致。
+
+**没有核对的（Codex 的 `not_checked`）。**
+- `reports/runtime` 不在工作树里。原始变异脚本、完整运行日志、资源限制、退出码与它们的 SHA-256 没有核对，原始运行里 9 个替身用例各自的失败归属也没有确认。
+- 工作树缺前端依赖，所以没有跑完整的 React/jsdom 套件与种子回归。Codex 用 Node.js v26.8.1 在内存里抽出实际的替身与 7 个检查、模拟开页请求，自己复现了一遍：#218–#220 在 `86b7ddad` 上都以 0 退出，在 `e1e0552b` 上都以 1 退出，每个都只有 C01 出现 `ERR_ASSERTION`，7 个检查全部跑完。
+
+**后续建议（不是意见，未改）。** 可以在 C01 的 `page.later(1)` 前后直接核对 `Date.now()` 相差一毫秒。现在的实现确实推进了时钟，但 Codex 试过把 `noRunaway()` 挪到 `setTime()` 以前，C01 仍然通过。将来改这个辅助函数时，跨毫秒那一步可能失去作用。这只针对替身辅助函数将来的改动，本单元不改：改了就要再审一轮。
+
+本轮计数（高加中）是 0，按 codex-review 第 3 条通过。本单元用了两轮，不需要收口复核。收口复核原先的 C01、C02 由本单元解决，第 6 片的 BLOCKED 解除。
+
+原始结果的 SHA-256（`reports/runtime/t007s6-p1/review/fuc-r2-hashes.txt`）：
+
+```
+e858d74b3a578c067ceee061214f7fe5d95c308fc4976b7e2259ebbe27236df6  review/fuc-r2-review.json
+742bfb9ee9ca5636b5c588ea05c7d0a30fefb854b9a22803e2036ab9db90f956  review/fuc-r2-codex.log
+b12454ba9488023e82f5edb5a3f3b79a3433dd9f464486aba156553fc0126883  review/fuc-r2-prompt.md
+5606d26e8adf517134ecd14e5e3d0a9903978f805ec4e135143f70dbf78a8aa3  review/fuc-r2-meta.txt
+a8160029900e741e809506f3678e01f5c03c44cfeb56b982a03b78f7c7284a18  review/review-fuc-r2.sh
+7dbdd1d03516f0ac5cf1680d09e75a7f08769c350f2388cb9fce643a9c0db620  review/review-fuc-r2.out
+```
