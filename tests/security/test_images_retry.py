@@ -14,8 +14,8 @@ from typing import Any
 import pytest
 from conftest import Contract, LiveDatabase, browser, sign_in
 from fastapi import FastAPI
-from sqlalchemy import Engine
-from test_cancel_retry_api import Background, cancel, end, issue
+from sqlalchemy import Engine, event
+from test_cancel_retry_api import Background, cancel, end, issue, waiting
 from test_content_api import as_a_browser_sees_it
 from test_extract_job import FILLER, admin, resource
 from test_fetch import Site, reply
@@ -393,6 +393,44 @@ def test_a_first_retry_after_an_administrator_cancelled_the_structure_job_is_of_
     run()
     assert requested(site) == []
     assert resource(saver, url)[2] == version
+
+
+def test_two_first_retries_at_once_with_no_images_job_answer_one_job(
+    saver: Saver, site: Site, run: Callable[..., None], live_app: FastAPI, live_db: LiveDatabase, contract: Contract
+) -> None:
+    """ADR-071 point 2: the resource has no images job (its structure job cancelled by an administrator), so two first
+    retries at once lock no job's row and do not wait for each other there. The first has queued its job and not
+    committed; the second finds no job with the key (none committed) and its insert waits for the first's commit, then
+    inserts nothing: it answers the first's job, read by its key. One job, the same receipt."""
+    url = saved(saver, site, run, "/p.png", structured=False)
+    ((structure, *_),) = structure_jobs(saver)
+    admin_job(saver, structure, "cancel")
+    made = resource(saver, url)[0]
+    assert images_jobs(saver) == []
+    again, _ = other_session(saver, live_app, live_db, contract)
+    inserted, go_on = threading.Event(), threading.Event()
+
+    def pausing(conn: Any, cursor: Any, statement: str, *_: Any) -> None:
+        if statement.lstrip().startswith("INSERT INTO jobs") and not inserted.is_set():
+            inserted.set()  # the first's job queued, its transaction still open
+            assert go_on.wait(10)
+
+    event.listen(live_app.state.engine, "after_cursor_execute", pausing)
+    try:
+        first = Background(lambda: refresh(as_a_browser(saver), made))
+        assert inserted.wait(10)
+        second = Background(lambda: refresh(again, made))
+        deadline = time.monotonic() + 10
+        while second.is_alive() and not waiting(saver):  # until the second's insert waits for the first's commit
+            assert time.monotonic() < deadline, "the second retry neither ended nor waited"
+            time.sleep(0.05)
+    finally:
+        go_on.set()
+        event.remove(live_app.state.engine, "after_cursor_execute", pausing)
+    one, two = first.finish(), second.finish()
+    assert [one.status_code, two.status_code] == [202, 202]
+    assert one.json() == two.json()
+    assert [str(row[0]) for row in jobs_of(saver)] == [one.json()["job_id"]]
 
 
 def test_a_cancel_that_commits_while_a_retry_waits_for_the_save_makes_it_409(
