@@ -2553,7 +2553,7 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
 
 **决定。**
 
-1. **第 0 步：代码先行**（`backend/app/content/code.py`，在 `extract.py` 的第 1 步以前）。代码容器是每个 `<pre>`，以及类名有 `code`、里面没有 `<pre>` 的单元格；已经在别的容器里、或者在去掉的行号列里的不算。每个容器依次：
+1. **第 0 步：代码先行**（`backend/app/content/code.py`，在 `extract.py` 的第 1 步以前）。代码容器是每个 `<pre>`，以及类名有 `code`、里面没有 `<pre>` 的单元格；已经在别的容器里、或者在去掉的行号列里的不算；在公式（`math`）或 `svg` 里的也不算（T046 落地时补：那里没有 HTML 元素，公式照 ADR-057 第 6、7 条整体按页面写的读，它的 MathML 原样）。每个容器依次：
    1. 读语言（第 4 条）；
    2. 去掉里面的装饰：按钮、类名含 `gutter`、`lineno`、`linenos`、`line-number`、`line-numbers-rows`、`hljs-ln-numbers`、`code-snippet__line-index` 或 `copy` 的元素；
    3. 去掉旁边的行号列（第 2 条）；
@@ -2565,7 +2565,7 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
       `<br>` 是换行；不显示的内容不算代码（`SILENT`：script、style、template、title、link、meta，以及注释、CDATA）。
    5. 清理：不间断空格换成空格，`\r\n` 与 `\r` 换成 `\n`，去掉开头的空行与末尾的空白；行首缩进与中间的空行保留。
 
-   之后容器让位给一个只有这段代码的 `<pre>`：容器是单元格的，单元格留在原处，`<pre>` 在它里面。没有代码的容器去掉。往后的清洗（丢弃规则、广告、隐藏）与正文读取都不再读进代码：读到的只有这段代码。
+   之后容器让位给一个只有这段代码的 `<pre>`：容器是单元格的，单元格留在原处，`<pre>` 在它里面。没有代码的 `<pre>` 让位给一个空的 `<pre>`，它不成块，但照样把前后的文字分开，同页面上分两行显示一样；没有代码的单元格留空（T046 落地时改：原先整个去掉，`<div>前<pre></pre>后</div>` 的前后两段就连成了“前后”）。往后的清洗（丢弃规则、广告、隐藏）与正文读取都不再读进代码：读到的只有这段代码。
 2. **行号列。** 一个元素是行号列：类名含上面的装饰词，并且文字只有数字与空白（公众号的空 `<li>` 也是）。
    - 在容器最近三层祖先里的行号列，连同它里面的 `<pre>`（高亮程序 gutter 里那一列数字）一起去掉。
    - 紧挨着容器、或紧挨着它最近三层祖先之一的前后元素是行号列的，也去掉（gutter 单元格、公众号的 `ul`）。
@@ -2581,8 +2581,14 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
    - `text` 与 `raw_code` 都是第 1 条的代码；`language` 有才写；`origin` 是容器在页面里的位置。
    - 冻结照 ADR-054、ADR-061：code、math、table 按类型冻结，冻结哈希不含 `language`；结构操作里只有 `set_code_language` 能指向代码块，结果整份核对。不另加属性。
    - Markdown 的围栏代码（ADR-064）也经过第 0 步：`raw_code` 不再带末尾的换行，开头的空行也去掉。
-6. **版本号不变。** 抽取的解析器与管线版本（`extract/1`、`rules/1`）不变：T007 与本任务都还没有合并，没有部署过的库里有旧规则写出的版本。
+6. **版本号不变。** 抽取的解析器与管线版本（`extract/1`、`rules/1`）不变：抽取还没有部署过，没有哪个库里有旧规则写出的版本（T007 的抽取已经合并进 main，但没有部署）。
 7. 不改接口、表、列、命令、枚举值与合同文件。阅读器里的显示（可复制、横向滚动、保留缩进，docs/36 第 5 节）归阅读器（T008）。
+8. **与已有决定的关系**（T046 落地到 T007 第 3–14 片以后补）。代码以第 0 步为准，下面几处已有的写法在代码里不再适用，原文不改：
+   - ADR-056 第 7 条“XHTML 的 `pre` 开头的换行也保留”：那是代码开头的空行，照第 1 条第 5 步去掉；
+   - ADR-056 第 8 条“`pre` 的文字原样”：是第 0 步还原的代码，它本来就把去装饰、还原换行留给本任务；
+   - ADR-056 代价里“`pre` 里的按钮（“复制”）的文字留在代码里”：按钮是装饰，去掉；
+   - ADR-057 第 2、3 条单元格里代码的空白：是第 0 步还原以后的代码的，末尾的空白不在里面，只有空白的代码不是代码。
+   - CDATA：ADR-056 第 7 条说 XHTML 里 CDATA 是文字，所以 XHTML 的代码里它是代码；第 1 条第 4 步说的不算代码的 CDATA 是 HTML 的，在那里它是注释。
 
 **代价。**
 - 产品与参考实现在第 2、3、4 条有差异。10 条向量与整页样本两边都过；差异只在向量没有覆盖的写法上。
@@ -2596,8 +2602,8 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
 - 行的还原与首尾、没有代码的容器、语言的来源与界限、行号列的认定（布局类名不算）、数据表里的 `code` 单元格、代码块的位置；
 - 模型的结构操作改不了代码块，只能改语言，冻结哈希不变。
 
-已有的测试随第 5 条改：`tests/unit/test_content_extract.py`、`tests/unit/test_content_markdown.py`、`tests/security/test_content_sandbox.py`。
+已有的测试随第 5 条改：`tests/unit/test_content_extract.py`、`tests/unit/test_content_markdown.py`、`tests/security/test_content_sandbox.py`；落地到 T007 第 3–14 片以后，照第 1、8 条再改 `tests/unit/test_content_tables_math.py`、`tests/security/test_markdown_job.py` 与前两个文件里后来加的用例，并加两组用例：没有代码的 `<pre>` 照样分开前后的文字（容器、标题、列表项、单元格里），公式里的 `<pre>` 不是代码容器、MathML 原样。
 
 变更测试：去掉上面每一条规则，都有测试失败。
 
-**影响的文件。** `backend/app/content/code.py`（新）、`backend/app/content/extract.py`、`tests/unit/test_content_code.py`（新）、`tests/unit/test_content_extract.py`、`tests/unit/test_content_markdown.py`、`tests/security/test_content_sandbox.py`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。
+**影响的文件。** `backend/app/content/code.py`（新）、`backend/app/content/extract.py`、`tests/unit/test_content_code.py`（新）、`tests/unit/test_content_extract.py`、`tests/unit/test_content_markdown.py`、`tests/unit/test_content_tables_math.py`、`tests/security/test_content_sandbox.py`、`tests/security/test_markdown_job.py`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。
