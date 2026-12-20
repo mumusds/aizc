@@ -56,8 +56,9 @@ begins and under the job's row lock before its commit, and before the model is a
 up after that, the egress fences the request by the database's lease alone, as for a probe: landing review R1 F01).
 A result not faithful whose mark the database refused twice still fails the job (REVIEW), its failure written back
 under the lease with the mark.
-A structure job ended for good, succeeded or failed, queues the resource's images job in that transaction (app.imaging,
-ADR-070), so the two never race for the current version.
+A structure job ended for good, succeeded or failed, queues the resource's images job in that transaction, a job of its
+save (app.imaging, ADR-070); an images job waits for a structure job of its resource under way, so the two never
+race for the current version.
 """
 
 import functools
@@ -197,13 +198,12 @@ def _ends(w: jobs.Writes, ws: UUID, job: UUID, payload: Mapping[str, Any]) -> jo
 
 
 def _ended(w: jobs.Writes, ws: UUID, job: UUID, payload: Mapping[str, Any], end: str) -> jobs.AfterCommit | None:
-    """A structure job ended for good queues the resource's images job (ADR-070 point 1); one failed for good with
-    invalid_output says so in a warning with its id alone, once committed."""
-    imaging.queue(w, ws, UUID(str(payload["resource_id"])), UUID(str(payload["version_id"])))
-    if end != "failed":
-        return None
-    code = w.execute(text("SELECT error_code FROM jobs WHERE workspace_id = :ws AND id = :job"), {"ws": ws, "job": job})
-    if code.scalar_one() != INVALID_OUTPUT:
+    """A structure job ended for good queues the resource's images job, a job of its own save (ADR-070 point 1); one
+    failed for good with invalid_output says so in a warning with its id alone, once committed."""
+    row = w.execute(text("SELECT error_code, ingestion_id FROM jobs WHERE workspace_id = :ws AND id = :job"),
+                    {"ws": ws, "job": job}).one()  # fmt: skip
+    imaging.queue(w, ws, UUID(str(payload["resource_id"])), UUID(str(payload["version_id"])), row.ingestion_id)
+    if end != "failed" or row.error_code != INVALID_OUTPUT:
         return None
     return lambda: log.warning("structure reply discarded: not the contract's twice (job %s)", job)
 

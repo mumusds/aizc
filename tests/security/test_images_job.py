@@ -10,19 +10,21 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 from typing import Any
 
 import pytest
 from sqlalchemy import Engine
+from test_cancel_retry_api import Background, blockers, cancel, issue, waiting
 from test_egress import remote_allowed
 from test_extract_job import FILLER, admin, resource, versions
 from test_fetch import Site, reply
-from test_fetch_job import HTML, alone, config, dns, engine, fetch_count, link, saver, site, sites
+from test_fetch_job import HTML, alone, config, dns, engine, fetch_count, link, saver, site, sites, wait_until
 from test_ingestions_api import Saver
-from test_structure_job import Model, fake, structure_jobs
+from test_structure_job import Model, admin_retry, answer, fake, structure_jobs
 
 from app import extracting, fetching, imaging, jobs, pipeline, storage, structuring, worker
+from app.ai import egress, generate
 from app.config import AppConfig
 from app.content import canonical
 
@@ -57,18 +59,25 @@ def run(engine: Engine, config: AppConfig) -> Callable[..., None]:
               {extracting.EXTRACT: extracting.handler(config, engine)}]  # fmt: skip
     images = {imaging.IMAGES: imaging.handler(config, engine)}
 
-    def go(imaged: bool = True, asked: Model | None = None) -> None:
+    def go(imaged: bool = True, asked: Model | None = None, structured: bool = True) -> None:
         structures = {structuring.STRUCTURE: structuring.handler(config, engine, fake=asked or Model())}
-        for handlers in [*stages, structures, *([images] if imaged else [])]:
+        for handlers in [*stages, *([structures] if structured else []), *([images] if imaged else [])]:
             while worker.cycle(engine, handlers, timedelta(seconds=30)):
                 pass
 
     return go
 
 
-def saved(saver: Saver, site: Site, run: Callable[..., None], *sources: str, asked: Model | None = None) -> str:
-    """An article with images at these addresses (a path: the site's) saved, read and structured, its images job
-    queued, not run: its link."""
+def saved(
+    saver: Saver,
+    site: Site,
+    run: Callable[..., None],
+    *sources: str,
+    asked: Model | None = None,
+    structured: bool = True,
+) -> str:
+    """An article with images at these addresses (a path: the site's) saved, read and (`structured`) structured, its
+    images job queued, not run: its link."""
     shown = "".join(f'<p><img src="{link(site, src) if src.startswith("/") else src}" alt="图{n}"></p>'
                     for n, src in enumerate(sources))  # fmt: skip
     body = f"<html><body><article><h1>标题</h1>{shown}{FILLER}</article></body></html>"
@@ -76,7 +85,7 @@ def saved(saver: Saver, site: Site, run: Callable[..., None], *sources: str, ask
     site.routes[page] = reply(200, body.encode(), HTML)
     url = link(site, page)
     saver.save(url)
-    run(imaged=False, asked=asked)
+    run(imaged=False, asked=asked, structured=structured)
     return url
 
 
@@ -118,6 +127,12 @@ def stored(saver: Saver, engine: Engine, config: AppConfig, artifact: Any) -> tu
     return found.media_type, data
 
 
+def save_of(saver: Saver) -> Any:
+    """The workspace's one save."""
+    ((ingestion,),) = saver.rows("SELECT id FROM ingestions WHERE workspace_id = %s", saver.account.workspace_id)
+    return ingestion
+
+
 def images_jobs(saver: Saver) -> list[tuple[Any, ...]]:
     return saver.rows(
         """SELECT state, payload, dedupe_key, ingestion_id, item_id FROM jobs
@@ -126,12 +141,19 @@ def images_jobs(saver: Saver) -> list[tuple[Any, ...]]:
     )
 
 
-def test_a_structure_job_ended_queues_the_images_job(saver: Saver, site: Site, run: Callable[..., None]) -> None:
-    url = saved(saver, site, run, "/p.png")
+def test_a_structure_job_ended_queues_the_images_job(
+    saver: Saver, site: Site, run: Callable[..., None], fake: Model
+) -> None:
+    """Review round 1 F01, F12: the job's payload is the structure job's version, its input (the structure job made
+    another current here); a job of that job's save, its key after no images job."""
+    url = saved(saver, site, run, "/p.png", structured=False)
     made, _, first, *_ = resource(saver, url)
+    fake.reply_for("structure", answer({"op": "fold", "block_ids": ["b_3"]}, version=first))
+    run(imaged=False, asked=fake)
     assert [state for _, state, *_ in structure_jobs(saver)] == ["succeeded"]
+    assert resource(saver, url)[2] != first
     payload = {"resource_id": str(made), "version_id": str(first)}
-    assert images_jobs(saver) == [("queued", payload, f"images:{first}:images/1", None, None)]
+    assert images_jobs(saver) == [("queued", payload, f"images:{first}:images/1:after:none", save_of(saver), None)]
 
 
 def test_a_structure_job_failed_for_good_queues_it_too(
@@ -142,7 +164,120 @@ def test_a_structure_job_failed_for_good_queues_it_too(
     made, _, first, *_ = resource(saver, url)
     assert [(state, code) for _, state, code, *_ in structure_jobs(saver)] == [("failed", "invalid_output")]
     assert images_jobs(saver) == [("queued", {"resource_id": str(made), "version_id": str(first)},
-                                   f"images:{first}:images/1", None, None)]  # fmt: skip
+                                   f"images:{first}:images/1:after:none", save_of(saver), None)]  # fmt: skip
+
+
+def test_a_structure_job_the_reaper_ends_queues_it_too(
+    saver: Saver, site: Site, run: Callable[..., None], engine: Engine
+) -> None:
+    """Review round 1 F12: a structure job whose last lease ran out, ended by the reaper, queues it as the worker's
+    end does."""
+    url = saved(saver, site, run, "/p.png", structured=False)
+    made, _, first, *_ = resource(saver, url)
+    ((job, *_),) = structure_jobs(saver)
+    admin(saver, """UPDATE jobs SET state = 'running', attempt = max_attempts, lease_token = gen_random_uuid(),
+                                    lease_expires_at = now() - interval '1 minute' WHERE id = %s""", job)  # fmt: skip
+    jobs.reap(engine, uuid.UUID(str(saver.account.workspace_id)))
+    assert [state for _, state, *_ in structure_jobs(saver)] == ["failed"]
+    assert images_jobs(saver) == [("queued", {"resource_id": str(made), "version_id": str(first)},
+                                   f"images:{first}:images/1:after:none", save_of(saver), None)]  # fmt: skip
+
+
+@pytest.mark.parametrize("caller", ["may delete", "may only save"])
+def test_the_images_job_is_cancelled_with_its_save(
+    saver: Saver, site: Site, run: Callable[..., None], engine: Engine, fake: Model, monkeypatch: pytest.MonkeyPatch,
+    caller: str,
+) -> None:  # fmt: skip
+    """Review round 1 F01, ADR-040: a save of two pages, the first read and its structure job failed for good (its
+    images job queued), the second's page still to fetch, is in progress; its cancel, by a caller that may delete or one
+    that may only save, cancels the images job as the save's other jobs: nothing is fetched, no version written. The
+    structure job an administrator retries after the cancel ends and queues none."""
+    site.routes["/p.png"] = reply(200, PNG, TEXT)
+    shown = f'<p><img src="{link(site, "/p.png")}" alt="图"></p>'
+    body = f"<html><body><article><h1>标题</h1>{shown}{FILLER}</article></body></html>".encode()
+    site.routes["/page/a"] = site.routes["/page/b"] = reply(200, body, HTML)
+    url = link(site, "/page/a")
+    ingestion = str(saver.save(f"{url} {link(site, '/page/b')}")["ingestion_id"])
+    while worker.cycle(engine, pipeline.HANDLERS, timedelta(seconds=30)):
+        pass
+    saver.rows(
+        """UPDATE jobs SET next_run_at = now() + interval '1 hour' FROM ingestion_items i
+           WHERE i.id = jobs.item_id AND jobs.ingestion_id = %s AND jobs.type = 'fetch' AND i.ordinal = 1
+           RETURNING jobs.id""",
+        ingestion,
+    )
+    with monkeypatch.context() as patched:
+        patched.setattr(generate, "step", exhausted)
+        run(imaged=False, asked=fake)
+    ((job, state, code, *_),) = structure_jobs(saver)
+    assert (state, code) == ("failed", "budget_exhausted")
+    assert [state for state, *_ in images_jobs(saver)] == ["queued"]
+    first = resource(saver, url)[2]
+    headers = issue(saver, ["ingest:write"])[1] if caller == "may only save" else None
+    assert cancel(saver, ingestion, headers).status_code == 200
+    before = resource(saver, url)[2:4]  # in the trash when the caller may delete: its revision one more
+    assert before[0] == first
+    run(asked=fake)
+    assert [state for state, *_ in images_jobs(saver)] == ["cancelled"]
+    assert requested(site) == [] and image_artifacts(saver) == []
+    assert resource(saver, url)[2:4] == before
+    admin_retry(saver, job)
+    run(asked=fake)
+    assert [state for _, state, *_ in structure_jobs(saver)] == ["succeeded"]
+    assert [state for state, *_ in images_jobs(saver)] == ["cancelled"]
+
+
+def exhausted(*_: Any, **__: Any) -> Any:
+    raise egress.Blocked("budget_exhausted")
+
+
+@pytest.mark.parametrize("when", ["before it runs", "while it fetches"])
+def test_images_wait_for_a_structure_job_an_administrator_retried(
+    saver: Saver, site: Site, run: Callable[..., None], fake: Model, monkeypatch: pytest.MonkeyPatch, when: str
+) -> None:
+    """Review round 1 F08: a structure job failed for good (no budget left) queued the images job; an administrator
+    retries it. While it is under way the images job writes nothing (fetching nothing when it is under way before it
+    runs); its end queues another images job, after the first, which archives the images in the version the structure
+    job made."""
+    site.routes["/p.png"] = reply(200, PNG, TEXT)
+    with monkeypatch.context() as patched:
+        patched.setattr(generate, "step", exhausted)
+        url = saved(saver, site, run, "/p.png", asked=fake)
+    first = resource(saver, url)[2]
+    ((job, state, code, *_),) = structure_jobs(saver)
+    assert (state, code) == ("failed", "budget_exhausted")
+
+    def retried_then_image(out: io.BufferedIOBase) -> None:
+        admin_retry(saver, job)
+        out.write(reply(200, PNG, TEXT))
+
+    if when == "before it runs":
+        admin_retry(saver, job)
+    else:
+        site.routes["/p.png"] = retried_then_image
+    run(structured=False)
+    ((state, *_),) = images_jobs(saver)
+    assert state == "succeeded" and resource(saver, url)[2] == first and len(versions(saver)) == 1
+    assert requested(site) == ([] if when == "before it runs" else ["/p.png"])
+    site.routes["/p.png"] = reply(200, PNG, TEXT)
+    fake.reply_for("structure", answer({"op": "fold", "block_ids": ["b_3"]}, version=first))
+    run(asked=fake)
+    pipeline_of = f"{version(saver, first)['pipeline']} {structuring.PROMPT_VERSION}"
+    structured = [found for found in versions(saver) if found[7] == pipeline_of]
+    (_, later) = images_jobs(saver)
+    after = images_job_ids(saver)[0]
+    assert (later[0], later[2]) == ("succeeded", f"images:{first}:images/1:after:{after}")
+    new = current(saver, url)
+    assert [image["image_state"] for image in images(new["ast"])] == ["archived"]
+    assert len(structured) == 1 and new["source"] == structured[0][4]
+
+
+def images_job_ids(saver: Saver) -> list[Any]:
+    rows = saver.rows(
+        "SELECT id FROM jobs WHERE workspace_id = %s AND type = 'images' ORDER BY created_at",
+        saver.account.workspace_id,
+    )
+    return [row[0] for row in rows]
 
 
 def test_the_images_are_kept_and_a_new_current_version_points_at_them(
@@ -253,22 +388,61 @@ def test_a_resource_with_no_current_version_is_left(
     assert [row[0] for row in images_jobs(saver)] == ["succeeded"]
 
 
+def queued_again(saver: Saver, engine: Engine, made: Any, version_id: Any) -> None:
+    """The resource's images job queued again, as a structure job's end queues it, of no save."""
+    with engine.begin() as conn:
+        fetching._scope(conn, saver.account.workspace_id)
+        imaging.queue(jobs.Writes(conn), saver.account.workspace_id, made, version_id, None)
+
+
 def test_a_run_again_on_the_same_version_uses_the_version_there(
     saver: Saver, site: Site, run: Callable[..., None], engine: Engine
 ) -> None:
+    """Review round 1 F05: the version the key has is made current as it was made, nothing fetched: the images it
+    archived are its own, registered with it (a.png here); none of another run's (b.png, which the site has now)."""
+    site.routes["/a.png"] = reply(200, PNG, TEXT)
+    url = saved(saver, site, run, "/a.png", "/b.png")
+    made, _, first, *_ = resource(saver, url)
+    run()
+    archived, revision = resource(saver, url)[2:4]
+    kept = registered(saver, archived)
+    admin(saver, "UPDATE resources SET current_version_id = %s WHERE id = %s", first, made)
+    site.routes["/b.png"] = reply(200, JPEG, TEXT)
+    queued_again(saver, engine, made, first)
+    asked = len(requested(site))
+    run()
+    assert resource(saver, url)[2:4] == (archived, revision + 1)
+    assert len(versions(saver)) == 2 and registered(saver, archived) == kept
+    assert [image["image_state"] for image in images(current(saver, url)["ast"])] == ["archived", "missing"]
+    assert len(requested(site)) == asked and [state for state, *_ in images_jobs(saver)] == ["succeeded"] * 2
+
+
+@pytest.mark.parametrize("status", ["candidate", "rejected"])
+def test_a_key_held_by_a_version_not_validated_fails_the_job(
+    saver: Saver, site: Site, run: Callable[..., None], engine: Engine, status: str
+) -> None:
+    """Review round 1 F04: the version the key has, not validated, is never made current: the job fails
+    (version_not_validated), nothing fetched, the version as it was (as an extraction's, ADR-058 point 3)."""
     site.routes["/p.png"] = reply(200, PNG, TEXT)
     url = saved(saver, site, run, "/p.png")
     made, _, first, *_ = resource(saver, url)
     run()
-    archived, revision = resource(saver, url)[2:4]
+    archived = resource(saver, url)[2]
+    admin(saver, "UPDATE content_versions SET status = %s WHERE id = %s", status, archived)
     admin(saver, "UPDATE resources SET current_version_id = %s WHERE id = %s", first, made)
-    with engine.begin() as conn:  # queued again for the same version: a key of its own
-        fetching._scope(conn, saver.account.workspace_id)
-        jobs.enqueue(jobs.Writes(conn), saver.account.workspace_id, imaging.IMAGES,
-                     {"resource_id": str(made), "version_id": str(first)}, dedupe_key="images:again")  # fmt: skip
+    queued_again(saver, engine, made, first)
+    before, asked = resource(saver, url)[2:4], len(requested(site))
     run()
-    assert resource(saver, url)[2:4] == (archived, revision + 1)
-    assert len(versions(saver)) == 2
+    assert [(state, code) for state, *_, code in images_jobs_coded(saver)] == [
+        ("succeeded", None), ("failed", "version_not_validated")]  # fmt: skip
+    assert resource(saver, url)[2:4] == before and len(requested(site)) == asked
+
+
+def images_jobs_coded(saver: Saver) -> list[tuple[Any, ...]]:
+    return saver.rows(
+        "SELECT state, error_code FROM jobs WHERE workspace_id = %s AND type = 'images' ORDER BY created_at",
+        saver.account.workspace_id,
+    )
 
 
 def test_at_most_max_images_addresses_are_fetched(
@@ -294,6 +468,24 @@ def test_the_images_kept_add_up_to_max_total_at_most(
     run()
     assert [image["image_state"] for image in images(current(saver, url)["ast"])] == ["archived", "missing", "archived"]
     assert requested(site) == ["/a.png", "/b.png", "/c.png"]
+
+
+def test_the_images_a_version_archived_count_in_max_total(
+    saver: Saver, site: Site, run: Callable[..., None], engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review round 1 F06: MAX_TOTAL bounds a resource's images (docs/09 section 5): those its version has archived
+    already count, each once, with those taken now."""
+    site.routes["/a.png"] = reply(200, PNG + b"\0" * (250 - len(PNG)), TEXT)
+    url = saved(saver, site, run, "/a.png", "/a.png", "/b.png", "/c.png")
+    run()
+    made, _, middle, *_ = resource(saver, url)
+    site.routes["/b.png"] = reply(200, PNG + b"\0" * (100 - len(PNG)), TEXT)
+    site.routes["/c.png"] = reply(200, JPEG + b"\0" * (50 - len(JPEG)), TEXT)
+    monkeypatch.setattr(imaging, "MAX_TOTAL", 300)
+    queued_again(saver, engine, made, middle)
+    run()
+    assert [image["image_state"] for image in images(current(saver, url)["ast"])] == [
+        "archived", "archived", "missing", "archived"]  # fmt: skip
 
 
 def test_what_fetch_time_leaves_no_room_for_is_not_fetched(
@@ -377,9 +569,7 @@ def test_images_archived_before_are_registered_with_the_new_version(
     run()
     made, _, middle, *_ = resource(saver, url)
     site.routes["/b.png"] = reply(200, JPEG, TEXT)
-    with engine.begin() as conn:
-        fetching._scope(conn, saver.account.workspace_id)
-        imaging.queue(jobs.Writes(conn), saver.account.workspace_id, made, middle)
+    queued_again(saver, engine, made, middle)
     run()
     new = current(saver, url)
     kept = [image["artifact_id"] for image in images(new["ast"])]
@@ -402,12 +592,134 @@ def test_a_lease_lost_while_fetching_writes_nothing(
 
     site.routes["/a.png"] = reply(200, JPEG, TEXT)
     site.routes[during] = losing
-    ((_, payload, *_),) = images_jobs(saver)
-    job = jobs.Claimed(uuid.uuid4(), saver.account.workspace_id, imaging.IMAGES, payload, 1, 3, uuid.uuid4(),
-                       datetime.now(UTC))  # fmt: skip
+    job = jobs.claim(engine, saver.account.workspace_id, [imaging.IMAGES])
+    assert job is not None
     assert isinstance(imaging.run(engine, config, job, lost), worker.Drop)
     assert requested(site) == ["/a.png", "/b.png"][: ["/a.png", "/b.png"].index(during) + 1]
     assert image_artifacts(saver) == [] and resource(saver, url)[2:4] == before
+
+
+@pytest.mark.parametrize("how", ["taken over", "cancelled"])
+def test_a_lease_the_database_no_longer_holds_sends_no_request_more(
+    saver: Saver, site: Site, run: Callable[..., None], engine: Engine, config: AppConfig, how: str
+) -> None:
+    """Review round 1 F02: the lease is the database's, checked before each count (as the page fetch's) and as each
+    request is written, a redirect's too: taken over or cancelled while the first image is answered (a redirect to
+    the next), nothing more is asked or counted, nothing written."""
+    url = saved(saver, site, run, "/a.png", "/b.png")
+    before = resource(saver, url)[2:4]
+    job = jobs.claim(engine, saver.account.workspace_id, [imaging.IMAGES])
+    assert job is not None
+    taken_over = "UPDATE jobs SET lease_token = gen_random_uuid() WHERE id = %s"
+    cancelled = "UPDATE jobs SET state = 'cancelled', lease_token = NULL, lease_expires_at = NULL WHERE id = %s"
+    ending = taken_over if how == "taken over" else cancelled
+
+    def lost_then_redirect(out: io.BufferedIOBase) -> None:
+        admin(saver, ending, job.id)
+        out.write(reply(302, b"", ("Location", "/b.png")))
+
+    site.routes["/a.png"] = lost_then_redirect
+    site.routes["/b.png"] = reply(200, PNG, TEXT)
+    counted = fetch_count(saver)
+    assert isinstance(imaging.run(engine, config, job, threading.Event()), worker.Drop)
+    assert requested(site) == ["/a.png"] and fetch_count(saver) == counted + 1
+    assert image_artifacts(saver) == [] and resource(saver, url)[2:4] == before
+
+
+@pytest.mark.parametrize("path", ["/clip.png", "/to-clip.png", "video page"])
+def test_an_image_that_is_a_video_is_neither_asked_for_nor_read(
+    saver: Saver, site: Site, run: Callable[..., None], dns: dict[str, list[list[str]]], path: str
+) -> None:
+    """Review round 1 F03, D09: a video is never downloaded. A reply that is one (its bytes a PNG's here, which read
+    would be kept) at the address or where it redirects is not read; a video site's page is not asked for."""
+    site.routes["/clip.png"] = reply(200, PNG, ("Content-Type", "video/mp4"))
+    site.routes["/to-clip.png"] = reply(302, b"", ("Location", "/clip.png"))
+    site.routes["/watch?v=abc"] = reply(200, PNG, TEXT)
+    dns["www.youtube.com"] = [["127.0.0.1"]]
+    source = f"http://www.youtube.com:{site.port}/watch?v=abc" if path == "video page" else path
+    url = saved(saver, site, run, source)
+    run()
+    assert [image["image_state"] for image in images(current(saver, url)["ast"])] == ["missing"]
+    assert image_artifacts(saver) == []
+    assert "/watch?v=abc" not in requested(site)
+
+
+def test_a_count_that_waits_past_fetch_time_counts_and_asks_nothing(
+    saver: Saver, site: Site, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review round 1 F09: the count's wait for the counter's row is within what FETCH_TIME leaves: past it, the image
+    is neither counted nor asked for (the page's count, which holds the row here, is all there is)."""
+    site.routes["/p.png"] = reply(200, PNG, TEXT)
+    url = saved(saver, site, run, "/p.png")
+    monkeypatch.setattr(imaging, "FETCH_TIME", 1.0)
+    counted = fetch_count(saver)
+    released = threading.Event()
+
+    def hold() -> None:
+        with saver.db.admin() as holder, holder.transaction():
+            holder.execute("SELECT 1 FROM usage_counters WHERE workspace_id = %s FOR UPDATE",
+                           (saver.account.workspace_id,))  # fmt: skip
+            ((pid,),) = holder.execute("SELECT pg_backend_pid()").fetchall()
+            wait_until(lambda: any(pid in blockers(saver, waiter) for waiter in waiting(saver)), "no count waited")
+            assert released.wait(10)
+
+    holding = Background(hold)
+    try:
+        run()
+    finally:
+        released.set()
+        holding.finish()
+    assert requested(site) == [] and fetch_count(saver) == counted
+    assert [image["image_state"] for image in images(current(saver, url)["ast"])] == ["missing"]
+
+
+def test_the_write_back_waits_for_the_resource_and_reads_its_version_after(
+    saver: Saver, site: Site, run: Callable[..., None]
+) -> None:
+    """Review round 1 F07, F11: another transaction holds the resource's row while the write-back waits for it, makes
+    another version current and sets the resource's time: the write-back reads the version current after its lock
+    (a join locked with the resource would have lost the row), and its time is later than that one's."""
+    site.routes["/a.png"] = reply(200, PNG, TEXT)
+    url = saved(saver, site, run, "/a.png")
+    made, _, first, *_ = resource(saver, url)
+    old = version(saver, first)
+    other = {**old["ast"], "title": "另一版"}
+    stamped: list[Any] = []
+    locked = threading.Event()
+    holding: list[Background] = []
+
+    def hold() -> None:
+        with saver.db.admin() as holder, holder.transaction():
+            holder.execute("SELECT 1 FROM resources WHERE id = %s FOR UPDATE", (made,))
+            ((pid,),) = holder.execute("SELECT pg_backend_pid()").fetchall()
+            locked.set()
+            wait_until(lambda: any(pid in blockers(saver, waiter) for waiter in waiting(saver)), "never waited")
+            row = holder.execute(
+                """INSERT INTO content_versions(workspace_id, resource_id, canonical_ast, content_hash, source_hash,
+                                                parser_version, pipeline_version, status, author_kind)
+                   VALUES (%s, %s, %s::jsonb, %s, repeat('e', 64), %s, 'edit/1', 'validated', 'user') RETURNING id""",
+                (saver.account.workspace_id, made, json.dumps(other), canonical.document_hash(other), old["parser"]),
+            ).fetchone()
+            assert row is not None
+            stamped.extend(found[0] for found in holder.execute(
+                """UPDATE resources SET current_version_id = %s, updated_at = clock_timestamp() WHERE id = %s
+                   RETURNING updated_at""", (row[0], made)
+            ).fetchall())  # fmt: skip
+
+    def image_then_hold(out: io.BufferedIOBase) -> None:
+        holding.append(Background(hold))
+        assert locked.wait(10)
+        out.write(reply(200, PNG, TEXT))
+
+    site.routes["/a.png"] = image_then_hold
+    run()
+    holding[0].finish()
+    new = current(saver, url)
+    assert (new["source"], new["pipeline"], new["ast"]["title"]) == (canonical.document_hash(other), "edit/1 images/1",
+                                                                    "另一版")  # fmt: skip
+    assert [image["image_state"] for image in images(new["ast"])] == ["archived"]
+    ((updated,),) = saver.rows("SELECT updated_at FROM resources WHERE id = %s", made)
+    assert len(stamped) == 1 and updated > stamped[0]
 
 
 def test_a_store_that_cannot_keep_them_has_the_job_tried_again(

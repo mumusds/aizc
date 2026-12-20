@@ -1,28 +1,43 @@
 """The image stage (T006 slice 9, ADR-070): the images of a page's current version archived, its blocks pointed at them.
 
-The structure job queues one images job (queue) in the transaction that ends it, succeeded or failed, so the two never
-race for the current version. An attempt:
+A structure job that ends queues one images job (queue) in the transaction that ends it, succeeded or failed, whether
+the worker or the reaper ends it: a job of that job's save (cancelled with it, ADR-040; none for a save cancelled
+already), after the resource's latest images job (so that a structure job an administrator retried, ending again,
+queues one more). An attempt:
 
-1. reads the resource's current version (none, or the resource gone: nothing to do), and the addresses (`attrs.src`)
-   of its images still missing, in document order, each once, MAX_IMAGES at most;
-2. fetches them one by one outside any transaction, each counted in fetch_requests first in a transaction of its own
-   (attempts that fail count too), through app.fetch (its address checks, egress rules and bounds: 10 MiB), each
-   within TIMEOUT and all within FETCH_TIME (the worker's step bounds the job with its write-back). An image is taken
-   when the reply is 2xx and its first bytes are one of the five kinds the reader shows (getAsset's inline ones); its
-   media type is the kind found, never the reply's. Taken ones add up in document order to MAX_TOTAL at most: one
-   that does not fit is left, later ones that fit are taken. A lost lease stops it, nothing written;
-3. ends, under the resource's lock, on the version current then (maybe not the one read): each of its blocks still
-   missing whose address was taken has the image stored (storage.put) and is made archived, pointing at it, its
+1. reads the resource's current version: none, or the resource gone, leaves nothing to do; nor does a structure job of
+   the resource under way (queued, running, waiting): its end queues another images job, and the two never race for
+   the current version (review round 1 F08). The version its result would have (its key: the version's hash, its
+   parser version, its pipeline version and ` images/1`) there already is made current when it is validated (nothing
+   fetched), else fails the job (NOT_VALIDATED), as an extraction's and a structure job's;
+2. finds the addresses (`attrs.src`) of its images still missing, in document order, each once, MAX_IMAGES at most,
+   and fetches them one by one outside any transaction: each counted in fetch_requests first, in a transaction of its
+   own that holds the job's row and checks its lease after the count (the page fetch's way, app.fetching: attempts that
+   fail count too, and a wait for the counter or the row is within the time left, which the next request then has);
+   through app.fetch (its address checks, egress rules and bounds: 10 MiB), its lease checked as each request is
+   written, a redirect's too (fetching._leased), a video not asked for nor read (D09); each within TIMEOUT and all
+   within FETCH_TIME (the worker's step bounds the job with its write-back). An image is taken when the reply is 2xx
+   and its first bytes are one of the five kinds the reader shows (getAsset's inline ones); its media type is the kind
+   found, never the reply's. The images a version has archived and those taken add up, in document order, to
+   MAX_TOTAL at most (docs/09 section 5, a resource's images): one that does not fit is left, later ones that fit are
+   taken. A lost lease stops it, nothing written;
+3. ends under the resource's row lock, taken alone and the version read after it (READ COMMITTED: a join locked with
+   it would lose the row when another transaction changed the version it waited for, review round 1 F07), on the
+   version current then (maybe not the one read): nothing while a structure job of the resource is under way (1); the
+   version its key has made current when there is one, validated (else the write-back raises, and the next attempt
+   fails the job); else each of its blocks still missing whose address was taken, as far as MAX_TOTAL lets it (that
+   version's archived images counted), has the image stored (storage.put) and is made archived, pointing at it, its
    content hash made again; a quarantined content is left. When a block changed, the document is checked whole and
    kept as a new version made current (validated, by the parser, the same original; the version's hash its source
    hash, its parser version, its pipeline version and ` images/1`; its cleaning report), the resource's revision one
-   more; the version there under that key is used again. version_artifacts holds its original and every image it
-   has archived, earlier ones too (docs/06: the collector reads that table, not documents).
+   more, its time the write-back's after the lock. version_artifacts holds its original and every image it has
+   archived, earlier ones too (docs/06: the collector reads that table, not documents).
 
 An image not taken stays missing, its address kept, and is not tried again by this job. A store unavailable or
 corrupt rolls the write-back back, and the job is tried again.
 """
 
+import contextlib
 import copy
 import json
 import threading
@@ -32,9 +47,10 @@ from dataclasses import dataclass
 from typing import Any, cast
 from uuid import UUID
 
-from sqlalchemy import Connection, Engine, text
+from sqlalchemy import Connection, Engine, Row, text
+from sqlalchemy.exc import OperationalError
 
-from app import fetch, jobs, storage, worker
+from app import fetch, fetching, jobs, links, storage, worker
 from app.config import AppConfig
 from app.content import canonical
 from app.db import WORKSPACE_SETTING
@@ -46,38 +62,43 @@ MAX_TOTAL = 50 * 1024 * 1024  # the images of a resource together (docs/09 secti
 TIMEOUT = 30.0  # seconds, one image
 FETCH_TIME = 300.0  # seconds, all of them: the worker's step (10 minutes) holds the write-back too
 ACCEPT = "image/avif,image/webp,image/png,image/jpeg,image/gif;q=0.9,*/*;q=0.5"
+NOT_VALIDATED = "version_not_validated"  # the result's key held by a version not validated (as extracting's)
 
-CURRENT = """SELECT v.canonical_ast, v.content_hash, v.raw_artifact_id, v.parser_version, v.pipeline_version,
-                    v.cleaning_report
-             FROM resources r JOIN content_versions v ON v.workspace_id = r.workspace_id AND v.id = r.current_version_id
-             WHERE r.workspace_id = :ws AND r.id = :id"""
-READ = text(CURRENT)
-LOCK = text(CURRENT + " FOR UPDATE OF r")
-COUNT = text(
-    """INSERT INTO usage_counters(workspace_id, period, metric, value)
-       VALUES (:ws, date_trunc('month', now())::date, 'fetch_requests', 1)
-       ON CONFLICT (workspace_id, period, metric)
-       DO UPDATE SET value = usage_counters.value + 1, updated_at = now()"""
+CURRENT = text("SELECT current_version_id FROM resources WHERE workspace_id = :ws AND id = :id")
+LOCK_RESOURCE = text("SELECT current_version_id FROM resources WHERE workspace_id = :ws AND id = :id FOR UPDATE")
+VERSION = text(
+    """SELECT canonical_ast, content_hash, raw_artifact_id, parser_version, pipeline_version, cleaning_report
+       FROM content_versions WHERE workspace_id = :ws AND id = :id"""
 )
+# A structure job of the resource not ended: the images wait for its end, which queues them again (ADR-070 point 1).
+STRUCTURING = text(
+    """SELECT 1 FROM jobs WHERE workspace_id = :ws AND type = 'structure' AND payload->>'resource_id' = :id
+         AND state IN ('queued', 'running', 'retry_wait', 'blocked') LIMIT 1"""
+)
+LATEST = text(
+    """SELECT id FROM jobs WHERE workspace_id = :ws AND type = 'images' AND payload->>'resource_id' = :id
+       ORDER BY created_at DESC, id DESC LIMIT 1"""
+)
+SAVE_STATE = text("SELECT state FROM ingestions WHERE workspace_id = :ws AND id = :id")
+ARCHIVED = text("SELECT COALESCE(sum(size_bytes), 0) FROM artifacts WHERE workspace_id = :ws AND id = ANY(:ids)")
+SAME_KEY = """SELECT id, status FROM content_versions
+              WHERE workspace_id = :ws AND resource_id = :resource AND source_hash = :source
+                AND parser_version = :parser AND pipeline_version = :pipeline"""
+SAME_VERSION = text(SAME_KEY)
+LOCK_SAME_VERSION = text(SAME_KEY + " FOR UPDATE")
 ADD_VERSION = text(
     """INSERT INTO content_versions(workspace_id, resource_id, raw_artifact_id, canonical_ast, content_hash,
                                    source_hash, parser_version, pipeline_version, cleaning_report, status, author_kind)
        VALUES (:ws, :resource, :artifact, CAST(:ast AS jsonb), :hash, :source, :parser, :pipeline,
                CAST(:report AS jsonb), 'validated', 'parser')
-       ON CONFLICT (workspace_id, resource_id, source_hash, parser_version, pipeline_version) DO NOTHING
        RETURNING id"""
-)
-SAME_VERSION = text(
-    """SELECT id FROM content_versions
-       WHERE workspace_id = :ws AND resource_id = :resource AND source_hash = :source
-         AND parser_version = :parser AND pipeline_version = :pipeline"""
 )
 REGISTER = text(
     """INSERT INTO version_artifacts(workspace_id, version_id, artifact_id, role)
        VALUES (:ws, :version, :artifact, :role) ON CONFLICT DO NOTHING"""
 )
 MAKE_CURRENT = text(
-    """UPDATE resources SET current_version_id = :version, revision = revision + 1, updated_at = now()
+    """UPDATE resources SET current_version_id = :version, revision = revision + 1, updated_at = statement_timestamp()
        WHERE workspace_id = :ws AND id = :id"""
 )
 
@@ -91,10 +112,16 @@ class Image:
     media_type: str
 
 
-def queue(w: jobs.Writes, ws: UUID, resource: UUID, version: UUID) -> None:
-    """The images job of a resource, after the structure job of its version ended (ADR-070 point 1)."""
+def queue(w: jobs.Writes, ws: UUID, resource: UUID, version: UUID, ingestion: UUID | None) -> None:
+    """The images job of a resource, after a structure job of `version` ended (ADR-070 point 1): a job of that job's
+    save (`ingestion`), none when the save was cancelled; its key after the resource's latest images job, none when
+    that key is taken already."""
+    if ingestion is not None and w.execute(SAVE_STATE, {"ws": ws, "id": ingestion}).scalar_one_or_none() == "cancelled":
+        return
+    latest = w.execute(LATEST, {"ws": ws, "id": str(resource)}).scalar_one_or_none()
     payload = {"resource_id": str(resource), "version_id": str(version)}
-    jobs.enqueue(w, ws, IMAGES, payload, dedupe_key=f"{IMAGES}:{version}:{STEP}")
+    key = f"{IMAGES}:{version}:{STEP}:after:{latest or 'none'}"
+    jobs.enqueue_unless_taken(w, ws, IMAGES, payload, dedupe_key=key, ingestion_id=ingestion)
 
 
 def kind(data: bytes) -> str | None:
@@ -124,56 +151,116 @@ def _scope(conn: Connection, ws: UUID) -> None:
     conn.execute(text("SELECT set_config(:name, :ws, true)"), {"name": WORKSPACE_SETTING, "ws": str(ws)})
 
 
-def _got(config: AppConfig, src: str, timeout: float) -> Image | None:
+def _key(ws: UUID, resource: UUID, row: Row[Any]) -> dict[str, Any]:
+    """The key of the version made from `row` (docs/09 section 3)."""
+    return {"ws": ws, "resource": resource, "source": row.content_hash, "parser": row.parser_version,
+            "pipeline": f"{row.pipeline_version} {STEP}"}  # fmt: skip
+
+
+def _archived(conn: Connection | jobs.Writes, ws: UUID, document: Mapping[str, Any]) -> int:
+    """The bytes of the images `document` has archived, each once."""
+    ids = {str(block["attrs"]["artifact_id"]) for block in canonical.walk(document["blocks"])
+           if block["type"] == "image" and block["attrs"].get("image_state") == "archived"}  # fmt: skip
+    return int(conn.execute(ARCHIVED, {"ws": ws, "ids": sorted(ids)}).scalar_one())
+
+
+def _got(config: AppConfig, src: str, timeout: float, sending: fetch.Sending) -> Image | None:
     try:
-        page = fetch.fetch(config, src, accept=ACCEPT, timeout=timeout)
+        page = fetch.fetch(config, src, accept=ACCEPT, timeout=timeout, unwanted=fetching.UNWANTED, sending=sending,
+                           unwanted_url=links.video_page)  # fmt: skip
     except (fetch.Refused, fetch.Failed):
         return None
     media_type = kind(page.body)  # the fetcher gives a 2xx reply's body only
     return Image(page.body, media_type) if media_type is not None else None
 
 
-def _fetched(engine: Engine, config: AppConfig, ws: UUID, wanted: list[str], lost: threading.Event) -> dict[str, Image]:
-    """The images taken, by address (point 2); raises jobs.LeaseLost when the lease is lost meanwhile."""
+def _counted(engine: Engine, job: jobs.Claimed, left: float) -> bool:
+    """One request counted, in a transaction of its own that holds the job's row and finds the lease still held after
+    the count (as fetching._counted); its waits for the counter and the row within `left` seconds. False, nothing
+    counted, when they outlast it (review round 1 F09); LeaseLost, nothing counted, when the lease is gone."""
+    row = {"ws": job.workspace_id, "id": job.id}
+    try:
+        with engine.begin() as conn:
+            _scope(conn, job.workspace_id)
+            conn.execute(fetching.LOCK_WAIT, {"left": f"{max(1, int(left * 1000))}ms"})
+            conn.execute(fetching.COUNT, {"ws": job.workspace_id})  # the UTC month's (review round 1 F10)
+            conn.execute(fetching.LOCK_JOB, row)
+            if conn.execute(jobs.STILL_HELD, row | {"token": job.lease_token}).one_or_none() is None:
+                raise jobs.LeaseLost  # the transaction rolled back as it leaves
+    except OperationalError as error:
+        if getattr(error.orig, "sqlstate", None) != jobs.LOCK_NOT_AVAILABLE:
+            raise
+        return False
+    return True
+
+
+def _fetched(
+    engine: Engine, config: AppConfig, job: jobs.Claimed, wanted: list[str], room: int, lost: threading.Event
+) -> dict[str, Image]:
+    """The images taken, by address, within `room` bytes in document order (point 2); raises jobs.LeaseLost when the
+    lease is lost meanwhile."""
     taken: dict[str, Image] = {}
-    total = 0
     end = time.monotonic() + FETCH_TIME
+
+    def sending(url: str, deadline: float) -> contextlib.AbstractContextManager[None]:
+        return fetching._leased(engine, job, lost, url, deadline)  # each request, a redirect's too (review round 1 F02)
+
     for src in wanted:
-        left = end - time.monotonic()
-        if left <= 0:
-            break
         if lost.is_set():
             raise jobs.LeaseLost
-        with engine.begin() as conn:
-            _scope(conn, ws)
-            conn.execute(COUNT, {"ws": ws})
-        image = _got(config, src, min(TIMEOUT, left))
-        if image is not None and total + len(image.data) <= MAX_TOTAL:
+        left = end - time.monotonic()
+        if left <= 0 or not _counted(engine, job, left):
+            break
+        left = end - time.monotonic()  # what the count's waits left (review round 1 F09)
+        if left <= 0:
+            break
+        image = _got(config, src, min(TIMEOUT, left), sending)
+        if image is not None and len(image.data) <= room:
             taken[src] = image
-            total += len(image.data)
+            room -= len(image.data)
     if lost.is_set():
         raise jobs.LeaseLost
     return taken
+
+
+def _validated(w: jobs.Writes, key: dict[str, Any]) -> UUID | None:
+    """The version the key has, under its row's lock, when it is validated; None when there is none. One that is not
+    validated (made so after the attempt looked) raises: the write-back is refused, and the next attempt fails the
+    job (NOT_VALIDATED), as a structure job's (review round 1 F04)."""
+    row = w.execute(LOCK_SAME_VERSION, key).one_or_none()
+    if row is None:
+        return None
+    if row.status != "validated":
+        raise RuntimeError(f"the version of the result's key is {row.status}")
+    return UUID(str(row.id))
 
 
 def _kept(config: AppConfig, ws: UUID, resource: UUID, taken: Mapping[str, Image]) -> jobs.WriteBack:
     """The images taken stored and pointed at, in a new version of the version current then (point 3)."""
 
     def write(w: jobs.Writes) -> None:
-        row = w.execute(LOCK, {"ws": ws, "id": resource}).one_or_none()
-        if row is None:
+        current = w.execute(LOCK_RESOURCE, {"ws": ws, "id": resource}).scalar_one_or_none()
+        if current is None or w.execute(STRUCTURING, {"ws": ws, "id": str(resource)}).first() is not None:
+            return
+        row = w.execute(VERSION, {"ws": ws, "id": current}).one()
+        key = _key(ws, resource, row)
+        same = _validated(w, key)
+        if same is not None:  # as it was made: its own images registered then (review round 1 F05)
+            w.execute(MAKE_CURRENT, {"ws": ws, "id": resource, "version": same})
             return
         document = copy.deepcopy(row.canonical_ast)
+        room = MAX_TOTAL - _archived(w, ws, document)
         stored: dict[str, UUID | None] = {}
         for block, src in missing(document["blocks"]):
             if src not in taken:
                 continue
             if src not in stored:
                 image = taken[src]
-                try:
-                    stored[src] = storage.put(w, config, ws, image.data, image.media_type).id
-                except storage.Quarantined:
-                    stored[src] = None
+                stored[src] = None
+                if len(image.data) <= room:
+                    with contextlib.suppress(storage.Quarantined):
+                        stored[src] = storage.put(w, config, ws, image.data, image.media_type).id
+                        room -= len(image.data)
             artifact = stored[src]
             if artifact is not None:
                 block["attrs"] = {**block["attrs"], "image_state": "archived", "artifact_id": str(artifact)}
@@ -181,12 +268,9 @@ def _kept(config: AppConfig, ws: UUID, resource: UUID, taken: Mapping[str, Image
         if not any(stored.values()):
             return
         canonical.checked(document)
-        params = {"ws": ws, "resource": resource, "source": row.content_hash, "parser": row.parser_version,
-                  "pipeline": f"{row.pipeline_version} {STEP}"}  # fmt: skip
         written = {"artifact": row.raw_artifact_id, "ast": json.dumps(document),
                    "hash": canonical.document_hash(document), "report": json.dumps(row.cleaning_report)}  # fmt: skip
-        made = w.execute(ADD_VERSION, params | written).scalar_one_or_none()
-        version = made if made is not None else w.execute(SAME_VERSION, params).scalar_one()
+        version = w.execute(ADD_VERSION, key | written).scalar_one()
         if row.raw_artifact_id is not None:
             w.execute(REGISTER, {"ws": ws, "version": version, "artifact": row.raw_artifact_id, "role": "source"})
         for kept in canonical.walk(document["blocks"]):
@@ -202,12 +286,21 @@ def run(engine: Engine, config: AppConfig, job: jobs.Claimed, lost: threading.Ev
     ws, resource = job.workspace_id, UUID(str(job.payload["resource_id"]))
     with engine.begin() as conn:
         _scope(conn, ws)
-        row = conn.execute(READ, {"ws": ws, "id": resource}).one_or_none()
-    if row is None:
-        return worker.Done()
+        current = conn.execute(CURRENT, {"ws": ws, "id": resource}).scalar_one_or_none()
+        if current is None or conn.execute(STRUCTURING, {"ws": ws, "id": str(resource)}).first() is not None:
+            return worker.Done()
+        row = conn.execute(VERSION, {"ws": ws, "id": current}).one()
+        same = conn.execute(SAME_VERSION, _key(ws, resource, row)).one_or_none()
+        room = MAX_TOTAL - _archived(conn, ws, row.canonical_ast)
+    if same is not None:  # nothing fetched: the version there is made current, or the job fails (point 1)
+        return (
+            worker.Done(write=_kept(config, ws, resource, {}))
+            if same.status == "validated"
+            else worker.Fail(NOT_VALIDATED)
+        )
     wanted = list(dict.fromkeys(src for _, src in missing(row.canonical_ast["blocks"])))[:MAX_IMAGES]
     try:
-        taken = _fetched(engine, config, ws, wanted, lost)
+        taken = _fetched(engine, config, job, wanted, room, lost)
     except jobs.LeaseLost:
         return worker.Drop("lease lost while images were fetched")
     return worker.Done(write=_kept(config, ws, resource, taken))
