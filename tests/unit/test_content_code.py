@@ -276,10 +276,18 @@ def test_highlighted_cells_with_no_pre_are_no_paragraphs_that_pick_the_body(betw
     assert found == [("heading", "教程"), ("code", "a = 1\nb = a + 1"), *middle, ("code", "a = 1\nb = a + 1")]
 
 
-@pytest.mark.parametrize("page", ['<pre>x</pre><pre class="lineno">1</pre>', '<pre class="lineno">1</pre><pre>x</pre>'])
-def test_a_pre_of_numbers_beside_code_is_its_column_before_or_after_it(page: str) -> None:
-    """T046 review round 1 F03: which containers are line-number columns is told before step 0 changes the page: one
-    taken out is not read again (it broke the page), and one before the code is not made code first."""
+@pytest.mark.parametrize(
+    "page",
+    [
+        '<pre>x</pre><pre class="lineno">1</pre>',
+        '<pre class="lineno">1</pre><pre>x</pre>',
+        '<pre>x<pre class="copy">y</pre></pre>',
+        '<pre>x<pre class="gutter">1</pre></pre>',
+    ],
+)
+def test_a_pre_taken_out_is_not_read_again_nor_one_of_numbers_made_code(page: str) -> None:
+    """T046 review round 1 F03: a <pre> step 0 has taken out (a column beside the code, decoration in it) is not read
+    again (it broke the page); one of numbers before the code is still its column when the code's turn comes."""
     assert codes(page) == [{"language": None, "code": "x"}]
 
 

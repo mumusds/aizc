@@ -4,12 +4,11 @@ Deterministic, no model; run in the parsing child (child.py). In order:
 
 0. Code first (docs/36 section 2, ADR-068; code.py), once step 1 has built the tree as a browser does and before
    anything else reads the page: each code container (a <pre>, a cell classed `code` with no <pre>; none in a formula)
-   is read: its language, its lines, the decoration in it and the line-number columns beside it taken out (which
-   containers are such columns is told before any is changed). It gives way to a <pre> of its code alone, with the
-   page's attributes (one hidden or marked as advertising is dropped in step 2), which no later step reads into; one
-   with no code to an empty <pre>, no block, that parts the text around it as the page's did (a cell with no code is
-   left empty); a <pre> of line numbers in a highlighter's gutter goes. The <pre> put in a cell is none of the page's
-   paragraphs (step 3).
+   is read: its language, its lines, the decoration in it and the line-number columns beside it taken out. It gives way
+   to a <pre> of its code alone, with the page's attributes (one hidden or marked as advertising is dropped in step 2),
+   which no later step reads into; one with no code to an empty <pre>, no block, that parts the text around it as the
+   page's did (a cell with no code is left empty); a <pre> of line numbers in a highlighter's gutter goes. The <pre> put
+   in a cell is none of the page's paragraphs (step 3).
 1. The tree as a browser builds it where html.parser does not: an element a browser closes when the next of its kind
    starts (`<p>a<p>b`, `<li>a<li>b`, a <dt> or <dd> in another, a cell in a cell, a row in a row or a cell; a group of
    rows, a caption or columns in a group, a row or a cell) is moved out of the one it was parsed into, with what follows
@@ -828,13 +827,11 @@ class _Cleaner:
                 self.unread.update(id(tag) for tag in table.children if isinstance(tag, Tag) and tag.name in ASIDE)
 
     def code_first(self) -> None:
-        """Step 0 (see the module's docstring). Which containers are line-number columns beside another is told before
-        any is changed; one taken out (as a column, or with another before it) is not read again (review round 1
-        F03)."""
-        found = code_blocks.containers(self.soup)
-        beside = {id(tag) for container in found for tag in code_blocks.columns(container)}
-        for container in found:
-            if id(container) in beside or not _in(container, self.soup):
+        """Step 0 (see the module's docstring). A container taken out already (a column, decoration, or in one taken
+        out) is not read again (review round 1 F03: it broke the page); a <pre> of line numbers before the code gives
+        way to one with its attributes, still the column the code's turn takes out."""
+        for container in code_blocks.containers(self.soup):
+            if not _in(container, self.soup):
                 continue
             numbers = code_blocks.column(container)
             if numbers is not None:
