@@ -1,10 +1,12 @@
 """refreshResource's content target for images not fetched (T006 slice 10, ADR-071), against the live database and a
 local site the test controls: a resource whose current version has images still missing, with their addresses, not a
 generated article, has an images job queued after its latest, none of its own and no structure job under way, of the
-save its latest was of (cancelled with it); once run, the images now there are archived. Anything else is 409
-invalid_state, with no job queued."""
+save its latest was of, or its structure job's (cancelled with it); once run, the images now there are archived.
+Anything else is 409 invalid_state, with no job queued."""
 
 import dataclasses
+import threading
+import time
 from collections.abc import Callable
 from datetime import timedelta
 from typing import Any
@@ -13,17 +15,18 @@ import pytest
 from conftest import Contract, LiveDatabase, browser, sign_in
 from fastapi import FastAPI
 from sqlalchemy import Engine
-from test_cancel_retry_api import cancel, end, issue
+from test_cancel_retry_api import Background, cancel, end, issue
 from test_content_api import as_a_browser_sees_it
 from test_extract_job import FILLER, admin, resource
 from test_fetch import Site, reply
-from test_fetch_job import HTML, alone, config, dns, engine, link, saver, site, sites
+from test_fetch_job import HTML, admin_job, alone, config, dns, engine, link, saver, site, sites
 from test_images_job import JPEG, PNG, TEXT, current, images, images_jobs, requested, run, save_of, saved
 from test_ingestions_api import Saver
-from test_refresh_api import code, held, refresh
+from test_refresh_api import behind, code, done_or_waiting, held, refresh
 from test_structure_job import structure_jobs
 
 from app import pipeline, worker
+from app.api import resources
 
 __all__ = ["alone", "config", "dns", "engine", "run", "saver", "site", "sites"]  # fixtures
 
@@ -51,6 +54,25 @@ def jobs_of(saver: Saver) -> list[tuple[Any, ...]]:
            ORDER BY created_at""",
         saver.account.workspace_id,
     )
+
+
+def other_session(saver: Saver, live_app: FastAPI, live_db: LiveDatabase, contract: Contract) -> tuple[Saver, Any]:
+    """Another session of the same user, on a page that sees a server error as its 500: it and its session's id."""
+    sessions = "SELECT id FROM sessions WHERE user_id = %s"
+    before = {row[0] for row in saver.rows(sessions, saver.account.user_id)}
+    page = browser(live_app)
+    other = as_a_browser(Saver(page, sign_in(page, saver.account), saver.account, live_db, contract))
+    (session,) = {row[0] for row in saver.rows(sessions, saver.account.user_id)} - before
+    return other, session
+
+
+def waits(saver: Saver, holder: Any, count: int) -> None:
+    """Until `count` backends wait on the holder's lock, directly or behind one another."""
+    holder_pid = int(holder.execute("SELECT pg_backend_pid()").fetchone()[0])
+    deadline = time.monotonic() + 10
+    while behind(saver, holder_pid) < count:
+        assert time.monotonic() < deadline, "the requests never waited"
+        time.sleep(0.05)
 
 
 def test_a_retry_queues_an_images_job_after_the_latest_and_the_image_now_there_is_archived(
@@ -97,6 +119,60 @@ def test_a_retry_while_one_is_under_way_is_409_and_one_after_it_ended_queues_ano
     assert (state_now, key.rsplit(":", 1)[1]) == ("queued", str(retried))
 
 
+def test_a_retry_while_the_latest_images_job_runs_is_409_and_does_not_wait_for_its_row(
+    saver: Saver, site: Site, run: Callable[..., None]
+) -> None:
+    """ADR-071 point 2: whether an images job is under way is read before the locks too. The latest one running, its row
+    held (as its end holds it): the retry answers 409 at once, and does not wait to find it ended and queue another."""
+    _, made = with_one_missing(saver, site, run)
+    ((first, *_),) = jobs_of(saver)
+    admin(
+        saver,
+        """UPDATE jobs SET state = 'running', lease_token = gen_random_uuid(),
+                          lease_expires_at = now() + interval '1 minute' WHERE id = %s""",
+        first,
+    )
+    with saver.db.admin() as holder:
+        holder.autocommit = False
+        holder.execute("SELECT 1 FROM jobs WHERE id = %s FOR UPDATE", (first,))
+        asked = done_or_waiting(saver, holder, lambda: refresh(as_a_browser(saver), made))
+        waited = asked.is_alive()
+        holder.execute(
+            "UPDATE jobs SET state = 'succeeded', lease_token = NULL, lease_expires_at = NULL WHERE id = %s", (first,)
+        )
+        holder.commit()
+    assert (waited, code(asked.finish())) == (False, (409, "invalid_state"))
+    assert len(jobs_of(saver)) == 1
+
+
+@pytest.mark.parametrize("when", ["before", "while the retry waits"])
+def test_a_retry_while_an_older_images_job_an_administrator_retried_is_under_way_is_409(
+    saver: Saver, site: Site, run: Callable[..., None], when: str
+) -> None:
+    """ADR-071 point 1 (review round 1 F02): every images job of the resource, not only the latest. The first one
+    failed for good, a retry queued and ran a second; an administrator retries the first: a retry then is 409, whether
+    the administrator's committed before it, or while it waited for the first job's row (the retry holds them all)."""
+    _, made = with_one_missing(saver, site, run)
+    ((first, *_),) = jobs_of(saver)
+    admin(saver, "UPDATE jobs SET state = 'failed', error_code = 'storage_unavailable' WHERE id = %s", first)
+    assert refresh(saver, made).status_code == 202
+    run()  # still not there
+    assert [row[1] for row in jobs_of(saver)] == ["failed", "succeeded"]
+    page = as_a_browser(saver)
+    if when == "before":
+        admin_job(saver, first, "retry")
+        assert code(refresh(page, made)) == (409, "invalid_state")
+    else:
+        with saver.db.admin() as holder:
+            holder.autocommit = False
+            holder.execute("SELECT 1 FROM jobs WHERE id = %s FOR UPDATE", (first,))  # as admin_job_action takes it
+            (asked,) = held(saver, holder, [lambda: refresh(page, made)])
+            holder.execute("UPDATE jobs SET state = 'queued', attempt = 0, error_code = NULL WHERE id = %s", (first,))
+            holder.commit()
+        assert code(asked.finish()) == (409, "invalid_state")
+    assert [row[1] for row in jobs_of(saver)] == ["queued", "succeeded"]
+
+
 def test_two_retries_at_once_queue_one(
     saver: Saver, site: Site, run: Callable[..., None], live_app: FastAPI, live_db: LiveDatabase, contract: Contract
 ) -> None:
@@ -114,6 +190,76 @@ def test_two_retries_at_once_queue_one(
     assert [answer.status_code for answer in answers] == [202, 202]
     assert answers[0].json() == answers[1].json()
     assert len(jobs_of(saver)) == 2
+
+
+def test_two_retries_at_once_queue_one_while_the_first_s_job_archives_an_image(
+    saver: Saver, site: Site, run: Callable[..., None], live_app: FastAPI, live_db: LiveDatabase, contract: Contract
+) -> None:
+    """ADR-071 point 2 (review round 1 F03): the key is of what was read before the locks. Two sessions wait for the
+    latest images job's row; the first queues a job and commits; the second, its session's row held, waits on; the
+    first's job runs and archives one of the two images, a new current version. The second answers the first's job."""
+    site.routes["/q.png"] = site.routes["/p.png"] = reply(404, b"", TEXT)
+    url = saved(saver, site, run, "/p.png", "/q.png")
+    run()
+    made, version = resource(saver, url)[0], resource(saver, url)[2]
+    ((first, *_),) = jobs_of(saver)
+    again, session = other_session(saver, live_app, live_db, contract)
+    with saver.db.admin() as latest, saver.db.admin() as signed_in:
+        latest.autocommit = signed_in.autocommit = False
+        latest.execute("SELECT 1 FROM jobs WHERE id = %s FOR UPDATE", (first,))
+        signed_in.execute("SELECT 1 FROM sessions WHERE id = %s FOR UPDATE", (session,))
+        (earlier,) = held(saver, latest, [lambda: refresh(as_a_browser(saver), made)])
+        later = Background(lambda: refresh(again, made))
+        waits(saver, latest, 2)  # behind the first in the row's queue
+        latest.commit()
+        one = earlier.finish()
+        waits(saver, signed_in, 1)  # the first job's row had, its session's not
+        site.routes["/p.png"] = reply(200, PNG, TEXT)
+        run()
+        assert [image["image_state"] for image in images(current(saver, url)["ast"])] == ["archived", "missing"]
+        assert resource(saver, url)[2] != version
+        signed_in.commit()
+    two = later.finish()
+    assert [one.status_code, two.status_code] == [202, 202]
+    assert one.json() == two.json()
+    assert [str(row[0]) for row in jobs_of(saver)] == [str(first), one.json()["job_id"]]
+
+
+def test_a_retry_that_began_before_the_job_it_is_after_is_the_latest_after_it(
+    saver: Saver, site: Site, run: Callable[..., None], live_app: FastAPI, live_db: LiveDatabase, contract: Contract,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """ADR-071 point 2 (review round 1 F04): a retry whose transaction began before another session's retry queued, and
+    its job ran, is after that job, and made the latest after it, though the column's default (its transaction's start)
+    is before it: the next retry is after this one, and queues a new job."""
+    _, made = with_one_missing(saver, site, run)
+    other, _ = other_session(saver, live_app, live_db, contract)
+    began, go = threading.Event(), threading.Event()
+    real = resources.images_left
+
+    def paused(*args: Any) -> bool:  # the first request, held after its transaction began, before the locks
+        if not began.is_set():
+            began.set()
+            assert go.wait(10)
+        return real(*args)
+
+    monkeypatch.setattr(resources, "images_left", paused)
+    earlier = Background(lambda: refresh(as_a_browser(saver), made))
+    assert began.wait(10)
+    queued = refresh(other, made)
+    assert queued.status_code == 202
+    run()  # still not there: it ends
+    go.set()
+    answer = earlier.finish()
+    assert answer.status_code == 202
+    *_, (between, *_), (last, state, _, key) = jobs_of(saver)
+    assert (str(between), str(last), state) == (queued.json()["job_id"], answer.json()["job_id"], "queued")
+    assert key.rsplit(":", 1)[1] == str(between)
+    run()
+    after = refresh(saver, made)
+    assert after.status_code == 202
+    *_, (newest, state, _, key) = jobs_of(saver)
+    assert (str(newest), state, key.rsplit(":", 1)[1]) == (after.json()["job_id"], "queued", str(last))
 
 
 def test_nothing_left_to_archive_is_409(saver: Saver, site: Site, run: Callable[..., None]) -> None:
@@ -214,16 +360,57 @@ def test_a_retry_while_its_save_is_in_progress_is_cancelled_with_it(
     assert [image["image_state"] for image in images(current(saver, url)["ast"])] == ["archived"]
 
 
+def test_a_first_retry_after_an_administrator_cancelled_the_structure_job_is_of_its_save(
+    saver: Saver, site: Site, run: Callable[..., None], engine: Engine
+) -> None:
+    """ADR-071 point 2 (review round 1 F01): a save of two pages, the first read, its structure job cancelled by an
+    administrator (so no images job was queued: ADR-070 point 1), the second's page still to fetch. A retry of the
+    first's images queues a job of the save its structure job was of, which the save's cancel cancels: nothing is
+    fetched, no version written."""
+    shown = f'<p><img src="{link(site, "/p.png")}" alt="图"></p>'
+    body = f"<html><body><article><h1>标题</h1>{shown}{FILLER}</article></body></html>".encode()
+    site.routes["/page/a"] = site.routes["/page/b"] = reply(200, body, HTML)
+    site.routes["/p.png"] = reply(200, PNG, TEXT)
+    url = link(site, "/page/a")
+    ingestion = str(saver.save(f"{url} {link(site, '/page/b')}")["ingestion_id"])
+    while worker.cycle(engine, pipeline.HANDLERS, timedelta(seconds=30)):
+        pass
+    saver.rows(
+        """UPDATE jobs SET next_run_at = now() + interval '1 hour' FROM ingestion_items i
+           WHERE i.id = jobs.item_id AND jobs.ingestion_id = %s AND jobs.type = 'fetch' AND i.ordinal = 1
+           RETURNING jobs.id""",
+        ingestion,
+    )
+    run(structured=False, imaged=False)
+    ((structure, *_),) = structure_jobs(saver)
+    admin_job(saver, structure, "cancel")
+    made, _, version = resource(saver, url)
+    assert images_jobs(saver) == []
+    assert refresh(saver, made).status_code == 202
+    assert [(state, str(save)) for state, _, _, save, _ in images_jobs(saver)] == [("queued", ingestion)]
+    assert cancel(saver, ingestion).status_code == 200
+    assert [state for state, *_ in images_jobs(saver)] == ["cancelled"]
+    run()
+    assert requested(site) == []
+    assert resource(saver, url)[2] == version
+
+
 def test_a_cancel_that_commits_while_a_retry_waits_for_the_save_makes_it_409(
     saver: Saver, site: Site, run: Callable[..., None]
 ) -> None:
-    """ADR-071 point 2: the retry takes the save of the latest images job before that job, as a cancel does; one that
-    waited for a cancel reads the resource again after it, and finds it in the trash: nothing is queued."""
+    """ADR-071 point 2: the retry takes the save of the latest images job before that job, as a cancel does: the cancel
+    then takes every job of the save with no wait (review round 1 F05). One that waited for a cancel reads the resource
+    again after it, and finds it in the trash: nothing is queued."""
     _, made = with_one_missing(saver, site, run)
     with saver.db.admin() as holder:
         holder.autocommit = False
         holder.execute("SELECT 1 FROM ingestions WHERE id = %s FOR UPDATE", (save_of(saver),))  # as a cancel does
         (asked,) = held(saver, holder, [lambda: refresh(saver, made)])
+        jobs = holder.execute("SELECT id FROM jobs WHERE ingestion_id = %s ORDER BY id", (save_of(saver),)).fetchall()
+        free = holder.execute(  # as the cancel's LOCK_JOBS takes them next: the retry holds none, it waits for the save
+            "SELECT id FROM jobs WHERE ingestion_id = %s ORDER BY id FOR UPDATE SKIP LOCKED", (save_of(saver),)
+        ).fetchall()
+        assert free == jobs and len(jobs) > 1
         holder.execute("UPDATE ingestions SET state = 'cancelled' WHERE id = %s", (save_of(saver),))
         holder.execute("UPDATE resources SET library_state = 'deleted', deleted_at = now() WHERE id = %s", (made,))
         holder.commit()
