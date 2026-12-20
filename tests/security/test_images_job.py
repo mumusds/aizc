@@ -597,27 +597,35 @@ def test_each_image_has_its_own_time_within_fetch_time(
     assert images_jobs_coded(saver) == [("succeeded", None)]
 
 
+COUNT_SENDS = (("wait", fetching.LOCK_WAIT), ("counter", fetching.COUNT), ("job", fetching.LOCK_JOB))
+
+
+def sent(context: Any, clause: Any) -> bool:
+    """Whether the statement an engine's cursor ran is `clause`, one of the app's text() statements."""
+    compiled = getattr(context, "compiled", None)
+    return compiled is not None and str(compiled.statement) == str(clause)
+
+
 @pytest.mark.parametrize("after", ["the counter's row", "the job's row"])
 def test_the_time_running_out_within_the_count_counts_nothing(
     saver: Saver, site: Site, run: Callable[..., None], engine: Engine, monkeypatch: pytest.MonkeyPatch, after: str
 ) -> None:
     """Review round 3 F02: the count looks at the time FETCH_TIME leaves before each wait and before it commits. The
-    time runs out just as the counter's row, or the job's, is taken (both free, so no wait times out): the count is
-    rolled back, nothing asked for, the image left missing, the job succeeds."""
+    time runs out just as the counter's row, or the job's, is taken (both free, so no wait times out): no wait begins
+    after that (the job's row not asked for once the time is up at the counter's), the count is rolled back, nothing
+    asked for, the image left missing, the job succeeds."""
     site.routes["/p.png"] = reply(200, PNG, TEXT)
     url = saved(saver, site, run, "/p.png")
     counted = fetch_count(saver)
     real, ahead = time.monotonic, [0.0]
     monkeypatch.setattr(imaging, "time", types.SimpleNamespace(monotonic=lambda: real() + ahead[0]))
-    seen: list[str] = []
+    seen: list[str] = []  # what the count sent, and where the time ran out
 
-    def running_out(conn: Any, cursor: Any, statement: str, *_: Any) -> None:
-        if "usage_counters" in statement:
-            seen.append("counter")
-        elif seen and statement.lstrip().startswith("SELECT 1 FROM jobs") and "FOR SHARE" in statement:
-            seen.append("job")
+    def running_out(conn: Any, cursor: Any, statement: str, parameters: Any, context: Any, many: bool) -> None:
+        seen.extend(name for name, clause in COUNT_SENDS if sent(context, clause))
         if seen and seen[-1] == ("counter" if after == "the counter's row" else "job") and not ahead[0]:
             ahead[0] = imaging.FETCH_TIME + 1  # the time is up as this row is taken
+            seen.append("time up")
 
     event.listen(engine, "after_cursor_execute", running_out)
     try:
@@ -625,6 +633,8 @@ def test_the_time_running_out_within_the_count_counts_nothing(
     finally:
         event.remove(engine, "after_cursor_execute", running_out)
     assert ahead[0] > 0  # the time did run out there
+    sends = {"the counter's row": ["wait", "counter"], "the job's row": ["wait", "counter", "wait", "job"]}
+    assert seen == [*sends[after], "time up"]  # nothing sent once the time is up
     assert requested(site) == [] and fetch_count(saver) == counted
     assert [image["image_state"] for image in images(current(saver, url)["ast"])] == ["missing"]
     assert images_jobs_coded(saver) == [("succeeded", None)]
@@ -660,6 +670,43 @@ def test_a_count_committed_as_the_time_runs_out_is_asked_for(
         event.remove(engine, "commit", committing)
     assert ahead[0] > 0  # the time did run out there
     assert requested(site) == ["/p.png"] and fetch_count(saver) == counted + 1
+    assert [image["image_state"] for image in images(current(saver, url)["ast"])] == ["archived"]
+    assert images_jobs_coded(saver) == [("succeeded", None)]
+
+
+def test_the_job_s_row_s_wait_has_what_the_counter_s_left(
+    saver: Saver, site: Site, run: Callable[..., None], engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review round 2 F05: each of the count's waits has a lock_timeout of its own, what FETCH_TIME leaves as it
+    begins. The counter's row takes half of FETCH_TIME (the clock moved on as it is taken): the job's row's wait has
+    less than that half, not the counter's (with that, a wait past the end is rolled back only after it: the look
+    before the commit of round 3 F02). Then the image is asked for and kept, the job succeeds."""
+    site.routes["/p.png"] = reply(200, PNG, TEXT)
+    url = saved(saver, site, run, "/p.png")
+    real, ahead = time.monotonic, [0.0]
+    monkeypatch.setattr(imaging, "time", types.SimpleNamespace(monotonic=lambda: real() + ahead[0]))
+    timeouts: list[str] = []  # the lock_timeout each statement the count sent was given
+    waits: list[tuple[str, str]] = []  # each row the count asked for, with the lock_timeout in effect
+
+    def waiting_for(conn: Any, cursor: Any, statement: str, parameters: Any, context: Any, many: bool) -> None:
+        if sent(context, fetching.LOCK_WAIT):
+            timeouts.append(parameters["left"])
+        elif sent(context, fetching.COUNT) and not waits:
+            waits.append(("counter", timeouts[-1]))
+            ahead[0] = imaging.FETCH_TIME / 2  # the counter's row took half the time
+        elif sent(context, fetching.LOCK_JOB) and len(waits) == 1:
+            waits.append(("job", timeouts[-1]))
+
+    event.listen(engine, "after_cursor_execute", waiting_for)
+    try:
+        run()
+    finally:
+        event.remove(engine, "after_cursor_execute", waiting_for)
+    assert [row for row, _ in waits] == ["counter", "job"]
+    (_, first), (_, then) = waits
+    half = imaging.FETCH_TIME * 1000 / 2
+    assert int(then.removesuffix("ms")) < half < int(first.removesuffix("ms"))
+    assert requested(site) == ["/p.png"]
     assert [image["image_state"] for image in images(current(saver, url)["ast"])] == ["archived"]
     assert images_jobs_coded(saver) == [("succeeded", None)]
 
