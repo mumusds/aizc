@@ -4,6 +4,7 @@ generated article, has an images job queued after its latest, none of its own an
 save its latest was of (cancelled with it); once run, the images now there are archived. Anything else is 409
 invalid_state, with no job queued."""
 
+import dataclasses
 from collections.abc import Callable
 from datetime import timedelta
 from typing import Any
@@ -13,6 +14,7 @@ from conftest import Contract, LiveDatabase, browser, sign_in
 from fastapi import FastAPI
 from sqlalchemy import Engine
 from test_cancel_retry_api import cancel, end, issue
+from test_content_api import as_a_browser_sees_it
 from test_extract_job import FILLER, admin, resource
 from test_fetch import Site, reply
 from test_fetch_job import HTML, alone, config, dns, engine, link, saver, site, sites
@@ -34,6 +36,12 @@ def with_one_missing(saver: Saver, site: Site, run: Callable[..., None]) -> tupl
     run()
     assert [image["image_state"] for image in images(current(saver, url)["ast"])] == ["missing", "archived"]
     return url, resource(saver, url)[0]
+
+
+def as_a_browser(saver: Saver) -> Saver:
+    """The saver's session on a page that gets a server error as its 500, as a browser does (not raised here): a retry
+    that fails in the server fails the test's assertions on its answer."""
+    return dataclasses.replace(saver, page=as_a_browser_sees_it(saver.page))
 
 
 def jobs_of(saver: Saver) -> list[tuple[Any, ...]]:
@@ -95,11 +103,12 @@ def test_two_retries_at_once_queue_one(
     _, made = with_one_missing(saver, site, run)
     ((first, *_),) = jobs_of(saver)
     page = browser(live_app)  # another session of the same user
-    again = Saver(page, sign_in(page, saver.account), saver.account, live_db, contract)
+    again = as_a_browser(Saver(page, sign_in(page, saver.account), saver.account, live_db, contract))
+    one = as_a_browser(saver)
     with saver.db.admin() as holder:
         holder.autocommit = False
         holder.execute("SELECT 1 FROM jobs WHERE id = %s FOR UPDATE", (first,))  # both wait for the latest job's row
-        asked = held(saver, holder, [lambda: refresh(saver, made), lambda: refresh(again, made)])
+        asked = held(saver, holder, [lambda: refresh(one, made), lambda: refresh(again, made)])
         holder.commit()
     answers = [call.finish() for call in asked]
     assert [answer.status_code for answer in answers] == [202, 202]
@@ -121,8 +130,9 @@ def test_nothing_left_to_archive_is_409(saver: Saver, site: Site, run: Callable[
     admin(saver, "UPDATE resources SET type = 'note', current_version_id = NULL WHERE id = %s", made[unversioned])
     admin(saver, "UPDATE resources SET source_kind = 'ai_generated' WHERE id = %s", made[generated])  # ADR-070
     before = jobs_of(saver)
+    page = as_a_browser(saver)
     for url, resource_id in made.items():
-        assert code(refresh(saver, resource_id)) == (409, "invalid_state"), url
+        assert code(refresh(page, resource_id)) == (409, "invalid_state"), url
     assert jobs_of(saver) == before
 
 
