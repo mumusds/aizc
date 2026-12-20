@@ -495,6 +495,7 @@ def test_format_markdown_sends_the_version_as_markdown_not_cached(
     resource, document = made(saver, site, run, "/m", MARKED)
     other, kept = another_version(saver, resource, document)
     asked = {"format": "markdown"} | ({"version_id": str(other)} if version else {})
+    assert [name for name, value in asked.items() if not takes(contract, "query", name, value)] == []  # R2-14
     if who == "a session":
         response = content(saver, resource, **asked)
     else:  # no cookie of the saver's

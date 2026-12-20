@@ -9,6 +9,7 @@ import pytest
 
 from app.content import canonical, export
 from app.content import markdown as converting
+from app.content.export import NEWLINE
 
 ARTIFACT = "0b9a3d3e-6a51-4c8e-9d43-3f1c2a7e5b10"
 
@@ -82,6 +83,11 @@ def read_back(markdown: str) -> list[Any]:
         "- a\n  | x |\n  | --- |\n  | 1 |\n- b\n",
         "a  \nb\n---\n\nc\\\nd\n===\n",
         "a ~~.~~ b ~~删~~",
+        # review round 2
+        "- a\n  > b\n  >\n  | c | d |\n  | --- | --- |\n  | 1 | 2 |\n- e\n",
+        "- a\n  ```\n  x\n  ```\n  | c | d |\n  | --- | --- |\n  | 1 | 2 |\n  > q\n",
+        "~~[x](https://e.org/)~~ 与 [~~y~~](https://e.org/) 与 ~~[`z`](https://e.org/)~~ 与 [~~`w`~~](https://e.org/)",
+        "$x$*th* 与 $y$*2* 与 $a\\\\$ 与 $b$`c`",
     ],
 )
 def test_markdown_the_reader_parses_reads_back_as_the_blocks_it_was_written_from(markdown: str) -> None:
@@ -100,8 +106,38 @@ def test_markdown_the_reader_parses_reads_back_as_the_blocks_it_was_written_from
         ("`a`*`b`*", "`ab`", [("paragraph", "ab", {"marks": [{"type": "code", "start": 0, "end": 2}]}, [])]),
         ("*a*~~.~~*b*", "a.b", [("paragraph", "a.b", {}, [])]),
         ("$![a](https://e.org/x)$", "\\!\\[a\\](https://e.org/x)", [("paragraph", "![a](https://e.org/x)", {}, [])]),
+        # review round 2
+        (
+            "~~*~~a~~*~~\n\n后文",
+            "~~a~~\n\n后文",
+            [("paragraph", "a", {"marks": [{"type": "del", "start": 0, "end": 1}]}, []), ("paragraph", "后文", {}, [])],
+        ),
+        (
+            "x ~~a~~~~b~~ y",
+            "x ~~a~~b y",
+            [("paragraph", "x ab y", {"marks": [{"type": "del", "start": 2, "end": 3}]}, [])],
+        ),
+        (
+            "~~a ~~b~~ c~~",
+            "~~a b c~~",
+            [("paragraph", "a b c", {"marks": [{"type": "del", "start": 0, "end": 5}]}, [])],
+        ),
+        (
+            "*1*~~.~~ a\n\n*23*~~)~~ b",
+            "1\\. a\n\n23\\) b",
+            [("paragraph", "1. a", {}, []), ("paragraph", "23) b", {}, [])],
+        ),
     ],
-    ids=["a fence left open", "code spans that touch", "a deletion not read as one", "TeX that a reader would link"],
+    ids=[
+        "a fence left open",
+        "code spans that touch",
+        "a deletion not read as one",
+        "TeX that a reader would link",
+        "deletions of one range at a line's start",
+        "deletions that touch",
+        "a deletion within a deletion",
+        "a number and its dot from two pieces",
+    ],
 )
 def test_markdown_the_reader_parses_that_markdown_cannot_write_as_it_was_reads_back_as_adr_072_says(
     markdown: str, written_as: str, read_as: list[Any]
@@ -250,21 +286,23 @@ def test_a_deletion_is_written_as_its_text_where_tildes_would_not_be_read_as_one
     assert struck("a ,", 0, 2) == "# T\n\na ,\n"
 
 
-def test_marks_nest_as_deep_as_max_nesting_and_deeper_ones_are_their_text() -> None:
-    """R1-11: the recursion is bounded; a mark past MAX_NESTING within others is its text."""
-    deep = [{"type": "sup", "start": 0, "end": 10} for _ in range(1000)]
+@pytest.mark.parametrize(("marks", "kept"), [(31, 31), (32, 32), (33, 32), (1000, 32)])
+def test_marks_nest_32_deep_and_deeper_ones_are_their_text(marks: int, kept: int) -> None:
+    """R1-11, R2-11: the recursion is bounded; ADR-072 point 4 keeps 32 levels (the outer mark the first), a mark
+    deeper within others is its text, in Markdown and in a safe HTML table alike. The numbers are ADR-072's, not the
+    constant's."""
+    deep = [{"type": "sup", "start": 0, "end": 10} for _ in range(marks)]
     try:  # an unbounded recursion fails the assertion below, not the run
         shown: str = written(block("paragraph", "x" * 10, marks=deep))
     except RecursionError:
         shown = "RecursionError"
-    kept = export.MAX_NESTING + 1
-    assert shown == "# T\n\n" + "<sup>" * kept + "x" * 10 + "</sup>" * kept + "\n"
+    sups = "<sup>" * kept + "x" * 10 + "</sup>" * kept
+    assert shown == f"# T\n\n{sups}\n"
     cell = {"text": "x" * 10, "header": False, "colspan": 2, "marks": deep}  # a safe HTML table's cell: the same bound
     try:
         shown = written(block("table", "", cells=[[cell]]))
     except RecursionError:
         shown = "RecursionError"
-    sups = "<sup>" * kept + "x" * 10 + "</sup>" * kept
     assert shown == f'# T\n\n<table>\n<tr><td colspan="2">{sups}</td></tr>\n</table>\n'
 
 
@@ -457,3 +495,262 @@ def test_what_a_block_holds_follows_it_whatever_the_block() -> None:
     assert written(block("code", "y", held, raw_code="y")) == "# T\n\n```\ny\n```\n\n附\n"
     assert written(block("math", "a", held, notation="tex")) == "# T\n\n```math\na\n```\n\n附\n"
     assert written(block("divider", "", held)) == "# T\n\n***\n\n附\n"
+
+
+# review round 2
+
+
+def test_a_carriage_return_in_code_in_an_item_or_a_quote_ends_a_line_there_too() -> None:
+    """R2-01: CommonMark reads a carriage return alone as a line's end, so the line after it takes the item's or the
+    quote's prefix too (else the fence would end there, its closing fence opening another)."""
+    code = block("code", "abc\rdef", raw_code="abc\rdef", language="js")
+    items = block("list", "", block("list_item", "甲", code), block("list_item", "乙"), ordered=False)
+    assert written(items) == "# T\n\n- 甲\n  ```js\n  abc\r  def\n  ```\n- 乙\n"
+    assert shape(parsed(written(items)))[1:] == [("list", "", {"ordered": False}, [
+        ("list_item", "甲", {}, [("code", "abc\ndef\n", {"raw_code": "abc\ndef\n", "language": "js"}, [])]),
+        ("list_item", "乙", {}, []),
+    ])]  # fmt: skip
+    quoted = block("quote", "", block("math", "a\rb", notation="tex"))
+    assert written(quoted, block("paragraph", "后文")) == "# T\n\n> ```math\n> a\r> b\n> ```\n\n后文\n"
+    assert shape(parsed(written(quoted, block("paragraph", "后文"))))[1:] == [
+        ("quote", "", {}, [("code", "a\nb\n", {"raw_code": "a\nb\n", "language": "math"}, [])]),
+        ("paragraph", "后文", {}, []),
+    ]
+
+
+def test_a_deletion_within_a_deletion_or_where_one_ends_is_its_text() -> None:
+    """R2-02: no reader tells ~~ within ~~ apart, GFM reads no run of more than two ~, and three at a line's start
+    begin a fence: a deletion that begins within one before it (the outer first), or where it ends, is its text."""
+
+    def struck(text: str, *ranges: tuple[int, int]) -> str:
+        return written(block("paragraph", text, marks=[{"type": "del", "start": a, "end": b} for a, b in ranges]))
+
+    assert struck("a", (0, 1), (0, 1)) == "# T\n\n~~a~~\n"
+    assert struck("ab", (0, 1), (0, 2)) == "# T\n\n~~ab~~\n"  # the outer written, whatever their order
+    assert struck("ab", (0, 2), (1, 2)) == "# T\n\n~~ab~~\n"
+    assert struck("abc", (0, 3), (1, 2)) == "# T\n\n~~abc~~\n"
+    assert struck("ab", (0, 1), (1, 2)) == "# T\n\n~~a~~b\n"
+    assert struck("a b", (0, 1), (2, 3)) == "# T\n\n~~a~~ ~~b~~\n"  # apart: both
+    assert struck("x\na", (2, 3), (2, 3)) == "# T\n\nx\\\n~~a~~\n"  # at a line's start after a hard break
+    link = {"type": "link", "start": 0, "end": 1, "href": "https://e.org/"}
+    dels = [{"type": "del", "start": 0, "end": 1}, link, {"type": "del", "start": 0, "end": 1}]
+    assert written(block("paragraph", "x", marks=dels)) == "# T\n\n~~[x](https://e.org/)~~\n"
+    same = [{"type": "del", "start": 0, "end": 1}, {"type": "del", "start": 0, "end": 1}]
+    after = written(block("paragraph", "a", marks=same), block("paragraph", "后文"))  # no fence: the next one is one
+    assert shape(parsed(after))[1:] == [
+        ("paragraph", "a", {"marks": [{"type": "del", "start": 0, "end": 1}]}, []),
+        ("paragraph", "后文", {}, []),
+    ]
+
+
+def test_blocks_that_would_run_together_in_an_item_make_its_list_loose() -> None:
+    """R2-03, R2-04: in a tight item a quote before a table ends with an empty `>` line; a table after a list or a
+    table, any block after an HTML table, and a setext heading (whose lines the text before it would join) make the
+    list loose. Only blocks that write something count."""
+
+    def item(*children: dict[str, Any]) -> dict[str, Any]:
+        return block("list", "", block("list_item", "甲", *children), ordered=False)
+
+    grid = [[{"text": "c", "header": True}, {"text": "d", "header": True}],
+            [{"text": "1", "header": False}, {"text": "2", "header": False}]]  # fmt: skip
+    table, again = (block("table", "", cells=grid) for _ in range(2))
+    gfm = "| c | d |\n  | --- | --- |\n  | 1 | 2 |"
+    quote = block("quote", "", block("paragraph", "引"))
+    assert written(item(quote, table)) == f"# T\n\n- 甲\n  > 引\n  >\n  {gfm}\n"
+    assert written(quote, table) == "# T\n\n> 引\n\n" + gfm.replace("\n  ", "\n") + "\n"  # a blank line apart: no `>`
+    spans = block("table", "", cells=[[{"text": "x", "header": False, "colspan": 2}]])
+    html = '<table>\n  <tr><td colspan="2">x</td></tr>\n  </table>'
+    assert written(item(quote, spans)) == f"# T\n\n- 甲\n  > 引\n  >\n  {html}\n"
+    assert written(item(table, again)) == f"# T\n\n- 甲\n\n  {gfm}\n\n  {gfm}\n"
+    inner = block("list", "", block("list_item", "乙"), ordered=False)
+    assert written(item(inner, table)) == f"# T\n\n- 甲\n\n  - 乙\n\n  {gfm}\n"
+    code = block("code", "k", raw_code="k")
+    assert written(item(spans, code)) == f"# T\n\n- 甲\n\n  {html}\n\n  ```\n  k\n  ```\n"
+    assert written(item(code, spans)) == f"# T\n\n- 甲\n  ```\n  k\n  ```\n  {html}\n"  # last: tight
+    assert written(item(table, code)) == f"# T\n\n- 甲\n  {gfm}\n  ```\n  k\n  ```\n"
+    hidden = block("quote", "", block("paragraph", " "))  # writes nothing: the table follows the list
+    assert written(item(inner, hidden, table)) == f"# T\n\n- 甲\n\n  - 乙\n\n  {gfm}\n"
+    assert written(item(hidden, inner)) == "# T\n\n- 甲\n  - 乙\n"
+    setext = block("heading", "乙\n丙", level=2)
+    assert written(item(setext)) == "# T\n\n- 甲\n\n  乙\\\n  丙\n  ---\n"
+    assert written(item(block("heading", "乙\n丙", level=3))) == "# T\n\n- 甲\n  ### 乙 丙\n"
+
+    def kinds(written_: str) -> tuple[str, list[str]]:  # the item's text and its blocks' types, as read back
+        (got,) = parsed(written_)[1]["children"]
+        return got["text"], [child["type"] for child in got["children"]]
+
+    assert kinds(written(item(quote, table))) == ("甲", ["quote", "table"])
+    assert kinds(written(item(table, code))) == ("甲", ["table", "code"])
+    assert kinds(written(item(table, again))) == ("", ["paragraph", "table", "table"])
+    assert kinds(written(item(inner, table))) == ("", ["paragraph", "list", "table"])
+    assert kinds(written(item(spans, code))) == ("", ["paragraph", "paragraph", "code"])  # the HTML as text, then code
+    assert kinds(written(item(setext))) == ("", ["paragraph", "heading"])
+
+
+def test_line_starts_are_escaped_on_the_line_as_written() -> None:
+    """R2-05: a mark written as its text joins the pieces around it: a number from one and its `.` or `)` from the
+    next begin a line as an ordered list's marker would, in a paragraph, after a hard break and in an item."""
+
+    def dotted(text: str, at: int) -> str:
+        return written(block("paragraph", text, marks=[{"type": "del", "start": at, "end": at + 1}]))
+
+    assert dotted("1. a", 1) == "# T\n\n1\\. a\n"
+    assert dotted("23) a", 2) == "# T\n\n23\\) a\n"
+    assert dotted("x\n4. a", 3) == "# T\n\nx\\\n4\\. a\n"
+    unsafe = [{"type": "link", "start": 0, "end": 1, "href": "javascript:x"}, {"type": "del", "start": 1, "end": 2}]
+    assert written(block("paragraph", "-a", marks=unsafe[:1])) == "# T\n\n\\-a\n"
+    held = block("list", "", block("list_item", "甲\n5) 乙", marks=[{"type": "del", "start": 3, "end": 4}]))
+    assert written(held) == "# T\n\n- 甲\\\n  5\\) 乙\n"
+
+
+def test_a_formula_reads_back_whatever_follows_it_and_tex_the_reader_would_not_read_is_text() -> None:
+    """R2-06 (content.markdown's _math): an ASCII letter or digit right after the closing $ is a character reference;
+    TeX with a digit first, or whose last backslash escapes the closing $, is its text."""
+
+    def math(text: str, end: int, tex: str | None = None) -> str:
+        mark = {"type": "math", "start": 0, "end": end, "notation": "tex"} | ({} if tex is None else {"tex": tex})
+        return written(block("paragraph", text, marks=[mark]))
+
+    assert math("xth", 1) == "# T\n\n$x$&#116;h\n"
+    assert math("x2", 1) == "# T\n\n$x$&#50;\n"
+    assert math("x 2", 1) == "# T\n\n$x$ 2\n"
+    assert math("x汉", 1) == "# T\n\n$x$汉\n"  # not ASCII: read as it is
+    assert math("2x", 2) == "# T\n\n2x\n"
+    assert math("a", 1, "a\\") == "# T\n\na\n"
+    assert math("a", 1, "a\\\\") == "# T\n\n$a\\\\$\n"
+    assert math("a", 1, "a\\\\\\") == "# T\n\na\n"
+    marks = [{"type": "math", "start": 0, "end": 1, "notation": "tex"}, {"type": "del", "start": 1, "end": 2}]
+    assert written(block("paragraph", "x.y", marks=marks)) == "# T\n\n$x$.y\n"
+    code = [{"type": "math", "start": 0, "end": 1, "notation": "tex"}, {"type": "code", "start": 1, "end": 2}]
+    assert written(block("paragraph", "xab", marks=code)) == "# T\n\n$x$`a`b\n"
+    fallback = [{"type": "math", "start": 0, "end": 1, "notation": "tex"},
+                {"type": "link", "start": 1, "end": 3, "href": "ftp://x"}]  # fmt: skip
+    assert written(block("paragraph", "xab", marks=fallback)) == "# T\n\n$x$&#97;b\n"
+    around = [{"type": "del", "start": 1, "end": 2}, {"type": "math", "start": 1, "end": 2, "notation": "tex"}]
+    assert written(block("paragraph", "axb", marks=around)) == "# T\n\na$x$&#98;\n"  # ~~ next to $ and a letter: text
+    for each in ("xth", "x2"):
+        assert shape(parsed(math(each, 1)))[1:] == [
+            ("paragraph", each, {"marks": [{"type": "math", "start": 0, "end": 1, "notation": "tex", "tex": "x"}]}, [])
+        ]
+
+
+def test_tex_in_a_safe_html_table_is_written_as_the_mark_keeps_it() -> None:
+    """R2-07: a safe HTML table's formula is its TeX between $, as the mark keeps it, escaped as HTML; TeX with $ or
+    a line break in it is its text."""
+
+    def cell(text: str, *marks: dict[str, Any]) -> str:
+        return written(block("table", "", cells=[[{"text": text, "header": True, "colspan": 2, "marks": list(marks)}]]))
+
+    def table(html: str) -> str:
+        return f'# T\n\n<table>\n<tr><th colspan="2">{html}</th></tr>\n</table>\n'
+
+    def math(tex: str | None, end: int = 3) -> dict[str, Any]:
+        return {"type": "math", "start": 0, "end": end, "notation": "tex"} | ({} if tex is None else {"tex": tex})
+
+    assert cell("a b", math("a  b")) == table("$a  b$")
+    assert cell("a b", math(None)) == table("$a b$")
+    assert cell("a b", math(" a<b ")) == table("$a&lt;b$")
+    assert cell("a b", math("a$b")) == table("a b")
+    assert cell("a b", math("a\nb")) == table("a b")
+    assert cell("2|`", math(None)) == table("$2|`$")  # what Markdown would not hold, HTML does
+    link = {"type": "link", "start": 0, "end": 3, "href": "https://e.org/"}
+    assert cell("a b", link, math("a  b")) == table('<a href="https://e.org/">$a  b$</a>')
+    assert cell("a b", {"type": "math", "start": 0, "end": 3, "notation": "text"}) == table("a b")
+
+
+def test_a_code_or_tex_block_s_marks_are_not_written_and_text_math_keeps_its_marks() -> None:
+    """R2-09: Markdown has no way to put a link or a deletion around a fence: the extractor's marks around a <pre>
+    (test_content_extract: a link and a deletion on the code's whole text) are not written. Math as shown text is a
+    paragraph with its marks."""
+    raw = "  if \U0001f600:\n    f()"
+    marks = [{"type": "link", "href": "https://e.org/x", "start": 0, "end": 15}, {"type": "del", "start": 0, "end": 15}]
+    assert written(block("code", raw, raw_code=raw, marks=marks)) == f"# T\n\n```\n{raw}\n```\n"
+    assert written(block("math", "a_1", notation="tex", marks=marks[1:])) == "# T\n\n```math\na_1\n```\n"
+    shown = block("math", "a1 b", notation="text", marks=[{"type": "del", "start": 0, "end": 2}])
+    assert written(shown) == "# T\n\n~~a1~~ b\n"
+
+
+def test_same_range_marks_keep_their_order_with_code_innermost() -> None:
+    """R2-08: a deletion around a link stays around it, a link around a deletion too; code holds no mark, so a link or
+    a deletion of its range is written around it, whatever their order."""
+
+    def marked(*marks: dict[str, Any]) -> str:
+        return written(block("paragraph", "x", marks=list(marks)))
+
+    struck = {"type": "del", "start": 0, "end": 1}
+    link = {"type": "link", "start": 0, "end": 1, "href": "https://e.org/"}
+    code = {"type": "code", "start": 0, "end": 1}
+    assert marked(struck, link) == "# T\n\n~~[x](https://e.org/)~~\n"
+    assert marked(link, struck) == "# T\n\n[~~x~~](https://e.org/)\n"
+    assert marked(code, struck, link) == "# T\n\n~~[`x`](https://e.org/)~~\n"
+    assert marked(link, code, struck) == "# T\n\n[~~`x`~~](https://e.org/)\n"
+    sup = {"type": "sup", "start": 0, "end": 1}
+    assert marked(sup, struck) == "# T\n\n<sup>~~x~~</sup>\n"
+    assert marked(struck, sup) == "# T\n\n~~<sup>x</sup>~~\n"
+
+
+def test_checking_a_table_for_gfm_reads_each_cell_once_whatever_its_code_ranges(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2-10: a cell's code ranges are looked up among its line breaks, not each read: n ranges [0, 1) to [0, n) over
+    n characters cost no more than a few times n characters read, not n(n+1)/2."""
+    n = 5000
+    marks = [{"type": "code", "start": 0, "end": end} for end in range(1, n + 1)]
+    cells = [[{"text": "x" * n, "header": False, "marks": marks}]]
+    table = block("table", "", cells=cells)
+    seen = [0]
+
+    class Counted:  # export.NEWLINE, the characters given to it counted
+        def __getattr__(self, name: str) -> Any:
+            method = getattr(NEWLINE, name)
+
+            def counted(*args: Any, **kwargs: Any) -> Any:
+                seen[0] += sum(len(arg) for arg in args if isinstance(arg, str))
+                return method(*args, **kwargs)
+
+            return counted
+
+    monkeypatch.setattr(export, "NEWLINE", Counted())
+    assert export.markdown(document(table)) == f"# T\n\n|  |\n| --- |\n| `{'x' * n}` |\n"
+    assert seen[0] <= 4 * n
+
+
+@pytest.mark.parametrize(
+    ("title", "text"), [("甲\r\n乙", "甲\n乙"), ("甲\n乙", "甲\r\n乙"), ("甲\r乙", "甲\r\n乙"), ("甲 乙", "甲\r\n乙")]
+)
+def test_a_crlf_is_one_space_where_titles_are_compared(title: str, text: str) -> None:
+    """R2-12: as R1-13 has it, each line break in either, a CRLF one, is a space: the same heading first is not
+    written twice, and a title written is on one line with a space for each line break."""
+    assert written(block("heading", text, level=1), title=title) == "甲\\\n乙\n===\n"
+    assert written(block("paragraph", "正文"), title=title) == "# 甲 乙\n\n正文\n"
+
+
+def test_a_one_line_heading_keeps_its_marks_on_its_text_across_a_crlf() -> None:
+    """R2-12: a level 3 heading's CRLF is one space; the marks after it are moved with the text they mark."""
+    marks = [{"type": "del", "start": 3, "end": 4}, {"type": "code", "start": 0, "end": 1},
+             {"type": "sup", "start": 1, "end": 3}]  # fmt: skip
+    assert written(block("heading", "甲\r\n乙", level=3, marks=marks)) == "# T\n\n### `甲`<sup> </sup>~~乙~~\n"
+    assert written(block("heading", "甲\r乙\n丙", level=3, marks=[{"type": "del", "start": 4, "end": 5}])) == (
+        "# T\n\n### 甲 乙 ~~丙~~\n"
+    )
+
+
+def test_a_document_at_the_reader_s_bounds_reads_back_only_within_them() -> None:
+    """R2-13 (ADR-072 point 6): read-back is within the reader's bounds (ADR-056 point 12). The title added makes a
+    document of 20,000 blocks one more, refused; of 19,999 it reads back. A fence left open at the end gets a line
+    break: 199,999 characters of code read back as 200,000, 200,000 as one more, refused."""
+    for count, refused in ((19_999, False), (20_000, True)):
+        written_ = written(*[block("paragraph", "段") for _ in range(count)])
+        if refused:
+            with pytest.raises(canonical.Invalid, match=canonical.LIMIT):
+                parsed(written_)
+        else:
+            assert len(parsed(written_)) == count + 1
+    for length, refused in ((199_999, False), (200_000, True)):
+        written_ = written(block("heading", "T", level=1), block("code", "x" * length, raw_code="x" * length))
+        if refused:
+            with pytest.raises(canonical.Invalid, match=canonical.LIMIT):
+                parsed(written_)
+        else:
+            read = [(b["type"], b["text"]) for b in parsed(written_)]
+            assert read == [("heading", "T"), ("code", "x" * length + "\n")]

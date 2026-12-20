@@ -5,36 +5,44 @@ CommonMark, with GFM's tables and strikethrough. Deterministic, from the documen
 document's size:
 
 - The title comes first as a level-1 heading, unless the first block shown is a heading with the same text (a line
-  break in either read as a space).
+  break in either, CRLF one too, read as a space).
 - Blocks are separated by a blank line; the blocks a block holds follow it, whatever it is (code in a table, say). A
   block marked excluded (a suggestion to exclude, structure.HIDDEN) is left out with what is in it; a folded one is
   kept (folding is how the reader shows it).
 - Text is escaped: the characters that could start inline syntax anywhere (ESCAPED, `!` among them: `![` begins an
-  image), and those that could start a block at the start of a line (LINE_START); a line break (a carriage return too,
-  as CommonMark reads one) in a paragraph is a hard break.
+  image), and those that could start a block at the start of a line (LINE_START), the line as written whole (a number
+  from one piece, its `.` from the next); a line break (a carriage return too, as CommonMark reads one) in a paragraph
+  is a hard break.
 - Marks: code as a code span (as many backticks as it needs); code spans that would touch are written as one (no
   Markdown sets two apart), and code is cut where a link written as one begins or ends in it, the link around its
   part. Links: http, https and mailto only, else their text; a link in a link is its text; `&` escaped in the address.
   Deletions as ~~, or their text alone where ~~ would not be read as one (CommonMark's flanking: punctuation just
-  inside, a letter or digit of the text just outside). Superscripts and subscripts as <sup> and <sub>. TeX math
-  between $, its TeX as the mark keeps it, or its text where $ would not hold it. Marks nest as their ranges do, at
-  most MAX_NESTING deep (deeper ones are their text); one that crosses another's boundary is left out (its text kept).
+  inside, a letter or digit of the text just outside), within another deletion or where one ends (no reader tells
+  `~~` within `~~` apart; GFM reads no run of more than two; `~~~` begins a line's fence). Superscripts and
+  subscripts as <sup> and <sub>. TeX math between $, its TeX as the mark keeps it, or its text where $ would not hold
+  it (content.markdown's rule: no digit first, no backslash before the closing $), an ASCII letter or digit right
+  after it as a character reference. Marks of the same range keep their order (code within the others); they nest as
+  their ranges do, at most MAX_NESTING deep (deeper ones are their text); one that crosses another's boundary is left
+  out (its text kept).
 - Headings: `#` to `######`; one of level 1 or 2 with a line break in it as a setext heading (its lines hard broken),
   any other's line breaks as spaces.
 - Code: fenced as written (docs/36 section 4: backticks, max(3, the longest run in it plus one)), with its language;
   code that ends with a line break (as content.markdown reads a fence) ends its last line with it, the closing fence
   right after (another would read back as an empty line more: the slice 11 port); code with none gets one (only a fence
   left open at the end reads so). TeX math the same, with the info string `math`; math as shown text is a paragraph.
-- Lists: an item's text and the lists in it stay tight; an item with other blocks in it, or a list whose items hold
-  paragraphs, is loose (an item with no text may start with any list). Two lists one after the other take turns
-  between `-` and `+` (`.` and `)`), so they stay two; a bullet list that starts a `-` item with no text takes `+`
-  (three `-` on a line are a divider).
+  Neither fence can hold a mark (a link or a deletion of the whole block is not written).
+- Lists: an item's text and the blocks that may each follow a line of text stay tight; an item with other blocks in
+  it, or a list whose items hold paragraphs, is loose (an item with no text may start with any list). Blocks that
+  would run together on lines next to each other make it loose too: two quotes, a table after a list or a table, any
+  block after an HTML table; a quote before a table ends with an empty `>` line. Two lists one after the other take
+  turns between `-` and `+` (`.` and `)`), so they stay two; a bullet list that starts a `-` item with no text takes
+  `+` (three `-` on a line are a divider).
 - Tables: GFM when every cell is one (no span) and its code fits a GFM cell (no line break in it, no white space at
   the cell's edges): each row as long as it is; a header row from the first row when it is all header cells, else an
   empty one; a pipe escaped, a line break as <br> (docs/17). Any other table as a safe HTML table (docs/10 section 2):
-  its spans as attributes, its text escaped, its marks as code, a, del, sup and sub (nested and cut as text's), code
-  with a line break in it as pre (its line breaks as character references, so that the table stays one HTML block).
-  Its caption a paragraph before it.
+  its spans as attributes, its text escaped, its marks as code, a, del, sup and sub (nested and cut as text's), TeX
+  math between $, code with a line break in it as pre (its line breaks as character references, so that the table
+  stays one HTML block). Its caption a paragraph before it.
 - Images: an archived one points at its original (getAsset's path); a missing one at its address when http(s), else
   its alt text alone; an excluded one is left out. Its caption, then its text (read from the image), each a paragraph
   after it.
@@ -74,19 +82,35 @@ class _Code:
     content: str
 
 
-Piece = str | _Code
+@dataclass(frozen=True)
+class _Math:
+    """A formula's TeX, written between $ once what follows it is known: content.markdown reads no formula whose
+    closing $ an ASCII letter or digit follows, so such a character is written as a character reference (R2-06)."""
+
+    tex: str
 
 
-def _plain(text: str, at_start: bool, *, cell: bool = False) -> str:
-    """Text escaped; a line break hard (in a cell, <br>). `at_start`: the text begins a line."""
-    lines = []
-    for n, line in enumerate(NEWLINE.split(text)):
-        escaped = "".join("\\" + c if c in ESCAPED else c for c in line)
-        if at_start or n > 0:
-            escaped = LINE_START.sub(lambda found: found[1] + "\\" + found[2] if not found[2][0].isdigit()
-                                     else found[1] + found[2] + "\\", escaped, count=1)  # fmt: skip
-        lines.append(escaped)
+Piece = str | _Code | _Math
+
+
+def _plain(text: str, *, cell: bool = False) -> str:
+    """Text escaped; a line break hard (in a cell, <br>). A line's start is escaped once the line is whole
+    (_line_starts)."""
+    lines = ("".join("\\" + c if c in ESCAPED else c for c in line) for line in NEWLINE.split(text))
     return ("<br>" if cell else "\\\n").join(lines)
+
+
+def _start(found: re.Match[str]) -> str:
+    return found[1] + "\\" + found[2] if not found[2][0].isdigit() else found[1] + found[2] + "\\"
+
+
+def _line_starts(written: str, *, first: bool = True) -> str:
+    """Each line of written inline Markdown escaped at its start where it could start a block (LINE_START), the line
+    as a reader sees it: a number from one piece and its `.` from the next (a mark written as its text) are seen
+    together (R2-05). Its line breaks are its hard breaks (code, addresses and TeX hold none). `first`: the first line
+    begins a line too."""
+    lines = written.split("\n")
+    return "\n".join(LINE_START.sub(_start, line, count=1) if n or first else line for n, line in enumerate(lines))
 
 
 def _url(href: Any, schemes: tuple[str, ...] = SCHEMES) -> str | None:
@@ -113,6 +137,8 @@ def _edge(pieces: list[Piece], at: int) -> str:
     for piece in pieces if at == 0 else reversed(pieces):
         if isinstance(piece, _Code):
             return "`"
+        if isinstance(piece, _Math):
+            return "$"
         if piece:
             return piece[at]
     return ""
@@ -126,22 +152,35 @@ def _struck(shown: list[Piece], before: str, after: str) -> bool:
             and (not _loose(first) or _loose(before)) and (not _loose(last) or _loose(after)))  # fmt: skip
 
 
-def _span(
-    mark: Block, text: str, inner: list[Block], cell: bool, linked: bool, at_start: bool, depth: int
-) -> list[Piece]:
-    """A mark's text as the mark; `at_start`: it begins a line (a mark written as its text alone is escaped as such)."""
+def _tex(mark: Block, text: str) -> str | None:
+    """A TeX formula's TeX as its mark keeps it (ADR-057 point 5; its text where it keeps none), the white space
+    around it left out; None for a mark of another kind, or blank TeX."""
+    if mark.get("type") != "math" or mark.get("notation") != "tex":
+        return None
+    tex = mark.get("tex")
+    return (tex if isinstance(tex, str) else text[mark["start"] : mark["end"]]).strip() or None
+
+
+def _dollars(tex: str) -> bool:
+    """TeX that reads back as written between $: no $, backtick, pipe (a cell's end) or line break; nothing a reader
+    that does not know $ reads as a link, an image or HTML (UNSAFE_TEX); not a digit first (content.markdown: `$5`
+    opens nothing), and no backslash escaping the closing $ (R2-06)."""
+    backslashes = len(tex) - len(tex.rstrip("\\"))
+    return (not set(tex) & {"$", "`", "|", "\r", "\n"} and not UNSAFE_TEX.search(tex) and not tex[0].isdigit()
+            and backslashes % 2 == 0)  # fmt: skip
+
+
+def _span(mark: Block, text: str, inner: list[Block], cell: bool, linked: bool, depth: int) -> list[Piece]:
+    """A mark's text as the mark."""
     start, end = mark["start"], mark["end"]
     kind = mark.get("type")
     if kind == "code":  # a code span is one line (a line break in it reads as a space)
         return [_Code(NEWLINE.sub(" ", text[start:end]))]
-    if kind == "math" and mark.get("notation") == "tex":
-        tex = mark.get("tex")
-        tex = (tex if isinstance(tex, str) else text[start:end]).strip()
-        if tex and not set(tex) & {"$", "`", "|", "\r", "\n"} and not UNSAFE_TEX.search(tex):
-            return [f"${tex}$"]
+    tex = _tex(mark, text)
+    if tex is not None and _dollars(tex):
+        return [_Math(tex)]
     url = _url(mark.get("href")) if kind == "link" and not linked else None
-    bare = url is None and kind not in ("sup", "sub")  # a deletion may be written as its text alone
-    shown = _marked(text, start, end, inner, at_start and bare, cell, linked or url is not None, depth + 1)
+    shown = _marked(text, start, end, inner, cell, linked or url is not None, depth + 1)
     if url:
         return ["[", *shown, f"]({url})"]
     if kind == "del" and _struck(shown, text[start - 1] if start else "", text[end] if end < len(text) else ""):
@@ -151,16 +190,11 @@ def _span(
     return shown
 
 
-def _marked(
-    text: str, lo: int, hi: int, marks: list[Block], at_start: bool, cell: bool, linked: bool, depth: int
-) -> list[Piece]:
+def _marked(text: str, lo: int, hi: int, marks: list[Block], cell: bool, linked: bool, depth: int) -> list[Piece]:
     """text[lo:hi] with its marks, each within [lo, hi], in order (by start, the longest first): a mark's own are the
-    ones after it that start before its end, those that end past it left out. `at_start`: `lo` begins a line."""
-
-    def begins(at: int) -> bool:
-        return at_start if at == lo else text[at - 1] in "\r\n"
-
-    if depth > MAX_NESTING:
+    ones after it that start before its end, those that end past it left out. At `depth` MAX_NESTING (the marks
+    within as many) they are its text."""
+    if depth >= MAX_NESTING:
         marks = []
     out: list[Piece] = []
     pos, i = lo, 0
@@ -169,10 +203,10 @@ def _marked(
         while j < len(marks) and marks[j]["start"] < mark["end"]:
             j += 1
         nested = [other for other in marks[i + 1 : j] if other["end"] <= mark["end"]]
-        out.append(_plain(text[pos : mark["start"]], begins(pos), cell=cell))
-        out.extend(_span(mark, text, nested, cell, linked, begins(mark["start"]), depth))
+        out.append(_plain(text[pos : mark["start"]], cell=cell))
+        out.extend(_span(mark, text, nested, cell, linked, depth))
         pos, i = mark["end"], j
-    out.append(_plain(text[pos:hi], begins(pos), cell=cell))
+    out.append(_plain(text[pos:hi], cell=cell))
     return out
 
 
@@ -184,17 +218,26 @@ def _code_span(content: str, cell: bool) -> str:
 
 
 def _rendered(pieces: list[Piece], cell: bool) -> str:
-    """The pieces written, code that touches code as one span."""
+    """The pieces written, code that touches code as one span, an ASCII letter or digit right after a formula as a
+    character reference."""
     out: list[str] = []
     code: str | None = None
+    formula = False  # the last written is a formula
     for piece in pieces:
         if isinstance(piece, _Code):
             code = piece.content if code is None else code + piece.content
         elif piece:
             if code is not None:
                 out.append(_code_span(code, cell))
-                code = None
+                code, formula = None, False
+            if isinstance(piece, _Math):
+                out.append(f"${piece.tex}$")
+                formula = True
+                continue
+            if formula and piece[0].isascii() and piece[0].isalnum():
+                piece = f"&#{ord(piece[0])};{piece[1:]}"
             out.append(piece)
+            formula = False
     if code is not None:
         out.append(_code_span(code, cell))
     return "".join(out)
@@ -210,7 +253,8 @@ def _valid(marks: Any, lo: int, hi: int) -> list[Block]:
 
 def _cut(marks: list[Block]) -> list[Block]:
     """Code that overlaps code before it left out (never written); the rest cut where a link written as one begins or
-    ends in it. Sorted by start, the longest first, a link before what has its range."""
+    ends in it. Sorted by start, the longest first; marks of the same range in their order, code after the others
+    (code holds no mark: a link of its range is written around it, R2-08)."""
     bounds = sorted({at for mark in marks if mark.get("type") == "link" and _url(mark.get("href"))
                      for at in (mark["start"], mark["end"])})  # fmt: skip
     out, reach = [], -1
@@ -221,14 +265,29 @@ def _cut(marks: list[Block]) -> list[Block]:
             reach = mark["end"]
             cuts = bounds[bisect_right(bounds, mark["start"]) : bisect_left(bounds, mark["end"])]
             out.extend(dict(mark, start=a, end=b) for a, b in pairwise([mark["start"], *cuts, mark["end"]]))
-    out.sort(key=lambda mark: (mark["start"], -mark["end"], mark.get("type") != "link"))
+    out.sort(key=lambda mark: (mark["start"], -mark["end"], mark.get("type") == "code"))
+    return out
+
+
+def _apart(marks: list[Block]) -> list[Block]:
+    """The marks without a deletion that begins within one before it (in _cut's order: the outer first) or where it
+    ends, its text kept: Markdown cannot tell `~~` within `~~` apart (`~~a~~b~~c~~` is two deletions side by side), GFM
+    reads no run of more than two (two that touch), and a line that begins with three is a fence's (R2-02)."""
+    reach = -1  # where the last deletion kept ends
+    out = []
+    for mark in marks:
+        if mark.get("type") == "del":
+            if mark["start"] <= reach:
+                continue
+            reach = mark["end"]
+        out.append(mark)
     return out
 
 
 def inline(text: str, marks: Any, *, cell: bool = False) -> str:
     """A block's (or a cell's) text with its marks, escaped; the white space around it left out."""
     lo, hi = len(text) - len(text.lstrip()), len(text.rstrip())
-    return _rendered(_marked(text, lo, hi, _cut(_valid(marks, lo, hi)), True, cell, False, 0), cell)
+    return _line_starts(_rendered(_marked(text, lo, hi, _apart(_cut(_valid(marks, lo, hi))), cell, False, 0), cell))
 
 
 def _fenced(content: str, info: str) -> str:
@@ -238,10 +297,12 @@ def _fenced(content: str, info: str) -> str:
 
 
 def _indented(body: str, prefix: str, first: str | None = None) -> str:
-    """Each line of `body` after `prefix` (an empty line after the prefix stripped), the first after `first`."""
-    lines = body.split("\n")
-    head = (first if first is not None else prefix) + lines[0]
-    return "\n".join([head, *((prefix + line) if line else prefix.rstrip() for line in lines[1:])])
+    """Each line of `body` after `prefix` (an empty line after the prefix stripped), the first after `first`; each
+    line ends as it did, a carriage return as one (CommonMark reads it as a line's end, R2-01)."""
+    lines, ends = NEWLINE.split(body), NEWLINE.findall(body)
+    out = [(first if first is not None else prefix) + lines[0]]
+    out.extend(end + ((prefix + line) if line else prefix.rstrip()) for end, line in zip(ends, lines[1:], strict=True))
+    return "".join(out)
 
 
 def _rows(attrs: Mapping[str, Any]) -> list[list[Block]] | None:
@@ -255,13 +316,22 @@ def _rows(attrs: Mapping[str, Any]) -> list[list[Block]] | None:
 
 
 def _flat(cell: Block) -> bool:
-    """A cell GFM can write: one cell (no span), its code with no line break and no white space at the cell's edges."""
+    """A cell GFM can write: one cell (no span), its code with no line break and no white space at the cell's edges.
+    Each code's range is looked up among the cell's line breaks, found once, not read (R2-10)."""
     if any(cell.get(name, 1) != 1 for name in ("colspan", "rowspan")):
         return False
     text = str(cell.get("text", ""))
     lo, hi = len(text) - len(text.lstrip()), len(text.rstrip())
-    return all(lo <= mark["start"] and mark["end"] <= hi and not NEWLINE.search(text[mark["start"] : mark["end"]])
+    breaks = [at for at, c in enumerate(text) if c in "\r\n"]
+    return all(lo <= mark["start"] and mark["end"] <= hi
+               and bisect_left(breaks, mark["start"]) == bisect_left(breaks, mark["end"])
                for mark in _valid(cell.get("marks"), 0, len(text)) if mark.get("type") == "code")  # fmt: skip
+
+
+def _gfm_rows(attrs: Mapping[str, Any]) -> list[list[Block]] | None:
+    """The table's rows when GFM can write it (every cell _flat), else None."""
+    rows = _rows(attrs)
+    return rows if rows is not None and all(_flat(each) for row in rows for each in row) else None
 
 
 def _gfm(rows: list[list[Block]]) -> str:
@@ -290,6 +360,9 @@ def _html_span(mark: Block, text: str, inner: list[Block], linked: bool, depth: 
         if not NEWLINE.search(code):
             return f"<code>{code}</code>"
         return "<pre><code>" + code.replace("\r", "&#13;").replace("\n", "&#10;") + "</code></pre>"
+    tex = _tex(mark, text)  # its TeX as the mark keeps it, as _span writes it (R2-07); HTML reads no Markdown in it
+    if tex is not None and not set(tex) & {"$", "\r", "\n"}:
+        return f"${html.escape(tex, quote=False)}$"
     href = mark.get("href") if kind == "link" and not linked and _url(mark.get("href")) else None
     shown = _html_marked(text, start, end, inner, linked or href is not None, depth + 1)
     if href is not None:
@@ -300,7 +373,7 @@ def _html_span(mark: Block, text: str, inner: list[Block], linked: bool, depth: 
 
 def _html_marked(text: str, lo: int, hi: int, marks: list[Block], linked: bool, depth: int) -> str:
     """text[lo:hi] with its marks as HTML, nested as _marked has them."""
-    if depth > MAX_NESTING:
+    if depth >= MAX_NESTING:
         marks = []
     out, pos, i = [], lo, 0
     while i < len(marks):
@@ -335,7 +408,8 @@ def _table(attrs: Mapping[str, Any], text: str) -> str:
     rows = _rows(attrs)
     if rows is None:
         return inline(text, None)
-    table = _gfm(rows) if all(_flat(each) for row in rows for each in row) else _html(rows)
+    flat = _gfm_rows(attrs)
+    table = _gfm(flat) if flat is not None else _html(rows)
     caption = attrs.get("caption")
     return f"{inline(caption, None)}\n\n{table}" if isinstance(caption, str) and caption.strip() else table
 
@@ -352,16 +426,24 @@ def _image(attrs: Mapping[str, Any], text: str) -> str:
         shown = f"![{alt}]({ASSET.format(attrs['artifact_id'])})"
     else:
         url = _url(attrs.get("src"), IMAGE_SCHEMES)
-        shown = f"[{alt or _plain(str(attrs.get('src')), False)}]({url})" if url else alt
+        address = _line_starts(_plain(str(attrs.get("src"))), first=False)
+        shown = f"[{alt or address}]({url})" if url else alt
     caption = attrs.get("caption")
     parts = (shown, inline(caption, None) if isinstance(caption, str) else "", inline(text, attrs.get("marks")))
     return "\n\n".join(part for part in parts if part)
 
 
+def _setext(attrs: Mapping[str, Any], text: str) -> bool:
+    """A heading written as a setext heading: of level 1 or 2, a line break in its text."""
+    level = attrs.get("level")
+    return isinstance(level, int) and 1 <= level <= 2 and NEWLINE.search(text.strip()) is not None
+
+
 def _starts_tight(block: Block) -> bool:
     """`block` can follow a line of text with no blank line between and still start a block (CommonMark: it may
-    interrupt a paragraph; a list only when its first item is not empty and, ordered, starts at 1; a table, GFM or
-    HTML, with no caption before it), and has no block of its own after it."""
+    interrupt a paragraph; a list only when its first item is not empty and, ordered, starts at 1; a heading not a
+    setext one, whose lines a paragraph's before it would join, R2-04; a table, GFM or HTML, with no caption before
+    it), and has no block of its own after it."""
     kind = block["type"]
     if kind not in ("list", "quote") and _shown(block["children"]):
         return False  # what it holds follows a blank line
@@ -374,7 +456,9 @@ def _starts_tight(block: Block) -> bool:
     if kind == "table":
         caption = block["attrs"].get("caption")
         return _rows(block["attrs"]) is not None and not (isinstance(caption, str) and caption.strip())
-    return kind in ("code", "heading", "divider", "quote")
+    if kind == "heading":
+        return not _setext(block["attrs"], block["text"])
+    return kind in ("code", "divider", "quote")
 
 
 def _writes(block: Block) -> bool:
@@ -401,16 +485,27 @@ def _writes(block: Block) -> bool:
     return bool(block["text"].strip())
 
 
+def _runs_on(a: Block, b: Block) -> bool:
+    """`b` on the line after `a` would not start a block of its own (R2-03): two quotes are one; a table after a list
+    is the list's text (a paragraph's lazy line), after a table its rows; whatever follows an HTML table is in its
+    HTML block, which runs to a blank line. (A table after a quote is not: the quote ends with an empty `>` line.)"""
+    first, then = a["type"], b["type"]
+    if first == "table":
+        return then == "table" or _gfm_rows(a["attrs"]) is None
+    return bool(first == then == "quote" or (first == "list" and then == "table"))
+
+
 def _tight(item: Block) -> bool:
-    """An item written with no blank line in it: its text and then blocks that may each follow a line of text (two
-    quotes one after the other would be read as one); with no text, its first block may be any list."""
+    """An item written with no blank line in it: its text and then blocks that may each follow a line of text, none
+    running on into the one before it; with no text, its first block may be any list. Only the blocks that write
+    something count: those that do not are not written."""
     if item["type"] != "list_item":
         return False
-    children = _shown(item["children"])
+    children = [child for child in _shown(item["children"]) if _writes(child)]
     texted = bool(item["text"].strip())
     return (all(_starts_tight(child) or (n == 0 and not texted and child["type"] == "list")
                 for n, child in enumerate(children))
-            and not any(a["type"] == b["type"] == "quote" for a, b in pairwise(children)))  # fmt: skip
+            and not any(_runs_on(a, b) for a, b in pairwise(children)))  # fmt: skip
 
 
 def _list(block: Block, turn: int) -> str:
@@ -450,7 +545,7 @@ def _block(block: Block) -> str:
         info = language if isinstance(language, str) and LANGUAGE.fullmatch(language) else ""
         own = _fenced(str(attrs.get("raw_code", text)), info)
     elif kind == "math":
-        own = _fenced(text, "math") if attrs.get("notation") == "tex" else inline(text, None)
+        own = _fenced(text, "math") if attrs.get("notation") == "tex" else inline(text, attrs.get("marks"))
     elif kind == "table":
         own = _table(attrs, text)
     elif kind == "image":
@@ -462,13 +557,24 @@ def _block(block: Block) -> str:
     return "\n\n".join(part for part in (own, _blocks(block["children"])) if part)
 
 
+def _one_line(text: str, marks: Any) -> tuple[str, list[Block]]:
+    """`text` on one line, each line break a space (a CRLF one too, R2-12), its marks moved with what they mark."""
+    pairs = [found.start() for found in re.finditer("\r\n", text)]
+
+    def moved(at: int) -> int:  # less one for each CRLF wholly before `at`
+        return at - bisect_left(pairs, at - 1)
+
+    return NEWLINE.sub(" ", text), [dict(mark, start=moved(mark["start"]), end=moved(mark["end"]))
+                                    for mark in _valid(marks, 0, len(text))]  # fmt: skip
+
+
 def _heading(attrs: Mapping[str, Any], text: str) -> str:
     level = attrs.get("level")
     if not (isinstance(level, int) and 1 <= level <= 6):
         return inline(text, attrs.get("marks"))
-    if level <= 2 and NEWLINE.search(text.strip()):  # a setext heading keeps its lines, hard broken
+    if _setext(attrs, text):  # a setext heading keeps its lines, hard broken
         return f"{inline(text, attrs.get('marks'))}\n{'===' if level == 1 else '---'}"
-    shown = inline(re.sub(r"[\r\n]", " ", text), attrs.get("marks"))  # one line: its breaks as spaces, its marks kept
+    shown = inline(*_one_line(text, attrs.get("marks")))  # one line: its breaks as spaces, its marks kept
     return f"{'#' * level} {shown}" if shown else ""
 
 
@@ -478,9 +584,12 @@ def _shown(blocks: Sequence[Block]) -> list[Block]:
 
 def _blocks(blocks: Sequence[Block], loose: bool = True, *, after_dash: bool = False) -> str:
     """Blocks one after the other: a list right after a list of its kind takes the other markers (MARKERS); a bullet
-    list first, `after_dash` (on the line of a `-` with nothing between), takes `+`."""
+    list first, `after_dash` (on the line of a `-` with nothing between), takes `+`. Not `loose` (an item's, on lines
+    next to each other): a quote before a table ends with an empty `>` line, else the table's first line would be the
+    quote's (R2-03)."""
     parts: list[str] = []
     last: tuple[bool, int] | None = (False, 0) if after_dash else None
+    quoted = False  # the last part is a quote
     for block in _shown(blocks):
         if block["type"] == "list":
             ordered = block["attrs"].get("ordered") is True
@@ -488,15 +597,17 @@ def _blocks(blocks: Sequence[Block], loose: bool = True, *, after_dash: bool = F
             part = _list(block, turn)
             if part:
                 parts.append(part)
-                last = (ordered, turn)
+                last, quoted = (ordered, turn), False
         elif part := _block(block):
+            if quoted and not loose and block["type"] == "table":
+                parts[-1] += "\n>"
             parts.append(part)
-            last = None
+            last, quoted = None, block["type"] == "quote"
     return ("\n\n" if loose else "\n").join(parts)
 
 
 def _same(a: str, b: str) -> bool:
-    return re.sub(r"[\r\n]", " ", a).strip() == re.sub(r"[\r\n]", " ", b).strip()
+    return NEWLINE.sub(" ", a).strip() == NEWLINE.sub(" ", b).strip()
 
 
 def markdown(document: Mapping[str, Any]) -> str:
@@ -506,5 +617,5 @@ def markdown(document: Mapping[str, Any]) -> str:
     first = blocks[0] if blocks else None
     titled = first is not None and first["type"] == "heading" and _same(first["text"], title)
     body = _blocks(blocks)
-    head = "" if titled or not title.strip() else f"# {inline(re.sub(r'[\r\n]', ' ', title), None)}"
+    head = "" if titled or not title.strip() else f"# {inline(NEWLINE.sub(' ', title), None)}"
     return "\n\n".join(part for part in (head, body) if part) + "\n"
