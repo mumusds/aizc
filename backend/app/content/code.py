@@ -21,7 +21,6 @@ LANGUAGE = re.compile(r"[a-z0-9+#.-]{1,30}")  # set_code_language's (contracts/s
 NUMBERS = re.compile(r"[0-9\s]*")  # all a line-number column says
 NEAR = 3  # a line-number column is right beside the code or one of its 3 nearest ancestors, or one of these
 EDGES = re.compile(r"^\n+|\s+\Z")  # blank lines before the code, any space after it (section 3.4)
-FOREIGN = ["math", "svg"]  # MathML and SVG: what is in them is no HTML element
 
 
 def classes(tag: Tag) -> list[str]:
@@ -55,13 +54,13 @@ def _numbers(tag: Tag) -> bool:
 
 def containers(root: Tag) -> list[Tag]:
     """Where code is, in document order (section 3.1): each <pre>, and each cell classed `code` with no <pre> in it (a
-    table that highlights without one); none in a formula or a drawing (FOREIGN: no HTML element there, and a formula
-    is read whole, as the page wrote it, ADR-057 points 6 and 7)."""
+    table that highlights without one); none in a formula (MathML: no HTML element there, and a formula is read whole,
+    as the page wrote it, ADR-057 points 6 and 7)."""
     return [
         found
         for found in root.find_all(["pre", "td"])
         if (found.name == "pre" or ("code" in classes(found) and found.find("pre") is None))
-        and found.find_parent(FOREIGN) is None
+        and found.find_parent("math") is None
     ]
 
 
