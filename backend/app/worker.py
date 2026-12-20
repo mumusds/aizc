@@ -49,8 +49,10 @@ the reaper's wait (an AI probe's result on its entry): the next round ends it (j
 
 The handler returns what happened (Done, Retry, Fail, Block), or Drop to write nothing back; the write-back refuses the
 others with LeaseLost when the lease is no longer this worker's. An exception from the handler, or from the write-back
-it supplied (rolled back by then), is a retryable failure with error_code handler_error. If even that cannot be written,
-the lease runs out. Only job ids, codes and exception type names are logged.
+it supplied (rolled back by then), is a retryable failure with error_code handler_error, unless the attempt's heartbeat
+has found its lease lost (the `lost` event; ADR-058 point 4, ADR-066 R3-F01): then nothing is written. That is looked
+at once the error is logged and the last check made, right before jobs.fail, nothing that can wait between (R4-F01).
+If even that cannot be written, the lease runs out. Only job ids, codes and exception type names are logged.
 
 Stop signals (SIGTERM, SIGINT) are blocked before any thread starts and never caught by a signal handler (a handler
 that logs can interrupt a log write and fail; see tests/unit/test_cli.py). The worker checks for one before each
@@ -414,6 +416,9 @@ def _write_back(
             # the handler, or its write-back (rolled back), or the database: record it if we can
             log.warning("job %s: handler raised %s", job.id, type(exc).__name__)
             last()  # no new transaction for what would be rolled back; checked again under the lock
+            if lost.is_set():  # the lease may be someone else's: nothing written (R3-F01); looked at last (R4-F01)
+                log.info("job %s: lease lost, result dropped (it raised %s)", job.id, type(exc).__name__)
+                return
             jobs.fail(engine, job, HANDLER_ERROR, retryable=True, before_commit=last)
     except _PastStep:
         log.warning("job %s: write-back past its step time, rolled back", job.id)
