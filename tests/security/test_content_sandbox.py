@@ -1101,7 +1101,7 @@ def test_markdown_is_made_blocks_in_the_child() -> None:
     assert [(block["type"], block["text"], block["attrs"]) for block in found["blocks"]] == [
         ("heading", "一", {"level": 1}),
         ("paragraph", "<b>正文</b> 😀 代码", {"marks": [{"type": "code", "start": 12, "end": 14}]}),
-        ("code", "ls -l\n", {"raw_code": "ls -l\n", "language": "sh"}),
+        ("code", "ls -l", {"raw_code": "ls -l", "language": "sh"}),  # no line end after it (ADR-068)
     ]
 
 

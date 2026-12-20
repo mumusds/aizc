@@ -2,6 +2,10 @@
 
 Deterministic, no model; run in the parsing child (child.py). In order:
 
+0. Code first (docs/36 section 2, ADR-068; code.py): each code container (a <pre>, a cell classed `code` with no
+   <pre>) is read before anything else reads the page: its language, its lines, the decoration in it and the
+   line-number columns beside it taken out. It gives way to a <pre> of its code alone, which no later step reads into;
+   one with no code goes, and so does a <pre> of line numbers in a highlighter's gutter.
 1. The tree as a browser builds it where html.parser does not: an element a browser closes when the next of its kind
    starts (`<p>a<p>b`, `<li>a<li>b`, a <dt> or <dd> in another, a cell in a cell, a row in a row or a cell; a group of
    rows, a caption or columns in a group, a row or a cell) is moved out of the one it was parsed into, with what follows
@@ -12,35 +16,35 @@ Deterministic, no model; run in the parsing child (child.py). In order:
    (`data-ad`, a class or id that is an advertising token). Each drop is recorded (rule, where, characters of text; no
    text), except tags that hold none of the page's content (SILENT). Content hidden by a style or the `hidden`
    attribute is kept: a page fetched without running its scripts holds its body that way (a WeChat article's, the rest
-   of a "read more"). A form, a header, a footer or an aside is content when it is in the body. In a <pre> nothing is
-   dropped but what holds none of the page's content (SILENT): code is kept as written (D11). Math a page writes as a
-   `math/tex` script is a <math> element in its place, not dropped (unless it is hidden or an advert, or in code); then
-   KaTeX's display math is the <math> in it (none in code). A formula is read whole: what is in it is no block, no part
-   of the body, no text but what it shows.
+   of a "read more"). A form, a header, a footer or an aside is content when it is in the body. In a <pre> (step 0's:
+   its code alone) nothing is dropped but what holds none of the page's content (SILENT): code is kept as step 0 made
+   it (D11). Math a page writes as a `math/tex` script is a <math> element in its place, not dropped (unless it is
+   hidden or an advert, or in code); then KaTeX's display math is the <math> in it (none in code). A formula is read
+   whole: what is in it is no block, no part of the body, no text but what it shows.
 3. The body: the page's <article> with the most text (text outside links only: an <a> with an href; all of the text of
    one in a link; no whitespace of any kind counts) if it holds at least half of the page's, else each <main> or
    role=main the same way, else the element whose paragraphs hold the most text, else (and with no text outside links in
    the page) the whole page; read from outside the outermost list, table, paragraph, quote, code, formula or heading it
    is in,
    and from the nearest block, container or custom element around an inline element (unless the page names it its main).
-4. Its content as blocks, in document order: headings, paragraphs, lists and their items, code (a <pre>, its text as
-   written), tables (each cell's text, whether a header, its spans; a table that lays out the page, not data, is read as
-   containers), math (its TeX when the page gives it, else its text, and the page's MathML), images (where the page says
-   to load them from, with alt and caption; not fetched here), quotes, dividers. A container's text is its own; what
-   follows a nested block in it is a paragraph. A heading's text is headings of its level around what in it is a block
-   but no container (an image, code…); a figure's own caption that is text alone (no block, no mark) is its first own
-   image's, else it is read where it is. An inline element with a mark that holds a block is read as a container, its
-   mark on the text of each block in it (a code block's too, as written); one with none parts no text, nor does one in a
-   list: an item in it is the list's own (a mark on it, if it has one). A custom element (a hyphen in its name) is a
-   container, outside a heading. Whitespace is collapsed as a browser shows it (none before or after a <br>, a line
-   break), a CDATA section is text in XHTML only, and links, code, superscripts, subscripts, deletions and inline math
-   are marks on the text (code-point offsets, the outer first). A short paragraph that asks the reader to follow or scan
-   (PROMO) is kept, folded. Ids are b_1, b_2, … in document order; each block's hash is canonical.block_hash. Past the
-   AST's bounds (a block's text, its children, its depth, the blocks in all) the page is refused, AST_LIMIT_EXCEEDED,
-   never cut short; so is a page whose answer is past what the worker reads (child.SKELETON_MAX outside its strings) or
-   the child may write (child.OUTPUT_MAX): counted from below as its blocks are made (a link's address resolved and
-   counted only then, one by one, each address written once resolved once; a mark around many blocks is on each),
-   refused once past, and checked whole by the child's entry.
+4. Its content as blocks, in document order: headings, paragraphs, lists and their items, code (step 0's, with its
+   language when the page gave one), tables (each cell's text, whether a header, its spans; a table that lays out the
+   page, not data, is read as containers), math (its TeX when the page gives it, else its text, and the page's MathML),
+   images (where the page says to load them from, with alt and caption; not fetched here), quotes, dividers. A
+   container's text is its own; what follows a nested block in it is a paragraph. A heading's text is headings of its
+   level around what in it is a block but no container (an image, code…); a figure's own caption that is text alone (no
+   block, no mark) is its first own image's, else it is read where it is. An inline element with a mark that holds a
+   block is read as a container, its mark on the text of each block in it (a code block's too, as written); one with
+   none parts no text, nor does one in a list: an item in it is the list's own (a mark on it, if it has one). A custom
+   element (a hyphen in its name) is a container, outside a heading. Whitespace is collapsed as a browser shows it (none
+   before or after a <br>, a line break), a CDATA section is text in XHTML only, and links, code, superscripts,
+   subscripts, deletions and inline math are marks on the text (code-point offsets, the outer first). A short paragraph
+   that asks the reader to follow or scan (PROMO) is kept, folded. Ids are b_1, b_2, … in document order; each block's
+   hash is canonical.block_hash. Past the AST's bounds (a block's text, its children, its depth, the blocks in all) the
+   page is refused, AST_LIMIT_EXCEEDED, never cut short; so is a page whose answer is past what the worker reads
+   (child.SKELETON_MAX outside its strings) or the child may write (child.OUTPUT_MAX): counted from below as its blocks
+   are made (a link's address resolved and counted only then, one by one, each address written once resolved once; a
+   mark around many blocks is on each), refused once past, and checked whole by the child's entry.
 """
 
 import ipaddress
@@ -59,6 +63,7 @@ from bs4 import BeautifulSoup
 from bs4.element import CData, NavigableString, PageElement, PreformattedString, Tag
 
 from app.api.schemas import moment_bound
+from app.content import code as code_blocks
 from app.content.canonical import LIMIT, MAX_BLOCKS, Invalid, block_hash, walk
 from app.content.child import OUTPUT_MAX, SKELETON_MAX, outside
 from app.links import FORBIDDEN_HOST, REFERENCE, resolve
@@ -75,7 +80,7 @@ PROMO_MAX = 120  # a paragraph longer than this is no such call, whatever it say
 DROPPED = frozenset({"script", "style", "noscript", "template", "title", "link", "meta", "iframe", "frame", "frameset",
                      "object", "embed", "applet", "video", "audio", "canvas", "svg", "input", "button", "select",
                      "textarea", "nav", "dialog"})  # fmt: skip
-SILENT = frozenset({"script", "style", "template", "title", "link", "meta"})  # none of the page's content
+SILENT = code_blocks.SILENT  # none of the page's content
 HEADINGS = {f"h{n}": n for n in range(1, 7)}
 # A table's parts are containers when the table lays out the page (_laid_out); a table of data is a block of its own.
 CONTAINERS = frozenset({"html", "head", "body", "article", "main", "section", "div", "header", "footer", "aside",
@@ -128,7 +133,6 @@ BLOCK_SKELETON = cast(int, outside(json.dumps({"id": "", "type": "", "text": "",
                                                "origin": {"locator": ""}, "content_hash": ""})))  # fmt: skip
 MARK_SKELETON = cast(int, outside(json.dumps({"type": "", "start": 0, "end": 0})))
 CELL_SKELETON = cast(int, outside(json.dumps({"text": "", "header": False})))
-CODE_LANGUAGE = re.compile(r"(?:language|lang)-([A-Za-z0-9+#.-]{1,30})")
 
 
 def _collapsed(text: str) -> str:
@@ -440,9 +444,7 @@ def _part(tag: Tag, data: Container[int]) -> bool:
     return tag.name in PARTS
 
 
-def _classes(tag: Tag) -> list[str]:
-    classes = tag.get("class")
-    return [str(c) for c in classes] if isinstance(classes, list) else str(classes or "").split()
+_classes = code_blocks.classes
 
 
 def _tokens(tag: Tag) -> set[str]:
@@ -730,7 +732,8 @@ class _Cleaner:
         self.skeleton = self.size = 0  # the answer so far, from below: bytes outside its strings, and in its strings
         self.images: dict[int, dict[str, Any]] = {}  # each <img> read, by id: its block
         self.made: set[int] = set()  # <math> made from a TeX script: no MathML of the page's
-        self.kept: list[Tag] = []  # what they replaced, kept so that no id is reused
+        self.kept: list[PageElement] = []  # what they replaced or code first took out, kept so that no id is reused
+        self.codes: dict[int, tuple[str, str | None, Tag]] = {}  # by step 0's <pre>: its code, language, origin
         # each table of data's rows, what is in no cell, how many rows its cells span
         self.data: dict[int, tuple[list[list[Tag]], list[PageElement], dict[int, int]]] = {}
         self.unread: set[int] = set()  # what a table of data reads as text (a cell, its caption) or leaves out
@@ -811,6 +814,34 @@ class _Cleaner:
                 self.data[id(table)] = rows, stray, downs
                 self.unread.update(id(cell) for row in rows for cell in row)
                 self.unread.update(id(tag) for tag in table.children if isinstance(tag, Tag) and tag.name in ASIDE)
+
+    def code_first(self) -> None:
+        """Step 0 (see the module's docstring)."""
+        for container in code_blocks.containers(self.soup):  # one taken out with another before it changes nothing
+            numbers = code_blocks.column(container)
+            if numbers is not None:
+                self.cut(numbers)
+                continue
+            language = code_blocks.language(container)
+            for tag in [*code_blocks.decorations(container), *code_blocks.columns(container)]:
+                self.cut(tag)
+            text = code_blocks.text(container)
+            for child in [] if container.name == "pre" else list(container.contents):
+                self.cut(child)  # a cell keeps its place in its table; the code is in it
+            if not text:
+                if container.name == "pre":
+                    self.cut(container)
+                continue
+            made = self.soup.new_tag("pre")
+            made.string = text
+            if container.name == "pre":
+                self.replace(container, made)
+            else:
+                container.append(made)
+            self.codes[id(made)] = (text, language, made if container.name == "pre" else container)
+
+    def cut(self, node: PageElement) -> None:
+        self.kept.append(node.extract())
 
     def replace(self, old: Tag, new: Tag) -> None:
         old.replace_with(new)
@@ -1080,17 +1111,14 @@ class _Cleaner:
         return [self.block("list", tag, "", attrs, items)]
 
     def code(self, pre: Tag) -> dict[str, Any]:
-        """A <pre>'s text as written (_pre_text); the language a class on it or its <code> names (`language-x`,
-        `lang-x`)."""
-        raw = _pre_text(pre)
-        attrs: dict[str, Any] = {"raw_code": raw, "marks": _spanning(self.around, raw)}  # on all of it, as written
-        inner = pre.find("code")
-        for tag in (pre, inner) if isinstance(inner, Tag) else (pre,):
-            for token in _classes(tag):
-                found = CODE_LANGUAGE.fullmatch(token)
-                if found and "language" not in attrs:
-                    attrs["language"] = found.group(1).lower()
-        return self.block("code", pre, raw, attrs)
+        """Step 0's code, as it made it (every <pre> left is one of step 0's): its text, raw_code the same, the marks
+        of the inline elements around it on all of it, and its language when the page gave one; where the page had the
+        container."""
+        text, language, origin = self.codes[id(pre)]
+        attrs: dict[str, Any] = {"raw_code": text, "marks": _spanning(self.around, text)}  # on all of it, as written
+        if language:
+            attrs["language"] = language
+        return self.block("code", origin, text, attrs)
 
     def figure(self, figure: Tag) -> list[dict[str, Any]]:
         """A figure's content. Its own captions (not an inner figure's, nor one in another caption or in a heading,
@@ -1276,6 +1304,7 @@ def extract(html: str, url: str, xhtml: bool = False) -> dict[str, Any]:
     _unnest(soup)
     _bounded(soup)  # as a browser builds the page: <p>x<p>y… are not nested
     cleaner = _Cleaner(soup, base)
+    cleaner.code_first()
     cleaner.drop()
     cleaner.formulas()
     cleaner.tables()
