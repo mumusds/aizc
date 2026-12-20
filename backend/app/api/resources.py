@@ -11,10 +11,11 @@ job failed for good: ADR-058, the resource failed) has its latest extract job qu
 read once more under its job's row, and still has to be one to read again: a cancel of its save holds the save's jobs
 while it puts what the save made in the trash, and the worker reads an article in the trash (ADR-058). One whose save
 was cancelled by a caller that may only save (its failed job left as it was) is read again too, with no structure job
-after (ADR-062). A resource whose current version has images still missing, with their addresses (ADR-071), has
-an images job queued (app.imaging), when none of its own is under way: one after the latest it had, so that two
-retries at once queue one. Every other target, and a resource with nothing to fetch, read or archive again, is 409
-invalid_state until the task that serves it (T017 and others).
+after (ADR-062). A resource whose current version has images still missing, with their addresses (ADR-071), not a
+generated article (ADR-070 point 1), has an images job queued (app.imaging) when none of its own and no structure job of
+it is under way: one after the latest it had, so that two retries at once queue one, of the save that latest was of
+(unless cancelled), so that a cancel of the save cancels it too. Every other target, and a resource with nothing to
+fetch, read or archive again, is 409 invalid_state until the task that serves it (T017 and others).
 """
 
 from typing import Annotated, Any
@@ -38,7 +39,7 @@ ENDED_WITHOUT_PAGE = frozenset({"blocked", "failed"})  # a fetch job's ends that
 ENDED_UNREAD = frozenset({"failed"})  # an extract job's end that leaves its resource failed (ADR-058)
 UNDER_WAY = frozenset({"queued", "running", "retry_wait"})  # an images job not ended yet
 RESOURCE = text(
-    """SELECT type, source_artifact_id, current_version_id, deleted_at, library_state FROM resources
+    """SELECT type, source_artifact_id, current_version_id, deleted_at, library_state, source_kind FROM resources
        WHERE workspace_id = :ws AND id = :id"""
 )
 # The resource's latest job of a type, its row locked: none when it never had one, or when the row was cleared after
@@ -53,6 +54,16 @@ LATEST = text(
 # taking it after the job's would wait on each other in turn; a cancel that comes after takes the job queued again.
 SAVE_OF_JOB = text("SELECT state FROM ingestions WHERE workspace_id = :ws AND id = :id")
 DOCUMENT = text("SELECT canonical_ast FROM content_versions WHERE workspace_id = :ws AND id = :id")
+# The resource's latest images job as committed, not locked: the save it is of is taken before it (HOLD_SAVE).
+LATEST_IMAGES = text(
+    """SELECT id, ingestion_id FROM jobs WHERE workspace_id = :ws AND type = 'images' AND payload->>'resource_id' = :id
+       ORDER BY created_at DESC, id DESC LIMIT 1"""
+)
+# A save's row held against a cancel (its FOR UPDATE) until the transaction ends, in the cancel's order: the save
+# first, then its jobs (ADR-071 point 2). A save's own job that takes the row FOR UPDATE (pipeline) waits for this
+# request at most; none of them holds an images job's row as it does.
+HOLD_SAVE = text("SELECT state FROM ingestions WHERE workspace_id = :ws AND id = :id FOR KEY SHARE")
+KEYED = text("SELECT id FROM jobs WHERE workspace_id = :ws AND dedupe_key = :key")
 
 
 def readable(row: Any) -> bool:
@@ -66,24 +77,40 @@ def readable(row: Any) -> bool:
     )
 
 
-def images_left(conn: Connection, ws: Any, row: Any) -> bool:
-    """Whether the resource, not deleted, has a current version with an image still missing that has its address."""
+def images_left(conn: Connection, ws: Any, resource_id: Any, row: Any) -> bool:
+    """Whether the resource, not deleted nor a generated article, has a current version with an image still missing
+    that has its address, and no structure job under way (ADR-071 point 1)."""
     if row.current_version_id is None or row.deleted_at is not None or row.library_state == "deleted":
         return False
+    if row.source_kind == "ai_generated":  # its addresses are the model's: none is fetched for the user (ADR-070)
+        return False
     document = conn.execute(DOCUMENT, {"ws": ws, "id": row.current_version_id}).scalar_one()
-    return next(imaging.missing(document["blocks"]), None) is not None
+    if next(imaging.missing(document["blocks"]), None) is None:
+        return False
+    return conn.execute(imaging.STRUCTURING, {"ws": ws, "id": str(resource_id)}).first() is None
 
 
-def _images(conn: Connection, p: Any, resource_id: Any, version: Any) -> schemas.JobReceipt:
-    """An images job queued after the resource's latest, none of its own under way (ADR-071 point 2)."""
-    job = conn.execute(LATEST, {"ws": p.workspace_id, "type": imaging.IMAGES, "id": str(resource_id)}).one_or_none()
-    still_signed_in(conn, p)
+def _images(conn: Connection, p: Any, resource_id: Any) -> schemas.JobReceipt:
+    """An images job queued after the resource's latest, none of its own under way, of the save that latest was of
+    unless it was cancelled (ADR-071 point 2)."""
+    ws, resource = p.workspace_id, str(resource_id)
+    seen = conn.execute(LATEST_IMAGES, {"ws": ws, "id": resource}).one_or_none()
+    save = None if seen is None else seen.ingestion_id
+    if save is not None and conn.execute(HOLD_SAVE, {"ws": ws, "id": save}).scalar_one() == "cancelled":
+        save = None  # its jobs were cancelled with it; this one is none of its own (ADR-070 point 1)
+    job = conn.execute(LATEST, {"ws": ws, "type": imaging.IMAGES, "id": resource}).one_or_none()
+    still_signed_in(conn, p)  # after the locks it may have waited for, before anything found under them is answered
     if job is not None and job.state in UNDER_WAY:
         raise ApiError("invalid_state")
-    after = "none" if job is None else job.id
-    payload = {"resource_id": str(resource_id), "version_id": str(version)}
-    key = f"{imaging.IMAGES}:{version}:{imaging.STEP}:after:{after}"
-    queued = jobs.enqueue(conn, p.workspace_id, imaging.IMAGES, payload, dedupe_key=key)
+    now = conn.execute(RESOURCE, {"ws": ws, "id": resource_id}).one_or_none()
+    if now is None or not images_left(conn, ws, resource_id, now):
+        raise ApiError("invalid_state")  # a cancel that committed while the save was waited for put it in the trash
+    version = now.current_version_id
+    payload = {"resource_id": resource, "version_id": str(version)}
+    key = f"{imaging.IMAGES}:{version}:{imaging.STEP}:after:{'none' if job is None else job.id}"
+    queued = jobs.enqueue_unless_taken(conn, ws, imaging.IMAGES, payload, dedupe_key=key, ingestion_id=save)
+    if queued is None:  # another retry, or a structure job's end, queued it: that one is answered
+        queued = conn.execute(KEYED, {"ws": ws, "key": key}).scalar_one()
     return schemas.JobReceipt(job_id=queued, status_url=f"/api/v1/jobs/{queued}")
 
 
@@ -109,8 +136,8 @@ def refresh_resource(
         stage, ended = FETCH, ENDED_WITHOUT_PAGE
     elif readable(resource):
         stage, ended = EXTRACT, ENDED_UNREAD
-    elif images_left(conn, p.workspace_id, resource):
-        return _images(conn, p, resource_id, resource.current_version_id)
+    elif images_left(conn, p.workspace_id, resource_id, resource):
+        return _images(conn, p, resource_id)
     else:
         raise ApiError("invalid_state")
     job = conn.execute(LATEST, {"ws": p.workspace_id, "type": stage, "id": str(resource_id)}).one_or_none()
