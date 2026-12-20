@@ -588,14 +588,20 @@ def test_highlighted_tables_with_a_pre_are_no_paragraphs_that_pick_the_body(pre:
             '<pre class="line-numbers">42</pre><pre class="line-numbers"><script type="math/tex">z</script></pre>',
             [("code", "42")],
         ),
+        (
+            '<pre class="line-numbers">42</pre><pre class="line-numbers">43<script type="math/tex">z</script></pre>',
+            [("code", "42"), ("code", "43")],
+        ),
+        ('<pre>x = 1</pre><pre class="line-numbers">1<script type="math/tex">z</script></pre>', [("code", "x = 1")]),
         ('<div class="lineno"><template><math><mn>2</mn></math></template>1</div><pre>x</pre>', [("code", "x")]),
     ],
 )
 def test_a_formula_in_code_or_in_what_no_page_shows_is_none(page: str, found: list[tuple[str, str]]) -> None:
     """T046 review round 5 F03: a TeX script in a <pre> is code's, dropped as a script (ADR-057 point 6), and math in
     a template is not shown: neither makes what holds it a formula. A <pre> of numbers whose script is code's is a
-    column of nothing, not code that takes the code of numbers beside it; numbers with math in a template beside them
-    are the column of the code after them."""
+    column of nothing, not code that takes the code of numbers beside it; with numbers in it, it is still numbers: both
+    read beside the other <pre> of numbers, and the column of the code before it; numbers with math in a template
+    beside them are the column of the code after them."""
     assert [(b["type"], b["text"]) for b in blocks(f"<article>{page}</article>")] == found
 
 
@@ -763,6 +769,15 @@ def test_a_container_with_no_code_takes_no_column(empty: str) -> None:
             [("code", "42"), ("code", "43")],
         ),
         (
+            '<pre class="line-numbers">42</pre>'
+            '<pre class="line-numbers">43<img src="https://blog.example/a.png" alt="图"></pre>',
+            [("code", "42"), ("code", "43")],
+        ),
+        (
+            '<pre>x = 1</pre><pre class="line-numbers">1<img src="https://blog.example/a.png" alt="图"></pre>',
+            [("code", "x = 1")],
+        ),
+        (
             '<table><tr><td class="gutter"><pre>1</pre><img src="t.gif" height="1"></td>'
             '<td class="code"><pre>x = 1</pre></td></tr></table>',
             [("code", "x = 1")],
@@ -774,7 +789,8 @@ def test_an_image_in_code_or_one_cleaning_drops_is_no_content_of_a_column(
 ) -> None:
     """T046 review round 6 F04: what keeps an element from being a column is an image or rule cleaning keeps, not one in
     code (its text is read, ADR-068 point 5) nor a tracking pixel (dropped, ADR-056): the two <pre>s of numbers are
-    both read; the gutter with a pixel in it is still the highlighter's column."""
+    both read, with a pixel or an image kept in the second; a <pre> of numbers with an image in it is the column of the
+    code before it; the gutter with a pixel in it is still the highlighter's column."""
     assert kinds(f"<article><p>前</p>{page}<p>后</p></article>") == [("paragraph", "前"), *found, ("paragraph", "后")]
 
 
