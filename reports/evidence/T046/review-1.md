@@ -253,7 +253,7 @@ Codex（`gpt-6.3-astra`，xhigh，读自 `codex.log`）审第 1 轮的修复（`
 
 **新用例**（`tests/unit/test_content_code.py`）：
 - `test_code_made_already_is_no_column_of_the_code_after_it`（3 个）；
-- `test_only_code_takes_the_columns_beside_it`（3 个；第 2 个在修复以前就通过：它挡的是“自己只写着数字的容器也去掉旁边的东西”，修复以前行号 `<pre>` 轮不到自己）；
+- `test_only_code_takes_the_columns_beside_it`（3 个；第 2 个在修复以前就通过：它挡的是“自己只写着数字的容器也去掉旁边的东西”，修复以前行号 `<pre>` 轮不到自己。第 3 轮订正（R3-F08）：第 2 个挡不住这一条，那个行号 `<pre>` 已被前面的代码认作行号列、本来就轮不到自己；挡住它的是第 3 个，第 3 轮另补了没有第三段代码的一个）；
 - `test_code_no_page_shows_is_none_and_stands_beside_nothing`（4 个）；
 - `test_a_language_that_names_a_decoration_word_is_no_decoration` 加 `brush: copybook`、`brush:copybook`、`brush: lineno; toolbar: false` 三个。
 
@@ -300,4 +300,96 @@ a661269f04b6c9cbe36d6fac591ad4e4578d69d2b1e07bb114085431b07aa883  review-r2.out
 bf1a7ad40c93c3ec8ac6606eeff872099089a810d99178074e2edfc93826cd7a  review-r2/meta.txt
 7344455ebc8852bc0ffc7824d899f95ca3a05c1c4af68b64ad0a162ad9e4d592  review-r2/prompt.md
 530a09c57c0c30d21624e0ec57530c23036dc16c3024b2bfc8dc04c72b9acc5e  review-r2/review.json
+```
+
+## 审核第 3 轮（2026-12-20）
+
+Codex（`gpt-6.3-astra`，xhigh，读自 `codex.log`）审第 2 轮的修复（`3ca2ba58`、`3b89e11c`、`eb2fb64a`）：2 高 5 中 1 低，高、中级合计 7（第 1、2 轮 6、4）。按收敛检查（第 k 轮 ≥ 第 k−1 轮 ≥ 第 k−2 轮才停）还不停：7 ≥ 4，但 4 < 6。八条都成立，先写会失败的用例再修。
+
+| 编号 | 级别 | 问题 | 修复 |
+|---|---|---|---|
+| R3-F01 | 高 | 行号列里的容器（gutter 里的 `<pre>`）也认领旁边的东西：它把 gutter 旁边的数字代码（`<pre class="line-numbers">42</pre>`）认作行号列，自己却只去掉所在的列，那段代码既没读也没去掉，抽取在读块时 `KeyError`，整页失败；`td.code.line-numbers` 时代码读成段落 | 只有照代码读的容器认领：在行号列里的、自己是行号列的都不认领（`code.plan`） |
+| R3-F02 | 高 | 带 `line-numbers` 类、只写着数字的代码（`code` 单元格里的 JSON `42`）一律当行号列，旁边真正的 gutter 不再去掉，读成表格 `1\t42` | 说自己是代码的元素不是行号列：它或它所在的单元格类名为 `code`，或它与它前 4 个显示的元素标了语言（`_coded`） |
+| R3-F03 | 中 | 广告、隐藏元素里的代码越过 `style` 把外面显示着的数字代码认作行号列去掉，随后广告本身也被删，那段代码丢了 | 认领不越过第 2 步要删的元素：容器自己要删就不找，哪一层祖先要删就不找它与更上层的前后（`dropped`，用 `_why_dropped`） |
+| R3-F04 | 中 | `td.code` 里 `<template>` 中的 `<pre>` 让单元格不算容器，模板里的又不算，代码读成带行号的表格 | 单元格里没有“算数的”`<pre>`（`_eligible`：不在公式、不在 `SILENT` 里）就是容器 |
+| R3-F05 | 中 | 找前后元素时跳过所有 `script`，写成 TeX 脚本的公式（清洗后是原处的公式）被越过，公式前的数字代码被公式后的代码去掉 | `formula`（`_tex_script`）不跳过 |
+| R3-F06 | 中 | 装饰排除只认以 `brush:` 开头的类名，`toolbar:false;brush:copybook`、`toolbar:false;brush: copybook` 的代码被当成 `copy` 装饰整段去掉，而语言识别认得它 | 类名用空格连起来，语言标记（`LANGUAGE_CLASS`、`BRUSH`，与 `language()` 同一组）落在哪些类名上，那些就不算装饰 |
+| R3-F07 | 中 | 预判时每个容器都重读旁边那一整列，N 个容器挨着 N 行的列是平方级 | 每个元素是不是行号列，在一次 `plan` 里只判断一次 |
+| R3-F08 | 低 | 第 2 轮记录说 `test_only_code_takes_the_columns_beside_it` 第 2 个用例挡住“只写着数字的容器也去掉旁边的东西”，其实那个行号 `<pre>` 已被前面的代码认领、轮不到自己；`claimed` 的说明漏了“类名含装饰词”这一条件 | 第 2 轮那一行就地注明订正；补上“独立行号 `<pre>` 挨着数字数据表、没有第三段代码”的用例；`_numbers` 与 ADR-068 写明装饰类名的条件 |
+
+提交：`6c7ed651`（ADR-068 第 1、2 条与 docs/29 第五十批）、`2cf970d5`（`code.py`、`extract.py`、`tests/unit/test_content_code.py`）、`6fc36137`（补两组用例）。
+
+**复现。** 新用例对受审代码（`eb2fb64a` 的 `backend/app/content`）跑：
+- `reports/runtime/t046-land/r3-repro/before.out`：22 failed, 118 passed（`2cf970d5` 的用例，修复暂存在 stash）；
+- `reports/runtime/t046-land/r3-repro2/before.out`：28 failed, 121 passed（`6fc36137` 的用例，受审代码检出覆盖修复，跑完从 HEAD 还原）。
+
+`r3-repro/mistaken/` 是一次误跑：修复已提交，stash 没东西可暂存，用例跑在修复后的代码上（149 passed），不是复现，留着备查（见其中 `NOTE.txt`）。
+
+**新用例**（`tests/unit/test_content_code.py`）：
+- `test_code_in_a_column_takes_nothing_beside_it`（3 个，F01）；
+- `test_code_and_columns_in_any_order_are_read`（8 个，每个 64 页：8 种片段任取三个的所有排列，每页都要读得出来，显示着的 `<pre>x</pre>` 一个不少；F01）；
+- `test_code_that_says_it_is_code_takes_its_gutter_whatever_it_says`（2 个）与 `test_code_that_gives_its_language_is_no_column_of_code_beside_it`（6 个，F02）；
+- `test_code_cleaning_drops_takes_no_column_outside_what_it_drops`（3 个，F03，连清洗记录一起核对）与 `test_code_the_page_shows_takes_a_gutter_cleaning_drops`（1 个：只限认领的一方，修复以前也通过）；
+- `test_a_pre_no_page_shows_leaves_a_cell_classed_code_its_code`（2 个，F04；没有模板的那个修复以前也通过，作对照）；
+- `test_math_a_page_writes_as_a_script_stands_between_code_and_a_column`（3 个，F05；普通脚本的那个修复以前也通过）；
+- `test_a_language_that_names_a_decoration_word_is_no_decoration` 加两个、`test_decoration_beside_a_language_label_is_still_decoration`（2 个，修复以前也通过：真正的复制按钮与行号仍去掉；F06）；
+- `test_whether_an_element_is_a_column_is_read_once`（F07：200 个容器挨着 200 行的列，每个元素只判断一次）；
+- `test_only_code_takes_the_columns_beside_it` 加一个（F08）；`test_code_made_already_is_no_column_of_the_code_after_it` 加上不标语言的 3 个（标了语言的代码按 F02 不再是行号列，第 2 轮 F01 的预判只有不标语言时才看得出来）。
+
+**变异与检查。** `MUT=mutants-t046land-r3.py check.sh 6fc36137`：上一轮的 59 个（12 个按修复后的写法改了匹配的文字，去掉的规则不变；第 2 轮 F01 的那个改为轮到时用 `code.plan` 在已改动的页面上重算），加本轮 13 个：
+- 在行号列里的容器也认领（F01）；
+- 说自己是代码的也算行号列；`code` 单元格里的不算说了；标了语言的不算说了；只看它自己、不看里面的元素（F02，4 个）；
+- 越过要删的元素认领；不把 `_why_dropped` 交给 `plan`（F03，2 个）；
+- 模板里的 `<pre>` 也让单元格不算容器（F04）；
+- TeX 脚本也跳过；不把 `_tex_script` 交给 `plan`（F05，2 个）；
+- 语言标记只认类名开头的；类名整个落在标记里才算（F06，2 个）；
+- 每次都重新判断（F07）。
+
+R3-F08 是记录与说明文字，没有变异体。
+
+结果（`check-6fc36137`，每项都在有内存上限的作用域里，没有 OOM，开始与结束时工作区都干净，2026-12-20T09:26–09:57Z）：
+- ruff、ruff format、mypy 通过；
+- 同样范围的用例 3090 个通过（`-W error`）；
+- 变异体 72 个全部以断言失败杀死，每个都跑完 909 个用例。
+
+**审核没有核对的。** Codex 的环境没有 Python 3.12、BeautifulSoup 与 Pydantic，它用标准库的 HTMLParser 与简化的节点树加载第 0 步与抽取的函数做对照（10 条向量、教程页与第 2 轮新断言都符合预期）；`reports/runtime` 在它的读取范围之外。上面的检查在本机跑过。
+
+原始结果的 SHA-256（`reports/runtime/t046-land/r3-hashes.txt`）：
+
+```
+869bbe3e441f418a87b7b87777731204925314b6d9b6068b7ee795fd1fd0aaf4  check-6fc36137/exits.txt
+02eae0eec614f7dd9e5ec647c9e728a9b5668c203cb5bb4f7227070524c44795  check-6fc36137/format.out
+3eca343989f4e9fc9f4c3a322f157cefb4eace42d835f32f7d57262efae4da59  check-6fc36137/format.result
+782b53764620dbfdc09d7e998de2c144129e62090b159de9f828aa92d44420c1  check-6fc36137/head.txt
+882bd4e87e25a8d98e4d1b6f225f750ad082a776747fef84f8ca53a0fd1f7170  check-6fc36137/mutants.log
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-6fc36137/mutants.out
+f8e11dc634731d2ab162d81d3923f3e5140d19f71abeb9fe677e8d07d08c666f  check-6fc36137/mutants.result
+aa3f3fffc890fbcbb1d545ae3b1643de0f1d19181264830ef57f9f7f6e5a2ce4  check-6fc36137/mypy.out
+fffcbf2b0a59782d19888dcf9ff29bdc38dd18e9b873264e68797182aca6fad4  check-6fc36137/mypy.result
+82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18  check-6fc36137/ruff.out
+a2998740ce70d781b07840853047b63df5225e3a4258c7d21bfd13cf3ac27045  check-6fc36137/ruff.result
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-6fc36137/status-after.txt
+eefbcf8e2b67cade4b542dec02d938a9a031c033c35b80a06ba659b8bca3ec5e  check-6fc36137/tests.out
+0c391e11247a271b6ded91b35d819b56a4e2bb084af74dc59754543b1afbff14  check-6fc36137/tests.result
+e8c482356a1f9f42eed9c41ddc954dda4cac42735afb74ac84dfceaed810cc5a  mutants-t046land-r3.py
+95127f11c5ec562b6b22a71cad9a0548a45ef112022bcd3ec3d6cc17e25feef2  r3-repro.sh
+918ac13189f9b1c75a9955cacc5c1f5b4118e39468b5551d720576d1db67f4a5  r3-repro2.sh
+0a5fa4be0f3c929fa71540a2318651ff346224ca122889dae8ab377fdc351f33  r3-repro/before.out
+efb0f29bf9fb32f8f2fb7d70a014b2d0ba217cc7656d08a9b00ef619c579ece3  r3-repro/before.result
+7927b02c3dcea02b6002a99562a6fb5dc7fe4f8783de18906ff585db338ca47d  r3-repro/exits.txt
+ec4734dc01ad097e7304c3caaa8c4e74c7ebfc111859be0fbaf9aceb9456e240  r3-repro/tree.txt
+20e8ac9625e993921ff6e80c0b91d24a4be0502d6aa108328ded63c9511cf120  r3-repro/mistaken/NOTE.txt
+3b3f73e52bc55f095ed4f6b0966e605eebb152c9068b03a8b7e3aded31423b7f  r3-repro/mistaken/before2.out
+bab1d4b85967df6f8f036770d3d58b31f8fac7c2a9d604fcfe954cc6deb56071  r3-repro/mistaken/before2.result
+ff751baa9daa47af27bea099ab2ecb035a0f3eda0e5d86e9784f85fe2946e683  r3-repro/mistaken/tree-before2.txt
+01974ac44d61aa6ee1694c6d789f62a95f6af0a98074017d16da4a1360c01f88  r3-repro2/before.out
+aa3dba5f94fd9b35585f3cb0fe36554e04264941d9dfec9dd29777cc42a14236  r3-repro2/before.result
+765a1f3f11bf4172342e1a2b43b49abfce1059fd8f0a277a91a42c9ca9675d0c  r3-repro2/exits.txt
+bbab76389e1481f48ec75492680900b8f8789a5131cccbb9c9f45ecba5fd1884  r3-repro2/tree-before.txt
+914965d8ca10f1a75ac7803ad7ec9efa0b9f8db53817d7888497ccbddfbcd871  review-r3.out
+70e757634eefd88c75ac05409d6ebab18195052fc7c455778ff64967294e5ead  review-r3.sh
+1d7e8ab210b3913394a1911e88c8e1b8fe4dcad4be2579ce9824f2f190e026c8  review-r3/codex.log
+1319f741e40a421f4c90ec2e576b231555a19841eb69be00da1103fbee44f257  review-r3/meta.txt
+607c93ed43cab6cb0c15c4dbce4079ec9b758fd7015e130846c8fc777ed083e9  review-r3/prompt.md
+4f4866286acdb18cad425d905e5ea891b6568e88a58dfd3b9f384d24cff0be74  review-r3/review.json
 ```
