@@ -579,6 +579,38 @@ def test_a_credential_ended_while_a_first_retry_s_insert_waited_queues_nothing(
     assert len(jobs_of(saver)) == (1 if other == "commits" else 0)
 
 
+def test_a_first_retry_whose_insert_waited_for_a_transaction_with_its_key_answers_that_job_once_it_commits(
+    saver: Saver, site: Site, run: Callable[..., None]
+) -> None:
+    """Review round 8, the survivor of its mutant run: a first retry (no images job: an administrator cancelled the
+    structure job) whose insert waits for another transaction that has a job with its key and takes no turn (as review
+    round 2 F01's test has it), which then commits: past KEYED, the insert finds the key taken, and the job with it is
+    answered (202, that job; nothing else queued). Since round 8 another retry that committed as this one waited for
+    its turn is answered at KEYED, before the insert."""
+    url = saved(saver, site, run, "/p.png", structured=False)
+    ((structure, *_),) = structure_jobs(saver)
+    admin_job(saver, structure, "cancel")
+    made, _, version, *_ = resource(saver, url)
+    assert jobs_of(saver) == []
+    key = f"{imaging.IMAGES}:{version}:{imaging.STEP}:after:none"
+    payload = json.dumps({"resource_id": str(made), "version_id": str(version)})
+    with saver.db.admin() as holder:
+        holder.autocommit = False
+        inserted = holder.execute(
+            "INSERT INTO jobs(workspace_id, type, payload, dedupe_key) VALUES (%s, 'images', %s::jsonb, %s)"
+            " RETURNING id",
+            (saver.account.workspace_id, payload, key),
+        ).fetchone()
+        assert inserted is not None
+        other = inserted[0]
+        (asked,) = held(saver, holder, [lambda: refresh(saver, made)])
+        holder.commit()
+    answer = asked.finish()
+    assert code(answer) == (202, "")
+    assert answer.json()["job_id"] == str(other)
+    assert [(job, state, kept) for job, state, _, kept in jobs_of(saver)] == [(other, "queued", key)]
+
+
 def test_an_administrator_s_retry_of_the_structure_job_waits_for_a_retry_that_holds_its_locks(
     saver: Saver, site: Site, run: Callable[..., None], live_app: FastAPI
 ) -> None:
