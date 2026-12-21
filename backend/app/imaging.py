@@ -96,9 +96,11 @@ LATEST = text(
 # Locked before the resource and held to the commit, the resource's structure jobs that are, or may be again, under
 # way (an administrator retries a failed one): a retry waits for the write-back, or the write-back for the retry, and
 # STRUCTURING, read after the resource's lock, sees them as they are then (review round 2 F04). After the save's row,
-# as a structure job's write-back takes them (structuring.LOCK_SAVE, then its job's row).
+# as a structure job's write-back takes them (structuring.LOCK_SAVE, then its job's row). Their states as locked: one
+# under way (not failed) ends the write-back there, before the resource is waited for, so its heartbeat's renewal and
+# its write-back do not wait for the resource's other holders (review round 6 F01).
 LOCK_STRUCTURING = text(
-    """SELECT 1 FROM jobs WHERE workspace_id = :ws AND type = 'structure' AND payload->>'resource_id' = :id
+    """SELECT state FROM jobs WHERE workspace_id = :ws AND type = 'structure' AND payload->>'resource_id' = :id
          AND state IN ('queued', 'running', 'retry_wait', 'blocked', 'failed') ORDER BY id FOR SHARE"""
 )
 SAVE_STATE = text("SELECT state FROM ingestions WHERE workspace_id = :ws AND id = :id")
@@ -244,34 +246,44 @@ def _counted(engine: Engine, job: jobs.Claimed, end: float, lost: threading.Even
     before the commit, a lock got at once included (review round 3 F02). The seconds left as it commits; None, nothing
     counted, when one wait outlasts them (review round 1 F09: a lock not got, or the statement cancelled once its
     bound is past) or none is left; LeaseLost, nothing counted, when the lease is gone. A statement cancelled before
-    its bound is past (not by it) is raised."""
+    its bound is past (not by it) is raised: told by when its error came back, before the rollback and the
+    connection's return (review round 6 F02: told after them, a slow rollback took an operator's cancel for the
+    bound's). One whose error comes back within the reply's way back after the bound is taken as the bound's: the
+    error says no more (57014 either way; its message is in the server's language)."""
     row = {"ws": job.workspace_id, "id": job.id}
     bound = math.inf  # when the statement under way may be cancelled by its bound (time.monotonic())
+    failed = math.inf  # when a statement's error came back, before the rollback (time.monotonic())
     try:
         with engine.begin() as conn:
-            _scope(conn, job.workspace_id)
-            # the UTC month's count (review round 1 F10), then the job's row
-            for statement, params in ((fetching.COUNT, {"ws": job.workspace_id}), (fetching.LOCK_JOB, row)):
-                now = time.monotonic()
-                left = end - now  # as this statement's bound is set
+            try:
+                _scope(conn, job.workspace_id)
+                # the UTC month's count (review round 1 F10), then the job's row
+                for statement, params in ((fetching.COUNT, {"ws": job.workspace_id}), (fetching.LOCK_JOB, row)):
+                    now = time.monotonic()
+                    left = end - now  # as this statement's bound is set
+                    if left <= 0:
+                        raise _Late
+                    ms = max(1, int(left * 1000))
+                    bound = now + ms / 1000  # it begins after `now`: its bound cancels it after this, never before
+                    conn.execute(BOUND, {"left": f"{ms}ms"})
+                    if end - time.monotonic() <= 0:  # as the statement begins: setting the bound took the rest
+                        raise _Late
+                    conn.execute(statement, params)
+                if conn.execute(jobs.STILL_HELD, row | {"token": job.lease_token}).one_or_none() is None:
+                    raise jobs.LeaseLost  # the transaction rolled back as it leaves
+                if lost.is_set():
+                    raise jobs.LeaseLost
+                left = end - time.monotonic()  # as it commits
                 if left <= 0:
                     raise _Late
-                ms = max(1, int(left * 1000))
-                bound = now + ms / 1000  # it begins after `now`: its bound cancels it after this, never before
-                conn.execute(BOUND, {"left": f"{ms}ms"})
-                if end - time.monotonic() <= 0:  # as the statement begins: setting the bound took the rest
-                    raise _Late
-                conn.execute(statement, params)
-            if conn.execute(jobs.STILL_HELD, row | {"token": job.lease_token}).one_or_none() is None or lost.is_set():
-                raise jobs.LeaseLost  # the transaction rolled back as it leaves
-            left = end - time.monotonic()  # as it commits
-            if left <= 0:
-                raise _Late
+            except OperationalError:
+                failed = time.monotonic()  # as the error came back, not once the rollback is done (review round 6 F02)
+                raise
     except _Late:
         return None
     except OperationalError as error:
         state = getattr(error.orig, "sqlstate", None)
-        if state == jobs.LOCK_NOT_AVAILABLE or (state == QUERY_CANCELED and time.monotonic() >= bound):
+        if state == jobs.LOCK_NOT_AVAILABLE or (state == QUERY_CANCELED and failed >= bound):
             return None
         raise
     return left
@@ -342,7 +354,9 @@ def _kept(
     ws = job.workspace_id
 
     def write(w: jobs.Writes) -> None:
-        w.execute(LOCK_STRUCTURING, {"ws": ws, "id": str(resource)})  # held to the commit, read after the resource's
+        locked = w.execute(LOCK_STRUCTURING, {"ws": ws, "id": str(resource)}).scalars().all()  # held to the commit
+        if any(state != "failed" for state in locked):
+            return  # one under way: its end queues the images again (point 1); none of its rows held while waiting
         current = w.execute(LOCK_RESOURCE, {"ws": ws, "id": resource}).scalar_one_or_none()
         _still_held(w, job, lost)
         if current is None or w.execute(STRUCTURING, {"ws": ws, "id": str(resource)}).first() is not None:
