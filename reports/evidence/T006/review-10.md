@@ -492,3 +492,74 @@ b2c15ce57024d5006491d6610a879f7ada29a69bc36b24d01bdb454902c444d8  check-c4502ae4
 8fb745a5c20e0c0b041b3edbd2bc17248ec41e36c6ee1fc126c8a3248dd001a4  ../queue-s9/11-sd8-s10-r4s.sh.done
 31623e1782ae478a4773d356815caec876514a17bd64766fed515d4427f9ccf3  ../queue-s9/11-sd8-s10-r4s.log
 ```
+## 移植分支的审核：第 5 轮（2026-12-21）
+
+`reports/runtime/t006s10-land/review-r5.sh 673c5bf7`，基线 `5e969ac0`，模型 gpt-6.3-astra（推理 xhigh，取自 codex.log）。原始结果在 `reports/runtime/t006s10-land/review-r5/`（工作树里的 `codex-review-20261221T084857Z-r5.eXYXHN/` 原样复制）。结论 changes_requested：0 高 3 中 1 低（高、中合计 3，前四轮 5、3、3、2；按停审规则 3 ≥ 2 ≥ 3 不成立，继续），1 条跟进。四条都成立，各自先对照代码核实：
+
+| 编号 | 级别 | 问题 | 修复 |
+|---|---|---|---|
+| F01 | 中 | 还没有图片任务时（管理员取消了结构任务），两次首次重试没有任务的行可锁、不互等。一次锁住以后找（`FOUND`）没找到；再读资源以前，另一个会话的重试排了任务、提交，那个任务运行完、归档了剩下的图片。这一次再读资源时已经没有要取的，回 409，走不到插入冲突以后按键读出的那一步。按 ADR-071 第 2 条，同时来的两次应回同一个 202 回执 | 再读资源时不再满足第 1 条，先再找一次接在同一个任务后面的任务（`FOUND`），有就回它；没有才回 409。ADR-071 第 2 条照此改 |
+| F02 | 中 | `FOUND` 认定接在最新任务后面的任务都是这次读过以后排的，这依赖建立时间沿着这条链递增。只有重试的路径（`_images`）做 `LATER`，结构任务结束时排的（`imaging.queue`）用建立时间的默认值（事务开始的时间）。数据库的时钟回拨以后，它排的任务建立时间早于它接在后面的那个，那个一直是“最新的”，以后的重试都按键找到这个已经结束的任务、回它，再也不排 | `LATER` 从 `resources.py` 移到 `imaging.py`，`imaging.queue` 排出任务以后也做一次：建立时间不晚于已有最新的一个时，改为那个之后一微秒。还没有部署，没有已经颠倒的数据要处理。ADR-071 第 2 条照此改（原先说结构任务结束时排的不会颠倒，只对事务开始的先后成立） |
+| F03 | 中 | 第 4 轮 F01 的用例在撤销以后才把图片任务改成失败：撤销若错把失败的图片任务也撤销了，用例照样通过。用例也只试了管理员把两个任务一起重试，防不住“只在结构任务排队时才看图片任务所属存入”的写法 | 辅助函数可以在撤销以前把图片任务改成失败，撤销以后直接核对两者都是失败、属于那个存入。用例按管理员只重试图片任务、连同结构任务一起重试两种参数化，运行完核对图片任务只有一个、请求次数、版本与修订号 |
+| F04 | 低 | ADR-071 代价与第 4 轮记录说两次读之间换了当前版本就各排一个，太绝对：另一次的任务在这次找以前已经提交的，这次按键的最后一段（`after:none`）就会回它；只有两次都在对方的任务可见以前找过，才各排一个。这也与第 3 条“同一份资源一次只有一个”矛盾 | ADR-071 代价、第 3 条、docs/29 改正，分开两种时序；两种都补用例，第二种再加一次在两次以前读的重试，核对它回最早的那个（`FOUND` 的顺序） |
+
+**跟进项**（与第 4 轮同一件事）：基线的图片写回先锁资源再锁任务，撤销先锁任务再锁资源。第九片移植分支已改了这个顺序，本分支移到它上面以后重新核对。
+
+**修复的提交**：`19ad4a4d`（ADR-071 第 2、3 条与代价、验收、影响到的文件，docs/29“审核第 5 轮补”，MANIFEST），`2fb17603`（`backend/app/api/resources.py`、`backend/app/imaging.py`、`tests/security/test_images_retry.py`）。
+
+**新用例与改写的用例**（`tests/security/test_images_retry.py`）：
+- `test_a_first_retry_that_found_nothing_answers_another_s_job_that_ran_meanwhile`（F01）：第一次在 `FOUND` 以后暂停；另一个会话的重试排了任务、提交，worker 运行它，图片归档；第一次接着做，两次都是 202、同一个回执，只排一个。
+- `test_an_images_job_a_structure_job_s_end_queues_after_one_set_later_is_made_the_latest`（F02）：最新的图片任务建立时间改到一小时以后（像时钟回拨）；像结构任务的写回那样调用 `imaging.queue`，排出的任务接在它后面、建立时间也在它后面；运行完以后重试，接在这个任务后面再排一个。
+- `test_an_administrator_s_retry_of_a_cancelled_save_s_images_job_fetches_nothing`（2 个，F03）：原来的用例改名、参数化，图片任务在撤销以前失败；`alone` 时结构任务一直是失败。
+- `test_a_first_retry_that_read_before_another_version_answers_the_job_of_one_that_read_after`（F04 第一种时序）。
+- `test_two_first_retries_past_their_finds_queue_two_and_one_that_read_before_both_answers_the_earliest`（F04 第二种时序）：两个任务，先提交的那个建立时间在前；第三次回它。
+
+**复现**（`reports/runtime/t006s10-land/r5-repro.sh 2fb17603`，串行队列 `11-sh-s10-r5`）：`backend/app/api/resources.py` 与 `backend/app/imaging.py` 取 ADR 提交 `19ad4a4d` 的（修复以前的代码），跑本轮的 6 个新用例：2 个失败，都是断言失败（`r5-repro/before.out`）：
+- F01：先来的一次回 409，`assert [409, 202] == [202, 202]`；
+- F02：运行完以后的重试回了那个结束了的任务，没有接在它后面再排（排出的任务的键以 `:after:none` 结尾，`endswith(':after:<那个任务>')` 为假）。
+
+F03 的 2 个、F04 的 2 个修复以前就通过：F03 只改用例（用例的缺口，由下面 `R5-F03` 的变异体证明），F04 改的是说法，两种时序在修复以前就照新的说法运行（用例守住它，`R5-F04` 的变异体证明）。跑完还原，工作树干净。修复以后，改动过的三个用例文件（`test_images_retry.py`、`test_images_job.py`、`test_refresh_api.py`）170 个通过（`r5-after/`）。
+
+**检查**（`check-r1.sh 2fb17603`，`MUT=mutants-t006s10land-r5.py`，2026-12-21T09:38Z–10:32Z，`check-2fb17603/`）：ruff、ruff format、mypy 通过；全部用例 3110 个通过；变异体 48 个都被断言杀死，每个都跑满未变异时的 50 个用例，跑完工作树干净。48 个是第 4 轮的 44 个（4 个按本轮的写法改了匹配的文字：`LATER` 移到 `imaging.py`，`FOUND` 读两次，去掉的规则不变）加本轮 4 个：第二次不再找接在同一个任务后面的任务（F01）；结构任务结束时排的图片任务不改成最新的（F02）；撤销了的存入的图片任务只在结构任务进行中时才什么也不做（F03）；接在同一个任务后面的几个回最晚的（F04）。
+
+**审核没有核对的。** Codex 按只读限制没有跑用例；F02 的时序是它照 SQL 推出来的，没有复现（这里的用例用改建立时间代替时钟回拨）；`reports/runtime` 在它的读取范围之外。
+
+原始结果的 SHA-256（`reports/runtime/t006s10-land/r5-hashes.txt`）：
+
+```
+88cb276847a0d9ffc5896ffdd0352ce5ce6d0d9fdda75f29a47ac153d6725daa  review-r5/codex-review-20261221T084857Z-r5.eXYXHN/codex.log
+1aae827b62f26b9cb6de07aed1639215fb867bfc8d34a7ca55c096cf9f86cc05  review-r5/codex-review-20261221T084857Z-r5.eXYXHN/meta.txt
+4dc3df73bc0fa7fdfa49799c9537afebdff93df50ad1980a488e1d386e198f48  review-r5/codex-review-20261221T084857Z-r5.eXYXHN/prompt.md
+ffa1b074b116092fdc7874809e1f062afcffee998b4228a8a3e8b2b845bd9f9f  review-r5/codex-review-20261221T084857Z-r5.eXYXHN/review.json
+61421c7a8cdc5670d20cc436c4e06e8d24978330a78885107faa61dd361aff62  review-r5.out
+6afb43065982cc76e11db470a23a33e4b34853988becedde0a7b4f0d3096ab06  review-r5.sh
+5a8abe42969e2da2115c65d2ace77caf7ca0278401f6a4c50e016c9061568628  r5-job.sh
+af6d874defdfb2d5f40c737af25f34e4b3c10ddfc8aff1afff03bbe3583a97a2  r5-repro.sh
+7b88ece7501ce10a326074682b0e2e85bcec4a10f052428b9fea5f8e4706b017  r5-repro.log
+e9b53b292182afe23e7af34ef0713283550d9319f5301457c2ceeb4abc7cebce  r5-repro/before.out
+337f166fc93b15271b2ecca675accb1849419e009d0f57ce7c5d0b011a1a28cc  r5-repro/before.result
+3488d56a88dcc3ea92e5554799deef62212d3b30195da2354cb8c8e12c5e351b  r5-repro/exits.txt
+a05c0f200bdf2b2ce991e962c8689cdfb2ae58c3a847d81624f9dbbd4e93a78f  r5-repro/tree.txt
+10a12f0be8578c5bedb75c04f9c5c9957276da942729225080a77ded8171583b  r5-after/after.out
+e65e02443a1c913b758ff833d34088b43f4e0bcfc8b2815e05ffcade17b8df51  r5-after/after.result
+3dc374404519448a57aa1c77c16f3df18b521be43ab91793dd1a37a830c24c7e  r5-after/exits.txt
+0193b8e80be69c0b9eb023092805a6a729b3b34d72533264d1aa52a74a77d51e  mutants-t006s10land-r5.py
+179b6abdb9182e50280c79e15b9734e6bff5b04d253a85e14fa26ca7b1414f8f  check-r1.sh
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-2fb17603.log
+6fde313e547c97693854bbde57437b3265cc29d88eb312066ab342ff0f32c9b0  check-2fb17603/exits.txt
+1e2a3e2494e870c6c9673511106baaea0670f3f2754bba81ff924dc4a504d597  check-2fb17603/format.out
+d96ee173d801b0a6a6d55fcb7286351e2096c6648fa02121d90a16bc03290910  check-2fb17603/format.result
+f7eeac4306ef89f03e11a769f51ee5cd7a2803a6de7ba633fac93af5d3a24cb9  check-2fb17603/head.txt
+f6faa78b2dceb8540c6fd3e7b7fe7649c7254351764b3a0ad94b1057976c500f  check-2fb17603/mutants.log
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-2fb17603/mutants.out
+a7bc926c29176d317fab7e74b866423a639a27de9fdbe8ba13cebf87170100b0  check-2fb17603/mutants.result
+610c3f8aec7dd5bdcb599052a5d122d72c10c912cff4f281c3166f8dc0e3ff46  check-2fb17603/mypy.out
+616789c792e79e4530cfc478493541fdff7ab66e79c77f19bb2860cd665a5134  check-2fb17603/mypy.result
+82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18  check-2fb17603/ruff.out
+be189be1979952c286212bc3d68422f0bf99349acf50bc3a85370722708fc3bc  check-2fb17603/ruff.result
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-2fb17603/status-after.txt
+5104ffcb075ddb6c9638f0b98b956e4bb890bb9ffde3a322dfc29acb23496eb4  check-2fb17603/tests.out
+d6b6862b32a5ba9d3bd5370ec856e6b06dd611124f21a955c0ab57677301e2fa  check-2fb17603/tests.result
+0a54ad1e961a486439d3a85264be1a74358fd285e8a6f9b03ad6a5bd91a139e9  ../queue-s9/11-sh-s10-r5.sh.done
+d2cb661dabfb4219f3223f58eeee40413db34580551a8c082d1f328367c73a20  ../queue-s9/11-sh-s10-r5.log
+```
