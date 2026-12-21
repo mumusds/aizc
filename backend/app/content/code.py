@@ -70,16 +70,16 @@ def _shown(container: Tag) -> Iterator[Tag]:
             stack.extend(child for child in reversed(tag.contents) if isinstance(child, Tag))
 
 
-def _strings(tag: Tag) -> Iterator[str]:
+def _strings(tag: Tag, *, skip: str = "") -> Iterator[str]:
     """`tag`'s text as written, in order: its strings, a <br> a line break; not what no page shows (SILENT), comments,
-    CDATA or declarations."""
+    CDATA or declarations; nor what is in an element named `skip` in it (an item's items)."""
     stack: list[PageElement] = list(reversed(tag.contents))
     while stack:
         node = stack.pop()
         if isinstance(node, Tag):
             if node.name == "br":
                 yield "\n"
-            elif node.name not in SILENT:
+            elif node.name not in SILENT and node.name != skip:
                 stack.extend(reversed(node.contents))
         elif isinstance(node, NavigableString) and not isinstance(node, PreformattedString):
             yield str(node)
@@ -107,11 +107,12 @@ def _coded(tag: Tag) -> bool:
 
 
 def _holds_code(tag: Tag) -> bool:
-    """Whether `tag` holds code: a <pre> or a cell in it that says it is code (_coded). What holds code is no
-    line-number column (review round 5 F01: what wraps the code in its cell; round 6 F02: a row of numbers with a code
-    cell in it); a column of line numbers in a cell classed code, beside its code and not around it, still is one
-    (round 6 F05: round 5 took every element in such a cell for code)."""
-    return any(_coded(found) for found in tag.find_all(["pre", "td", "th"]))
+    """Whether `tag` holds code: a <pre> or a cell in it the page shows (_shown: none in what holds none of its
+    content, a template's, review round 7 F02) that says it is code (_coded). What holds code is no line-number column
+    (review round 5 F01: what wraps the code in its cell; round 6 F02: a row of numbers with a code cell in it); a
+    column of line numbers in a cell classed code, beside its code and not around it, still is one (round 6 F05: round
+    5 took every element in such a cell for code)."""
+    return any(_coded(found) for found in _shown(tag) if found.name in ("pre", "td", "th"))
 
 
 def _numbers(tag: Tag) -> bool:
@@ -136,24 +137,38 @@ def _eligible(found: Tag) -> bool:
 def containers(root: Tag) -> list[Tag]:
     """Where code is, in document order (section 3.1): each <pre>, and each cell classed `code` with no such <pre> in
     it (a table that highlights without one; a <pre> in a template is none: review round 3 F04); only a page's
-    (_eligible)."""
-    return [
-        found
-        for found in root.find_all(["pre", "td"])
-        if (found.name == "pre" or ("code" in classes(found) and not any(map(_eligible, found.find_all("pre")))))
-        and _eligible(found)
+    (_eligible), and none in another (ADR-068 point 1: what is in one is its code or its decoration; review round 7
+    F01, a decorative <pre> in a <pre> took a column the outer one does not, and the page failed)."""
+    found = [
+        tag
+        for tag in root.find_all(["pre", "td"])
+        if (tag.name == "pre" or ("code" in classes(tag) and not any(map(_eligible, tag.find_all("pre")))))
+        and _eligible(tag)
     ]
+    ids = {id(tag) for tag in found}
+    return [tag for tag in found if not any(id(parent) in ids for parent in tag.parents)]
 
 
 def _says(container: Tag) -> bool:
-    """Whether code is left in `container` once its decoration is out: a string of it that is not all whitespace (none
-    in what no page shows, SILENT, nor in its decorations)."""
+    """Whether code is left in `container` once its decoration is out: in what text() reads of it (its <code>s, its
+    lines, its items or all of it, as text() picks them once the decoration is out: review round 7 F04, a label beside
+    an empty line was no code, yet took the code beside it), a string that is not all whitespace (none in what no page
+    shows, SILENT, nor in its decorations)."""
     out = {id(tag) for tag in decorations(container)}
-    stack: list[PageElement] = list(reversed(container.contents))
+
+    def kept(tag: Tag) -> bool:
+        return id(tag) not in out and not any(id(above) in out for above in _between(tag, container))
+
+    codes = [tag for tag in container.find_all("code", recursive=False) if id(tag) not in out]
+    lined = [tag for tag in _top_lines(container) if kept(tag)]
+    items = [tag for tag in _items(container) if kept(tag)]
+    read = codes if len(codes) > 1 else lined or items or [container]
+    skip = "li" if read is items else ""  # an item's own text, as _item reads it: each string once
+    stack: list[PageElement] = [child for tag in reversed(read) for child in reversed(tag.contents)]
     while stack:
         node = stack.pop()
         if isinstance(node, Tag):
-            if id(node) not in out and node.name not in SILENT:
+            if id(node) not in out and node.name not in SILENT and node.name != skip:
                 stack.extend(reversed(node.contents))
         elif isinstance(node, NavigableString) and not isinstance(node, PreformattedString) and node.strip():
             return True
@@ -177,10 +192,11 @@ def plan(root: Tag, dropped: Callable[[Tag], bool], formula: Callable[[Tag], boo
       and takes none; the column it is in, or the columns beside it, are looked for no further up than an ancestor
       cleaning drops (review round 3 F03, round 4 F02: a hidden <pre> took the text around it as its column).
     - What holds none of a page's content (SILENT) is not beside anything, but for a `formula` (math a page writes as a
-      TeX script, which cleaning makes a formula in its place: review round 3 F05). A formula, or an element with one
-      in it the page shows (a TeX script, MathML), is no column (round 4 F03); one in a <pre> (cleaning drops a script
-      there as a script, ADR-057 point 6) or in what holds none of a page's content is none (round 5 F03: a <pre> of
-      numbers whose script is code's took the code beside it).
+      TeX script, which cleaning makes a formula in its place, one it does not drop: review round 3 F05). A formula,
+      or an element with one in it the page shows (a TeX script, MathML), is no column (round 4 F03); one in a <pre>
+      (cleaning drops a script there as a script, ADR-057 point 6), in what holds none of a page's content, or one
+      cleaning drops is none (round 5 F03: a <pre> of numbers whose script is code's took the code beside it; round 7
+      F05: a hidden TeX script kept a gutter from being a column, and the gutter's code took the code beside it).
     Whether an element is a column is read once, whatever asks (review round 3 F07: a column beside many containers
     was read whole for each)."""
     told: dict[int, bool] = {}
@@ -206,7 +222,11 @@ def plan(root: Tag, dropped: Callable[[Tag], bool], formula: Callable[[Tag], boo
         stack = [tag]
         while stack:
             found = stack.pop()
-            if found.name == "math" or formula(found):
+            if formula(found):  # a TeX script cleaning makes a formula of: not one it drops, hidden or an advert
+                return True
+            if dropped(found):
+                continue  # nor what is in what cleaning drops, a hidden <math> too (review round 7 F05)
+            if found.name == "math":
                 return True
             if found.name != "pre" and found.name not in SILENT:
                 stack.extend(child for child in found.contents if isinstance(child, Tag))
@@ -314,20 +334,32 @@ def _between(tag: Tag, container: Tag) -> Iterator[Tag]:
         yield above
 
 
+def _items(container: Tag) -> list[Tag]:
+    """The <li>s of `container` the page shows, in document order."""
+    return [tag for tag in _shown(container) if tag.name == "li"]
+
+
+def _item(tag: Tag) -> str:
+    """An item's line: its text as written but for the items in it, each a line of its own (review round 7 F06: each
+    item's text, those in it too, was read again for every item around it, the code many times the page's length;
+    the reference reads them so)."""
+    return "".join(_strings(tag, skip="li")).rstrip("\n")
+
+
 def text(container: Tag) -> str:
     """The code, decoration already taken out (section 3.3, then 3.4): a line for each <code> right in the container
-    when there are several (WeChat), else for each outermost element a LINES class names, else for each <li>, else
-    its text as written; then no-break spaces as spaces, any line ending as a line feed, no blank lines before the code
-    and no space after it. Indentation and blank lines within are kept."""
+    when there are several (WeChat), else for each outermost element a LINES class names, else for each <li>, its own
+    text (_item), else its text as written; then no-break spaces as spaces, any line ending as a line feed, no blank
+    lines before the code and no space after it. Indentation and blank lines within are kept."""
     codes = container.find_all("code", recursive=False)
     lined = _top_lines(container)
-    items = [tag for tag in _shown(container) if tag.name == "li"]
+    items = _items(container)
     if len(codes) > 1:
         lines = [_line(tag) for tag in codes]
     elif lined:
         lines = [_line(tag) for tag in lined]
     elif items:
-        lines = [_line(tag) for tag in items]
+        lines = [_item(tag) for tag in items]
     else:
         lines = [_line(container)]
     code = "\n".join(lines).replace("\xa0", " ").replace("\r\n", "\n").replace("\r", "\n")

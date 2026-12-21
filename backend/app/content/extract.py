@@ -10,8 +10,9 @@ Deterministic, no model; run in the parsing child (child.py). In order:
    its language, its lines, the decoration in it and those columns taken out. It gives way to a <pre> of its code
    alone, with the page's attributes (one hidden or marked as advertising is dropped in step 2), which no later step
    reads into; one with no code to an empty <pre>, no block, that parts the text around it as the page's did (a cell
-   with no code is left empty); a <pre> of line numbers in a highlighter's gutter goes. The <pre> put in a cell is
-   none of the page's paragraphs (step 3).
+   with no code is left empty); a <pre> of line numbers in a highlighter's gutter goes. A <pre> put in a cell classed
+   `code` is none of the page's paragraphs (step 3), but one in the place of the page's own <pre> in a table of data,
+   which is one as the page's was (T046 review round 6 F01; round 7 F03: one made for a cell of text took the body).
 1. The tree as a browser builds it where html.parser does not: an element a browser closes when the next of its kind
    starts (`<p>a<p>b`, `<li>a<li>b`, a <dt> or <dd> in another, a cell in a cell, a row in a row or a cell; a group of
    rows, a caption or columns in a group, a row or a cell) is moved out of the one it was parsed into, with what follows
@@ -518,7 +519,7 @@ def _score(tag: Tag, read: dict[int, int]) -> int:
     return count
 
 
-def _root(soup: BeautifulSoup, data: Container[int], made: Container[int] = ()) -> Tag:
+def _root(soup: BeautifulSoup, data: Container[int], made: Container[int] = (), pres: Container[int] = ()) -> Tag:
     """Step 3 (see the module's docstring): the part found, read whole from outside the outermost list, table,
     paragraph, quote, code or heading it is in, through any wrapper (an article in a quote, a main that is a <pre>, a
     quote in a <div> in a heading); an inline element (a span around paragraphs) read whole from the block or container
@@ -527,7 +528,7 @@ def _root(soup: BeautifulSoup, data: Container[int], made: Container[int] = ()) 
     a formula, read whole from its block as any formula is (ADR-057; landing review R1 F02)."""
     whole = soup  # the whole page, outside its <body> too, as its candidates are found in it (a browser moves what
     # follows </body> into the body)
-    found = _found(soup, whole, made, data)
+    found = _found(soup, whole, made, data, pres)
     if _flows(found) and found.name != "math" and found.get("role") == "main" and found.find_parent("pre") is None:
         return found
     outer: Tag | None = None
@@ -542,11 +543,15 @@ def _root(soup: BeautifulSoup, data: Container[int], made: Container[int] = ()) 
     return root if isinstance(root, Tag) and not isinstance(root, BeautifulSoup) else whole
 
 
-def _found(soup: BeautifulSoup, whole: Tag, made: Container[int] = (), data: Container[int] = ()) -> Tag:
+def _found(
+    soup: BeautifulSoup, whole: Tag, made: Container[int] = (), data: Container[int] = (), pres: Container[int] = ()
+) -> Tag:
     """The part of the page with the most of its text (step 3); `made`: <pre>s step 0 put in cells classed code, none
     of the page's paragraphs where their table lays out the page (review round 1 F02 and round 5 F02: a cell of code
-    would be the body, and the rest of the page lost); in a table of data (`data`) they are, as any <pre>: the table is
-    read whole from outside it (_part; review round 6 F01: else a note beside the table was the body)."""
+    would be the body, and the rest of the page lost); those in the place of the page's <pre> (`pres`) in a table of
+    data (`data`) are, as the page's was: the table is read whole from outside it (_part; review round 6 F01: else a
+    note beside the table was the body); one made for a cell of text is not, as its text was not (round 7 F03: a code
+    cell of a table of data outweighed the page's paragraphs, and the body was the table alone)."""
     read: dict[int, int] = {}
     half = _score(whole, read) / 2
     if not half:
@@ -568,7 +573,7 @@ def _found(soup: BeautifulSoup, whole: Tag, made: Container[int] = (), data: Con
     scores: dict[int, tuple[float, Tag]] = {}
 
     def counted(tag: Tag) -> bool:
-        table = tag.find_parent("table") if id(tag) in made else None
+        table = tag.find_parent("table") if id(tag) in pres else None
         return id(tag) not in made or (table is not None and id(table) in data)
 
     for paragraph in (tag for tag in found(["p", "pre", "li"]) if counted(tag)):
@@ -754,7 +759,8 @@ class _Cleaner:
         self.made: set[int] = set()  # <math> made from a TeX script: no MathML of the page's
         self.kept: list[PageElement] = []  # what they replaced or code first took out, kept so that no id is reused
         self.codes: dict[int, tuple[str, str | None, Tag]] = {}  # by step 0's <pre>: its code, language, origin
-        self.cells: set[int] = set()  # step 0's <pre>s in cells classed code (a highlighter's too): no paragraphs
+        self.cells: set[int] = set()  # step 0's <pre>s in cells classed code (a highlighter's too): no paragraphs,
+        self.pres: set[int] = set()  # but those in the place of the page's <pre> in a table of data (_found)
         # each table of data's rows, what is in no cell, how many rows its cells span
         self.data: dict[int, tuple[list[list[Tag]], list[PageElement], dict[int, int]]] = {}
         self.unread: set[int] = set()  # what a table of data reads as text (a cell, its caption) or leaves out
@@ -847,7 +853,7 @@ class _Cleaner:
         parts = code_blocks.plan(
             self.soup,
             dropped=lambda tag: _why_dropped(tag) is not None,
-            formula=lambda tag: _tex_script(tag) is not None,
+            formula=lambda tag: _tex_script(tag) is not None and _why_hidden(tag) is None,  # one cleaning keeps
         )
         beside = {id(tag) for _, _, claimed in parts for tag in claimed}
         for container, numbers, claimed in parts:
@@ -869,6 +875,8 @@ class _Cleaner:
                 made.string = text
             if container.name != "pre" or code_blocks.in_code_cell(container):
                 self.cells.add(id(made))  # a highlighter's <pre> in its cell too (review round 5 F02)
+                if container.name == "pre":
+                    self.pres.add(id(made))
             if container.name == "pre":
                 # with the page's attributes: one it hides or marks as advertising is dropped (review round 1 F01)
                 made.attrs = dict(container.attrs)  # the page's is kept unchanged, taken out (self.kept)
@@ -1345,7 +1353,7 @@ def extract(html: str, url: str, xhtml: bool = False) -> dict[str, Any]:
     cleaner.drop()
     cleaner.formulas()
     cleaner.tables()
-    root = _root(soup, cleaner.data, cleaner.cells)
+    root = _root(soup, cleaner.data, cleaner.cells, cleaner.pres)
     cleaner.bounded(root)
     # the body the page names its main, an inline element in a list (around its items, or loose in it) with nothing
     # but inline elements between: read as the list's own, its items and what is not in one as the list reads them,

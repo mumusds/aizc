@@ -732,13 +732,27 @@ def kinds(page: str) -> list[tuple[str, str]]:
     return [(block["type"], block["text"]) for block in blocks(page)]
 
 
-@pytest.mark.parametrize("cell", ['<td class="code"><pre>404</pre></td>', '<td class="code">404</td>'])
-def test_code_in_a_table_of_data_counts_for_the_body(cell: str) -> None:
-    """T046 review round 6 F01: a <pre> step 0 puts in a cell classed code is a paragraph where its table holds data
-    (the table is read whole, as any part, ADR-057 point 2): with no article, the heading and the table are read, not
-    a note beside them only."""
-    page = f"<h1>状态码</h1><table><tr>{cell}<td>Not Found</td></tr></table><aside><p>注</p></aside>"
+def test_code_in_a_table_of_data_counts_for_the_body() -> None:
+    """T046 review round 6 F01: the <pre> step 0 puts in the place of the page's <pre> in a cell classed code is a
+    paragraph where its table holds data, as the page's was (the table is read whole, as any part, ADR-057 point 2):
+    with no article, the heading and the table are read, not a note beside them only. Round 7 F03: one made for a cell
+    of text is not (test_a_cell_of_code_text_weighs_for_the_body_what_its_text_did)."""
+    page = '<h1>状态码</h1><table><tr><td class="code"><pre>404</pre></td><td>Not Found</td></tr></table>'
+    page += "<aside><p>注</p></aside>"
     assert kinds(page) == [("heading", "状态码"), ("table", "404\tNot Found"), ("paragraph", "注")]
+
+
+def test_a_cell_of_code_text_weighs_for_the_body_what_its_text_did() -> None:
+    """T046 review round 7 F03: the <pre> step 0 makes for a cell classed code with no <pre> (its text) is no
+    paragraph: the cell weighs what its text did, nothing. Else a code cell of a table of data in a <div> outweighed
+    the page's paragraphs, and the body was the table alone; and a page whose cell of code text is all its table has,
+    beside a note, reads as it would with a cell of plain text (round 6 took that cell for a paragraph)."""
+    page = '<h1>状态</h1><div><table><tr><td class="code">404</td><td>没有</td></tr></table></div><p>注</p><pre>x</pre>'
+    assert kinds(page) == [("heading", "状态"), ("table", "404\t没有"), ("paragraph", "注"), ("code", "x")]
+    beside = (
+        '<h1>状态码</h1><table><tr><td class="code">404</td><td>Not Found</td></tr></table><aside><p>注</p></aside>'
+    )
+    assert kinds(beside) == kinds(beside.replace('<td class="code">', "<td>"))
 
 
 @pytest.mark.parametrize("cell", ['<td class="code"><pre>404</pre></td>', '<td class="code">404</td>'])
@@ -820,3 +834,87 @@ def test_each_brush_label_in_the_classes_is_one(named: str) -> None:
     word after it (copybook) no decoration that takes the code out."""
     page = f'<article><p>前</p><pre><code class="{named}">x</code></pre><p>后</p></article>'
     assert codes(page) == [{"language": "js", "code": "x"}]
+
+
+@pytest.mark.parametrize(
+    ("inner", "found"),
+    [('<pre class="copy">复制</pre>', [("code", "42")]), ("<pre>x = 1</pre>", [("code", "x = 1")])],
+)
+def test_a_container_in_another_is_none(inner: str, found: list[tuple[str, str]]) -> None:
+    """T046 review round 7 F01 (ADR-068 point 1): a <pre> in a <pre> is no container of its own, but the outer one's
+    code or decoration. A copy button's <pre> in an empty <pre> took the numbers beside it as its column, the outer
+    one did not, and the page failed (KeyError): the outer one has no code once its decoration is out, the numbers are
+    code. With code in it, the outer one takes them out."""
+    page = f'<article><p>前</p><pre class="line-numbers">42</pre><pre>{inner}</pre><p>后</p></article>'
+    assert kinds(page) == [("paragraph", "前"), *found, ("paragraph", "后")]
+
+
+@pytest.mark.parametrize(
+    ("page", "found"),
+    [
+        (
+            '<pre class="line-numbers">42</pre><pre class="line-numbers">43<template><pre data-lang="js">x</pre>'
+            "</template></pre>",
+            [("code", "42"), ("code", "43")],
+        ),
+        (
+            '<table><tr><td class="gutter"><pre>1</pre><template><pre data-lang="js">x</pre></template></td>'
+            '<td class="code"><pre>x = 1</pre></td></tr></table>',
+            [("code", "x = 1")],
+        ),
+    ],
+)
+def test_code_in_a_template_does_not_make_a_column_hold_code(page: str, found: list[tuple[str, str]]) -> None:
+    """T046 review round 7 F02: what holds code is no column only for code the page shows: a labelled <pre> in a
+    template in a <pre> of numbers, or in a gutter cell, is none (SILENT). The numbers stay a code of their own beside
+    other numbers, and the gutter a column of the highlighter's table."""
+    assert kinds(f"<article><p>前</p>{page}<p>后</p></article>") == [("paragraph", "前"), *found, ("paragraph", "后")]
+
+
+@pytest.mark.parametrize(
+    ("pre", "found"),
+    [
+        ('<pre><span>JS</span><span class="line"><br></span></pre>', [("code", "42")]),
+        ("<pre><span>JS</span><ol><li></li></ol></pre>", [("code", "42")]),
+        ('<pre><span>JS</span><span class="line">x</span></pre>', [("code", "x")]),
+        ('<pre><span class="copy"><span class="line">复制</span></span></pre>', [("code", "42")]),
+        ('<pre><ol class="copy"><li>复制</li></ol></pre>', [("code", "42")]),
+    ],
+)
+def test_a_container_takes_a_column_only_with_code_in_what_is_read_of_it(
+    pre: str, found: list[tuple[str, str]]
+) -> None:
+    """T046 review round 7 F04: whether a container has code is told from what text() reads of it, its lines or its
+    items when it has them, not from all its text: a label beside an empty line, or an empty item, is no code, and
+    the numbers beside it stay code; a line with code takes them out. A line or an item in decoration is none, as
+    text() reads none: a copy button's is no code."""
+    page = f'<article><p>前</p><pre class="line-numbers">42</pre>{pre}<p>后</p></article>'
+    assert kinds(page) == [("paragraph", "前"), *found, ("paragraph", "后")]
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        '<script type="math/tex" aria-hidden="true">z</script>',
+        '<script type="math/tex" data-ad="1">z</script>',
+        '<math aria-hidden="true"><mn>2</mn></math>',
+    ],
+)
+def test_a_formula_cleaning_drops_keeps_nothing_from_being_a_column(script: str) -> None:
+    """T046 review round 7 F05: a TeX script cleaning drops (hidden, an advert) is no formula the page shows, nor is
+    MathML it drops: the gutter it is in is a column all the same, its <pre> of numbers in it takes nothing, and the
+    code beside the gutter is read."""
+    page = f'<article><p>前</p><div class="gutter"><pre>1</pre>{script}</div><pre class="line-numbers">42</pre>'
+    page += "<p>后</p></article>"
+    assert kinds(page) == [("paragraph", "前"), ("code", "42"), ("paragraph", "后")]
+
+
+def test_each_item_of_code_is_a_line_of_its_own_read_once() -> None:
+    """T046 review round 7 F06: each <li> of code is a line of its own text, the items in it lines of their own: no
+    item's text is read again for the items around it (200 items, each in the one before, held 200 times the text of
+    the innermost, past the text a block may have)."""
+    assert codes("<pre><ol><li>a<ol><li>b</li></ol></li><li>c</li></ol></pre>") == [
+        {"language": None, "code": "a\nb\nc"}
+    ]
+    deep = "<pre>" + "<ol><li>" * 200 + "a" * 2001 + "</li></ol>" * 200 + "</pre>"
+    assert codes(deep) == [{"language": None, "code": "a" * 2001}]
