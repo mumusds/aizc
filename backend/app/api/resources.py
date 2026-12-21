@@ -15,7 +15,9 @@ after (ADR-062). A resource whose current version has images still missing, with
 generated article (ADR-070 point 1), has an images job queued (app.imaging) when none of its own, the latest or an
 older one, and no structure job of it is under way (one of a cancelled save does nothing: imaging.STRUCTURING): one
 after the latest it had, keyed by what was read before the locks, so that two retries at once queue one (under the
-locks, a job already after the same latest is answered, whatever version it was keyed by), of the save
+locks, a job already after the same latest is answered, whatever version it was keyed by; two first retries that both
+found none, and read two versions, queue one each, the later one's queued after the other's commit: ADR-071's cost),
+of the save
 that latest was of, or its latest structure job when it had none (unless cancelled), so that a cancel of the save
 cancels it too. Every other target, and a resource with nothing to fetch, read or archive again, is 409 invalid_state
 until the task that serves it (T017 and others).
@@ -124,6 +126,15 @@ HOLD_SAVES = text(
        ORDER BY id FOR KEY SHARE"""
 )
 KEYED = text("SELECT id FROM jobs WHERE workspace_id = :ws AND dedupe_key = :key")
+# Retries of a resource take turns from just before their insert to their commit: a transaction-scoped advisory lock
+# on the workspace and the resource (review round 6 F01). With no images job, two first retries lock no job's row; both
+# past FOUND, each inserted its job and made it the latest (imaging.LATER) not seeing the other's, not committed yet:
+# each kept its transaction's start, and the one committed last could be the earlier, the latest to a retry after.
+# Taken after every row lock, by retries alone: one that has it waits for nothing of another's, at most for a
+# transaction with its key not committed (its insert), which takes no turn. Two int4 keys, apart from the one-bigint
+# keys of other locks (auth.BOOTSTRAP_LOCK) and from ai_probe's space; two resources that hash alike only wait.
+TURN_SPACE = 0x696D_6167  # "imag"
+TURN = text("SELECT pg_advisory_xact_lock(:space, hashtext(CAST(:ws AS text) || ':' || :id))")
 
 
 def readable(row: Any) -> bool:
@@ -155,8 +166,9 @@ def _images(conn: Connection, p: Any, resource_id: Any) -> schemas.JobReceipt:
     or its latest structure job when it had none, unless that save was cancelled (ADR-071 point 2). Its key is of
     what was read before the locks, in one statement (the version current then, the latest images job): a retry at
     once reads the same, and a job after the same latest found under the locks is answered. The locks: the saves'
-    rows (HOLD_SAVES), the resource's structure jobs' that may be under way, every images job's. The credential is
-    looked at again after them, and after the insert, which may have waited for another retry's."""
+    rows (HOLD_SAVES), the resource's structure jobs' that may be under way, every images job's; before the insert,
+    the resource's turn (TURN), to the commit. The credential is looked at again after the locks, and after the turn
+    and the insert, either of which may have waited for another retry's."""
     ws, resource = p.workspace_id, str(resource_id)
     read = conn.execute(LATEST_IMAGES, {"ws": ws, "id": resource, "resource": resource_id}).one()
     if read.under_way:
@@ -188,8 +200,9 @@ def _images(conn: Connection, p: Any, resource_id: Any) -> schemas.JobReceipt:
             return schemas.JobReceipt(job_id=found.id, status_url=f"/api/v1/jobs/{found.id}")
         raise ApiError("invalid_state")
     payload = {"resource_id": resource, "version_id": str(now.current_version_id)}
+    conn.execute(TURN, {"space": TURN_SPACE, "ws": ws, "id": resource})  # another retry's job first, committed
     queued = jobs.enqueue_unless_taken(conn, ws, imaging.IMAGES, payload, dedupe_key=key, ingestion_id=save)
-    still_signed_in(conn, p)  # the insert may have waited for another transaction with the key (review round 2 F01)
+    still_signed_in(conn, p)  # the turn and the insert may have waited for another transaction (review round 2 F01)
     if queued is None:  # another retry queued it since: with no images job to lock, the two do not wait on each other
         queued = conn.execute(KEYED, {"ws": ws, "key": key}).scalar_one()
     else:

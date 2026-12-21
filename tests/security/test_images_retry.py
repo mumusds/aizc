@@ -427,8 +427,9 @@ def test_two_first_retries_at_once_with_no_images_job_answer_one_job(
 ) -> None:  # fmt: skip
     """ADR-071 point 2: the resource has no images job (its structure job cancelled by an administrator), so two first
     retries at once lock no job's row and do not wait for each other there. The first has queued its job and not
-    committed; the second finds no job with the key (none committed) and its insert waits for the first's commit, then
-    inserts nothing: it answers the first's job, read by its key. One job, the same receipt. The S10 port's round 4
+    committed; the second finds no job with the key (none committed) and waits for the first's commit for its turn
+    (resources.TURN, review round 6 F01), then inserts nothing: it answers the first's job, read by its key. One job,
+    the same receipt. The S10 port's round 4
     check: since round 4 F02 the key's version decides only this. The same when another version is made current while
     the first read (after its read of the resource at the request's start, before its read of the latest): its key is
     of the version current at that read, as the second's is; and when it is made current once the second has read,
@@ -938,14 +939,18 @@ def first_retries(saver: Saver, site: Site, run: Callable[..., None]) -> tuple[s
     return url, resource(saver, url)[0]
 
 
+@pytest.mark.parametrize("version", ["the same", "another made current"])
 def test_a_first_retry_that_found_nothing_answers_another_s_job_that_ran_meanwhile(
-    saver: Saver, site: Site, run: Callable[..., None], live_app: FastAPI, live_db: LiveDatabase, contract: Contract
-) -> None:
+    saver: Saver, site: Site, run: Callable[..., None], live_app: FastAPI, live_db: LiveDatabase, contract: Contract,
+    version: str,
+) -> None:  # fmt: skip
     """Review round 5 F01: with no images job, a first retry found no job after the same latest under its locks
     (FOUND); before it read the resource again, another session's retry queued its job and committed, and that job ran
     and archived the image. The first then finds nothing left to fetch and answers that job, after the same latest
     (FOUND once more): 202 both, the same receipt, one job. Answered 409 before: with no job to lock, the two do not
-    wait for each other."""
+    wait for each other. Review round 6 F03: the same when another version was made current after the first read
+    (the two keys are not the same: ADR-071's cost, where each queued one, needs images left when the first reads
+    again)."""
     url, made = first_retries(saver, site, run)
     again, _ = other_session(saver, live_app, live_db, contract)
     found, go_on = threading.Event(), threading.Event()
@@ -959,6 +964,8 @@ def test_a_first_retry_that_found_nothing_answers_another_s_job_that_ran_meanwhi
     try:
         first = Background(lambda: refresh(as_a_browser(saver), made))
         assert found.wait(10)
+        if version == "another made current":
+            another_version_current(saver, made)
         second = refresh(again, made)  # to its commit: its FOUND is not paused
         site.routes["/p.png"] = reply(200, PNG, TEXT)
         run(structured=False)  # the second's job: the image archived
@@ -1032,19 +1039,28 @@ def test_a_first_retry_that_read_before_another_version_answers_the_job_of_one_t
     assert [str(row[0]) for row in jobs_of(saver)] == [second.json()["job_id"]]
 
 
+@pytest.mark.parametrize("second", ["committed", "not committed"])
 def test_two_first_retries_past_their_finds_queue_two_and_one_that_read_before_both_answers_the_earliest(
-    saver: Saver, site: Site, run: Callable[..., None], live_app: FastAPI, live_db: LiveDatabase, contract: Contract
-) -> None:
+    saver: Saver, site: Site, run: Callable[..., None], live_app: FastAPI, live_db: LiveDatabase, contract: Contract,
+    second: str,
+) -> None:  # fmt: skip
     """Review round 5 F04, the second timing (ADR-071's cost): with no images job, a first retry is past its FOUND
     (nothing found) when another version is made current and another session's retry, reading that one, queues its job
     and commits; the first then queues its own, keyed by the version it read (no key in common): two jobs, both after
     none, the first's made the later (LATER). A third retry read before both (no latest): under its locks it finds both
-    after the same latest and answers the earliest, the second's (FOUND's order)."""
-    _, made = first_retries(saver, site, run)
+    after the same latest and answers the earliest, the second's (FOUND's order). Review round 6 F01: the same when the
+    second has queued its job and made it the latest but not committed as the first reads the resource again: the
+    first waits for its turn (resources.TURN) until the second commits, then its LATER sees the second's job (with no
+    turn, each LATER saw no other job, not committed: both kept their transactions' start, the first's the earlier,
+    and it was the earliest though committed last). F02: each job's key is of the version its retry read before the
+    locks, its payload of the version current when it read the resource again (the first's: the second's version)."""
+    url, made = first_retries(saver, site, run)
+    before = resource(saver, url)[2]
     again, _ = other_session(saver, live_app, live_db, contract)
     third, _ = other_session(saver, live_app, live_db, contract)
     read, read_on = threading.Event(), threading.Event()
     found, found_on = threading.Event(), threading.Event()
+    later, later_on = threading.Event(), threading.Event()
 
     def pausing(conn: Any, cursor: Any, statement: str, *_: Any) -> None:
         if "AS under_way" in statement and not read.is_set():
@@ -1053,6 +1069,9 @@ def test_two_first_retries_past_their_finds_queue_two_and_one_that_read_before_b
         elif "AS ours" in statement and not found.is_set():
             found.set()  # the first's FOUND (the third waits before its own): nothing
             assert found_on.wait(30)
+        elif second == "not committed" and "SET created_at" in statement and not later.is_set():
+            later.set()  # the second's job queued and made the latest (LATER), its transaction still open
+            assert later_on.wait(30)
 
     event.listen(live_app.state.engine, "after_cursor_execute", pausing)
     try:
@@ -1061,16 +1080,32 @@ def test_two_first_retries_past_their_finds_queue_two_and_one_that_read_before_b
         first = Background(lambda: refresh(as_a_browser(saver), made))
         assert found.wait(10)
         another_version_current(saver, made)
-        second = refresh(again, made)
-        found_on.set()
+        after = resource(saver, url)[2]
+        if second == "committed":
+            two = refresh(again, made)
+            found_on.set()
+        else:
+            asked = Background(lambda: refresh(again, made))
+            assert later.wait(10)
+            found_on.set()
+            deadline = time.monotonic() + 10
+            while first.is_alive() and not waiting(saver):  # until the first waits for its turn, or ends
+                assert time.monotonic() < deadline, "the first retry neither ended nor waited"
+                time.sleep(0.05)
+            later_on.set()
+            two = asked.finish()
         one = first.finish()
         read_on.set()
         last = before_both.finish()
     finally:
         found_on.set()
+        later_on.set()
         read_on.set()
         event.remove(live_app.state.engine, "after_cursor_execute", pausing)
-    assert [one.status_code, second.status_code, last.status_code] == [202, 202, 202]
-    assert one.json() != second.json()
-    assert [str(row[0]) for row in jobs_of(saver)] == [second.json()["job_id"], one.json()["job_id"]]
-    assert last.json() == second.json()
+    assert [one.status_code, two.status_code, last.status_code] == [202, 202, 202]
+    assert one.json() != two.json()
+    assert [str(row[0]) for row in jobs_of(saver)] == [two.json()["job_id"], one.json()["job_id"]]
+    assert last.json() == two.json()
+    keyed = {str(job): (key, payload["version_id"]) for job, _, payload, key in jobs_of(saver)}
+    assert keyed[one.json()["job_id"]] == (f"images:{before}:images/1:after:none", str(after))
+    assert keyed[two.json()["job_id"]] == (f"images:{after}:images/1:after:none", str(after))
