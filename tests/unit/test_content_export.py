@@ -3,9 +3,11 @@ mark is written as, what is escaped, what is left out. Markdown that the app's o
 reads back as the blocks it was written from; the rest is checked as text."""
 
 import json
+import re
 from typing import Any
 
 import pytest
+from markdown_it import MarkdownIt
 
 from app.content import canonical, export
 from app.content import markdown as converting
@@ -715,47 +717,43 @@ def test_checking_a_table_for_gfm_reads_each_cell_once_whatever_its_code_ranges(
     assert export.markdown(document(table)) == f"# T\n\n|  |\n| --- |\n| `{'x' * n}` |\n"
     assert seen[0] <= 4 * n
     # R3-08: the cell's own text, what is read from it counted (a slice, a look for a part, a walk over it): the check
-    # reads it once, whatever reads each code's range again would read n(n+1)/2 characters. R4-09: a copy of it is it
-    # (str() of it, what a check that reads a copy would read, is counted), each look for a part is counted, and the
-    # count is no less than the one walk the check makes over it (a counter that sees nothing fails)
-    read = [0]
+    # reads it once, whatever reads each code's range again would read n(n+1)/2 characters. R4-09: str() of it is it,
+    # each look for a part is counted. R5-04: a copy of it (a slice, a concatenation, what a method that copies makes)
+    # is counted as it is made and is counted again as it is read; every pattern the export holds, and any it compiles
+    # or uses through re, counts the characters given to it; and the whole text is walked once (its line breaks found
+    # in one walk, the index each code's range is looked up in), by a walk over it or a pattern
+    read, walks = [0], []
+
+    def whole(text: str) -> None:  # `text` read whole
+        read[0] += len(text)
+        walks.append(len(text))
 
     class Read(str):
         def __str__(self) -> str:
             return self
 
         def __getitem__(self, at: Any) -> str:
-            got = str.__getitem__(self, at)
-            read[0] += len(got)
+            got = Read(str.__getitem__(self, at))
+            whole(got)
+            return got
+
+        def __add__(self, other: Any) -> str:
+            got = Read(str.__add__(self, other))
+            whole(got)
+            return got
+
+        def __radd__(self, other: Any) -> str:
+            got = Read(str.__add__(other, self))
+            whole(got)
             return got
 
         def __iter__(self) -> Any:
-            read[0] += len(self)
+            whole(self)
             return str.__iter__(self)
 
         def __contains__(self, part: object) -> bool:
-            read[0] += len(self)
+            whole(self)
             return str.__contains__(self, part)  # type: ignore[operator]
-
-        def find(self, *args: Any) -> int:
-            read[0] += len(self)
-            return str.find(self, *args)
-
-        def count(self, *args: Any) -> int:
-            read[0] += len(self)
-            return str.count(self, *args)
-
-        def index(self, *args: Any) -> int:
-            read[0] += len(self)
-            return str.index(self, *args)
-
-        def rfind(self, *args: Any) -> int:
-            read[0] += len(self)
-            return str.rfind(self, *args)
-
-        def rindex(self, *args: Any) -> int:
-            read[0] += len(self)
-            return str.rindex(self, *args)
 
         def startswith(self, *args: Any) -> bool:
             read[0] += len(self)
@@ -765,26 +763,65 @@ def test_checking_a_table_for_gfm_reads_each_cell_once_whatever_its_code_ranges(
             read[0] += len(self)
             return str.endswith(self, *args)
 
-        def split(self, *args: Any, **kwargs: Any) -> list[str]:
-            read[0] += len(self)
-            return str.split(self, *args, **kwargs)
-
-        def splitlines(self, *args: Any, **kwargs: Any) -> list[str]:
-            read[0] += len(self)
-            return str.splitlines(self, *args, **kwargs)
-
         def lstrip(self, *args: Any) -> str:  # what it looks at: the white space it takes and one more
             got = str.lstrip(self, *args)
             read[0] += len(self) - len(got) + 1
-            return got
+            return Read(got)
 
         def rstrip(self, *args: Any) -> str:
             got = str.rstrip(self, *args)
             read[0] += len(self) - len(got) + 1
-            return got
+            return Read(got)
 
+    def looking(name: str) -> Any:  # a method that reads the text whole, a copy of it made where it makes one
+        method = getattr(str, name)
+
+        def looked(self: str, *args: Any, **kwargs: Any) -> Any:
+            whole(self)
+            got = method(self, *args, **kwargs)
+            return Read(got) if isinstance(got, str) else got
+
+        return looked
+
+    for name in ("find", "count", "index", "rfind", "rindex", "split", "rsplit", "splitlines", "partition",
+                 "rpartition", "strip", "replace", "translate", "lower", "upper", "casefold", "swapcase",
+                 "expandtabs", "encode"):  # fmt: skip
+        setattr(Read, name, looking(name))
+
+    class Scanned:  # a pattern, what is given to it counted (a whole text given to it is walked)
+        def __init__(self, pattern: Any) -> None:
+            self.pattern = pattern
+
+        def __getattr__(self, name: str) -> Any:
+            method = getattr(self.pattern, name)
+            if not callable(method):
+                return method
+
+            def counted(*args: Any, **kwargs: Any) -> Any:
+                for arg in [*args, *kwargs.values()]:
+                    if isinstance(arg, str):
+                        seen[0] += len(arg)
+                        walks.append(len(arg))
+                return method(*args, **kwargs)
+
+            return counted
+
+    class Module:  # export.re: a pattern compiled is counted, and so is one used through a function of re
+        def __getattr__(self, name: str) -> Any:
+            found = getattr(re, name)
+            if name == "compile":
+                return lambda *args, **kwargs: Scanned(re.compile(*args, **kwargs))
+            if name in ("search", "match", "fullmatch", "findall", "finditer", "sub", "subn", "split"):
+                return lambda pattern, *args, **kwargs: getattr(Scanned(re.compile(pattern)), name)(*args, **kwargs)
+            return found
+
+    for name, value in vars(export).items():
+        if isinstance(value, re.Pattern):
+            monkeypatch.setattr(export, name, Scanned(value))
+    monkeypatch.setattr(export, "re", Module())
     seen[0] = 0
     assert export._flat({"text": Read("x" * n), "header": False, "marks": marks})
+    assert walks.count(n) == 1
     assert n <= read[0] + seen[0] <= 4 * n
 
 
@@ -1085,19 +1122,19 @@ def test_a_level_2_heading_written_on_one_line_keeps_an_item_tight() -> None:
 
 
 @pytest.mark.parametrize(
-    ("marks", "line"),
+    ("marks", "line", "html"),
     [
-        (["tex", "link"], "[$x$](https://e.org)"),
-        (["link", "tex"], "[$x$](https://e.org)"),
-        (["tex", "del"], "~~$x$~~"),
-        (["tex", "sup"], "<sup>$x$</sup>"),
-        (["tex", "del", "link"], "~~[$x$](https://e.org)~~"),
-        (["code", "tex", "link"], "[$x$](https://e.org)"),
+        (["tex", "link"], "[$x$](https://e.org)", '<a href="https://e.org">$x$</a>'),
+        (["link", "tex"], "[$x$](https://e.org)", '<a href="https://e.org">$x$</a>'),
+        (["tex", "del"], "~~$x$~~", "<del>$x$</del>"),
+        (["tex", "sup"], "<sup>$x$</sup>", "<sup>$x$</sup>"),
+        (["tex", "del", "link"], "~~[$x$](https://e.org)~~", '<del><a href="https://e.org">$x$</a></del>'),
+        (["code", "tex", "link"], "[$x$](https://e.org)", '<a href="https://e.org">$x$</a>'),
     ],
 )
-def test_a_formula_is_written_within_the_marks_of_its_range(marks: list[str], line: str) -> None:
+def test_a_formula_is_written_within_the_marks_of_its_range(marks: list[str], line: str, html: str) -> None:
     """R4-05: a formula written between $ holds no mark, so marks of its range are written around it whatever their
-    order (they keep theirs); code of its range is not written (R3-03). In an HTML table too."""
+    order (they keep theirs); code of its range is not written (R3-03). In an HTML table too, all of them (R5-06)."""
     each = {
         "tex": {"type": "math", "notation": "tex", "tex": "x"},
         "link": {"type": "link", "href": "https://e.org"},
@@ -1107,21 +1144,22 @@ def test_a_formula_is_written_within_the_marks_of_its_range(marks: list[str], li
     }
     given = [each[name] | {"start": 0, "end": 1} for name in marks]
     assert written(block("paragraph", "x", marks=given)) == f"# T\n\n{line}\n"
-    cell = {"text": "x", "header": False, "colspan": 2, "marks": given[:2]}
-    if marks[:2] in (["tex", "link"], ["link", "tex"]):
-        html = '<a href="https://e.org">$x$</a>'
-        assert (
-            written(block("table", "", cells=[[cell]]))
-            == f'# T\n\n<table>\n<tr><td colspan="2">{html}</td></tr>\n</table>\n'
-        )
+    cell = {"text": "x", "header": False, "colspan": 2, "marks": given}
+    assert written(block("table", "", cells=[[cell]])) == (
+        f'# T\n\n<table>\n<tr><td colspan="2">{html}</td></tr>\n</table>\n'
+    )
 
 
 def test_a_mark_within_a_formula_s_range_is_not_written() -> None:
     """R4-05: a mark within a formula's range, not the whole of it, is not written: between $ the formula is its TeX
-    (ADR-072 point 4)."""
+    (ADR-072 point 4). In an HTML table too (R5-06)."""
     marks = [{"type": "math", "notation": "tex", "tex": "abc", "start": 0, "end": 3},
              {"type": "link", "href": "https://e.org", "start": 1, "end": 2}]  # fmt: skip
     assert written(block("paragraph", "abc", marks=marks)) == "# T\n\n$abc$\n"
+    cell = {"text": "abc", "header": False, "colspan": 2, "marks": marks}
+    assert written(block("table", "", cells=[[cell]])) == (
+        '# T\n\n<table>\n<tr><td colspan="2">$abc$</td></tr>\n</table>\n'
+    )
 
 
 def test_a_loose_list_of_one_item_with_one_block_reads_back_tight() -> None:
@@ -1142,10 +1180,21 @@ def test_a_line_break_in_a_gfm_cell_reads_back_as_text() -> None:
     given, back = read_back("| a$$x$$b | c |\n| --- | --- |\n| d | e |\n")
     assert given[1][2]["cells"][0][0]["text"] == "a\nx\nb"
     assert back[1][2]["cells"][0][0]["text"] == "a<br>x<br>b"
-    given, back = read_back("| " + "a" * 996 + "$$x$$b | c |\n| --- | --- |\n| d | e |\n")
+    markdown = "| " + "a" * 996 + "$$x$$b | c |\n| --- | --- |\n| d | e |\n"
+    given, back = read_back(markdown)
     assert len(given[1][2]["cells"][0][0]["text"]) == 1000
     assert [each[0] for each in given] == ["heading", "table"]
-    assert "table" not in [each[0] for each in back]
+    # R5-05: written whole, and read back as a table that lays out the page: each cell's text, in order, kept
+    assert written(*parsed("# T\n\n" + markdown)) == (
+        "# T\n\n| " + "a" * 996 + "<br>$x$<br>b | c |\n| --- | --- |\n| d | e |\n"
+    )
+    formula = [{"type": "math", "start": 1000, "end": 1001, "notation": "tex", "tex": "x"}]
+    assert back[1:] == [
+        ("paragraph", "a" * 996 + "<br>x<br>b", {"marks": formula}, []),
+        ("paragraph", "c", {}, []),
+        ("paragraph", "d", {}, []),
+        ("paragraph", "e", {}, []),
+    ]
 
 
 def test_a_mark_s_other_keys_are_not_copied_where_it_is_cut() -> None:
@@ -1165,3 +1214,79 @@ def test_a_mark_s_other_keys_are_not_copied_where_it_is_cut() -> None:
     pieces = export._cut(export._valid([marks[0] | keys, *marks[1:]], 0, len(text)))
     assert len(pieces) == 3 * n
     assert all(set(piece) <= {"type", "href", "notation", "tex", "start", "end"} for piece in pieces)
+
+
+@pytest.mark.parametrize("first", ["tex", "link"])
+def test_a_formula_with_a_bracket_in_a_link_written_is_its_text(first: str) -> None:
+    """R5-01: TeX with a bracket in it, in a link written, is its text: with the link's own `](` a reader that does not
+    know $ would read a link or an image of it (`[$n![a,b)$](u)` an image, loaded as the document opens), whatever
+    order the marks have and however deep the formula is in the link. Out of a link, or in one written as its text,
+    the formula is between $."""
+    tex = {"type": "math", "notation": "tex", "tex": "n![a,b)", "start": 0, "end": 7}
+    link = {"type": "link", "href": "https://example.org/lemma", "start": 0, "end": 7}
+    out = written(block("paragraph", "n![a,b)", marks=[tex, link] if first == "tex" else [link, tex]))
+    assert out == "# T\n\n[n\\!\\[a,b)](https://example.org/lemma)\n"
+    assert "<img" not in MarkdownIt("commonmark").render(out)
+    for text in ("a]b", "a[b"):  # deeper in the link: within a deletion within it, or it within a deletion
+        escaped = text.replace("[", "\\[").replace("]", "\\]")
+        marks = [{"type": "link", "href": "https://e.org", "start": 0, "end": 3}, {"type": "del", "start": 0, "end": 3},
+                 {"type": "math", "notation": "tex", "tex": text, "start": 0, "end": 3}]  # fmt: skip
+        line = f"[~~{escaped}~~](https://e.org)" if first == "link" else f"~~[{escaped}](https://e.org)~~"
+        given = marks if first == "link" else [marks[1], marks[2], marks[0]]
+        assert written(block("paragraph", text, marks=given)) == f"# T\n\n{line}\n"
+    assert written(block("paragraph", "n![a,b)", marks=[tex])) == "# T\n\n$n![a,b)$\n"
+    assert written(block("paragraph", "n![a,b)", marks=[tex, link | {"href": "javascript:x"}])) == (
+        "# T\n\n$n![a,b)$\n"
+    )
+
+
+def code(start: int, end: int) -> dict[str, Any]:
+    return {"type": "code", "start": start, "end": end}
+
+
+DEEP = [{"type": "sup", "start": 0, "end": 3}] * export.MAX_NESTING  # code within them is its text
+
+
+@pytest.mark.parametrize(
+    ("text", "marks", "cell", "shown"),
+    [
+        ("ab\nc", [code(0, 2), code(1, 4)], "`ab`<br>c", [code(0, 4)]),  # code that overlaps code before it
+        ("ab ", [code(0, 2), code(1, 3)], "`ab`", [code(1, 3)]),  # the same, at the cell's edge
+        ("x\ny", [{"type": "math", "notation": "tex", "tex": "z", "start": 0, "end": 3}, code(0, 3)], "$z$",
+         [{"type": "math", "notation": "tex", "tex": "z|", "start": 0, "end": 3}, code(0, 3)]),  # within a formula
+        ("a\nb", [*DEEP, code(0, 3)], "<sup>" * len(DEEP) + "a<br>b" + "</sup>" * len(DEEP),
+         [*DEEP[1:], code(0, 3)]),  # deeper than MAX_NESTING
+    ],
+)  # fmt: skip
+def test_code_not_written_takes_no_table_to_html(
+    text: str, marks: list[dict[str, Any]], cell: str, shown: list[dict[str, Any]]
+) -> None:
+    """R5-02: whether a table is GFM is told from the code written: code that overlaps code before it, code within a
+    formula written between $, and code deeper than MAX_NESTING are not written, so a line break or the cell's edge in
+    them takes no table to HTML. The same code written (alone, in a formula written as its text, one mark less deep)
+    does."""
+
+    def table(marks: list[dict[str, Any]]) -> str:
+        rows = [[{"text": text, "header": False, "marks": marks}, {"text": "z", "header": False}],
+                [{"text": "d", "header": False}, {"text": "e", "header": False}]]  # fmt: skip
+        return written(block("table", "", cells=rows))
+
+    assert table(marks) == f"# T\n\n|  |  |\n| --- | --- |\n| {cell} | z |\n| d | e |\n"
+    assert table(shown).startswith("# T\n\n<table>\n<tr><td>")
+
+
+@pytest.mark.parametrize(
+    ("cell", "line"),
+    [("$$a  b$$", "$$a  b$$"), ("$$a\tb$$", "$$a\tb$$"), ("$a  b$", "$a  b$"), ("$$ab$$", "$ab$")],
+)
+def test_a_formula_in_a_gfm_cell_whose_text_is_its_tex_as_written_is_display_math(cell: str, line: str) -> None:
+    """R5-03: a formula in a GFM cell whose text is its TeX as written, white space in it that an inline formula's text
+    folds (display math in a cell, as extract keeps it), is written between $$ and reads back as it was (`$a  b$` read
+    back `a b`); one whose text is folded (an inline formula's), or with no such white space, between $. Out of a cell
+    a formula is between $ (a paragraph's text is folded)."""
+    markdown = f"| {cell} | c |\n| --- | --- |\n| d | e |\n"
+    given, back = read_back(markdown)
+    assert back == given
+    assert written(*parsed("# T\n\n" + markdown)) == f"# T\n\n| {line} | c |\n| --- | --- |\n| d | e |\n"
+    tex = [{"type": "math", "notation": "tex", "tex": "a  b", "start": 0, "end": 4}]
+    assert written(block("paragraph", "a  b", marks=tex)) == "# T\n\n$a  b$\n"
