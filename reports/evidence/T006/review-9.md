@@ -792,3 +792,117 @@ d512fae947b5fc04cc86316ffd067e8726732bfdfb1af1fae8a7d0fd5a3b3f13  check-c2c4da28
 b120d929746df7f0dbfa55088065e086f29a423c8c0c1e98bc0158e11363606a  ../queue-s9/11-si-s9-r7b.sh.done
 7b710bc7c144538ceb8ecc2a7b44bb5da6885f93e035c0c0e4c4239419da878e  ../queue-s9/11-si-s9-r7b.log
 ```
+
+## 落地分支审核第 8 轮（2026-12-21）
+
+`reports/runtime/t006s9-land/review-r8.sh ab201f53`，基线 `3a365cd4`，模型 gpt-6.3-astra（推理 xhigh，取自 codex.log）。原始结果在 `reports/runtime/t006s9-land/review-r8/`。结论 changes_requested：0 高 4 中 1 低。高、中合计 4，前七轮依次是 12、9、5、4、4、3、4。按停审规则“本轮 ≥ 上轮 ≥ 上上轮”，4 ≥ 4 ≥ 3 成立，不再加轮；第 8 轮也是上限。下面的修复做完以后，对修复的差异做一次收口复核。另有 2 条跟进，与第 7 轮的相同。五条都成立：
+
+| 编号 | 级别 | 问题 | 修复 |
+|---|---|---|---|
+| R8-F01 | 中 | `bound` 只在计数与锁任务行的语句发出以前更新，内层的报错处理却还管着第二次设上限的语句与最后核对租约的 `STILL_HELD`。这两条报错时，判断用的是上一条语句的截止时刻。例如上一条用了 4 秒，后一条在 5 秒的 `statement_timeout` 下运行 1.5 秒就被运维取消：它自己的上限还没到，却被当成上限到了，抓取停下，已取得的图片照样写回，任务成功，违背 ADR-070 第 2 条第 3 步 | 每条在上限下运行的语句，都按它发出时生效的上限、从发出以前那一刻算：第二次设上限的语句在第一个上限下运行，`STILL_HELD` 在最后一个上限下运行。ADR-070 第 2 条第 3 步照此补一句 |
+| R8-F02 | 中 | `LOCK_STRUCTURING` 以后才排进来的结构任务没有被锁住。它在写回锁到资源、复查以前就已失败（例如预算用完，没有写回就失败）时，`STRUCTURING` 滤掉了失败的，写回看不到它，照样存图片；管理员这时重试它不必等写回，违背 ADR-070 第 1 条“写回期间来的管理员重试要等写回提交” | 锁到资源以后，不加锁地再读这份资源的这些结构任务（`STRUCTURING_NOW`，状态与 `LOCK_STRUCTURING` 的相同）：有还在进行的，或者有第一次没有锁住的（已经失败的也算），写回就在这里结束，什么也不存。ADR-070 第 1 条、第 3 条与代价照此补 |
+| R8-F03 | 中 | 第 7 轮 R7-F01 的用例把可变列表 `ended` 的引用存进 `meanwhile`：结构任务的结束如果被挡住，取样时列表还是空的，放锁以后变成 `[True]`，断言照样通过。所以那条用例只证明了续租不等，没有证明结束不等 | 取样时存 `bool(ended)`，断言 `(True, True, True)`。用例缺口，修复以前的代码在这里是对的；见下面的对照 |
+| R8-F04 | 中 | R7-F04 的新用例在 `LOCK_STRUCTURING` 执行以后的回调里同步排入新任务，那时写回还没去锁资源。把 `STRUCTURING` 的复查挪到锁资源以前，用例照样通过 | 改为：另一个事务锁着资源，写回在资源上等它时，由那个事务排入新的结构任务再提交；参数化为排着的与已经失败的两种（后者即 R8-F02）。断言 `storage.put` 一次也没有调用、版本不变、图片仍是 `missing`。用例缺口，修复以前的代码在这里是对的；见下面的对照 |
+| R8-F05 | 低 | ADR-070 代价一节说管理员的重试至多等“写回等资源的锁与存图片的时间”，漏了写回在 `_still_held` 里等自己任务的行 | 改为等到写回的事务结束：等资源的行、等自己任务的行（管理员对这个任务的操作还没提交时，可能一张图片也不存就等着）、存图片，再到提交 |
+
+R8-F02 在现在的代码里走不到：只有抽取写出首个版本时才排结构任务（`extracting.wanted` 要求资源还没有版本），而图片任务的资源已经有当前版本。但 ADR-070 第 3 条把等锁期间排进来的结构任务列为要处理的情形（第 7 轮 R7-F04 的用例就是这样排进来的），所以按同样的理由修；ADR-070 的代价写明了这一点。
+
+**更正第 7 轮记录。** 第 7 轮记录说 R7-F01 的用例证明了“这期间结构任务续租、结束，都不等”。那条用例只证明了续租不等（R8-F03）；改过的用例证明两者都不等。第 7 轮的文字保持原样，以这里为准。
+
+**跟进项**（不在第九片里改，与第 7 轮相同）：
+- `backend/app/fetching.py` 的 `_leased` 只设 `lock_timeout`，设好以后也不再看剩下的时间。
+- `backend/app/structuring.py` 在等资源以前持有自己任务的行，等得太久时可能挡住它自己的续租。
+
+**修复的提交**：`77a8f85a`（ADR-070 第 1 条、第 2 条第 3 步、第 3 条、代价与验收，docs/29“审核第 8 轮补”，MANIFEST），`46dc8901`（`backend/app/imaging.py`、`tests/security/test_images_job.py`）。
+
+**新用例与改写的用例**（`tests/security/test_images_job.py`）：
+- `test_a_count_s_statement_is_told_against_the_bound_in_force_as_it_is_sent`（2 个，R8-F01）：上一条语句（计数，或锁任务行）用掉 3 秒。受测的语句（第二次设上限，或 `STILL_HELD`）在服务器端被 `pg_sleep` 拖住，直到运维在终点以后 1 秒取消它。那时已过上一条的上限，离它自己的上限还有 2 秒。断言照原样抛出 57014，不计数。
+- `test_a_structure_job_queued_while_the_write_back_waits_for_the_resource_is_seen_under_it`（2 个：`queued`、`failed`，R7-F04 的用例改写，R8-F02、R8-F04）：另一个事务锁着资源；写回在资源上等它时，那个事务排入新的结构任务（排着的，或已经失败的）再提交。断言写回什么也不存（`storage.put` 一次也没有调用），当前版本不变，图片仍是 `missing`，图片任务成功。
+- `test_a_structure_job_under_way_renews_and_ends_while_the_write_back_waits_for_its_own_job_s_row`（改写，R8-F03）：续租与结束是否完成，在写回还在等的时候取样。
+
+**复现**（新用例与改写的用例在 `46dc8901` 上跑，`backend/app/imaging.py` 换回修复以前 `ab201f53` 的；`reports/runtime/t006s9-land/r8-repro/`）：5 个用例，3 个失败，都是断言失败（`r8-repro/before.out`）：
+- R8-F01 的两个：第二次设上限的语句与 `STILL_HELD` 被取消时，修复以前的代码拿上一条语句的截止时刻判断，当成上限到了，不再抛出：`assert [] == ['57014']`。
+- R8-F02（`failed`）：已经失败的结构任务被滤掉，写回照样存了图片：`assert stored == []` 失败，`[True] == []`。
+
+修复以前就通过的 2 个是两条用例缺口：
+- `queued`（R8-F04）：修复以前的代码在锁资源以后复查，本来就对。
+- R8-F03 改写的用例：结束本来就不等。
+
+两者由下面的对照证明。跑完还原，工作树干净。
+
+**对照**（两条用例缺口：在修复以后的代码上放进各自要杀死的变异体，分别跑第 7 轮的用例与第 8 轮的用例；`r8-repro/contrast-*.out`）：
+- R8-F04：放进“锁资源以前复查结构任务”的变异体。
+  - 第 7 轮的用例（`queued_once_the_write_back_locked`）照样通过：1 个通过。
+  - 第 8 轮的用例两个参数都失败，`assert stored == []`（`[True] == []`）。
+- R8-F03：放进“图片任务的存入以 FOR UPDATE 锁住”的变异体（结构任务的结束要等它）。
+  - 第 7 轮的用例照样通过：1 个通过。
+  - 第 8 轮的用例失败，`assert meanwhile == (True, True, True)` 得到 `(True, False, True)`：取样时结束还没完成。
+
+两个变异体都是在第 8 轮的代码上放进去的，跑完还原，工作树干净。
+
+**检查**（串行队列任务 `11-sm-s9-r8`；每一步在限内存的作用域里跑）：
+- 改过的两个用例文件（`test_images_job.py`、`tests/integration/test_jobs.py`）在 `46dc8901` 上 264 个通过（`r8-after/`）。
+- `check-r3.sh 46dc8901`，`MUT=mutants-t006s9land-r8s.py`，2026-12-21T13:45Z–15:09Z，`check-46dc8901/`：
+  - ruff、ruff format、mypy 通过；全部用例 3552 个通过。
+  - 变异体 32 个都被断言杀死，每个都跑满未变异时的 100 个用例，跑完工作树干净。
+- 这 32 个是第 8 轮变异体脚本 `mutants-t006s9land-r8.py`（114 个）里的一部分：
+  - 匹配的文字在第 8 轮改过的行上或紧挨着的（`git diff -U0 ab201f53 46dc8901`）；
+  - 第 7 轮范围内的；
+  - 本轮新加的 5 个：
+    - R8-F01 两个，被各自的参数杀死；
+    - R8-F02 一个，被 `failed` 杀死；
+    - R8-F04 一个，被 `queued` 与 `failed` 杀死；
+    - R8-F03 一个，被改写的用例杀死。
+- 另外 82 个在本轮没动的代码上，它们的用例只增不减，以前各轮被断言杀死的结论不变。按交付优先的指示，全部 114 个留到落地前的全量门禁一起跑。
+
+**审核没有核对的。** Codex 按只读限制没有跑用例、数据库与本地站点；`reports/runtime` 在它的读取范围之外。上面的检查在本机跑过。
+
+原始结果的 SHA-256（`reports/runtime/t006s9-land/r8-hashes.txt`）：
+
+```
+e656f2b33671b2e2ff066d39e8c451585856f429184cab03fa31802077920192  review-r8/codex.log
+bb2a7c0661acf63b171fcabea678755729116a0433c5531284b86f14112e70bd  review-r8/meta.txt
+ec39b8109be201430a08faa4788ad884483f82e7e20bdcb5b323340f7b28023c  review-r8/prompt.md
+64dbbb4eb408e24ea4609dfeb4aae119de9110928ca7e8185ec476fda8ff5810  review-r8/review.json
+cc8131e4e52cc1e070541427a3ecde465ed7912d49178f124de2921dcd293369  review-r8.sh
+c6d4e048ed6d70c281e527429af2dd1c66c785c2c214f978fee7a2a25d5b33ff  review-r8.out
+682e620e0ac2244f9689168a88bbe8a5a78da1f6b1bbae6b115f9c0e42f8935d  r8-job.sh
+cee55ab9ba15a678707de37020446170d19bdf98cb73b6135324e776c00300b4  r8-repro.sh
+13347c76b9d456da0a22ab67c7c018d76e3b62143d8e9a8ccde0f67b10ff477a  r8-repro.log
+ce8c65f293e626ea17218ba661a345f5014d9a25d05550d890a37f89a3a9aba8  r8-repro/before.out
+bb85259483b0fa857847725fd7d77f7e553dab668ecefcf6d3399b3cd1e67780  r8-repro/before.result
+682e4c55b4a32397e1a7e19f7241701934891556e09a127ace21ae421f49a4fb  r8-repro/contrast-f03-r7test.out
+25b6cc9a1f4dbd107c33d21da90be272ebe3cb296ab2b0b7b10ea7f7a1f562eb  r8-repro/contrast-f03-r7test.result
+b54e88b7788949b2a56ff19bbcdd371bf9852cc981c203b8ec83c41f1aa51f2b  r8-repro/contrast-f03-r8test.out
+c509f23d631613270e7335c65a7f1ec969eafa81d5274d79625e4aa3db5df802  r8-repro/contrast-f03-r8test.result
+bfb878321a9ba7434681eb24fc451a2ed8299a1e5099510b08587804e06170cd  r8-repro/contrast-f04-r7test.out
+990afc9f504c029d8a01d9e2ae17d9747f48b45aadea2441deb4182c1bf25c48  r8-repro/contrast-f04-r7test.result
+33f89e8ca098a1434aaa946fe01fd026ede21da21b745d24413708985481bd6d  r8-repro/contrast-f04-r8test.out
+87eef3d5b4f70890cb66c4a1a72038b3df723e6b158b70365b0d9881af624d46  r8-repro/contrast-f04-r8test.result
+57e472aaada882d453fc5f3acacbb7b42ad5da3b43419e00248b9ca08c78e737  r8-repro/exits.txt
+0388efc731b18a83ce46383e654148e90f25490d32dc7b3200b822f3ede91665  r8-repro/tree.txt
+438ce28e7b6c7c318b58ffd31c2c132a90c7a7d20ef6fab295cef61bd14383c3  r8-after/after.out
+f9ce002833278c94e14a348b6c5bfad10a9822881be0ae8ddca61d9c6a947546  r8-after/after.result
+1b837d5e0041b3875396e03b6c6b4bebe8c8f6498c885cdd3550107912467bb3  r8-after/exits.txt
+a5a4c3382d318b53d94ec340dcb3f351510d7a932ff8db62bf538e0168edba22  apply8.py
+efb2a38c336696e816a0e9abb3a4d6eba58f54df34e72c388a5f1b1dbb74e1a7  mutants-t006s9land-r8.py
+d373cff65782f3eb9b8a6e959c335ca5b0183ddf5168eb7a746afd3ff370c27d  mutants-t006s9land-r8s.py
+3e8bd0e1de091c7b7fc12d91fd34243c49d085e82accbed3811531e700a97344  check-r3.sh
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-46dc8901.log
+422cda1708c7165e8b7f628c6d2c16ba0de46fe66a2dd21f2a69330cf13898ff  check-46dc8901/exits.txt
+47af550dc3c4df8f13f8a7dc6712db595f835203b01930932a20bb4df9ffce43  check-46dc8901/head.txt
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-46dc8901/status-after.txt
+02eae0eec614f7dd9e5ec647c9e728a9b5668c203cb5bb4f7227070524c44795  check-46dc8901/format.out
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-46dc8901/mutants.out
+aa3f3fffc890fbcbb1d545ae3b1643de0f1d19181264830ef57f9f7f6e5a2ce4  check-46dc8901/mypy.out
+82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18  check-46dc8901/ruff.out
+544607ffbf69779428421e43948d5696a3e7bad7e6144c5f8040a97deb66099a  check-46dc8901/tests.out
+36be33bf239333f7db9dafd83d29c3a0ca1d0debb239ffa91bc170f7782c0d42  check-46dc8901/format.result
+65f8fbab4162e0cc2d3d2e5d3dc24908c211863597154de3a89b36d05ebb98c1  check-46dc8901/mutants.result
+632265b27d4cbebdb2934aeac19ca8b1811063f4d4998f9f862ee38ed23abb49  check-46dc8901/mypy.result
+5b3439de20f4c29689fc611af2c118bc93b4dcc06dcc6e86acf8360e45513c22  check-46dc8901/ruff.result
+e6150c09e3ef578fe3c8a3e8d8d9a5c362ae2b28245be2bdd51fe0c96916a7cb  check-46dc8901/tests.result
+cb9e7fa5ebf11017fcf2d0f5dee8188a56a2af3aedc2dc8cd7c2d15492555fa1  check-46dc8901/mutants.log
+f438a80d1e935f45cceb87a9b47244631b530116d7ade3cb97be4d03d28133a6  ../queue-s9/11-sm-s9-r8.sh.done
+0c89a4dba75ca43a34e5f3e86d90a36e1f6f37365eb38a89a72b89667cd95e30  ../queue-s9/11-sm-s9-r8.log
+```
