@@ -1109,3 +1109,141 @@ f1d7d5b2bab723f5e4d67fc5d83220265de094cc356f0d55daabda06e9cc0b9e  fix-r2-survivo
 ed4f19a0cbfece7a66c3a53c42611bf4785050e5e4c416a1eef427076102fccf  ../queue-s9/11-sn-t046-fix-r2.sh.done
 dabdff6aa9b2eb1ced73fbdc4ddcccc0a4fefa5b52d17e145e7dfb34b867728b  ../queue-s9/11-sn-t046-fix-r2.log
 ```
+
+## 修复单元审核第 2 轮（2026-12-21）
+
+`reports/runtime/t046-land/fix-review-r2.sh 1d3f2c40`：
+- 基线 `02137a71`，受审的是第 1 轮的修复 `8b89947b`、`4ebfc35d` 与记录 `1d3f2c40`；
+- 模型 `gpt-6.3-astra`，推理 xhigh，读自 `codex.log`；
+- 原始结果在 `reports/runtime/t046-land/fix-review-r2/`，从工作树里的 `codex-review-20261221T154436Z-r2.hmxYOH/` 原样复制。
+
+结果 2 高 3 中 1 低。高、中合计 5，第 1 轮是 7。本单元上限 3 轮加 1 次收口复核，下一轮（第 3 轮）是最后一轮。
+
+六条都成立：
+- F01、F02 先用产品的抽取（BeautifulSoup，锁定的依赖）复核：脚本 `reports/runtime/t046-land/fix-r2-verify/probe.py`，结果在 `probe.out`，跑在 `02137a71`、`e6eaf271` 与 `1d3f2c40` 上。两条都是基线对、修复以后错：
+  - F01 来自本单元第 1 轮的修复：公式按清洗以后计，却没管到 TeX 注释里面；
+  - F02 来自收口复核 C-F01 的修复：`<pre>` 里的文字都算。
+- F03 是遍历的开销：段落数乘以深度，基线没有。
+- F04、F05 是用例缺口：被管的行为在 `1d3f2c40` 上是对的，用例没有管住。
+- F06 是 ADR 的文字：同一个探针上，代码单元格的正文是注释，普通单元格的是表格。
+
+| 编号 | 级别 | 问题 | 修复 |
+|---|---|---|---|
+| F01 | 高 | `_formula(cleaned=True)` 只看 `annotation` 自己会不会被清洗删掉，接着读注释的 `_note_text` 不管注释里面。`<annotation encoding="application/x-tex"><span aria-hidden="true">abc</span></annotation>` 让单元格计 3 个字，侧栏表格胜过了正文 `正文`；基线与普通单元格都是 `正文`。注释里的 `<script>` 也一样 | `_note_text` 加 `cleaned`：为真时跳过第 2 步要删的元素。`_formula` 把自己的 `cleaned` 传给它。注释因此是空的时，公式照显示的文字计，即 `x` |
+| F02 | 高 | `_strings` 进了 `<pre>` 只跳过装饰，仍读第 0 步不会读的隐藏文字。gutter 的 `<pre>` 里逐行元素旁边有隐藏的 `x` 时，gutter 不算行号列；第 0 步只读逐行元素，剩下的 `1` 把旁边的代码 `42` 当成行号列去掉。几个直接的 `<code>`、`<li>` 也一样 | 判断行号列时，`<pre>` 里只走第 0 步当作代码读的部分：`code_blocks.read` 的结果，去掉装饰；有直接的 `<code>`、逐行元素或 `<li>` 时只走它们，没有时照原样走整个 `<pre>` |
+| F03 | 中 | `_code_score` 已经在遍历整个单元格，每个 `<p>`、`<li>` 出栈时还 `find_parent("math")`，没有公式时一直查到根。段落多、嵌得深时，查找次数是两者的乘积 | 在不在公式里随遍历往下传（`formulas` 与栈上的 `in_formula`），不再查祖先 |
+| F04 | 中 | F04 的用例里公式只有一个逐行元素，读这一行与读整条公式都是 `abc`。改成“公式里有第 0 步读的元素就整条计”，用例照样通过 | 加一例：公式 `abcde` 里只有 `a` 是逐行元素，计 1 个字，正文 `正文` 胜出。变异体 `U2-F04` |
+| F05 | 中 | F02 的用例只放了 `<button>`。让 `_strings` 只跳过按钮，用例照样通过 | 用例按装饰参数化：按钮、`<span class="copy">`、`<span class="line-number">`、没有装饰。变异体 `U2-F05` |
+| F06 | 低 | ADR-068 代价里说，第 0 步读整个单元格时，正文与普通单元格一样。这也过宽：单元格里有 `<div role="main">` 时，普通单元格的表格成了正文，代码单元格的正文仍是注释 | 代价那一条加限定：单元格里也没有页面标成正文的元素（`article`、`main`、`role="main"`）。单元格成了代码以后，它们不再是正文的候选 |
+
+**跟进项**（Codex 的 `follow_ups`，不在本单元改）：
+- 整列隐藏时（`whole`），`<pre>` 里的装饰仍算进行号列的判断：`<td class="gutter" aria-hidden="true"><pre><span class="copy">复制</span>1</pre></td>` 留下一格空的单元格，旁边的代码成了表格。探针确认基线 `02137a71` 也是这样（`probe.out` 的 `follow hidden gutter copy`），是已有的行为。
+- 页面的标题、`meta`、`base` 的查找也会读到代码容器里的同名元素（前几轮同一件事）。
+
+提交：
+- `bbcaca66`：ADR-068 原地修改，含第 1 条单元格公式的 TeX、段落的公式随遍历往下传，第 2 条 `<pre>` 里只按第 0 步读的部分判断，以及代价与验收；docs/29“修复单元第 2 轮补”；MANIFEST。
+- `08959228`：`backend/app/content/code.py`、`backend/app/content/extract.py`、`tests/unit/test_content_code.py`。
+
+修复以后，同一个探针在 `08959228` 上的结果与基线相同（`fix-r2-verify/probe-08959228.out`）：
+- F01 四例都是 `正文`；
+- F02 三例的代码都是 `42`；
+- F04 是 `正文`，F05 两例都是 `42`；
+- F06 照 ADR 新写的那样，代码单元格是 `正文`，普通单元格是表格。
+
+**新用例与改写的用例**（`tests/unit/test_content_code.py`）：
+- `test_what_step_2_drops_in_a_formula_in_a_cell_of_code_weighs_nothing` 加 2 个（F01）：TeX 注释里隐藏的 `<span>`、注释里的 `<script>`。
+- 新增 `test_what_step_0_does_not_read_of_a_gutter_s_pre_does_not_keep_it_from_being_a_column`（3 个，F02）：隐藏的 `x` 旁边分别是逐行元素、两个直接的 `<code>`、`<li>`。代码都是 `42`。
+- 新增 `test_a_cell_of_code_s_paragraphs_look_up_no_ancestors_for_a_formula`（F03）：
+  - 把 `PageElement.parents` 换成计数的版本；
+  - 页面是 100 层 `<div>` 里一张表格，`code` 单元格里分别放 200 个、50 个段落，旁边一段正文；
+  - 断言两次抽取走过的祖先一样多。修复以前是 21332 对 5732。
+- `test_a_line_step_0_reads_in_a_formula_weighs_its_text` 加 1 个（F04）。
+- `test_a_gutter_s_copy_button_does_not_keep_it_from_being_a_column` 改为按装饰参数化，4 个（F05）。
+
+**复现与对照**（`reports/runtime/t046-land/fix-r3-repro.sh 08959228`，只跑单元用例；结果在 `fix-r3-repro/`）：
+
+本轮的新用例与改写的用例，跑在 `08959228` 上，`code.py` 与 `extract.py` 换回 `1d3f2c40` 的，跑完复原。16 个里 6 个失败，都是断言失败（`before.out`）：
+- F01 两个：`[('table', 'xabc\ty')]`、`[('table', 'x\ty')]` 不等于 `[('paragraph', '正文')]`；
+- F02 三个：代码分别是 `1`、`1\n2`、`1`，不是 `42`；
+- F03 一个：`assert 21332 == 5732`。
+
+通过的 10 个分两类：
+- 本来就对的参数（7 个）：F01 原有的两个、F04 原有的三个、F05 的按钮与没有装饰两个；
+- 两条用例缺口（3 个）：F04 的新参数、F05 的 `copy` 与 `line-number` 两种装饰。缺口由下面的对照证明。
+
+对照：在修复以后的代码上放进各自要杀死的变异体，分别跑 `1d3f2c40` 的用例与本轮的用例。
+- `U2-F04`（公式里有第 0 步读的元素就整条计）：
+  - 旧用例 3 个都通过；
+  - 新用例里新加的参数失败，`assert [('table', 'a\ty')] == [('paragraph', '正文')]`。
+- `U2-F05`（`<pre>` 里只把按钮当装饰）：
+  - 旧用例 1 个通过；
+  - 新用例里 `copy` 与 `line-number` 两个参数失败，代码是 `1`，不是 `42`。
+
+跑完复原，工作树干净。
+
+**变异**（`reports/runtime/t046-land/mutants-t046fix-r3.py`，76 个）：
+- 第 2 轮的 69 个照原样都跑。
+- 其中 4 个按新写法改了匹配的文字，去掉的规则不变：
+  - `R8-F01 a paragraph in a formula counts`、`U1-F04 a paragraph in a formula walked gives`：段落在不在公式里，现在随遍历往下传（`in_formula`）；
+  - `C-F01` 两个：`_strings` 现在走 `inner()` 给的节点。“dropped for it”让列自己的 `<pre>` 的子节点按清洗算，“in a column”让列里的 `<pre>` 按清洗算。
+- 加本轮 7 个：
+  - TeX 注释不清洗就读，两处，`_formula` 不传、`_note_text` 不跳（F01）；
+  - 列里的 `<pre>` 整个读（F02）；
+  - 段落再查祖先、`in_formula` 不往下传（F03）；
+  - 公式里有第 0 步读的元素就整条计（F04 的缺口）；
+  - `<pre>` 里只把按钮当装饰（F05 的缺口）。
+- 没有加的：`<pre>` 的 `read()` 不去掉装饰。`kept()` 仍把装饰留在外面；装饰包着逐行元素时，`read()` 取别的逐行元素或整个 `<pre>`；没有用例能区分。
+- 提交以前在本机用两个用例文件预查了新加的 7 个与改过匹配的 4 个，都以断言失败。判定以下面的检查为准。
+
+**检查**（串行队列任务 `11-sq-t046-fix-r3`：`MUT=mutants-t046fix-r3.py check.sh 08959228`）：
+- ruff、ruff format、mypy 通过；单元、合同与内容相关的安全用例（`check.sh` 跑的范围）3220 个通过（7 分 17 秒）。第 2 轮记录说“全部用例 3210 个”，跑的是同一个范围，应为“单元、合同与内容相关的安全用例 3210 个”。
+- 变异体 76 个：75 个被断言杀死，每个都跑满 1039 个用例；跑完工作树干净（`check-08959228/`，2026-12-21）。本轮加的 7 个与改过匹配的 4 个都在被杀死的里面。
+- 1 个存活：`R1-F03 one taken out read again`。第 7、8 轮与本单元第 1、2 轮已记为等价变异体，理由见第 7 轮记录，第 2 轮的 6 个探针在 `fix-r2-survivor/`。本轮改的是单元格公式的 TeX（`_note_text`、`_formula`）、段落在不在公式里（`_code_score`）与行号列的判断（`code.py` 的 `_strings`），没有碰第 0 步遍历页面、查容器还在不在页面里的那一行。
+
+原始结果的 SHA-256（`reports/runtime/t046-land/fix-r3-hashes.txt`）：
+
+```
+2f398a6827868a66c6d4c4dc175f74702aad7bd13d59d3d66eb9d3ad2c7093aa  fix-review-r2/codex.log
+f51fc659b7908fec035370ea5d543a1970f57f240e314d9fcc8360b28db2efe1  fix-review-r2/meta.txt
+76cd6325b53b2bcba24b05ab7fbd6da24a377f86ae9c779d85d6b9eca12f34ae  fix-review-r2/prompt.md
+494962ddeaa0b81b752cb540e3d92376957ecf633b164f4c9d3c3736c5db5d0c  fix-review-r2/review.json
+af03b17f6abf48c8806933d8a13d1dd6aa3d3df0f479601d813d4572bd4ea497  fix-review-r2.out
+462a34e3c20dc7f8f6d97dd2c38f6ddbeb3dc93076a0b2bada90a98d71e0e2ec  fix-review-r2.sh
+31bb310af80a2f27e8cede9c8c9106ef00dbdcc4c1edf22e10f16259059a614f  fix-r2-verify/probe-08959228.out
+fbf4ffdb8f868962be21001ba3b2a01342f24f0fcb71bae12eafe26fdf8bfd06  fix-r2-verify/probe.out
+ba1a9672f658fd19327c006f4378de3ea51d3f0dd299bceb2b4b8fdc17e3f2db  fix-r2-verify/probe.py
+637e03296dfaec73f1710ca225b6713d78485ede5a5b6a49f21bc189843a605e  fix-r3-repro.sh
+775b2d1b1d058818a8c49537b5590f998abf2173afcc9b8ff21ef95a7581e598  fix-r3-repro.log
+a8af154b2e8ec5ff88b40e6750ce905484dbb984c5a9195e82f53042f2416eba  fix-r3-repro/before.out
+8c5e151c60794b07b1d46ca051e4ea0dadc4850ead2572bfe238d613678e4109  fix-r3-repro/before.result
+cd5c4327edb03d91e0692129538948cc07f79a28c641522665c5dd5df6748a77  fix-r3-repro/contrast-f04-r2test.out
+8fb7b0359a22cb0f3f2e67c65c22155ab66271bbf6ceecced8aae90ee9b6f2e4  fix-r3-repro/contrast-f04-r2test.result
+ec03f646ae769ca1bcfa621ae92b6716e78a3d93228dd14349024a8f55374029  fix-r3-repro/contrast-f04-r3test.out
+fd8c26ec31445a854a97edaab02a11f9ff3dc96f98cb4ed7ece0559e697323b2  fix-r3-repro/contrast-f04-r3test.result
+125c8dd2d4cf6d133fb1878da4b59883496fc17e08aae33dbb0ad5276b5d9277  fix-r3-repro/contrast-f05-r2test.out
+2f115f08e10e9764caa210cf3e402731323c273f6ad5fcb42c08bcf0f4a6a3d0  fix-r3-repro/contrast-f05-r2test.result
+6e181a691eecc12e4f317fe0bd837b53f2df57f303ac3f4faf1b0d28de65b3a2  fix-r3-repro/contrast-f05-r3test.out
+b34337ff9c1b528d1a2f1e71bd46894a3730e1c2525603aa53c35e12f0acadc1  fix-r3-repro/contrast-f05-r3test.result
+6091e4f6091312a0c1b3c0dc0d8be1d67810a12ab194bfdbf8b979cb8244235f  fix-r3-repro/exits.txt
+1df2d9e653e5bbf5573eae9107720000720697f15f7711bd22d47966afdec79f  fix-r3-repro/tree.txt
+2a23685f84cbe8444c334a7e7da7106c30eb48b4cdce352b9b3f23b9676ff389  mutants-t046fix-r3.py
+240a9da806762169b2ee74f4575743f74a760446cc4ed7a5f8125b182dc9a96a  check.sh
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-08959228.log
+8557e9760ae6260cb8a9b6825e9d27dda64595d654a2c996c64df00070282afd  check-08959228/exits.txt
+02eae0eec614f7dd9e5ec647c9e728a9b5668c203cb5bb4f7227070524c44795  check-08959228/format.out
+1319c5dafd5ad57a403b266a49eb5aef5c78feb16291e72fe8f0bcce32c00f4d  check-08959228/format.result
+1bfcc345accbe1c9f92d2b5c2f97cc8f0537214b43e19467c1bad02f3c59dbb1  check-08959228/head.txt
+cfb88debc7dadeffb7e13ad77f6f5f19eec3719e5fc398c9687e89a2198f1fb0  check-08959228/mutants.log
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-08959228/mutants.out
+ec9644b5299f23b497cb08af6794bbfb8faacf9823ed41dc6472166c64a19048  check-08959228/mutants.result
+aa3f3fffc890fbcbb1d545ae3b1643de0f1d19181264830ef57f9f7f6e5a2ce4  check-08959228/mypy.out
+bb5dc7e0c723e8ae6df0ff7be67de78a968216839739e2210decf1cd677562c7  check-08959228/mypy.result
+82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18  check-08959228/ruff.out
+b9cdf7b92dc8471dd2d54d6a43c98bf8c59656a14adc4cf73bf73eb5c66e09c3  check-08959228/ruff.result
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-08959228/status-after.txt
+80ff6fca7b707fa6257c948d4a824f9015e4007d5d3f19552c3f52be02eab159  check-08959228/tests.out
+eb2f1ac55bdbaff60bed28e179aed0ec6d226a3e9dbfafba3defca54837be00f  check-08959228/tests.result
+c520fda9ff55f09ad8a42a45ee7d2f8a9392f49c5e755b8d0878b78c95afea9d  fix-review-r3.sh
+caa97499f5992e5026f0b849de8fecfbeec76f48acf6c663512d5af6670e6017  ../queue-s9/11-sq-t046-fix-r3.sh.done
+e828376e81c13b42c01a97af07d552459a304e5df2440b5e0014c9b07d2aa9c7  ../queue-s9/11-sq-t046-fix-r3.log
+```
