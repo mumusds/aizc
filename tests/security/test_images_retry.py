@@ -603,7 +603,7 @@ def test_a_first_retry_whose_insert_waited_for_a_transaction_with_its_key_answer
         ).fetchone()
         assert inserted is not None
         other = inserted[0]
-        (asked,) = held(saver, holder, [lambda: refresh(saver, made)])
+        (asked,) = held(saver, holder, [lambda: refresh(as_a_browser(saver), made)])  # a server error as its 500
         holder.commit()
     answer = asked.finish()
     assert code(answer) == (202, "")
