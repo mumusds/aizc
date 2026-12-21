@@ -229,3 +229,89 @@ a2715ed517936a78dfed1f67bfd0303511ddd332add363798c9ecbab4ab370b2  review-r1/code
 68702bb52c20cf16eee6376726442838fa482ab5429d2955e8fea9dd06b144fe  review-r1/codex-review-20261220T141748Z-r1.lqturU/prompt.md
 adfa006834a83434d2140eb1107730a6d6229f0b2ebe1ed62453732ffebd3afa  review-r1/codex-review-20261220T141748Z-r1.lqturU/review.json
 ```
+
+
+## 移植分支的审核：第 2 轮（2026-12-20）
+
+`reports/runtime/t006s10-land/review-r2.sh c83c1309`，基线 `5e969ac0`，模型 gpt-6.3-astra（推理 xhigh，取自 codex.log）。原始结果在 `reports/runtime/t006s10-land/review-r2/`（工作树里的 `codex-review-20261220T201301Z-r2.s3WmNQ/` 原样复制）。结论 changes_requested：1 高 2 中 2 低（高、中合计 3，上一轮 5），2 条跟进。五条都成立：
+
+| 编号 | 级别 | 问题 | 修复 |
+|---|---|---|---|
+| F01 | 高 | 锁以后看过凭据，之后的插入还可能等：没有图片任务时两个第一次重试彼此不等，后一个的插入等前一个提交或回滚；等的时候凭据失效，后一个照样排任务、回 202 | 插入以后再看一次凭据（`still_signed_in`），失效就 401，插入随事务回滚 |
+| F02 | 中 | `LOCK_IMAGES` 挡不住管理员重试失败的结构任务：结构任务以版本 V1 失败、图片任务写出 V2 以后，重试过了 `FOUND`，管理员重试结构任务，它结束时按 V1 排一个图片任务，重试按 V2 再排一个，两个键不同 | 锁存入以后、锁图片任务以前，对这份资源可能进行或可能再进行的结构任务（queued、running、retry_wait、blocked、failed）取 `FOR SHARE`（`LOCK_STRUCTURES`），与第九片写回的锁序一致：管理员的重试在这以后来就等这个请求；在它等的时候提交的，锁以后 `images_left` 看得见（409） |
+| F03 | 中 | 锁以前分两条语句读最新的图片任务与有没有进行中的；另一个重试在两条之间提交，第二条把它的任务看成进行中，回 409，而同一个键本该回那个任务 | 一条语句（同一个快照）读两样（`LATEST_IMAGES` 带 `under_way`），删掉 `IMAGES_UNDER_WAY`；原本就在进行的任务照旧立刻 409 |
+| F04 | 低 | `LATER` 只挪 `created_at`，`updated_at` 仍是事务开始的时间，可能早于挪过的建立时间 | 一起挪：`updated_at = greatest(updated_at, 最新的之后一微秒)`；F04 的用例断言建立时间严格递增、`updated_at` 不早于 `created_at` |
+| F05 | 低 | 第 1 轮记录 F01 的修复栏写“存入已撤销时照旧不排”，与代码、ADR-071 第 2 条相反 | 见下面的更正；补用例 |
+
+**更正第 1 轮记录。** 上面第 1 轮表格 F01 的修复栏“存入已撤销时照旧不排”不对。代码与 ADR-071 第 2 条是：存入已撤销时，重试的任务不挂那次存入（`ingestion_id` 为空），资源仍在、还有没取到的图片就照样排；只有资源进了回收站才 409。第 1 轮的表格保持原样，以这里为准。
+
+**跟进项。**
+- 第九片写回与撤销的锁序：与第 1 轮的跟进项相同，已在第九片修（`e1047606`），本分支在第九片收敛以后跟着变基，变基以后才合并。
+- 管理员重试已撤销存入里失败过的图片任务：第九片移植分支审核第 2 轮 F01 的修复已经覆盖（`imaging.run` 开头看存入是否已撤销，已撤销就不抓取、不写版本），本分支变基以后带上。
+
+**修复的提交**：`74e88696`（ADR-071 第 2 条与代价、验收，docs/29 第五十三批“审核第 2 轮补”，MANIFEST），`48e53960`（`backend/app/api/resources.py` 与 `tests/security/test_images_retry.py`），`2861ba40`（ADR-071 F01 验收的说法，MANIFEST），`8377ac75`（F01 的用例，见下面的复现）。
+
+**新用例与改写的用例**（`tests/security/test_images_retry.py`）：
+- `test_a_credential_ended_while_a_first_retry_s_insert_waited_queues_nothing`（8 个：会话或令牌，用户或工作区被停用，另一个事务提交或回滚；F01）：另一个事务先插入同一个键的任务、不提交，重试的插入等它；等的时候凭据的用户或工作区被停用，另一个事务再提交或回滚；重试回 401，任务数 1 或 0；
+- `test_an_administrator_s_retry_of_the_structure_job_waits_for_a_retry_that_holds_its_locks`（F02）：结构任务失败，重试停在锁以后，管理员的重试等它；放开以后图片任务 [succeeded, queued]，结构任务 [queued]；
+- `test_a_retry_that_read_before_another_committed_answers_its_job`（2 个：有图片任务、没有；F03）：一个重试停在锁以前的读，另一个会话的重试提交；两个都是 202、回同一个任务，只多一个任务；
+- `test_a_retry_that_began_before_the_job_it_is_after_is_the_latest_after_it` 加断言（F04）：建立时间两两严格递增，`updated_at` 不早于 `created_at`；
+- `test_a_first_retry_after_its_save_was_cancelled_is_of_no_save`（F05）：结构任务被撤掉、没有图片任务，只能存入的调用方撤销存入以后第一次重试：202，任务的 `ingestion_id` 为空。
+
+**第一次复现与检查（用例的毛病，不是产品的）。** 第一次排队（`reports/runtime/queue-s9/11-sa-s10-r2.log`，提交 `48e53960`）：复现 8 个失败、1 个通过（`r2-repro/`）；修复以后那次（`r2-after/`）F01 的 4 个参数在修复以后照样失败（`LockNotAvailable`），完整检查因此没有跑。原因在用例：那时的 F01 用例在重试等着插入的时候撤销会话或令牌，可请求在锁以后第一次确认凭据时就取了凭据的行、持有到提交（`auth.still_signed_in`，`FOR NO KEY UPDATE`），撤销要等这次请求，用例里撤销的语句等到锁超时。产品代码没有错，错的是用例与 ADR-071 F01 验收的写法：撤销会话或令牌本来就排在这次请求以后。改成停用凭据的用户或工作区（这两样的行请求不取，停用在重试等着的时候就能提交）：`2861ba40` 改 ADR-071 的说法，`8377ac75` 改用例。下面的复现与检查都是改过以后重跑的（`queue-s9/11-sc-s10-r2b.sh`）。
+
+**复现**（`reports/runtime/t006s10-land/r2-repro2.sh 8377ac75`，输出在 `r2-repro2/`）：用例照修复的提交，`resources.py` 换回本轮修复以前的（`74e88696`），只跑本轮新增与改写的用例：12 个失败，都是断言失败，1 个通过；跑完换回，树干净。失败的是 F01 的 8 个、F02、F03 的 2 个与 F04 改写的那个；通过的是 F05 的用例（F05 是记录写错，这个用例核对代码原本就这样做）。修复以后同样的文件连同 refreshResource 的用例（`r2-after2/`）：107 个通过。
+
+**检查**（`MUT=mutants-t006s10land-r2.py check-r1.sh 8377ac75`，串行队列 `reports/runtime/queue-s9/11-sc-s10-r2b.sh`，输出在 `reports/runtime/t006s10-land/check-8377ac75/`，2026-12-21 00:08–00:42Z），每项都在有内存上限的作用域里，没有 OOM，开始与结束时树干净：ruff、格式、mypy 通过；单元、合同与安全用例 3095 个通过（`-W error`）。变异体 34 个都以断言失败杀死，每个都跑完未变异时的 35 个用例。
+
+**审核没有核对的。** Codex 按只读限制没有跑用例；`reports/runtime` 在它的读取范围之外。上面的检查在本机跑过。
+
+原始结果的 SHA-256（`reports/runtime/t006s10-land/r2-hashes.txt`）：
+
+```
+50f2f71319a3d964defd26b9f6148b90704ceb35b39c0c38c56b7f4963ae1b17  check-8377ac75/exits.txt
+1e2a3e2494e870c6c9673511106baaea0670f3f2754bba81ff924dc4a504d597  check-8377ac75/format.out
+1d187db30c637cb9fc215fc9edce0fd7a21f2e818d62cd0aa15d7ed8a622265c  check-8377ac75/format.result
+10f04fb9cdd8eab9df162df944335e6b06fbb6d2d9f05fe485b49813985510e5  check-8377ac75/head.txt
+40d700c30a055824f5e0658d17a7393af267942d86ac8095cb76f253c053835b  check-8377ac75/mutants.log
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-8377ac75/mutants.out
+48a5274a4429b23a2bfec138d829585b839f6a1d3c0e031d44e8bea82ad20db7  check-8377ac75/mutants.result
+610c3f8aec7dd5bdcb599052a5d122d72c10c912cff4f281c3166f8dc0e3ff46  check-8377ac75/mypy.out
+d0fcd40395d77a91431a6a62f95d13558faaab7285fcb65e264b158caccb3316  check-8377ac75/mypy.result
+82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18  check-8377ac75/ruff.out
+30119c862366ad2e32c8e5340869f9f7dd2d2c91525aa5c96c7ef76834fc9812  check-8377ac75/ruff.result
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-8377ac75/status-after.txt
+f143f7fedaf81a905438a545a72a567d82643f4aee2bfb5625a5139bd8a4ce1f  check-8377ac75/tests.out
+63236b57016b2c0d3e52047ce1804985d830fa2eda9a48b464383007aa1c5e87  check-8377ac75/tests.result
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-8377ac75.log
+42ebc2f971a5c2cfe60a51b37fb16678ec563249cabe1b2538df609582c4d4e9  r2-repro/before.out
+0642b2286077ef13c9d29be5a8573864c811c74ea18680671165e8ac8783ac44  r2-repro/before.result
+a54028a1e4f64201d731737d6f0624529e5045f0a3da75d0cb706be667dfec8d  r2-repro/exits.txt
+6232146da63dbdbcb654bb0df77d6c4000936ba8f38ef441aa9a087b20a3a492  r2-repro/tree.txt
+7b88ece7501ce10a326074682b0e2e85bcec4a10f052428b9fea5f8e4706b017  r2-repro.log
+9807ffb969427daf2b0dba93fda8ccbdc501b59e0dcbf4178d09837e875bdb7c  r2-repro.sh
+da18f24b10f38c52574369c624a5e32426e9d81801bfc500a86699195ee467c9  r2-repro2/before.out
+7c4d23f0e77a420065e2da2ede413c3636e4dfa58ef4bda11987c316dca4a052  r2-repro2/before.result
+1e0ef36f1db8a7506db9129b355ba5077bdb947422cfc433972c3738bdeeb1cd  r2-repro2/exits.txt
+c73ed96e0306be6d49c9a39f18e8e140e28dbfd17b04392734d155babd091354  r2-repro2/tree.txt
+7b88ece7501ce10a326074682b0e2e85bcec4a10f052428b9fea5f8e4706b017  r2-repro2.log
+a42a4537316be60043089f575b67d0773213b397e6eebef7a1b1fa9b6ba95288  r2-repro2.sh
+251b328549f08b14e49cd8369276e2e4dc9fa7c6d01fdd0aa33488914a512564  r2-after/after.out
+216e7b25f36f60b82f3788ccfacfec4c5bec2c809e56b1a001c65b249855dead  r2-after/after.result
+6d701889ef0febb08fcb54b19025e83ced1c76d74482c971afdb5b579fcaaa36  r2-after/exits.txt
+bce82481d28887828a811e26fec82d2ee8b91025ee754069e894efb74ded2c00  r2-after2/after.out
+3ea9ee6d8cdbcd463f8aa95dda7043e447cecf18191b7f86b09edaf9ee78f288  r2-after2/after.result
+8be5619cf19ef71b2505ece841119eff4647565165813389c964168f3907b6ac  r2-after2/exits.txt
+e6399f890683581cd9db8457e95e86730fe2149cd2ae88bd751bcb741ffee956  review-r2/codex.log
+12f2f63a50ee1469b74562d562b0dc7d253eec2551a2de73fc618c10c6b87c7a  review-r2/meta.txt
+950a8c2cb04539d23c601e619e87c41ef54e90f105623bb7dea087fe3cf83ac3  review-r2/prompt.md
+6feafe9b16494a58e1ed2e343ea4713173475a442488af08d313d600cce5454b  review-r2/review.json
+1a528f66714a47097270252feaa61ef06dfa5fdf8a2f9e223ddbaa1c7ea71804  review-r2.sh
+bb53c0663e91837e4cb213bef4a18f4b2df11b49d122e2f2466cd412aa86d67d  review-r2.out
+7f4c7a58a7d54ea87b25e10319502e1fbe0d76a00347e5f253f843deedbac942  mutants-t006s10land-r2.py
+179b6abdb9182e50280c79e15b9734e6bff5b04d253a85e14fa26ca7b1414f8f  check-r1.sh
+88112e2d5064b5a42894a91005e71a367ce479317d7c31ae5f705ae0b0f1101c  queue-s9/11-sa-s10-r2.sh.done
+8c5b3ff30c5436e95807ff9bbe3287d5575b5d88330f217aa57a77db7607d0e2  queue-s9/11-sa-s10-r2.log
+4c5f8368b3424142256b38fe2c86f368562ff7a522df56cd095d7994a2638ab8  queue-s9/11-sc-s10-r2b.sh.done
+47f13899b36d37394bf0fe6cd4a30da38f4295703909f12d5b943d01dbb91260  queue-s9/11-sc-s10-r2b.log
+```
