@@ -619,3 +619,80 @@ e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-ccf3f4e1
 b8ec64f62a3f7505c0a6d4c8d52e79b350e9e79d99864cc39afa64e1dd3590bc  ../queue-s9/11-sd4-s9-r5t.log
 3e8bd0e1de091c7b7fc12d91fd34243c49d085e82accbed3811531e700a97344  check-r3.sh
 ```
+
+## 落地分支审核第 6 轮（2026-12-21）
+
+`reports/runtime/t006s9-land/review-r6.sh c4acc0fe`，基线 `3a365cd4`，模型 gpt-6.3-astra（推理 xhigh，取自 codex.log）。原始结果在 `reports/runtime/t006s9-land/review-r6/`。结论 changes_requested：0 高 3 中 0 低。高、中合计 3，前五轮依次是 12、9、5、4、4，另有 1 条跟进。停审规则是“本轮 ≥ 上轮 ≥ 上上轮”，3 < 4，不停。三条都成立：
+
+| 编号 | 级别 | 问题 | 修复 |
+|---|---|---|---|
+| R6-F01 | 中 | 写回先锁这份资源的结构任务的行（`LOCK_STRUCTURING`，`FOR SHARE`），再等资源的锁，锁到资源以后才看有没有进行中的结构任务。抓取期间管理员重试结构任务、另一个 worker 领取以后，写回锁住这个正在运行的结构任务的行，再去等资源。结构任务的心跳续租（`FOR NO KEY UPDATE`）与它的写回都要等到资源放开、写回提交。资源被别的事务锁得比结构任务剩下的租期长时，结构任务失去租约，已取得的模型结果作废、重试。ADR-070 代价里“至多是写回存图片的时间”在这条路径上也不对：这条路径根本不存图片 | `LOCK_STRUCTURING` 改为返回锁到的状态。其中有还在进行的（不是失败的），写回就在这里结束，不再等资源。锁到资源以后对 `STRUCTURING` 的复查保留：锁结构任务以后才排进来的，由它看到。ADR-070 第 1 条与代价照此改 |
+| R6-F02 | 中 | 计数的语句被取消（57014）时，是不是被上限取消，原先在 `with engine.begin()` 退出以后才看时钟，那时回滚已做完、连接已归还。运维在上限以前取消，回滚或归还连接慢、跨过了上限，就会被当成上限到了：抓取停下，已取得的图片照样写回，任务成功。这违背 ADR-070 第 3 条“上限还没到就被取消的照原样抛出”。原用例留了 30 秒的余量，分不出这一点 | 在事务里面捕获语句的报错，记下报错返回的时刻（`failed`），回滚以前；按它与上限比较。报错在上限以后、不到一次回程就返回的取消，仍当成上限到了：两者的错误码都是 57014，错误信息随服务器的语言（`lc_messages`）而变，分不出来。这一点写进 ADR-070 第 3 条 |
+| R6-F03 | 中 | 等锁上限的用例只认出 `imaging.BOUND` 这条语句，记下它的参数，没有核对数据库里实际生效的 `lock_timeout` 与 `statement_timeout`。把 `BOUND` 改成只设 `statement_timeout`，用例照样通过 | `test_the_job_s_row_s_wait_has_what_the_counter_s_left` 在每次设好上限以后，在同一个连接上读回 `current_setting('lock_timeout')` 与 `current_setting('statement_timeout')`，核对两者都等于当次的上限。上限相同时 `statement_timeout` 总是先到（它从语句开始计时，`lock_timeout` 从开始等锁计时），`lock_timeout` 实际上不起作用；照 ADR-070 两者都设，用例核对两者都设上了 |
+
+**跟进项**（不在第九片里改）：`backend/app/fetching.py` 的 `_leased`（第 195–204 行，网页抓取与图片的重定向都走它）只设 `lock_timeout`，设好以后也不再看剩下的时间。与第 5 轮记下的跟进项是同一件事，另开任务核对。
+
+**修复的提交**：`fe9d1e89`（ADR-070 第 1、3 条与代价、验收，docs/29“审核第 6 轮补”，MANIFEST），`742b4763`（`backend/app/imaging.py`、`tests/security/test_images_job.py`）。
+
+**新用例与改写的用例**：
+- `test_a_structure_job_under_way_is_not_held_while_the_write_back_waits_for_the_resource`（R6-F01）：
+  - 布置：结构任务因预算用完失败；抓完图片以后，管理员重试它，另一个 worker 领取（运行中，持有租约）；另一个事务锁住资源的行。
+  - 写回在结构任务的行上就结束，不等资源。
+  - 结构任务续租，什么也不等。
+  - 图片任务成功，什么也不写；结构任务仍在运行。
+- `test_a_count_cancelled_before_its_bound_is_past_is_raised`（R6-F02）：加参数 `[past the bound]`。剩下 5 秒；计数等计数行时被 `pg_cancel_backend` 取消；回滚的事件睡到上限以后 0.5 秒。照样抛出 57014。原参数改名 `[at once]`，内容不变。
+- `test_the_job_s_row_s_wait_has_what_the_counter_s_left`（R6-F03）：两次等待各自读回两项设置，都等于当次的上限。
+
+**复现**（新用例与改写的用例在 `742b4763` 上跑，`backend/app/imaging.py` 换回修复以前 `c4acc0fe` 的；`reports/runtime/t006s9-land/r6-repro/`）：4 个用例，2 个失败、2 个通过（`before.out`，`-rA` 列出每一个）：
+- `test_a_structure_job_under_way_is_not_held_while_the_write_back_waits_for_the_resource` 失败（R6-F01）：结构任务的续租在等，`assert []`；
+- `test_a_count_cancelled_before_its_bound_is_past_is_raised[past the bound]` 失败（R6-F02）：回滚跨过上限的取消被当成上限到了，没有抛出，`assert [] == ['57014']`；
+- `[at once]` 通过：这是原来的用例，改名而已；
+- `test_the_job_s_row_s_wait_has_what_the_counter_s_left` 通过：R6-F03 是用例缺口，修复以前的代码已经把两项都设上了，改写的用例在那里照样通过。
+
+两个失败都是断言失败。跑完还原，工作树干净。
+
+**检查**（串行队列任务 `11-sd7-s9-r6`；每一步在限内存的作用域里跑）：- 图片任务与任务队列的用例（`tests/security/test_images_job.py`、`tests/integration/test_jobs.py`，`r6-after/`）：256 个通过。
+- `check-r3.sh 742b4763`（`check-742b4763/`，2026-12-21T08:01Z–08:44Z）：ruff、ruff format、mypy 通过，全部用例 3544 个通过。
+- 变异体（`mutants-t006s9land-r6s.py`）：从本轮的 104 个（`mutants-t006s9land-r6.py`，有 13 个按改过的代码重写了匹配文本）里取出改动行涉及的 17 个，17 个都被断言杀死（每个都跑了全部 92 个用例），跑完工作树干净。其余 87 个所在的代码本轮没改、用例只增不减，沿用第 5 轮的结论（都被断言杀死）。
+
+**审核没有核对的。** Codex 按只读限制没有跑用例、数据库与本地站点；`reports/runtime` 在它的读取范围之外。上面的检查在本机跑过。
+
+原始结果的 SHA-256（`reports/runtime/t006s9-land/r6-hashes.txt`）：
+
+```
+445df51f5e4e3ff83b9fab397e4a4765a969fd1c8926955877ea52f50ee3c049  review-r6/codex.log
+8da31fe1b099a1eb631f8ccb358b2c452941dc861c74e0091f996946fe4d3ef1  review-r6/meta.txt
+d31dbdf0b4ecc1b756f74a0e7f47be0032527ea5d16b363ecf9018b19484c6d7  review-r6/prompt.md
+d55c7131483cc137e963a95e629e09701008c2fca06aab4e94bb295a242c6c6e  review-r6/review.json
+9d26376008fbff57b92dcc2c015f67710cb8ab087e2ba7d7a7a25877b0433597  review-r6.out
+126a06bc0f565826d897b7c1d956c053a7b76a4b87fa4aca412f02ae1b577718  review-r6.sh
+8ed81ef7fd2260389505f68eee814fc191aef6e95a4bb808f95de032cbdd6792  r6-repro.sh
+7b88ece7501ce10a326074682b0e2e85bcec4a10f052428b9fea5f8e4706b017  r6-repro.log
+5a012b23557f7b74656842de4cebe2eb529271d81dbab5f56fefdece3a8acc55  r6-repro/before.out
+8c396a08365640ee7136d71af35ecf8842d3d86f4cfa327cafed339f5cc66218  r6-repro/before.result
+1302e9a74cb54ce428baac9655a84a68b2f61e0fda5ae18c83583c40bd9fe913  r6-repro/exits.txt
+7de0e2e60b414c6abe21d9e539389b95e7f74391a6e3fb85d062273fe3cde924  r6-repro/tree.txt
+1e65b4cc5a8b3f849034f0d98b1c2e7ec4c63b9e0b061864babb5c839df15c7a  r6-after/after.out
+3d1894e254955a636d2059ff05ccbc85677213bf87c52d1d275588df547d7272  r6-after/after.result
+9ad6e3670df3364d34b229b09635ad9f3cf17a7d6faebba95a12245e765b5398  r6-after/exits.txt
+9a5382c348390b02f2985391dc3bd1d6836ab6d67dbec68f8e4f2a9ed4dec53d  mutants-t006s9land-r6.py
+b90c61e3ec0583b337cd9b51683fe5f2a8e7584e869b9fafc50157ff4676ddda  mutants-t006s9land-r6s.py
+3e8bd0e1de091c7b7fc12d91fd34243c49d085e82accbed3811531e700a97344  check-r3.sh
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-742b4763.log
+93d4196cd7dbf177e2f31d7169309dbe07c54652611acc486f48aaf0e47111c6  check-742b4763/exits.txt
+02eae0eec614f7dd9e5ec647c9e728a9b5668c203cb5bb4f7227070524c44795  check-742b4763/format.out
+4672f30c43accca0dcd7b4a22bafe8f3ce40a972c15333f28c68701c6c58f3f2  check-742b4763/format.result
+262ab1ea6faed875ee821b88fd6209920c8dfe31bc93367a068840a53afc569e  check-742b4763/head.txt
+f3b86fa082216b6d858789cfc935631e95c23dd7163e584e74adb40a3c191b25  check-742b4763/mutants.log
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-742b4763/mutants.out
+37113b8a1d7bee463b6e73575c181dec244bc7a93d587b8b28da297919d951bb  check-742b4763/mutants.result
+aa3f3fffc890fbcbb1d545ae3b1643de0f1d19181264830ef57f9f7f6e5a2ce4  check-742b4763/mypy.out
+cdacaa4fce4e94b4eb58e3fa502e08a98df53c3edadad88dac248649f4d90cdf  check-742b4763/mypy.result
+82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18  check-742b4763/ruff.out
+4308eb0895ec9f849cc213020f2c8bc1a7dbe63d45829ecbe13a009d3efa73de  check-742b4763/ruff.result
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-742b4763/status-after.txt
+be845fc3d2726f14c77dcbc985e5a20594bdc0441a185df712eb0d7ab84aa057  check-742b4763/tests.out
+cb9aee022a65c6209874e115957c3eb33e331b407844dd8c4d56d4638d8dafe7  check-742b4763/tests.result
+5dd5d1b1dd578dffa6f8dc7cc9d7d56f29174d11a924d3e596a225e7c9e6af46  ../queue-s9/11-sd7-s9-r6.sh.done
+922b0440c201dd3461db96ea2f8b9c19bb43f4d00d96f0d8dbef78ff94597432  ../queue-s9/11-sd7-s9-r6.log
+```
