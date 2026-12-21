@@ -696,3 +696,99 @@ cb9aee022a65c6209874e115957c3eb33e331b407844dd8c4d56d4638d8dafe7  check-742b4763
 5dd5d1b1dd578dffa6f8dc7cc9d7d56f29174d11a924d3e596a225e7c9e6af46  ../queue-s9/11-sd7-s9-r6.sh.done
 922b0440c201dd3461db96ea2f8b9c19bb43f4d00d96f0d8dbef78ff94597432  ../queue-s9/11-sd7-s9-r6.log
 ```
+
+## 落地分支审核第 7 轮（2026-12-21）
+
+`reports/runtime/t006s9-land/review-r7.sh b96e1415`，基线 `3a365cd4`，模型 gpt-6.3-astra（推理 xhigh，取自 codex.log）。原始结果在 `reports/runtime/t006s9-land/review-r7/`。结论 changes_requested：0 高 4 中 1 低。高、中合计 4，前六轮依次是 12、9、5、4、4、3；停审规则是“本轮 ≥ 上轮 ≥ 上上轮”，4 ≥ 3 ≥ 4 不成立，不停；下一轮是第 8 轮（上限）。另有 2 条跟进。五条都成立：
+
+| 编号 | 级别 | 问题 | 修复 |
+|---|---|---|---|
+| R7-F01 | 中 | 写回在还在进行的结构任务的行上结束（第 6 轮 F01），但那把 `FOR SHARE` 锁到提交；`jobs._write_then` 随后还要锁图片任务自己的行（`FOR NO KEY UPDATE`）。管理员这时锁着那一行（`admin_job_action`，`FOR UPDATE`）、还没提交，写回就拿着结构任务的锁等它，结构任务的续租（`FOR NO KEY UPDATE`）与它的写回、结束都要等，超过租期就丢掉模型结果；也与第 6 轮的注释、ADR-070 的代价不符 | `LOCK_STRUCTURING` 改用 `FOR KEY SHARE`，与 `HOLD_JOB` 一样：管理员的操作（`FOR UPDATE`）要等它，结构任务的续租、写回、结束（`FOR NO KEY UPDATE`）不用等；`jobs` 的更新不改键列（`id`、`(workspace_id, id)`、`(workspace_id, dedupe_key)`）。ADR-070 第 1 条与代价照此改 |
+| R7-F02 | 中 | `failed` 初值是 `math.inf`，只在里层捕获时才记下时刻。取得连接（连接池的预检查、新连接的角色查询）或提交时报 57014，外层判断直接成立，当成上限到了：抓取停下，已取得的图片照样写回，任务成功，数据库的错误被掩盖 | `failed` 初值改为 `None`，只有计数的语句报错时才记下时刻，才按上限判断；取得连接、提交时的取消照原样抛出 |
+| R7-F03 | 中 | `bound` 在设上限以前算，数据库从下一条语句开始才按 `statement_timeout` 计时。设上限那一次往返用掉的时间被算成语句的时间：还剩 5 秒、设上限用了 2 秒，语句在第 5.5 秒被运维取消，实际只运行了 3.5 秒，不可能是它自己的上限，却被吞掉。这超出了 ADR-070 所说只因报错回程而分不出的范围 | 设好上限以后、发语句以前记下时刻，`bound` 从那里加上限算：语句在那以后才发出，它自己的上限只会在那以后取消它。ADR-070 第 2 条第 3 步照此改 |
+| R7-F04 | 中 | 第 6 轮 F01 的用例允许写回已经在等资源，只要求结构任务续租成功：从 `LOCK_STRUCTURING` 的条件里漏掉 `running`，写回会等资源，续租照样成功（`FOR SHARE` 只锁到的行），资源放开以后又被 `STRUCTURING` 挡住，用例照样通过。另外，已有的用例都在锁结构任务以前就让它进行，删掉锁到资源以后对 `STRUCTURING` 的复查也没有用例能发现 | 第 6 轮 F01 的用例改为：资源还被锁着时写回就已结束，而且从没发过 `LOCK_RESOURCE`。另加用例：写回锁过结构任务的行以后、锁到资源以前，这份资源排进来新的结构任务；写回锁到资源以后看到它，什么也不存、不换版本 |
+| R7-F05 | 低 | 第 6 轮记录把计数取消的规则写成 ADR-070 第 3 条，`fe9d1e89` 实际改的是第 2 条第 3 步；第 3 条是写回 | 见下面的更正 |
+
+**更正第 6 轮记录。** R6-F02 的修复栏“这一点写进 ADR-070 第 3 条”应为“第 2 条第 3 步”。第 6 轮的文字保持原样，以这里为准。
+
+**跟进项**（不在第九片里改）：
+- `backend/app/fetching.py` 的 `_leased` 只设 `lock_timeout`，设好以后也不再看剩下的时间（第 5、6 轮已记）。
+- `backend/app/structuring.py` 在等资源以前，持有自己任务的行（`FOR NO KEY UPDATE`）：结构任务自己的写回等资源太久时，也可能挡住它的续租。这是已经落地的路径，另开任务核对。
+
+**修复的提交**：`a8c90eca`（ADR-070 第 1 条、第 2 条第 3 步与代价、验收，docs/29“审核第 7 轮补”，MANIFEST），`c2c4da28`（`backend/app/imaging.py`、`tests/security/test_images_job.py`）。
+
+**新用例与改写的用例**（`tests/security/test_images_job.py`）：
+- `test_a_structure_job_under_way_renews_and_ends_while_the_write_back_waits_for_its_own_job_s_row`（R7-F01）：管理员锁着图片任务的行、还没提交；写回在结构任务的行上结束，在自己的任务行上等管理员；这期间结构任务续租、结束，都不等；之后图片任务成功，什么也不写。
+- `test_a_structure_job_under_way_is_not_held_while_the_write_back_waits_for_the_resource`（改写，R7-F04）：资源还被锁着时写回就已结束；`LOCK_RESOURCE` 一次也没有发出。
+- `test_a_structure_job_queued_once_the_write_back_locked_the_structure_jobs_is_seen_under_the_resource`（R7-F04）：发过 `LOCK_STRUCTURING` 以后，另一个事务给这份资源排了新的结构任务；写回什么也不存，当前版本不变，图片仍是 `missing`，图片任务成功。
+- `test_a_cancel_of_anything_but_the_count_s_statements_is_raised`（2 个：取得连接时、提交时，R7-F02）：都是数据库自己的取消（`statement_timeout` 设成 1 毫秒，再发一条超过它的语句），照原样抛出 57014，不计数。
+- `test_a_count_s_bound_is_counted_from_once_it_is_set`（R7-F03）：设计数行上限的那一次往返用掉 3 秒；运维在从设上限以前算的上限以后 1 秒、从设好以后算的上限以前 2 秒取消计数的语句：照原样抛出 57014，不计数。
+
+**第一次检查发现用例自己的错。** 串行队列任务 `11-sg-s9-r7` 在当时的修复提交 `600bd620` 上先跑复现（`r7-repro/`：4 个失败、2 个通过，与下面相同），再跑图片任务与任务队列的用例（`r7-after/`）：260 个通过、1 个失败，是 R7-F01 新用例最后一条断言（`images_jobs_coded == [("succeeded", None)]`）写错了：结构任务结束时照 ADR-070 第 1 条再排一个图片任务（键接在这份资源最新的图片任务之后），实际是 `[("succeeded", None), ("queued", None)]`；用例前面断言的续租、结束都不等（`meanwhile`）已经通过。改正这条断言（并在说明里写明），并进修复提交（本地，未推送），成为 `c2c4da28`；产品代码没有改。之后的复现与检查都在 `c2c4da28` 上重跑（串行队列任务 `11-si-s9-r7b`）。
+
+**复现**（新用例与改写的用例在 `c2c4da28` 上跑，`backend/app/imaging.py` 换回修复以前 `b96e1415` 的；`reports/runtime/t006s9-land/r7b-repro/`）：6 个用例，4 个失败、2 个通过（`before.out`，`-rA` 列出每一个）：
+- `test_a_structure_job_under_way_renews_and_ends_while_the_write_back_waits_for_its_own_job_s_row` 失败（R7-F01）：写回在自己的任务行上等管理员时，拿着结构任务行的 `FOR SHARE`，结构任务的续租在等，`assert (False, [True], True) == (True, [True], True)`；
+- `test_a_cancel_of_anything_but_the_count_s_statements_is_raised[checkout]`、`[commit]` 失败（R7-F02）：取得连接时、提交时的取消被当成上限到了，没有抛出，都是 `assert [] == ['57014']`；
+- `test_a_count_s_bound_is_counted_from_once_it_is_set` 失败（R7-F03）：运维的取消被当成上限到了，`assert [] == ['57014']`；
+- `test_a_structure_job_under_way_is_not_held_while_the_write_back_waits_for_the_resource`（改写）与 `test_a_structure_job_queued_once_the_write_back_locked_the_structure_jobs_is_seen_under_the_resource` 通过：R7-F04 是用例缺口，修复以前的代码这两处都是对的；两条用例能发现的错由下面 R7-F04 的两个变异体证明（都被它们杀死）。
+
+四个失败都是断言失败。跑完还原，工作树干净（`tree.txt`）。
+
+**检查**（串行队列任务 `11-si-s9-r7b`；每一步在限内存的作用域里跑）：
+- 图片任务与任务队列的用例（`tests/security/test_images_job.py`、`tests/integration/test_jobs.py`，`r7b-after/`）：261 个通过。
+- `check-r3.sh c2c4da28`（`check-c2c4da28/`，2026-12-21T10:34Z–11:34Z）：ruff、ruff format、mypy 通过，全部用例 3549 个通过。
+- 变异体（`mutants-t006s9land-r7s.py`）：从本轮的 109 个（`mutants-t006s9land-r7.py`：第 6 轮的 104 个，其中 10 个按改过的代码重写了匹配文本，加上 R7 的 5 个）里取出本轮改动行涉及的、第 6 轮作用域里的、和新加的，共 24 个，24 个都被断言杀死（每个都跑了全部 97 个用例），跑完工作树干净。其余 85 个所在的代码本轮没改、用例只增不减，沿用此前各轮的结论（都被断言杀死）。
+- 第一次检查（`11-sg-s9-r7`，`r7-repro/`、`r7-after/`）的结果也一并留存，见上文。
+
+**审核没有核对的。** Codex 按只读限制没有跑用例、数据库与本地站点；`reports/runtime` 在它的读取范围之外。上面的检查在本机跑过。
+
+原始结果的 SHA-256（`reports/runtime/t006s9-land/r7-hashes.txt`）：
+
+```
+55f5341a08ef7207e62cfab92503785f0d280b79a3a6d7678261598286aec337  review-r7/codex.log
+b0b16eef1537148a2fe1ef05802e3bf2c607cbd7ccc716ec24264d862a3c6d80  review-r7/meta.txt
+9cda982617f95eb2a1f5f8621eac8231963aea8a0bb30659b0ce2ea259d2821f  review-r7/prompt.md
+a65446045f382da47033d699100db5dbeebdb314e6e36a935f6ffdf02bbb8e81  review-r7/review.json
+b897dff2f76d7847bb4e8ba067d2920692b10436adfa7e90304d3c9750d245b3  review-r7.sh
+189537b30c477960690277a200c38b6af3bf0e1d0800ea8638b8683bf2c4c3cb  review-r7.out
+2096bd030b8bb45ff5a04dcddea1bfcde9e2773916081add348aff6413b3b10f  r7-repro.sh
+7b88ece7501ce10a326074682b0e2e85bcec4a10f052428b9fea5f8e4706b017  r7-repro.log
+71b3a0435f4a53eb00ce868710674a8d9852a6121b85e160356104e38c540cb8  r7-repro/before.out
+00217429bd998e26490b733aa8bfd7ea04c5b614e4c9f21f274e995d881d6c70  r7-repro/before.result
+f42d7fe783869c2d6931e04cdf16c210746742f251fe2cbc3fa9e2e3acbd62d1  r7-repro/exits.txt
+60752bb11b2db8858d676e09e26f55364c15775e96e73fbfe9ab1f7b1fcac329  r7-repro/tree.txt
+f1baea04e9167a5c3cafa702f934b31d5892031023bd75d0fd8fbfda3e27db01  r7-after/after.out
+c71793b0b25eef84d4254133e094fe7d9c4e0a5be6cd4e7c0438bbb2b0a6b2b3  r7-after/after.result
+62f8c7d267837d5ad95c51862044a705628474adb5c71a017037aeda1139057f  r7-after/exits.txt
+41c11a437029fe0bfbf2a6f5cede649b3e1a61d0fd0b336c413a484d4908f79a  r7b-repro.sh
+7b88ece7501ce10a326074682b0e2e85bcec4a10f052428b9fea5f8e4706b017  r7b-repro.log
+a04ffd80d95766380c5b704377a1ff2eaef3befc67a555424014599b141717ff  r7b-repro/before.out
+066f4be02d288447f7a5ae76a85c21d367eb46d5fa6fbfb7f96b67639395e546  r7b-repro/before.result
+8af9af7e7b3df12027e0d0dd570d33e341878f562aa84e315400b0bd582c765a  r7b-repro/exits.txt
+5d61efb54000a438f8aa88c42f0002f500a512dd06e01c54b5e8765f52411546  r7b-repro/tree.txt
+af1c09bf6512dde087990785dd522cc9df65fcd9b55522c618209c839015f0e2  r7b-after/after.out
+6af57898497299e045369823c1f178e61ea937d1a918dfb693d13a6f4ac1fd73  r7b-after/after.result
+362a830cf5b3c7b8e20e56af3a5817ec64b3ead6e6117861587d05d1bd31ea24  r7b-after/exits.txt
+cb9d650cb0dddad92dd7323c935ed3388319a0019e301d3ff65d6b2f18d189ea  mutants-t006s9land-r7.py
+7c224424a3e3d585e30829f6531eb8312b802e4297db7bc96d3e0cc1b6fe1028  mutants-t006s9land-r7s.py
+3e8bd0e1de091c7b7fc12d91fd34243c49d085e82accbed3811531e700a97344  check-r3.sh
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-c2c4da28.log
+5827d1b6a1323a98dc7d7e349205574d568b8939ad2002a5ace65b1eb3e533db  check-c2c4da28/exits.txt
+02eae0eec614f7dd9e5ec647c9e728a9b5668c203cb5bb4f7227070524c44795  check-c2c4da28/format.out
+34fde1bc79add18e2c98b5b6f9db350f54784a0de240d54511938dc9122539fe  check-c2c4da28/format.result
+f78d8f596493885fd455d8270a7fd51a4bafbebcaf7edf27855b8386a47f8e45  check-c2c4da28/head.txt
+4bf89d5d01ae555ad29eb97c69f60e39be86901b444f62b3aaa3e3cfa51ee9e3  check-c2c4da28/mutants.log
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-c2c4da28/mutants.out
+b7694bdbe237eddf703b3862217c05a0f89674e3b5899fae9ca186ecbf3d64fc  check-c2c4da28/mutants.result
+aa3f3fffc890fbcbb1d545ae3b1643de0f1d19181264830ef57f9f7f6e5a2ce4  check-c2c4da28/mypy.out
+251daeae3ec29653a2e92df8df87fc73b89982201d643cbdd8490379bb2738e2  check-c2c4da28/mypy.result
+82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18  check-c2c4da28/ruff.out
+a0211c93a3c9ac21038ea5f3d2218f5fe79bfd4cbf059357e15bc854fd6e83b8  check-c2c4da28/ruff.result
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-c2c4da28/status-after.txt
+c06e726325cdcf3bd2696093df876e9df8fe5b2778c97c673a51a3f9630a5517  check-c2c4da28/tests.out
+d512fae947b5fc04cc86316ffd067e8726732bfdfb1af1fae8a7d0fd5a3b3f13  check-c2c4da28/tests.result
+5bcb54d4851ae2c7952080a0779e092b6888de735b150ce7b5d8dae4d81f1864  ../queue-s9/11-sg-s9-r7.sh.done
+343040ddafd16c83efc204c3d7d2c31c9560f3f9b100b8784da6c483f32cc384  ../queue-s9/11-sg-s9-r7.log
+b120d929746df7f0dbfa55088065e086f29a423c8c0c1e98bc0158e11363606a  ../queue-s9/11-si-s9-r7b.sh.done
+7b710bc7c144538ceb8ecc2a7b44bb5da6885f93e035c0c0e4c4239419da878e  ../queue-s9/11-si-s9-r7b.log
+```
