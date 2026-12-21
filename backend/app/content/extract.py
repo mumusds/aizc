@@ -292,15 +292,19 @@ def _holds(tag: Tag, wanted: Callable[[Tag], bool]) -> bool:
     return False
 
 
-def _formula(math: Tag) -> tuple[str, str]:
+def _formula(math: Tag, *, cleaned: bool = False) -> tuple[str, str]:
     """A formula's text and its notation, in one walk of it: its own TeX (`tex`: its first annotation in
     application/x-tex that is not blank; not one in a formula in it, nor in an annotation), else its text as shown
-    (`text`: its strings, annotations left out, whitespace collapsed)."""
+    (`text`: its strings, annotations left out, whitespace collapsed). `cleaned`: as step 2 leaves it, nothing in what
+    it drops (a formula not cleaned yet, read for the body: T046 fix unit round 1 F03, a hidden element's text or a
+    hidden TeX in a cell of code counted, and the cell outweighed the page's paragraphs)."""
     shown: list[str] = []
     stack: list[tuple[PageElement, bool]] = [(child, True) for child in reversed(math.contents)]
     while stack:
         node, own = stack.pop()
         if isinstance(node, Tag):
+            if cleaned and _why_dropped(node) is not None:
+                continue
             if node.name == "annotation":
                 if own and str(node.get("encoding", "")).strip().lower() == TEX and (tex := _note_text(node).strip()):
                     return tex, "tex"
@@ -536,13 +540,14 @@ def _code_score(container: Tag) -> tuple[int, list[tuple[Tag, float, Tag]]]:
     of it as its code (code_blocks.read; T046 closing check C-F03: text it leaves out, beside a WeChat snippet's
     <code>s, counted for an empty <pre>, and an aside with nothing to read outweighed the article): the characters of
     its text outside links, whitespace not counted, nothing in what holds none of a page's content (SILENT) nor in a
-    comment; in a cell (no <pre>), nothing in what step 2 drops either (review round 8 F03), and a formula its text as
-    step 3 reads it, once (_formula; closing check C-F04: the text its MathML shows and its TeX each counted, and a
-    cell of code outweighed the page's paragraphs). And, in a cell, what each of its paragraphs (a <p> or an <li>; none
-    in a link, a formula or what step 2 drops) gave the elements step 3 weighs (_found), counted the same way: its
-    parent its count, its parent's parent half of it; one in the cell stands for the cell, as step 0 takes it out
-    (closing check C-F02: the cell, a paragraph in it, weighed all of its text, and outweighed the page's paragraphs).
-    One walk: each element's count is the sum of its children's."""
+    comment; in a cell (no <pre>), nothing in what step 2 drops either (review round 8 F03), and a formula step 0 reads
+    whole its text as step 3 reads it once cleaned, once (_formula; closing check C-F04: the text its MathML shows and
+    its TeX each counted, and a cell of code outweighed the page's paragraphs; fix unit round 1 F03), one it reads in
+    part what it reads in it (fix unit round 1 F04: a line in a formula counted nothing). And, in a cell, what each of
+    its paragraphs (a <p> or an <li>; none in a link, a formula or what step 2 drops) gave the elements step 3 weighs
+    (_found), counted the same way: its parent its count, its parent's parent half of it; one in the cell stands for the
+    cell, as step 0 takes it out (closing check C-F02: the cell, a paragraph in it, weighed all of its text, and
+    outweighed the page's paragraphs). One walk: each element's count is the sum of its children's."""
     cell = container.name != "pre"
     kept = {id(tag) for tag in code_blocks.read(container)[0]}
     given: list[tuple[Tag, float, Tag]] = []
@@ -557,7 +562,7 @@ def _code_score(container: Tag) -> tuple[int, list[tuple[Tag, float, Tag]]]:
                 counts[-1] += count
             else:
                 total = count
-            if cell and item.name in ("p", "li"):
+            if cell and item.name in ("p", "li") and item.find_parent("math") is None:  # none in a formula, walked
                 parent = item.parent
                 for tag, share in ((parent, 1.0), (parent.parent if parent is not None else None, 0.5)):
                     if isinstance(tag, Tag):
@@ -570,9 +575,9 @@ def _code_score(container: Tag) -> tuple[int, list[tuple[Tag, float, Tag]]]:
             ):
                 continue
             inside = inside or id(node) in kept
-            if cell and node.name == "math":
-                counts[-1] += len(ANY_SPACE.sub("", _formula(node)[0])) if inside else 0
-                continue
+            if cell and node.name == "math" and inside:  # once, as step 3 reads it once cleaned (fix unit round 1 F03)
+                counts[-1] += len(ANY_SPACE.sub("", _formula(node, cleaned=True)[0]))
+                continue  # one not read whole: what step 0 reads in it, as text (fix unit round 1 F04)
             counts.append(0)
             stack.append(node)
             stack.extend((child, inside) for child in reversed(node.contents))
@@ -656,6 +661,8 @@ def _found(
 
     for paragraph in found(["p", "pre", "li"]):
         given = held.get(id(paragraph), []) if held is not None else []
+        if given and any(_is_link(node) for node in paragraph.parents):
+            given = []  # in a link: no paragraph of it counts, as _score (fix unit round 1 F01)
         table = paragraph.find_parent("table") if given else None
         for weighed, amount, stands in given if table is not None and id(table) in data else ():
             # as the page had them, an element step 0 took out of the cell standing for it

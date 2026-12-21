@@ -444,10 +444,13 @@ def test_code_cleaning_drops_takes_no_column_outside_what_it_drops(between: str,
     assert found["report"]["removed"] == [{"rule": rule, "locator": "article > div", "chars": 1}]
 
 
-def test_code_the_page_shows_takes_a_gutter_cleaning_drops() -> None:
+@pytest.mark.parametrize("gutter", ["1", '<pre><span aria-hidden="true">x</span>1</pre>'])
+def test_code_the_page_shows_takes_a_gutter_cleaning_drops(gutter: str) -> None:
     """T046 review round 3 F03: only the code's own side is bounded: code the page shows still takes a gutter beside it
-    the page hides."""
-    page = '<table><tr><td class="gutter" aria-hidden="true">1</td><td class="code"><pre>x</pre></td></tr></table>'
+    the page hides. Fix unit round 1 F05: one whose <pre> has a hidden letter too: cleaning drops all of the gutter, so
+    the letter is not code it keeps (closing check C-F01 is for a <pre> cleaning keeps)."""
+    page = f'<table><tr><td class="gutter" aria-hidden="true">{gutter}</td>'
+    page += '<td class="code"><pre>x</pre></td></tr></table>'
     assert [(b["type"], b["text"]) for b in blocks(f"<article>{page}</article>")] == [("code", "x")]
 
 
@@ -1058,8 +1061,8 @@ def test_a_hidden_element_s_text_in_a_pre_is_code_whether_it_is_a_column(page: s
     """T046 closing check C-F01: what is hidden in a <pre> is code (step 2 keeps it there, ADR-056 point 3), so it
     counts in whether the <pre>, or a column around it, says nothing but numbers: the <pre> of `x = 42` is code, not a
     column the next code takes out, and a gutter whose <pre> says `x1` is none. One hidden outside a <pre> still does
-    not count (review round 8 F04)."""
-    assert [code["code"] for code in codes(f"<article><p>例</p>{page}</article>")] == found
+    not count (review round 8 F04). The whole document (fix unit round 1 F07): no number is left as a paragraph."""
+    assert kinds(f"<article><p>例</p>{page}</article>") == [("paragraph", "例"), *(("code", code) for code in found)]
 
 
 @pytest.mark.parametrize(
@@ -1149,3 +1152,100 @@ def test_a_formula_in_a_cell_of_code_weighs_once_as_step_3_reads_it(
     half of its text, and the note beside it was the body."""
     page = f'{body}<aside><table><tr><td class="code">{cell}</td><td>x</td></tr></table></aside>'
     assert kinds(page) == found
+
+
+TEX = '<math><semantics><mi>{0}</mi><annotation encoding="application/x-tex">{1}</annotation></semantics></math>'
+
+
+@pytest.mark.parametrize(
+    ("body", "cell", "found"),
+    [
+        ("<div><p>正文</p></div>", "<p>" + TEX.format("x", "abc") + "</p>", [("table", "")]),
+        (
+            "<article><div><p>正文一二</p></div><div><p>正文三四</p></div></article>",
+            TEX.format("x", "abcdefghij"),
+            [("paragraph", "正文一二")],
+        ),
+    ],
+)
+def test_a_formula_in_a_cell_of_code_weighs_its_tex(body: str, cell: str, found: list[tuple[str, str]]) -> None:
+    """T046 fix unit round 1 F06: a formula in a cell of code weighs once, and its TeX (`abc`), not the text its MathML
+    shows (`x`): as a paragraph of a table of data the cell outweighs the body's `正文` (its code text aside, only the
+    table being the body is asserted); in the page as a whole, its ten characters of TeX bring the article below half
+    of the page's text (its `x`, or nothing, would not), and the article is not the body. As a cell of text."""
+    page = f'{body}<aside><table><tr><td class="code">{cell}</td><td>y</td></tr></table></aside>'
+    for each in (page, page.replace('<td class="code">', "<td>")):
+        assert [(kind, text if kind != "table" else "") for kind, text in kinds(each)] == found
+
+
+@pytest.mark.parametrize(
+    ("link", "found"), [('<a href="/api">', [("paragraph", "正文")]), ("<a>", [("table", "abcdef\tx")])]
+)
+def test_a_cell_of_code_s_paragraphs_in_a_link_weigh_nothing(link: str, found: list[tuple[str, str]]) -> None:
+    """T046 fix unit round 1 F01: a cell of code's paragraphs in a link (an <a> with an href around its table) weigh
+    nothing for the body, as any text in a link (ADR-056 point 5) and as a cell of text's: the body is `正文`, not the
+    table beside it. An anchor with no href is no link: the table is the body, as with a cell of text."""
+    page = f'<div><p>正文</p></div><aside>{link}<table><tr><td class="code"><p>abcdef</p></td>'
+    page += "<td>x</td></tr></table></a></aside>"
+    assert kinds(page) == found
+    assert kinds(page.replace('<td class="code">', "<td>")) == found
+
+
+@pytest.mark.parametrize(
+    "formula",
+    [
+        '<math><mi>x</mi><mi aria-hidden="true">abc</mi></math>',
+        '<math><semantics><mi>x</mi><annotation encoding="application/x-tex" aria-hidden="true">abcdef</annotation>'
+        "</semantics></math>",
+    ],
+)
+def test_what_step_2_drops_in_a_formula_in_a_cell_of_code_weighs_nothing(formula: str) -> None:
+    """T046 fix unit round 1 F03: a formula in a cell of code weighs as step 3 reads it once step 2 has cleaned it: a
+    hidden element's text, a hidden TeX, weigh nothing (the formula is `x`), as in a cell of text; the body is `正文`,
+    not the table beside it."""
+    page = f'<div><p>正文</p></div><aside><table><tr><td class="code"><p>{formula}</p></td>'
+    page += "<td>y</td></tr></table></aside>"
+    assert kinds(page) == [("paragraph", "正文")]
+    assert kinds(page.replace('<td class="code">', "<td>")) == [("paragraph", "正文")]
+
+
+@pytest.mark.parametrize(
+    ("body", "cell", "found"),
+    [
+        ("正文", '<p><math><mi class="line">abc</mi></math></p>', [("table", "abc\ty")]),
+        ("正文", '<p class="line">abc</p>', [("table", "abc\ty")]),
+        ("正文正", "<p><math><mi>abcdef</mi></math></p><code>z</code><code>w</code>", [("paragraph", "正文正")]),
+    ],
+)
+def test_a_line_step_0_reads_in_a_formula_weighs_its_text(body: str, cell: str, found: list[tuple[str, str]]) -> None:
+    """T046 fix unit round 1 F04: a line (an element a LINES class names) in a formula in a cell of code is what step 0
+    reads of the cell, and weighs its text for the body: the table (`abc`) outweighs a body of `正文`, as with the line
+    outside the formula. A formula step 0 does not read (the cell's code is its two <code>s, `zw`) weighs nothing: the
+    body is `正文正`."""
+    page = f'<div><p>{body}</p></div><aside><table><tr><td class="code">{cell}</td><td>y</td></tr></table></aside>'
+    assert kinds(page) == found
+
+
+@pytest.mark.parametrize(
+    "cell",
+    [
+        '<math><mtext class="line"><p>abcdef</p></mtext></math>',
+        '<span class="line">ab</span><math><mtext class="line"><p>abcdef</p></mtext></math>',
+    ],
+)
+def test_a_paragraph_in_a_formula_step_0_reads_in_part_weighs_nothing(cell: str) -> None:
+    """T046 fix unit round 1 F04: walking a formula for the lines step 0 reads in it, a paragraph in the formula (a <p>
+    in its <mtext>) still gives no weight, as no paragraph in a formula does (ADR-068 point 1): the body is `正文`,
+    not the table, as with a cell of text."""
+    page = f'<div><p>正文</p></div><aside><table><tr><td class="code">{cell}</td><td>y</td></tr></table></aside>'
+    assert kinds(page) == [("paragraph", "正文")]
+    assert kinds(page.replace('<td class="code">', "<td>")) == [("paragraph", "正文")]
+
+
+def test_a_gutter_s_copy_button_does_not_keep_it_from_being_a_column() -> None:
+    """T046 fix unit round 1 F02: what step 0 takes out of a <pre> as decoration (a copy button) is not what a gutter
+    says: the gutter whose <pre> holds a copy button and `1` is a column, taken out with it, and the code beside it is
+    `42`, as with no button. Counted, the gutter was code, and its `1` took the code `42` as its column."""
+    page = '<div class="gutter"><pre>{}1</pre></div><pre class="line-numbers">42</pre>'
+    for button in ("<button>复制</button>", ""):
+        assert kinds(f"<article><p>例</p>{page.format(button)}</article>") == [("paragraph", "例"), ("code", "42")]

@@ -75,15 +75,26 @@ def _strings(tag: Tag, *, skip: str = "", dropped: Callable[[Tag], bool] | None 
     CDATA or declarations; nor what is in an element named `skip` in it (an item's items), nor in one `dropped` says
     cleaning drops, but in a <pre>, `tag` too: cleaning keeps all there but what no page shows, and it is code (T046
     closing check C-F01: a hidden element's text in a <pre> of a number did not count, and the <pre> was taken for a
-    column and taken out)."""
-    stack: list[tuple[PageElement, bool]] = [(node, tag.name != "pre") for node in reversed(tag.contents)]
+    column and taken out). There, with `dropped` given, step 0's decoration is left out instead (_decoration: fix unit
+    round 1 F02, a copy button's text in a gutter's <pre> kept the gutter from being a column, then step 0 took the
+    button out and the number left took the code beside it); and when cleaning drops `tag` itself, nothing in it is
+    kept, so what cleaning drops is left out in its <pre>s too, as anywhere (fix unit round 1 F05: a hidden gutter
+    cell's <pre> with a hidden letter was no column, and the code's table was kept, its gutter a blank cell)."""
+    whole = dropped is not None and dropped(tag)  # cleaning drops all of it
+
+    def kept(node: Tag, cleaned: bool) -> bool:
+        if dropped is None:
+            return True
+        return not dropped(node) if cleaned else not _decoration(node)
+
+    stack: list[tuple[PageElement, bool]] = [(node, tag.name != "pre" or whole) for node in reversed(tag.contents)]
     while stack:
         node, cleaned = stack.pop()
         if isinstance(node, Tag):
             if node.name == "br":
                 yield "\n"
-            elif node.name not in SILENT and node.name != skip and not (cleaned and dropped and dropped(node)):
-                stack.extend((child, cleaned and node.name != "pre") for child in reversed(node.contents))
+            elif node.name not in SILENT and node.name != skip and kept(node, cleaned):
+                stack.extend((child, cleaned and (node.name != "pre" or whole)) for child in reversed(node.contents))
         elif isinstance(node, NavigableString) and not isinstance(node, PreformattedString):
             yield str(node)
 
@@ -299,14 +310,18 @@ def _label(value: str) -> str | None:
     return value if LANGUAGE.fullmatch(value) else None
 
 
+def _decoration(tag: Tag) -> bool:
+    """Whether `tag` is decoration (section 3.2): a button, an element a DECOR class or a `copy` class names."""
+    return tag.name == "button" or _decor(tag) or any("copy" in name.lower() for name in _named(tag))
+
+
 def decorations(container: Tag) -> list[Tag]:
-    """What in `container` is decoration (section 3.2): a button, an element a DECOR class or a `copy` class names;
-    the outermost ones, in document order."""
+    """What in `container` is decoration (_decoration), the outermost ones, in document order."""
     found: list[Tag] = []
     stack = [child for child in reversed(container.contents) if isinstance(child, Tag)]
     while stack:
         tag = stack.pop()
-        if tag.name == "button" or _decor(tag) or any("copy" in name.lower() for name in _named(tag)):
+        if _decoration(tag):
             found.append(tag)
         else:
             stack.extend(child for child in reversed(tag.contents) if isinstance(child, Tag))
