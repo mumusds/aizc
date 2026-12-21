@@ -912,3 +912,39 @@ e857f7fa5ac4bc6204f9ff7d394b391e3fceb243111de5316ef1fd47d5a1a0e2  ../queue-s9/11
 2f0867176d852ebe2eafac9c680bcf5cd227ccb398f257c4cb0500c095aaffb3  ../queue-s9/11-sy-s10-r8s2.sh.done
 93b31d608bc04fbe87308d81872b7718dfd91534bc14ab6bc19dc417e312ae9f  ../queue-s9/11-sy-s10-r8s2.log
 ```
+
+## 移植分支的收口复核（2026-12-21）：不通过，BLOCKED
+
+`reports/runtime/t006s10-land/review-closing.sh ff406ef5`：
+- 只审第 8 轮的修复差异 `8a6db1ca..ff406ef5`（`10e5e779`、`e0d72c0b`、`d6ba5dcf`、`da0f7179` 与第 8 轮记录）；
+- 模型 gpt-6.3-astra，推理 xhigh，取自 codex.log；
+- 原始结果在 `reports/runtime/t006s10-land/review-closing/`，从工作树里的 `codex-review-20261221T225743Z-rclosing.UKJiIb/` 原样复制。
+
+结论 changes_requested：0 高 1 中 1 低，2 条跟进。按审核规则第 6 条，收口复核仍有中级问题：不合并，第十片的移植记为 BLOCKED（`.ai/state.json` 的 blockers）。生产代码的修复顺序 Codex 认为正确；两条都成立，都对照代码核实过：
+
+| 编号 | 级别 | 问题 | 核实 |
+|---|---|---|---|
+| C-F01 | 中 | 第 8 轮 F01 的新用例守不住“轮到以后才按整个键找”。用例让 A 停在 `FOUND` 以后，等 B 的同键任务 J 运行完、C 接在 J 后面的 K 提交，才放 A 走。把 `KEYED` 整段挪到 `TURN` 以前，A 放开以后才执行它，照样看到已提交的 J，回 202，用例通过。可若 A 在挪前的 `KEYED` 没找到以后、取轮到以前停下，B、C 再做上面的事，A 轮到以后由 `AFTER_ANOTHER` 回 409，走不到插入时键被占的处理。第 8 轮记录“不在这里的：按键找放到轮到以前”的理由（轮到期间提交的同键任务在插入时被占，回执相同）只看了轮到期间提交的，不成立 | 对照用例：暂停只在 A 的 `FOUND`（`"AS ours"`）上，挪前的 `KEYED` 在暂停以后执行。对照 `resources.py`：`AFTER_ANOTHER` 在 `KEYED` 之后，挪前的 `KEYED` 在暂停以前没找到时，A 轮到以后只剩 `AFTER_ANOTHER`，看到进行中、接在 J 后面的 K，回 409 |
+| C-F02 | 低 | ADR-071 第 2 条仍把“另一次重试排的，在这次轮到以前已经提交”列为插入时键被占的来源。按第 8 轮的代码，这样的任务在轮到以后的 `KEYED` 就回了，与第 8 轮补的注释、第 8 轮记录不一致 | 对照 `docs/26_ADR.md` 第 2643 行与 `resources.py` 第 222–232 行 |
+
+**跟进项**（与第 7、8 轮相同，Codex 原话照录在 review.json）：
+- 基线的 `imaging._kept` 与撤销的锁顺序，移到第九片定稿以后复核；
+- 数据库时钟回拨，留给 ADR-070。
+
+**下一步。** C-F01 是本轮补的用例守不住它所说的规则（用例缺口），连同第 8 轮记录的错；C-F02 是文档的错。都在所有者 2026-12-19 指示的修复单元范围里（至多 3 轮正式审核加 1 次收口复核，不改名重来，停下就记 BLOCKED）。修复单元从本记录开出：`agent/T006-images-retry-fix`，审核以本记录为基线。
+
+**审核没有核对的。**
+- Codex 按只读限制没有跑用例、PostgreSQL 与变异体，并发的结论是照代码与 SQL 的先后推出来的。
+- `reports/runtime` 在它的读取范围之外。
+- 第九片后续修复合并进来以后的组合没有核对。
+
+原始结果的 SHA-256（`reports/runtime/t006s10-land/closing-hashes.txt`）：
+
+```
+cdff19bf8278730add20264392e95ffc09472fbb10807a1ed7c3cd020d72f34e  review-closing/codex.log
+3f4c2228381e60b33dbc5e220629f314c1f1da6d7ea9b3d25fa464f2a9414b4b  review-closing/meta.txt
+a65ebb16eaa4df475d200ecc97105d66fd3ca4aeab94303b0b8c0d4e1aa55a86  review-closing/prompt.md
+ede2b1de04ca2ea27aedd699f8c8c7a1ff2a6b2dd86160c1631eabdd8281fc7a  review-closing/review.json
+555fa37048285fe21eb220a3e3f18263ee3dcfecf53286aa1571b25094d9930b  review-closing.out
+e39d01fbc9d08feedf14972d7be775c1e77d83ca37069c25e3c2dea679b65d61  review-closing.sh
+```
