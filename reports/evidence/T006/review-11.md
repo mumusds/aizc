@@ -446,3 +446,85 @@ a7d23c896e28e06dbd49546f7b0e043d69b876d190e43e030b7c4782155ef9d9  review-r3.sh
 6946b54d13b4c80c95ecd6ebcd0884d59d5fb5ffc757f963e4d4aa010c37b948  queue-s9/11-sb-s11-r3.sh.done
 edc5afc20a3faad39b38dc42d80e22b34d879823371c1eeac945af1f90bd1f73  queue-s9/11-sb-s11-r3.log
 ```
+
+
+## 移植分支的审核：第 4 轮（2026-12-21）
+
+`reports/runtime/t006s11-land/review-r4.sh ca88bff9`，基线 `e8fb99f0`，关注点只列第 3 轮以后的修复提交（规则 8），关注点的文字写在单引号里（第 3 轮的反引号问题不再有）。模型 gpt-6.3-astra（推理 xhigh，取自 codex.log）。原始结果在 `reports/runtime/t006s11-land/review-r4/codex-review-20261221T000902Z-r4.f07Iqb/`。结论 changes_requested：0 高 9 中 0 低（高、中合计 9；前三轮 15、14、9），没有跟进项。按收敛检查不停：要第 2、3、4 轮依次不减（9 ≥ 9 ≥ 14 不成立）；第 5 轮高、中合计不少于 9 就停审、做收口复核。九条都成立：每条先在本机用锁定的依赖对照了受审的导出（`ca88bff9`）与修复以后的（`reports/runtime/t006s11-land/r4-verify/`：`probe.py` 的输出 `ca88bff9.out`、`dcef1cd7.out`，R4-09 的 `r409.out`），再写会失败的用例、再修。
+
+| 编号 | 级别 | 问题 | 修复 |
+|---|---|---|---|
+| R4-01 | 中 | 第 3 轮让代码在别的标记处断开，Markdown 里没写出东西的两段由 `_rendered` 合成一个，HTML 表格里却各写一个元素：`ab cd` 的代码与 `[1,4)` 的 ftp 链接（只写文字）写成 `<code>a</code><code>b c</code><code>d</code>`，有换行的拆成 `code`、`pre`、`code`。第 3 轮的回归 | HTML 表格也先出片段（`_html_span`、`_html_marked` 回列表），`_html_rendered` 把相接的代码合成一个元素，合起来有换行的写成一个 `pre` |
+| R4-02 | 中 | 写成一行的标题先把回车换行换成空格，再移标记：`a\r\nb` 上 `[0,2)` 的删除终点落在空格后面，读不成删除线，写成 `### a b`；第 3 轮写成一行的二级标题也是 | `_one_line` 先照 `_whole` 把落在回车换行中间的边界移到回车前，再换成空格 |
+| R4-03 | 中 | `_flat` 用标记原来的范围找换行，写的时候才由 `_whole` 移边界：格里 `a\r\nb` 上 `[0,2)` 的代码写出来只有 `a`，GFM 写得下，整张表却写成 HTML；`[1,2)` 移过以后是空的，也一样 | `_flat` 照写出来的范围判断（`_whole`） |
+| R4-04 | 中 | `_starts_tight` 只看一、二级标题里有没有换行，没算第 3 轮写成一行的二级标题：它能打断段落，整个列表却写成松散的，读回时别的项的文字也成了段落。第 3 轮的回归 | `_setext` 回写好的 setext 标题或 None（`_heading` 与 `_starts_tight` 都用它），写成一行的标题能紧接文字 |
+| R4-05 | 中 | 写得进 `$` 的公式直接回 `_Math`，范围相同、排在它后面的链接、删除、上下标成了它里面的标记，不写：`x` 上先公式、后链接写成 `$x$`，反过来才是 `[$x$](https://e.org)`；HTML 表格里一样 | 范围相同的标记里公式排在别的后面、代码前面（`_inner`），别的写在它外面；范围在公式里面、不是整个公式的标记不写（`$` 里只写 TeX），ADR-072 写明 |
+| R4-06 | 中 | 只有一项、项里只有一个段落的松散列表没有空行可写，读回是紧凑列表，那个段落成了项的文字；ADR-072 只写了紧凑变松散的代价 | 写进 ADR-072 第 6 条的例外与代价：Markdown 只有在项里多写一个不显示的块（空行后的链接引用定义）才写得出这样的松散列表，导出不写；用例照这个例外核对 |
+| R4-07 | 中 | ADR-072 说两列以上、格里不超过 1,000 字的表格读回是表格，可 GFM 格里的换行写成 `<br>`，应用的读取器把行内 HTML 读成文字：`a$$x$$b` 的格 `a\nx\nb` 读回是 `a<br>x<br>b`；996 个 `a` 加上它正好 1,000 字，读回 1,006 字，成了排版表格 | 写进第 6 条的例外与代价（格每个换行长 3 个字，可能过 1,000 字的界限）；`<br>` 是 docs/17 第 7 节的转义，不改；用例照这个例外核对 |
+| R4-08 | 中 | `_cut` 为每段代码复制整个标记，`attrs.marks` 里的对象没有限制别的键：带 n 个键的代码标记被 n 个标记断开时复制约 n² 个键（本机 `probe.py`：n 从 128 到 256，断开以后共 33,920→133,376 个键；修复以后 1,152→2,304） | `_valid` 只取导出要读的键（`READ`：类型、地址、记法、TeX）与范围，之后断开、移动只复制这些 |
+| R4-09 | 中 | 第 3 轮 R3-08 的计数器只数一部分字符串操作，最后只断言上限：先 `str()` 复制一份再逐段切片查找换行，5,000 段共查 25,005,000 个字符，计数是零，用例照样通过；`rfind` 也数不到 | 计数用的字符串 `str()` 回它自己，加数 `rfind`、`rindex`、`startswith`、`endswith`、`split`、`splitlines`、`lstrip`、`rstrip`，并断言至少数到检查本身读的一遍（`n <= read + seen <= 4n`） |
+
+**修复的提交**：`c0074ad5`（ADR-072 第 3–6 条、代价与验收，docs/29 第五十四批“审核第 4 轮补”，MANIFEST），`dcef1cd7`（`backend/app/content/export.py` 与 `tests/unit/test_content_export.py`）。
+
+**新用例与改写的用例**（`tests/unit/test_content_export.py`）：
+- `test_code_cut_where_nothing_is_written_is_one_element_in_an_html_table`（R4-01：只写文字的 ftp 链接处断开的代码，单行与有换行的；写出的链接与删除照样分开）；
+- `test_a_mark_s_edge_within_a_crlf_is_before_it_in_a_heading_on_one_line`（3 个，R4-02：三级标题的回车换行、换行的对照、写成一行的二级标题）；
+- `test_code_whose_edge_is_within_a_crlf_fits_a_gfm_cell`（2 个，R4-03：到回车换行中间的代码、只有回车的代码；整个回车换行在代码里的仍是 HTML 表格）；
+- `test_a_level_2_heading_written_on_one_line_keeps_an_item_tight`（R4-04：写成一行的紧凑、读回项的文字还在；写成 setext 的对照照旧松散）；
+- `test_a_formula_is_written_within_the_marks_of_its_range`（6 个，R4-05：链接、删除、上标、删除加链接、代码加链接，两种先后，HTML 表格里的链接）与 `test_a_mark_within_a_formula_s_range_is_not_written`；
+- `test_a_loose_list_of_one_item_with_one_block_reads_back_tight`（R4-06）、`test_a_line_break_in_a_gfm_cell_reads_back_as_text`（R4-07：读回的 `<br>`，1,000 字的格读回不是表格）：第 6 条的例外照写；
+- `test_a_mark_s_other_keys_are_not_copied_where_it_is_cut`（R4-08：带 64 个别的键、被 64 个上标断开的代码标记写出来与没有这些键时相同，断开以后的 192 个标记（128 段代码、64 个上标）只有导出要读的键）；
+- `test_checking_a_table_for_gfm_reads_each_cell_once_whatever_its_code_ranges` 的计数器（R4-09）。
+
+**复现**（`reports/runtime/t006s11-land/r4-repro.sh dcef1cd7`，串行队列任务 `11-sf-s11-r4`：导出的单元用例与内容接口的用例照 `dcef1cd7`，`backend/app/content/export.py` 换回修复以前 `c0074ad5` 的，跑完复原，`r4-repro/`）：12 个失败、141 个通过，12 个都是断言失败（`before.out`）：R4-01 1 个；R4-02 2 个（三级标题的回车换行、写成一行的二级标题；换行的对照通过）；R4-03 2 个；R4-04 1 个；R4-05 5 个（先链接、后公式的那个是对照，修复以前就写对，通过）；R4-08 1 个（`assert False`：断开以后的标记带着别的键）。修复以前就通过的：`test_a_mark_within_a_formula_s_range_is_not_written`（修复以前公式也不写它里面的标记，用例守住修复以后的写法）、R4-06 与 R4-07 两个写下来的例外（没有改代码）、R4-09 的计数器（只改用例；它让变异体可判，见下面）。修复以后（`r4-after/`）：153 个都通过。
+
+**变异**（`reports/runtime/t006s11-land/mutants-t006s11land-r4.py`，163 个）：第 3 轮的 154 个去掉“`|` 不转义”（第 3 轮记录里说明的等价变异体），17 个按本轮的写法改了匹配的文字（去掉的规则不变），加本轮 10 个：HTML 表格里相接的代码不合、每段在原处写（R4-01）；写成一行的标题不移边界（R4-02）；格里代码照原来的范围判断（R4-03）；一、二级有换行的标题一律不能紧接文字（R4-04）；公式照原来的先后、公式在最外面（R4-05）；标记的键全留（R4-08）；格的文字复制一份再逐段读、从后往前找（R4-09）。R4-06、R4-07 是写下来的例外，没有可去掉的规则。判定同前。提交以前在本机只用导出的单元用例试过本轮新增与改了匹配文字的，都以断言失败（不作为记录，判定以下面的检查为准）；R4-09 的两个变异体用第 3 轮的计数器核对过，计数都是零（`r4-verify/r409.out`）。
+
+**检查**（`MUT=mutants-t006s11land-r4.py check.sh dcef1cd7`，串行队列 `reports/runtime/queue-s9/11-sf-s11-r4.sh`，输出在 `reports/runtime/t006s11-land/check-dcef1cd7/`，2026-12-21 08:57Z–09:33Z），每项都在有内存上限的作用域里，没有 OOM，开始与结束时树干净：ruff、格式、mypy 通过；单元、合同与安全用例 3193 个通过（`-W error`）。变异体 163 个都以断言失败杀死，每个都跑完未变异时的用例数（导出的单元用例加内容接口的那一个共 120 个，或内容接口的 37 个）。
+
+**审核没有核对的。** Codex 按只读限制没有跑用例与接口；它的环境是 Python 3.14、markdown-it-py 3.0.0，没有 bs4 与 Pydantic；`reports/runtime` 在它的读取范围之外。上面的复核与检查在本机用锁定的依赖跑过。
+
+原始结果的 SHA-256（`reports/runtime/t006s11-land/r4-hashes.txt`）：
+
+```
+f9a162313676ad872db764b76849c8a9b5b834b97ae29a17e82ef777f1b1be6e  check-dcef1cd7/exits.txt
+c7a0bcb17dd5241a1dbb2b254c0354df368df4aaa0047285c2c961a709803a57  check-dcef1cd7/format.out
+50132452c4442555c0b83f95d6502a8b4b9c7a7bef469b8063280990cf6cd532  check-dcef1cd7/format.result
+f9675e8a46d8a24ae4107e79032eacffeb13d3621646d00d5ee40294e0b2cd57  check-dcef1cd7/head.txt
+9fcdbe462cca2f413709e794597a931b4e63f6781aad2523b33b5da64fed3981  check-dcef1cd7/mutants.log
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-dcef1cd7/mutants.out
+5f5d562957a77c9add1b78fdda98643e92bb0b28e93a4403137605fe91b580fd  check-dcef1cd7/mutants.result
+a4be80670a49e40967d7663defa16bbef3d09cd6a5dbd3e7d61ae68cbaf7a2e4  check-dcef1cd7/mypy.out
+2b32f9cd7e13c121d2a696f150659054e914eaa13309e357ca27288195158d99  check-dcef1cd7/mypy.result
+82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18  check-dcef1cd7/ruff.out
+32d44bba7f3cb51e054455689a3570c6e1634f157fc8d7febee0e5a88a5c786b  check-dcef1cd7/ruff.result
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-dcef1cd7/status-after.txt
+8577d96a9235354b163560c7ef0218cd0c6e086c261943d3208b185c323a9f1e  check-dcef1cd7/tests.out
+db3eddcd820298282fcc5657bc18ba07a932ad031880f5c017374040d38d14bc  check-dcef1cd7/tests.result
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-dcef1cd7.log
+8191a6f78ce6bfcb6af20dfb259893dd52ba36d56f56d61705b40bfabbf022d2  r4-after/after.out
+94abf8cb88df4d693ee971a19c015df6ea3b79077b29cf248a2d315f91b30777  r4-after/after.result
+fc74b69e2f37f270d6c484c8c3977cf71b0b4bc401255bc442ee673fa0cb258f  r4-after/exits.txt
+22cc5f61a110f553e9e04da98b989b4d2bd64bd101039d22dc3a3e70dcabd13b  r4-repro/before.out
+07df296270057d9f4b32e0722f752159eb5164944c9a449a9fa4c121ea9d256b  r4-repro/before.result
+ae1f7d8047a02f1332ae92ad104a0a75e2e91a6967a6aeac54c4fdc15fa63864  r4-repro/exits.txt
+e0d88c4021e5be23d7c9ceb1429b9e3b12055b4b13d62eebf48387558c25855b  r4-repro/tree.txt
+cddea2abdd4cf56bbefed183a6f5ad9fd4a39c9b397563d5f649fd5ea1892589  review-r4/codex-review-20261221T000902Z-r4.f07Iqb/codex.log
+15e999087b14fd0de0cc24bfce239c5dfa1ddc669b3deaef1c72c622c31414dc  review-r4/codex-review-20261221T000902Z-r4.f07Iqb/meta.txt
+90d85d05f8148c6c79c449625f64f950753e04d2f7a7049d4b8f611c397f539e  review-r4/codex-review-20261221T000902Z-r4.f07Iqb/prompt.md
+65db5d1bd276bf933ab468a57a4a67520879e9f2d282692953aea8d016d1d2c5  review-r4/codex-review-20261221T000902Z-r4.f07Iqb/review.json
+b4592a96683d1918351b6d38a7f83dcd2815f815bb4d3c53def7d43ea5f62e1c  r4-verify/probe.py
+f6d8eacc5cc972753dca03b58b142d32a07acaf4c1f9d52e7364cacef209bb29  r4-verify/expect.py
+31f2a20fe34264fcac1d4b0db8a17595f56f7edac84e3e64c1f34dd90d682ab2  r4-verify/ca88bff9.out
+9283d89bba55f50d5e7ffd4bba3178bb244f4a899cbc3a9e2ff5e14516403b9b  r4-verify/dcef1cd7.out
+b0cd5753f24a95cc4696588bb70bb366bce2c8de423fc9a3a20f566a47b7c8a3  r4-verify/r409.py
+2e80e22306d37b8d05c92d1056da92368cf0c3a48238c0942dc806f862d8bae3  r4-verify/r409.out
+78894151314efea9fa66fb343b3ae75be7c86586e3cc6a0829dc4815caf78e61  mutants-t006s11land-r4.py
+b7c9d162a398a10db37c6301f296547ff815ff5790fdb98793844d796470573a  r4-repro.sh
+7b88ece7501ce10a326074682b0e2e85bcec4a10f052428b9fea5f8e4706b017  r4-repro.log
+db99a627da5065fd6661f001e3e36087d96633ccf03a2dc477cdf52628918281  check.sh
+3b79342f6565c45ac88500cc99f399a323a8e530e214688372f9d25c989584c0  review-r4.sh
+a432ae5797f787c0c9dc5ee3f8dbcdb07744ead8b6717cdcb209ee58d07e8e71  review-r4.out
+1434dc0ce9c396cedd7cb7d4946e72e382d30057e4cc95a748393de5f4e77a7c  queue-s9/11-sf-s11-r4.sh.done
+89ca061ed94d6c7c4d2d7f61976e31e6043199230b00ad2c797c0baf40669d2d  queue-s9/11-sf-s11-r4.log
+```
