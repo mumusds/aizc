@@ -107,15 +107,6 @@ FOUND = text(
               OR state IN ('queued', 'running', 'retry_wait'))
        ORDER BY ours DESC, created_at, id LIMIT 1"""
 )
-# The job queued made the resource's latest by created_at, just after the latest before it, when the transaction's start
-# (the column's default) is not after it: a retry that began before the job it is after was queued (ADR-071 point 2).
-LATER = text(
-    """UPDATE jobs SET created_at = o.last + interval '1 microsecond',
-                      updated_at = greatest(jobs.updated_at, o.last + interval '1 microsecond')
-       FROM (SELECT max(created_at) AS last FROM jobs
-             WHERE workspace_id = :ws AND type = 'images' AND payload->>'resource_id' = :id AND id <> :job) o
-       WHERE jobs.workspace_id = :ws AND jobs.id = :job AND jobs.created_at <= o.last"""
-)
 # The rows of the saves the resource's structure and images jobs are of, and of the save its job is to be of (`save`),
 # held against a cancel (its FOR UPDATE) until the transaction ends, in id order, before any job's row: a cancel takes
 # its save's row, then all its jobs' in id order (ADR-071 point 2). With only the new job's save held, a retry whose job
@@ -189,14 +180,20 @@ def _images(conn: Connection, p: Any, resource_id: Any) -> schemas.JobReceipt:
         raise ApiError("invalid_state")
     now = conn.execute(RESOURCE, {"ws": ws, "id": resource_id}).one_or_none()
     if now is None or not images_left(conn, ws, resource_id, now):
-        raise ApiError("invalid_state")  # a cancel that committed while the save was waited for put it in the trash
+        # Another retry's job after the same latest, committed since FOUND (with no images job, none is locked) and
+        # run, may have archived the rest: it is answered (review round 5 F01). Else a cancel that committed while
+        # the save was waited for put the resource in the trash, or there is nothing left to fetch.
+        found = conn.execute(FOUND, {"ws": ws, "id": resource, "after": after}).one_or_none()
+        if found is not None and found.ours:
+            return schemas.JobReceipt(job_id=found.id, status_url=f"/api/v1/jobs/{found.id}")
+        raise ApiError("invalid_state")
     payload = {"resource_id": resource, "version_id": str(now.current_version_id)}
     queued = jobs.enqueue_unless_taken(conn, ws, imaging.IMAGES, payload, dedupe_key=key, ingestion_id=save)
     still_signed_in(conn, p)  # the insert may have waited for another transaction with the key (review round 2 F01)
     if queued is None:  # another retry queued it since: with no images job to lock, the two do not wait on each other
         queued = conn.execute(KEYED, {"ws": ws, "key": key}).scalar_one()
     else:
-        conn.execute(LATER, {"ws": ws, "id": resource, "job": queued})
+        conn.execute(imaging.LATER, {"ws": ws, "id": resource, "job": queued})
     return schemas.JobReceipt(job_id=queued, status_url=f"/api/v1/jobs/{queued}")
 
 

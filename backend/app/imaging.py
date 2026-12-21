@@ -90,6 +90,17 @@ LATEST = text(
        ORDER BY created_at DESC, id DESC LIMIT 1"""
 )
 SAVE_STATE = text("SELECT state FROM ingestions WHERE workspace_id = :ws AND id = :id")
+# The job queued made the resource's latest by created_at, just after the latest before it, when the transaction's start
+# (the column's default) is not after it (ADR-071 point 2): a user's retry that began before the job it is after was
+# queued, or a structure job's end (queue) after a clock set back (the T006 slice 10 port's review round 5 F02: the job
+# it is after stayed the latest, and a retry after it answered this one, ended, ever after).
+LATER = text(
+    """UPDATE jobs SET created_at = o.last + interval '1 microsecond',
+                      updated_at = greatest(jobs.updated_at, o.last + interval '1 microsecond')
+       FROM (SELECT max(created_at) AS last FROM jobs
+             WHERE workspace_id = :ws AND type = 'images' AND payload->>'resource_id' = :id AND id <> :job) o
+       WHERE jobs.workspace_id = :ws AND jobs.id = :job AND jobs.created_at <= o.last"""
+)
 # The job's save cancelled: its job, failed for good (a cancel leaves it so) and retried by an administrator after,
 # does nothing (the slice 9 port's review round 2 F01, not yet in this branch's base: the slice 10 port's review round
 # 4 F01, as STRUCTURING no longer waits for that save's structure job, retried with it).
@@ -132,13 +143,15 @@ class Image:
 def queue(w: jobs.Writes, ws: UUID, resource: UUID, version: UUID, ingestion: UUID | None) -> None:
     """The images job of a resource, after a structure job of `version` ended (ADR-070 point 1): a job of that job's
     save (`ingestion`), none when the save was cancelled; its key after the resource's latest images job, none when
-    that key is taken already."""
+    that key is taken already; made the latest (LATER)."""
     if ingestion is not None and w.execute(SAVE_STATE, {"ws": ws, "id": ingestion}).scalar_one_or_none() == "cancelled":
         return
     latest = w.execute(LATEST, {"ws": ws, "id": str(resource)}).scalar_one_or_none()
     payload = {"resource_id": str(resource), "version_id": str(version)}
     key = f"{IMAGES}:{version}:{STEP}:after:{latest or 'none'}"
-    jobs.enqueue_unless_taken(w, ws, IMAGES, payload, dedupe_key=key, ingestion_id=ingestion)
+    queued = jobs.enqueue_unless_taken(w, ws, IMAGES, payload, dedupe_key=key, ingestion_id=ingestion)
+    if queued is not None:
+        w.execute(LATER, {"ws": ws, "id": str(resource), "job": queued})
 
 
 def kind(data: bytes) -> str | None:
