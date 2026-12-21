@@ -908,3 +908,77 @@ a419f3973e571766d08a599a8ff525641e9a5fc53e4b2fee75f7e0857563b585  closing-verify
 9aa862c3898be417a5ff40e78a95e4be0679cbde6b1c6da7745980f4445608ce  closing-verify/probe2.out
 10b6a7903464ad11b28b4e5be97389c8676cb8944a61e66707f38a2b61f9caf0  closing-verify/probe2.py
 ```
+
+## 收口复核修复单元（2026-12-21）
+
+所有者 2026-12-19 的指示：核实过的直接回归走限定范围的修复单元（至多 3 轮正式审核加 1 次收口复核，不改名重来，停下就记 BLOCKED）。收口复核的 C-F01 到 C-F04 都是第 8 轮修复带来的回归（上一节的复现表：修复以前对、以后错），所以开修复单元，没有换写法重做。分支 `agent/T046-code-blocks-fix`，从收口记录 `02137a71` 开出；审核以 `02137a71` 为基线。
+
+| 编号 | 修复 |
+|---|---|
+| C-F01 | `code.py` 的 `_strings` 只在 `<pre>` 以外按清洗要删的判断跳过元素：`<pre>` 里（它自己是 `<pre>` 也一样）清洗什么也不删，隐藏的文字是代码，照算。`<pre class="line-numbers">` 里隐藏的 `x = ` 让这段 `x = 42` 不是行号列；gutter 里 `<pre>` 隐藏的字母让 gutter 不是行号列；gutter 里 `<pre>` 以外隐藏的字母仍不算（第 8 轮 F04）。 |
+| C-F02 | 单元格里的段落在数据表里照页面原来那样计：`_code_score` 在一次遍历里算出每个 `<p>`、`<li>` 的字数（链接里的、清洗要删的、公式里的、页面不显示的不算），各自算给父元素、一半算给父元素的父元素；单元格里的元素由第 0 步取出，由单元格代替（选中它时从单元格往外读，同普通单元格选中里面的元素一样读整张表格）。这些权重记在第 0 步为这一格做的 `<pre>` 上，`_found` 按文档顺序在那里加上（打平时先出现的胜出，同页面原来一样）。这一格做的 `<pre>` 不再算段落。 |
+| C-F03 | 让位的 `<pre>` 只计第 0 步当作代码读的部分：`code.py` 新增 `read()`（几个直接的 `<code>`、逐行的元素、`<li>`，没有它们时整个容器），`text()`、`_says` 与 `_code_score` 都用它。 |
+| C-F04 | 单元格里的公式照第 3 步读公式的规则计一次（`_formula`：有 TeX 时是 TeX），只在第 0 步读的部分里才计。 |
+| C-F05 | ADR-068 第 1 条、第 2 条、代价与验收，docs/29，`extract.py` 的模块说明照上面改写，代价里写明单元格的段落照页面计、第 0 步不读的文字不计。 |
+
+**提交**：`1c6e769a`（ADR-068 第 1、2 条，代价与验收，docs/29，MANIFEST），`7c7918b0`（`backend/app/content/code.py`、`backend/app/content/extract.py`、`tests/unit/test_content_code.py`）。
+
+**新用例**（`tests/unit/test_content_code.py`）：
+- `test_a_hidden_element_s_text_in_a_pre_is_code_whether_it_is_a_column`（3 个，C-F01：`<pre>` 自己、gutter 里的 `<pre>`，以及 `<pre>` 以外的对照）；
+- `test_a_cell_of_code_s_paragraphs_weigh_for_the_body_what_they_did_on_the_page`（4 个，C-F02：收口复核的原例；两个 `<div>` 各三个字不再都算给单元格；单元格里的元素胜过正文时读整张表格；五个 `<div>` 各两个字时单元格得到父元素的父元素那一半，胜过正文；每个都与普通单元格读出的块类型相同）；
+- `test_a_cell_of_code_s_paragraphs_weigh_where_they_were_on_the_page`（4 个，C-F02：打平时文档里先出现的胜出，`code` 单元格与普通单元格一样）；
+- `test_a_cell_of_code_s_paragraphs_weigh_nothing_in_a_table_that_lays_out_the_page`（C-F02：布局表里不算，第 1 轮 F02；普通单元格的对照）；
+- `test_what_step_0_leaves_out_of_code_weighs_nothing_for_the_body`（4 个，C-F03：直接的 `<code>`、逐行元素、`<li>` 以外的文字，单元格里 `<code>` 以外的段落与公式；第 0 步读的仍计）；
+- `test_a_formula_in_a_cell_of_code_weighs_once_as_step_3_reads_it`（2 个，C-F04：作为数据表的段落，与整页是否过半）。
+
+**复现**（`reports/runtime/t046-land/fix-r1-repro.sh 7c7918b0`：新用例照 `7c7918b0`，`code.py` 与 `extract.py` 换回 `02137a71` 的，跑完复原；`fix-r1-repro/`）：18 个用例，10 个失败、8 个通过（`before.out`，`-rA` 列出每一个；工作树复原以后是干净的）：
+- C-F01：`<pre class="line-numbers">` 里隐藏的 `x = ` 被当成行号列，`assert ['next'] == ['x = 42', 'next']`；gutter 里 `<pre>` 隐藏的字母，`assert ['42'] == ['x1', '42']`。`<pre>` 以外隐藏的字母（对照）通过。
+- C-F02（“为正文计”）：收口复核的原例读成表格，`assert [('table', '404注\t没有')] == [('paragraph', '正文')]`；两个 `<div>` 各三个字的也读成表格。单元格里的元素胜过正文、五个 `<div>` 各两个字两例通过：修复以前在这两处也对，留作新写法的对照。
+- C-F02（“在页面里的位置”）4 个都通过：修复以前单元格的段落在页面里原地计，先后本来就对；新写法改记在第 0 步的 `<pre>` 上，先后要由 `_found` 按文档顺序加，这组用例管的是新写法（变异体“C-F02 weights after all paragraphs”被它以断言杀死，见下）。布局表的用例（对照）通过。
+- C-F03：直接的 `<code>`、逐行元素、`<li>` 以外的文字算进了让位的 `<pre>`，三例都是 `assert [] == [('paragraph', '正文')]`；单元格里 `<code>` 以外的段落与公式，`assert [('table', 'a\nb\tx')] == [('paragraph', '正文')]`。
+- C-F04：单元格里的公式按全部文字计，两例都读成表格（如 `assert [('table', 'abcabc\tx')] == [('paragraph', '正文很长')]`）。
+
+十个失败都是断言失败。
+
+**变异**（`reports/runtime/t046-land/mutants-t046fix-r1.py`，61 个）：第 8 轮脚本 130 个里碰到本单元改动的 49 个（第 8 轮更正过的“R1-F04 lines in what no page shows”照 `mutants-t046land-r8s.py`；17 个按新写法改了匹配的文字，去掉的规则不变：“R8-F01 a cell's paragraph no paragraph”改为不给权重，R8-F06 的三个先后改在 `read()` 上、`text()` 也受影响），其余 81 个的代码没有改、用例只增不减，判定照第 8 轮。加本单元 12 个：`<pre>` 自己、`<pre>` 里面隐藏的文字照删（C-F01）；整个容器都计、`<code>` 以外的公式也计（C-F03）；单元格里的公式按字符串计、按全部文字计（C-F04）；权重都给单元格、单元格里的元素代表它自己、父元素的父元素不给、给全部、布局表里也给、在全部段落以后才加（C-F02）。判定同前（只有断言失败算杀死）。提交以前在本机只用 `tests/unit/test_content_code.py` 试过新增与改了匹配文字的 29 个，都以断言失败（不作为记录，判定以下面的检查为准）。
+
+**检查**（串行队列任务 `11-sj-t046-fix-r1`：`MUT=mutants-t046fix-r1.py check.sh 7c7918b0`）：
+- ruff、ruff format、mypy 通过；全部用例 3197 个通过（`check-7c7918b0/`，2026-12-21T11:33Z–12:01Z）。
+- 变异体 61 个：60 个被断言杀死（每个都跑了全部 1016 个用例），跑完工作树干净。1 个存活：`R1-F03 one taken out read again`，第 7、8 轮已记为等价变异体（理由见第 7 轮记录）。本单元加的 `self.held` 与 `self.written` 一样，只按第 0 步做的 `<pre>` 记、只在遍历页面时查，那棵已经离开页面的子树遍历不到。第 7 轮的四个探针，加一个针对本单元的探针（`t046fixprobe6.py`：带段落与公式的代码单元格，在别的代码取出的列里隔 3、4 层，旁边有正文；打印代码与全部块），在 `7c7918b0` 与施加了这个变异的副本上跑，两边的输出逐行相同（`reports/runtime/t046-land/fix-r1-survivor/`）。记下理由，不算杀死，也不改代码。
+
+原始结果的 SHA-256（`reports/runtime/t046-land/fix-r1-hashes.txt`）：
+
+```
+0247e3639499afcd940f6b46ef7671182b38713d222278ccff7cba4512637947  fix-r1-repro.sh
+7b88ece7501ce10a326074682b0e2e85bcec4a10f052428b9fea5f8e4706b017  fix-r1-repro.log
+f766d108245efe3db5ef282404bce5f7da56f0e040095436e4fa30e279d87143  fix-r1-repro/before.out
+7ec2dc393606571918edc27aa4f96ef44dfcf616fd6ebee530e06d462e72d818  fix-r1-repro/before.result
+e33fd3951c9b2d09d214b42509cd0908c6aa04d7bfa5dad44bad3c259117e910  fix-r1-repro/exits.txt
+642d9192d9e9fa3ee11227af1a2ab85d046f90d0edde28c4b3c57cd5f54f3526  fix-r1-repro/tree.txt
+a20e7a1d92d3873f8ed3d6ab882d17c3bd646c0d659fd62c9af6fc55185b20fe  mutants-t046fix-r1.py
+240a9da806762169b2ee74f4575743f74a760446cc4ed7a5f8125b182dc9a96a  check.sh
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-7c7918b0.log
+e83b992629cca2a386ae0c8148f0147df50fedb62792879a5e47f034232917a9  check-7c7918b0/exits.txt
+02eae0eec614f7dd9e5ec647c9e728a9b5668c203cb5bb4f7227070524c44795  check-7c7918b0/format.out
+77c33739ca37c82feacfd478511dcbb56a0d667f166fac9fe7b23301d14b49ec  check-7c7918b0/format.result
+c9cfaaeb60df50bf255d2385e3353b4e7c9b55a5c625d5f9baa67b91f9ba6e88  check-7c7918b0/head.txt
+c9bd82c2b5918275ce83e8d5e930b052b7038d2e4fb492413f80d516acc971fa  check-7c7918b0/mutants.log
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-7c7918b0/mutants.out
+8f2f6eb69feff71636f23118cbcde672641b410b619d34d839c7b90771f8e0cd  check-7c7918b0/mutants.result
+aa3f3fffc890fbcbb1d545ae3b1643de0f1d19181264830ef57f9f7f6e5a2ce4  check-7c7918b0/mypy.out
+40b26d858ef375a98ba4f3b81164c4d5a2e933328019276ed0fb99a402b4358c  check-7c7918b0/mypy.result
+82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18  check-7c7918b0/ruff.out
+1264fedb41e4cfd3d001e753fa0780871a0e1ea6c7579e03730b03df2b40b64b  check-7c7918b0/ruff.result
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-7c7918b0/status-after.txt
+ac73106284931f11eba16d42ccc8fcb33274d439ec197492addc5eb4003342fa  check-7c7918b0/tests.out
+f23b4247f4a838a0d7769a6b9fd7b7009e44f09b01dbee71ea84bf561751a0a5  check-7c7918b0/tests.result
+43ed6f6563a362be3a1f90c42dd1fe9ba6e50aa5b14fb8a6d6dde1da125862ab  fix-r1-survivor/README.txt
+1a08c81c446152268a357f3bcea0f46271fbb91b3add997be4737c3eadc72304  fix-r1-survivor/t046fixprobe6.out
+c7ab76f5c25e3a62f0bcd170b8688d16bf6d9537460bd9aaa4e362d5266e0011  fix-r1-survivor/t046fixprobe6.py
+5f39e091d18011d0827f597a74bfa35888bdd5bda7b8c3855e7a6b8aaa8c1597  fix-r1-survivor/t046r7probe.out
+cc504f9049f9254863b1ab543cff5e1a1ef063d7b7352b553029699fe362348a  fix-r1-survivor/t046r7probe3.out
+d969a953f8edf0c40420262c3684c9f25c468bd8ac05d4691d8cb2a9c14b4522  fix-r1-survivor/t046r7probe4.out
+4b71722ded866dc36d23aff3fa4dbe621f0211b4549296e4cd16c61ed7ef418b  fix-r1-survivor/t046r7probe5.out
+9fc29583ff54fd2bf97b97f4b84ce660d65f98d6f28af34850c9f7d7550499f7  ../queue-s9/11-sj-t046-fix-r1.sh.done
+016799e33069a9e2b3fd7293bf906b07c869ebd79ec6b211b3af71acb1420bf6  ../queue-s9/11-sj-t046-fix-r1.log
+```
