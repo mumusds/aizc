@@ -403,13 +403,37 @@ def test_a_first_retry_after_an_administrator_cancelled_the_structure_job_is_of_
     assert resource(saver, url)[2] == version
 
 
+def another_version_current(saver: Saver, resource_id: Any) -> None:
+    """Another version made current (a user's edit, say), with the current one's document: its image still missing."""
+    with saver.db.admin() as su:
+        made = su.execute(
+            """INSERT INTO content_versions(workspace_id, resource_id, canonical_ast, content_hash, source_hash,
+                                           parser_version, pipeline_version, status, author_kind)
+               SELECT v.workspace_id, v.resource_id, v.canonical_ast, v.content_hash, v.source_hash, v.parser_version,
+                      'another/1', v.status, v.author_kind
+               FROM content_versions v JOIN resources r ON r.current_version_id = v.id WHERE r.id = %s RETURNING id""",
+            (resource_id,),
+        ).fetchone()
+        assert made is not None
+        su.execute("UPDATE resources SET current_version_id = %s WHERE id = %s", (made[0], resource_id))
+
+
+@pytest.mark.parametrize(
+    "version", ["as it was", "made current while the first read", "made current after the second's read"]
+)
 def test_two_first_retries_at_once_with_no_images_job_answer_one_job(
-    saver: Saver, site: Site, run: Callable[..., None], live_app: FastAPI, live_db: LiveDatabase, contract: Contract
-) -> None:
+    saver: Saver, site: Site, run: Callable[..., None], live_app: FastAPI, live_db: LiveDatabase, contract: Contract,
+    version: str,
+) -> None:  # fmt: skip
     """ADR-071 point 2: the resource has no images job (its structure job cancelled by an administrator), so two first
     retries at once lock no job's row and do not wait for each other there. The first has queued its job and not
     committed; the second finds no job with the key (none committed) and its insert waits for the first's commit, then
-    inserts nothing: it answers the first's job, read by its key. One job, the same receipt."""
+    inserts nothing: it answers the first's job, read by its key. One job, the same receipt. The S10 port's round 4
+    check: since round 4 F02 the key's version decides only this. The same when another version is made current while
+    the first read (after its read of the resource at the request's start, before its read of the latest): its key is
+    of the version current at that read, as the second's is; and when it is made current once the second has read,
+    before its locks: the second's key is of the version it read then, as the first's is (a key of the version current
+    at the start, or after the locks, is another, and its job another)."""
     url = saved(saver, site, run, "/p.png", structured=False)
     ((structure, *_),) = structure_jobs(saver)
     admin_job(saver, structure, "cancel")
@@ -417,17 +441,43 @@ def test_two_first_retries_at_once_with_no_images_job_answer_one_job(
     assert images_jobs(saver) == []
     again, _ = other_session(saver, live_app, live_db, contract)
     inserted, go_on = threading.Event(), threading.Event()
+    began, began_on = threading.Event(), threading.Event()
+    read, read_on = threading.Event(), threading.Event()
 
     def pausing(conn: Any, cursor: Any, statement: str, *_: Any) -> None:
         if statement.lstrip().startswith("INSERT INTO jobs") and not inserted.is_set():
             inserted.set()  # the first's job queued, its transaction still open
             assert go_on.wait(10)
+        elif (
+            version == "made current while the first read"
+            and not began.is_set()
+            and statement.lstrip().startswith("SELECT type, source_artifact_id, current_version_id")
+        ):
+            began.set()  # the first's read of the resource at the request's start (RESOURCE)
+            assert began_on.wait(10)
+        elif (
+            version == "made current after the second's read"
+            and inserted.is_set()
+            and not read.is_set()
+            and "type = 'images'" in statement
+            and "FOR UPDATE" not in statement
+        ):
+            read.set()  # the second's read before the locks (LATEST_IMAGES)
+            assert read_on.wait(10)
 
     event.listen(live_app.state.engine, "after_cursor_execute", pausing)
     try:
         first = Background(lambda: refresh(as_a_browser(saver), made))
+        if version == "made current while the first read":
+            assert began.wait(10)
+            another_version_current(saver, made)
+            began_on.set()
         assert inserted.wait(10)
         second = Background(lambda: refresh(again, made))
+        if version == "made current after the second's read":
+            assert read.wait(10)
+            another_version_current(saver, made)
+            read_on.set()
         deadline = time.monotonic() + 10
         while second.is_alive() and not waiting(saver):  # until the second's insert waits for the first's commit
             assert time.monotonic() < deadline, "the second retry neither ended nor waited"
@@ -436,6 +486,8 @@ def test_two_first_retries_at_once_with_no_images_job_answer_one_job(
         one, two = first.finish(), second.finish()
     finally:
         go_on.set()
+        began_on.set()
+        read_on.set()
         # Removed once both have ended: removed while the first still runs the engine's listeners (it waited in this
         # one), it changes their deque under that loop, a RuntimeError in the first's request (its 500).
         event.remove(live_app.state.engine, "after_cursor_execute", pausing)
