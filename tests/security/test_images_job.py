@@ -418,22 +418,31 @@ def test_an_administrator_s_cancel_while_the_write_back_waits_for_the_resource_s
     assert puts == []
 
 
+@pytest.mark.parametrize("there", ["an image to store", "the key's version"])
 def test_a_lease_given_up_while_the_write_back_waits_for_the_resource_stores_nothing(
     saver: Saver, site: Site, run: Callable[..., None], engine: Engine, config: AppConfig,
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, there: str,
 ) -> None:  # fmt: skip
     """Review round 4 F01: the heartbeat gives the lease up (`lost`, the database still holding it) while the
     write-back waits for the resource's row: once that is free, the write-back finds it given up before anything is
     stored: LeaseLost, no `storage.put`, no version (the worker's own look at `lost` comes only before the write-back
-    and right before the commit)."""
+    and right before the commit). Round 5's look before each image is stored would find it too with an image to
+    store; with the key's version there (made current as it was made, nothing to store, review round 1 F05) only the
+    look under the job's row does: that version is not made current."""
     site.routes["/a.png"] = reply(200, PNG, TEXT)
     url = saved(saver, site, run, "/a.png")
     made, _, first, *_ = resource(saver, url)
+    if there == "the key's version":
+        run()  # a.png archived in a version of the first's key, then the first made current again
+        admin(saver, "UPDATE resources SET current_version_id = %s WHERE id = %s", first, made)
+        queued_again(saver, engine, made, first)
+    asked, made_before, stored_before = requested(site), len(versions(saver)), image_artifacts(saver)
     job = jobs.claim(engine, saver.account.workspace_id, [imaging.IMAGES])
     assert job is not None
     lost, locked = threading.Event(), threading.Event()
     outcome = imaging.run(engine, config, job, lost)
-    assert isinstance(outcome, worker.Done) and outcome.write is not None and requested(site) == ["/a.png"]
+    assert isinstance(outcome, worker.Done) and outcome.write is not None
+    assert requested(site) == asked + (["/a.png"] if there == "an image to store" else [])
     put, puts = storage.put, []
 
     def counting(*args: Any, **kwargs: Any) -> Any:
@@ -462,7 +471,8 @@ def test_a_lease_given_up_while_the_write_back_waits_for_the_resource_stores_not
         holding.finish()
     assert raised == [jobs.LeaseLost]
     assert puts == []
-    assert resource(saver, url)[2] == first and len(versions(saver)) == 1 and image_artifacts(saver) == []
+    assert resource(saver, url)[2] == first
+    assert len(versions(saver)) == made_before and image_artifacts(saver) == stored_before
 
 
 def until(condition: Callable[[], bool]) -> bool:
@@ -986,7 +996,8 @@ def test_a_count_that_waits_for_the_table_then_the_row_ends_by_its_bound(
     table's (another transaction holds it in SHARE mode for half the time left) and then the counter's row (another
     holds it past the end). The statement is bounded as a whole (statement_timeout, imaging.BOUND): it is cancelled
     once the time left is past, not after a second full wait for the row; nothing counted, None (the image not asked
-    for)."""
+    for). The row is let go about 10 s past the end in any case: a count with no bound at all gets it then and ends (its
+    own look at the time leaves nothing counted), its statement not cancelled."""
     site.routes["/p.png"] = reply(200, PNG, TEXT)
     saved(saver, site, run, "/p.png")
     job = jobs.claim(engine, saver.account.workspace_id, [imaging.IMAGES])
@@ -998,7 +1009,14 @@ def test_a_count_that_waits_for_the_table_then_the_row_ends_by_its_bound(
         if context.execution_context is not None and sent(context.execution_context, fetching.COUNT):
             ended.append(getattr(context.original_exception, "sqlstate", None))
 
-    locked = threading.Event()
+    row_locked, locked, returned = threading.Event(), threading.Event(), threading.Event()
+
+    def row_held() -> None:
+        with saver.db.admin() as holder, holder.transaction():
+            holder.execute("SELECT 1 FROM usage_counters WHERE workspace_id = %s FOR UPDATE",
+                           (saver.account.workspace_id,))  # fmt: skip
+            row_locked.set()
+            returned.wait(13.0)  # till the count returns, or about 10 s past its end (3 s after it begins)
 
     def table_held() -> None:
         with saver.db.admin() as holder, holder.transaction():
@@ -1009,23 +1027,21 @@ def test_a_count_that_waits_for_the_table_then_the_row_ends_by_its_bound(
             time.sleep(1.5)  # half the time left: then the row is waited for
 
     event.listen(engine, "handle_error", failing)
+    holding: list[Background] = []
+    outcome: list[object] = []
     try:
-        with saver.db.admin() as row_held:
-            row_held.autocommit = False
-            row_held.execute("SELECT 1 FROM usage_counters WHERE workspace_id = %s FOR UPDATE",
-                             (saver.account.workspace_id,))  # fmt: skip
-            holding = Background(table_held)
-            outcome: list[object] = []
-            try:
-                assert locked.wait(10)
-                try:
-                    outcome.append(imaging._counted(engine, job, time.monotonic() + 3.0, threading.Event()))
-                except OperationalError as error:  # inspected below
-                    outcome.append(getattr(error.orig, "sqlstate", None))
-            finally:
-                holding.finish()
-                row_held.rollback()
+        holding.append(Background(row_held))
+        assert row_locked.wait(10)
+        holding.append(Background(table_held))
+        assert locked.wait(10)
+        try:
+            outcome.append(imaging._counted(engine, job, time.monotonic() + 3.0, threading.Event()))
+        except OperationalError as error:  # inspected below
+            outcome.append(getattr(error.orig, "sqlstate", None))
     finally:
+        returned.set()
+        for each in holding:
+            each.finish()
         event.remove(engine, "handle_error", failing)
     assert outcome == [None]  # the time ran out: nothing counted, not raised
     assert ended == [imaging.QUERY_CANCELED]  # by its bound, not by a second lock_timeout of the row's (55P03)
