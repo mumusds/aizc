@@ -14,7 +14,8 @@ was cancelled by a caller that may only save (its failed job left as it was) is 
 after (ADR-062). A resource whose current version has images still missing, with their addresses (ADR-071), not a
 generated article (ADR-070 point 1), has an images job queued (app.imaging) when none of its own, the latest or an
 older one, and no structure job of it is under way (one of a cancelled save does nothing: imaging.STRUCTURING): one
-after the latest it had, keyed by what was read before the locks, so that two retries at once queue one, of the save
+after the latest it had, keyed by what was read before the locks, so that two retries at once queue one (under the
+locks, a job already after the same latest is answered, whatever version it was keyed by), of the save
 that latest was of, or its latest structure job when it had none (unless cancelled), so that a cancel of the save
 cancels it too. Every other target, and a resource with nothing to fetch, read or archive again, is 409 invalid_state
 until the task that serves it (T017 and others).
@@ -93,13 +94,18 @@ LOCK_IMAGES = text(
     """SELECT id FROM jobs WHERE workspace_id = :ws AND type = 'images' AND payload->>'resource_id' = :id
        ORDER BY id FOR UPDATE"""
 )
-# After the locks, in one statement, as committed then: the job that has the key (another retry at once queued it),
-# first, else one not ended (it was queued, or queued again, before the locks were had).
+# After the locks, in one statement, as committed then: a job after the same latest as this retry read (its key ends
+# as this one's, `after`, whatever version it has: another retry at once queued it, or a structure job's end since this
+# read), the earliest first, else one not ended (it was queued, or queued again, before the locks were had). Such a job
+# was queued after this read: one committed before it would have been the latest read. By the whole key, a retry that
+# read the version before an administrator's retry of the latest in place made another current (the job's id the
+# same) and one that read it after each queued a job after that one (review round 4 F02).
 FOUND = text(
-    """SELECT id, dedupe_key = :key AS ours FROM jobs
-       WHERE workspace_id = :ws AND type = 'images' AND payload->>'resource_id' = :id
-         AND (dedupe_key = :key OR state IN ('queued', 'running', 'retry_wait'))
-       ORDER BY dedupe_key = :key DESC LIMIT 1"""
+    """SELECT id, COALESCE(right(dedupe_key, char_length(CAST(:after AS text))) = CAST(:after AS text), false) AS ours
+       FROM jobs WHERE workspace_id = :ws AND type = 'images' AND payload->>'resource_id' = :id
+         AND (right(dedupe_key, char_length(CAST(:after AS text))) = CAST(:after AS text)
+              OR state IN ('queued', 'running', 'retry_wait'))
+       ORDER BY ours DESC, created_at, id LIMIT 1"""
 )
 # The job queued made the resource's latest by created_at, just after the latest before it, when the transaction's start
 # (the column's default) is not after it: a retry that began before the job it is after was queued (ADR-071 point 2).
@@ -157,9 +163,9 @@ def _images(conn: Connection, p: Any, resource_id: Any) -> schemas.JobReceipt:
     """An images job queued after the resource's latest, none of its own under way, of the save that latest was of,
     or its latest structure job when it had none, unless that save was cancelled (ADR-071 point 2). Its key is of
     what was read before the locks, in one statement (the version current then, the latest images job): a retry at
-    once reads the same. The locks: the saves' rows (HOLD_SAVES), the resource's structure jobs' that may be under
-    way, every images job's. The credential is looked at again after them, and after the insert, which may have
-    waited for another retry's."""
+    once reads the same, and a job after the same latest found under the locks is answered. The locks: the saves'
+    rows (HOLD_SAVES), the resource's structure jobs' that may be under way, every images job's. The credential is
+    looked at again after them, and after the insert, which may have waited for another retry's."""
     ws, resource = p.workspace_id, str(resource_id)
     read = conn.execute(LATEST_IMAGES, {"ws": ws, "id": resource, "resource": resource_id}).one()
     if read.under_way:
@@ -174,9 +180,10 @@ def _images(conn: Connection, p: Any, resource_id: Any) -> schemas.JobReceipt:
     conn.execute(LOCK_STRUCTURES, {"ws": ws, "id": resource})
     conn.execute(LOCK_IMAGES, {"ws": ws, "id": resource})
     still_signed_in(conn, p)  # after the locks it may have waited for, before anything found under them is answered
-    key = f"{imaging.IMAGES}:{read.version}:{imaging.STEP}:after:{'none' if read.id is None else read.id}"
-    found = conn.execute(FOUND, {"ws": ws, "id": resource, "key": key}).one_or_none()
-    if found is not None and found.ours:  # another retry at once queued it: that one is answered
+    after = f":{imaging.STEP}:after:{'none' if read.id is None else read.id}"
+    key = f"{imaging.IMAGES}:{read.version}{after}"
+    found = conn.execute(FOUND, {"ws": ws, "id": resource, "after": after}).one_or_none()
+    if found is not None and found.ours:  # queued after the same latest since this read: that one is answered
         return schemas.JobReceipt(job_id=found.id, status_url=f"/api/v1/jobs/{found.id}")
     if found is not None:
         raise ApiError("invalid_state")

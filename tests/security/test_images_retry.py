@@ -19,7 +19,7 @@ from fastapi import FastAPI
 from sqlalchemy import Engine, event
 from test_cancel_retry_api import Background, cancel, end, issue, waiting
 from test_content_api import as_a_browser_sees_it
-from test_extract_job import FILLER, admin, resource
+from test_extract_job import FILLER, admin, resource, versions
 from test_fetch import Site, reply
 from test_fetch_job import HTML, admin_job, alone, config, dns, engine, link, saver, site, sites
 from test_images_job import JPEG, PNG, TEXT, current, images, images_jobs, requested, run, save_of, saved
@@ -737,6 +737,31 @@ def test_an_administrator_s_retry_of_a_cancelled_save_s_structure_job_is_not_wai
     assert saves_of(saver) == [("succeeded", ingestion), ("succeeded", None)]
 
 
+def test_an_administrator_s_retry_of_a_cancelled_save_s_images_job_with_its_structure_job_fetches_nothing(
+    saver: Saver, site: Site, run: Callable[..., None], engine: Engine
+) -> None:
+    """Review round 4 F01: after the save was cancelled (its failed structure job and its images job, failed too, left
+    as they were), an administrator retries both, the image now there. The images job runs while the structure job is
+    still queued: its save cancelled, it does nothing (imaging.CANCELLED): nothing fetched, no version made, the
+    resource's revision as it was; the structure job then does nothing either. With that structure job not waited for
+    (review round 3 F02) and no look at the job's own save, it fetched the image and made a version current."""
+    url, _, _, structure = cancelled_with_a_failed_structure_job(saver, site, run, engine)
+    ((images_job, *_),) = jobs_of(saver)
+    admin(saver, "UPDATE jobs SET state = 'failed', error_code = 'storage_unavailable' WHERE id = %s", images_job)
+    before, made_before = resource(saver, url)[2:4], len(versions(saver))
+    site.routes["/p.png"] = reply(200, PNG, TEXT)
+    admin_job(saver, structure, "retry")
+    admin_job(saver, images_job, "retry")
+    run(structured=False)  # the images job alone: the structure job retried is queued still
+    after_images = ([state for _, state, *_ in structure_jobs(saver)], [row[1] for row in jobs_of(saver)])
+    run()  # the structure job retried: its save cancelled, it does nothing and queues no images job
+    assert after_images == (["queued"], ["succeeded"])
+    assert requested(site) == ["/p.png"]  # the first run's only
+    assert resource(saver, url)[2:4] == before and len(versions(saver)) == made_before
+    assert [image["image_state"] for image in images(current(saver, url)["ast"])] == ["missing"]
+    assert [state for _, state, *_ in structure_jobs(saver)] == ["succeeded"]
+
+
 def test_a_retry_that_read_the_version_before_the_latest_images_job_ended_answers_the_job_of_one_that_read_after(
     saver: Saver, site: Site, run: Callable[..., None], live_app: FastAPI, live_db: LiveDatabase, contract: Contract
 ) -> None:
@@ -782,3 +807,53 @@ def test_a_retry_that_read_the_version_before_the_latest_images_job_ended_answer
     assert [second.status_code, answer.status_code] == [202, 202]
     assert answer.json() == second.json()
     assert [state for state, *_ in images_jobs(saver)] == ["succeeded", "succeeded", "queued"]
+
+
+@pytest.mark.parametrize("then", ["queued", "ended"])
+def test_a_retry_that_read_before_an_administrator_retried_the_latest_answers_the_job_queued_after_it(
+    saver: Saver, site: Site, run: Callable[..., None], live_app: FastAPI, live_db: LiveDatabase, contract: Contract,
+    then: str,
+) -> None:  # fmt: skip
+    """Review round 4 F02: a retry read the latest images job (failed) and the current version; an administrator then
+    retried that job in place (its id the same), and it archived an image in a version made current. Another session's
+    retry read that job and the new version and queued a job after it, keyed by the new version. The first retry,
+    under the locks, answers that job, still queued or ended: a job after the same latest, whatever version it was
+    keyed by (202 both, the same receipt, one job queued). By its whole key, it found that job under way (409), or,
+    once it had ended, none with its key, and queued another after the same one."""
+    site.routes["/q.png"] = reply(200, JPEG, TEXT)
+    url = saved(saver, site, run, "/p.png", "/q.png", "/r.png")
+    run()
+    made = resource(saver, url)[0]
+    assert refresh(saver, made).status_code == 202
+    (latest,) = [job for job, state, *_ in jobs_of(saver) if state == "queued"]
+    admin(saver, "UPDATE jobs SET state = 'failed', error_code = 'storage_unavailable' WHERE id = %s", latest)
+    other, _ = other_session(saver, live_app, live_db, contract)
+    part = "AS under_way"  # the first retry's read of the images jobs and the version (resources.LATEST_IMAGES)
+    reached, go_on = threading.Event(), threading.Event()
+
+    def pausing(conn: Any, cursor: Any, statement: str, *_: Any) -> None:
+        if part in statement and not reached.is_set():
+            reached.set()
+            assert go_on.wait(10)
+
+    event.listen(live_app.state.engine, "after_cursor_execute", pausing)
+    try:
+        first = Background(lambda: refresh(as_a_browser(saver), made))
+        assert reached.wait(10)
+        admin_job(saver, latest, "retry")
+        site.routes["/p.png"] = reply(200, PNG, TEXT)
+        run()  # the latest, retried in place: the first image archived in a version made current; the third missing
+        archived = [image["image_state"] for image in images(current(saver, url)["ast"])]
+        second = refresh(other, made)  # read, locked, queued and committed meanwhile
+        if then == "ended":
+            run()  # the second's job: the third still missing
+        go_on.set()
+        answer = first.finish()
+    finally:
+        go_on.set()
+        event.remove(live_app.state.engine, "after_cursor_execute", pausing)  # once the first has ended
+    assert archived == ["archived", "archived", "missing"]
+    assert [second.status_code, answer.status_code] == [202, 202]
+    assert answer.json() == second.json()
+    last = "queued" if then == "queued" else "succeeded"
+    assert [state for state, *_ in images_jobs(saver)] == ["succeeded", "succeeded", last]

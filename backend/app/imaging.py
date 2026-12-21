@@ -5,7 +5,9 @@ the worker or the reaper ends it: a job of that job's save (cancelled with it, A
 already), after the resource's latest images job (so that a structure job an administrator retried, ending again,
 queues one more). An attempt:
 
-1. reads the resource's current version: none, or the resource gone, leaves nothing to do; nor does a structure job of
+1. does nothing when its save is cancelled (an administrator retried it after the cancel left it failed: the slice 10
+   port's review round 4 F01, as the slice 9 port's round 2 F01 has it); reads the resource's current version: none, or
+   the resource gone, leaves nothing to do; nor does a structure job of
    the resource under way (queued, running, waiting), of no save or of a save not cancelled: its end queues another
    images job, and the two never race for the current version (review round 1 F08; one of a cancelled save writes
    nothing and queues none, the slice 10 port's review round 3 F02). The version its result would have (its key: the
@@ -74,8 +76,9 @@ VERSION = text(
 # A structure job of the resource not ended, of no save or of a save not cancelled: the images wait for its end, which
 # queues them again (ADR-070 point 1). One of a cancelled save (failed for good, which a cancel leaves as it was, then
 # retried by an administrator) writes nothing and queues no images job when it ends (structuring, point 1): waited
-# for, the images an images job of another save, or of none (ADR-071), fetched were dropped, and none was queued again
-# (T006 slice 10 port, review round 3 F02).
+# for, the images an images job of no save (ADR-071; a resource's jobs are of the save that made it, or of none)
+# fetched were dropped, and none was queued again (T006 slice 10 port, review round 3 F02). An images job of that
+# cancelled save does nothing itself (CANCELLED).
 STRUCTURING = text(
     """SELECT 1 FROM jobs j WHERE j.workspace_id = :ws AND j.type = 'structure' AND j.payload->>'resource_id' = :id
          AND j.state IN ('queued', 'running', 'retry_wait', 'blocked')
@@ -87,6 +90,13 @@ LATEST = text(
        ORDER BY created_at DESC, id DESC LIMIT 1"""
 )
 SAVE_STATE = text("SELECT state FROM ingestions WHERE workspace_id = :ws AND id = :id")
+# The job's save cancelled: its job, failed for good (a cancel leaves it so) and retried by an administrator after,
+# does nothing (the slice 9 port's review round 2 F01, not yet in this branch's base: the slice 10 port's review round
+# 4 F01, as STRUCTURING no longer waits for that save's structure job, retried with it).
+CANCELLED = text(
+    """SELECT 1 FROM jobs j JOIN ingestions g ON g.workspace_id = j.workspace_id AND g.id = j.ingestion_id
+       WHERE j.workspace_id = :ws AND j.id = :job AND g.state = 'cancelled'"""
+)
 ARCHIVED = text("SELECT COALESCE(sum(size_bytes), 0) FROM artifacts WHERE workspace_id = :ws AND id = ANY(:ids)")
 SAME_KEY = """SELECT id, status FROM content_versions
               WHERE workspace_id = :ws AND resource_id = :resource AND source_hash = :source
@@ -293,6 +303,8 @@ def run(engine: Engine, config: AppConfig, job: jobs.Claimed, lost: threading.Ev
     ws, resource = job.workspace_id, UUID(str(job.payload["resource_id"]))
     with engine.begin() as conn:
         _scope(conn, ws)
+        if conn.execute(CANCELLED, {"ws": ws, "job": job.id}).first() is not None:
+            return worker.Done()
         current = conn.execute(CURRENT, {"ws": ws, "id": resource}).scalar_one_or_none()
         if current is None or conn.execute(STRUCTURING, {"ws": ws, "id": str(resource)}).first() is not None:
             return worker.Done()
