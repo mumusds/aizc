@@ -96,12 +96,15 @@ LATEST = text(
 # Locked before the resource and held to the commit, the resource's structure jobs that are, or may be again, under
 # way (an administrator retries a failed one): a retry waits for the write-back, or the write-back for the retry, and
 # STRUCTURING, read after the resource's lock, sees them as they are then (review round 2 F04). After the save's row,
-# as a structure job's write-back takes them (structuring.LOCK_SAVE, then its job's row). Their states as locked: one
-# under way (not failed) ends the write-back there, before the resource is waited for, so its heartbeat's renewal and
-# its write-back do not wait for the resource's other holders (review round 6 F01).
+# as a structure job's write-back takes them (structuring.LOCK_SAVE, then its job's row). FOR KEY SHARE, as HOLD_JOB:
+# an administrator's action (admin_job_action takes the row FOR UPDATE) waits for it, a structure job's heartbeat, its
+# write-back and its end (FOR NO KEY UPDATE) do not (review round 7 F01: held FOR SHARE to the commit, the row of one
+# under way held its renewal while the write-back, ended there, took its own job's row, which an administrator's action
+# held). Their states as locked: one under way (not failed) ends the write-back there, before the resource is waited
+# for (review round 6 F01).
 LOCK_STRUCTURING = text(
     """SELECT state FROM jobs WHERE workspace_id = :ws AND type = 'structure' AND payload->>'resource_id' = :id
-         AND state IN ('queued', 'running', 'retry_wait', 'blocked', 'failed') ORDER BY id FOR SHARE"""
+         AND state IN ('queued', 'running', 'retry_wait', 'blocked', 'failed') ORDER BY id FOR KEY SHARE"""
 )
 SAVE_STATE = text("SELECT state FROM ingestions WHERE workspace_id = :ws AND id = :id")
 # The job's save, its row locked first by every transition that ends the job (_save_first), as a cancel takes it before
@@ -248,26 +251,29 @@ def _counted(engine: Engine, job: jobs.Claimed, end: float, lost: threading.Even
     bound is past) or none is left; LeaseLost, nothing counted, when the lease is gone. A statement cancelled before
     its bound is past (not by it) is raised: told by when its error came back, before the rollback and the
     connection's return (review round 6 F02: told after them, a slow rollback took an operator's cancel for the
-    bound's). One whose error comes back within the reply's way back after the bound is taken as the bound's: the
-    error says no more (57014 either way; its message is in the server's language)."""
+    bound's), against its bound counted from once the bound is set, as the statement is sent (review round 7 F03:
+    counted from before, the setting's round trip was taken for the statement's time). One whose error comes back
+    within the reply's way back after the bound is taken as the bound's: the error says no more (57014 either way; its
+    message is in the server's language). A cancel of anything but the count's statements (taking the connection, the
+    commit) is raised (review round 7 F02)."""
     row = {"ws": job.workspace_id, "id": job.id}
-    bound = math.inf  # when the statement under way may be cancelled by its bound (time.monotonic())
-    failed = math.inf  # when a statement's error came back, before the rollback (time.monotonic())
+    bound = math.inf  # the earliest a bound in force may cancel the statement under way (time.monotonic())
+    failed: float | None = None  # when one of the count's statements failed, before the rollback (time.monotonic())
     try:
         with engine.begin() as conn:
             try:
                 _scope(conn, job.workspace_id)
                 # the UTC month's count (review round 1 F10), then the job's row
                 for statement, params in ((fetching.COUNT, {"ws": job.workspace_id}), (fetching.LOCK_JOB, row)):
-                    now = time.monotonic()
-                    left = end - now  # as this statement's bound is set
+                    left = end - time.monotonic()  # as this statement's bound is set
                     if left <= 0:
                         raise _Late
                     ms = max(1, int(left * 1000))
-                    bound = now + ms / 1000  # it begins after `now`: its bound cancels it after this, never before
                     conn.execute(BOUND, {"left": f"{ms}ms"})
-                    if end - time.monotonic() <= 0:  # as the statement begins: setting the bound took the rest
+                    now = time.monotonic()  # the statement is sent after this: its bound cancels it after now + ms
+                    if end - now <= 0:  # as the statement begins: setting the bound took the rest
                         raise _Late
+                    bound = now + ms / 1000
                     conn.execute(statement, params)
                 if conn.execute(jobs.STILL_HELD, row | {"token": job.lease_token}).one_or_none() is None:
                     raise jobs.LeaseLost  # the transaction rolled back as it leaves
@@ -283,7 +289,7 @@ def _counted(engine: Engine, job: jobs.Claimed, end: float, lost: threading.Even
         return None
     except OperationalError as error:
         state = getattr(error.orig, "sqlstate", None)
-        if state == jobs.LOCK_NOT_AVAILABLE or (state == QUERY_CANCELED and failed >= bound):
+        if state == jobs.LOCK_NOT_AVAILABLE or (state == QUERY_CANCELED and failed is not None and failed >= bound):
             return None
         raise
     return left
@@ -356,7 +362,7 @@ def _kept(
     def write(w: jobs.Writes) -> None:
         locked = w.execute(LOCK_STRUCTURING, {"ws": ws, "id": str(resource)}).scalars().all()  # held to the commit
         if any(state != "failed" for state in locked):
-            return  # one under way: its end queues the images again (point 1); none of its rows held while waiting
+            return  # one under way: its end queues the images again (point 1); the resource not waited for
         current = w.execute(LOCK_RESOURCE, {"ws": ws, "id": resource}).scalar_one_or_none()
         _still_held(w, job, lost)
         if current is None or w.execute(STRUCTURING, {"ws": ws, "id": str(resource)}).first() is not None:
