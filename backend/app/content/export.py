@@ -48,14 +48,14 @@ document's size:
   turns between `-` and `+` (`.` and `)`), so they stay two; a bullet list that starts a `-` item with no text takes
   `+` (three `-` on a line are a divider). A loose list of one item with one block in it has no blank line to write
   and reads back tight (R4-06).
-- Tables: GFM when every cell is one (no span) and its code, as it is written (R4-03, R5-02: the code not written
-  does not count; R6-01: the white space at a cell's edge only where the code written holds it), fits a GFM cell (no
-  line break in it, no white space at the cell's edges): each row as long as it
-  is; a header row from the first row when it is all header cells, else an empty one; a pipe escaped, a line break as
-  <br> (docs/17; the app's reader reads it back as its text, R4-07). Any other table as a safe HTML table (docs/10
-  section 2): its spans as attributes, its text escaped, its marks as code, a, del, sup and sub (nested and cut as
-  text's), TeX math between $, code with a line break in it as pre (its line breaks as character references, so that
-  the table stays one HTML block). Its caption a paragraph before it.
+- Tables: GFM when every cell is one (no span) and its code, as it is written (R4-03, R5-02: the code not written does
+  not count; R6-01: the white space at a cell's edge only where the code written holds it; R8-01: told on the cell
+  written whole, its white space kept), fits a GFM cell (no line break in it, no white space at the cell's edges):
+  each row as long as it is; a header row from the first row when it is all header cells, else an empty one; a pipe
+  escaped, a line break as <br> (docs/17; the app's reader reads it back as its text, R4-07). Any other table as a
+  safe HTML table (docs/10 section 2): its spans as attributes, its text escaped, its marks as code, a, del, sup and
+  sub (nested and cut as text's), TeX math between $, code with a line break in it as pre (its line breaks as
+  character references, so that the table stays one HTML block). Its caption a paragraph before it.
 - Images: an archived one points at its original (getAsset's path); a missing one at its address when http(s), else
   its alt text alone; an excluded one is left out. Its caption, then its text (read from the image), each a paragraph
   after it.
@@ -97,13 +97,11 @@ Block = Mapping[str, Any]
 @dataclass(frozen=True)
 class _Code:
     """Code, `text`[`start`:`end`], written once the pieces around it are known (code that touches code is one span);
-    its text is read only then. `edge`: its mark held white space at the cell's edge, where this piece of it is
-    (_flat)."""
+    its text is read only then."""
 
     text: str
     start: int
     end: int
-    edge: bool = False
 
 
 @dataclass(frozen=True)
@@ -206,7 +204,7 @@ def _span(mark: Block, text: str, inner: list[Block], cell: bool, linked: bool, 
     start, end = mark["start"], mark["end"]
     kind = mark.get("type")
     if kind == "code":  # a code span is one line (a line break in it reads as a space, _rendered)
-        return [_Code(text, start, end, mark.get("before") is True or mark.get("after") is True)]
+        return [_Code(text, start, end)]
     tex = _tex(mark, text)
     if tex is not None:
         # in a cell, a formula whose text is its TeX as written between $$ where $ would fold its white space (R5-03)
@@ -306,14 +304,11 @@ def _whole(text: str, marks: list[Block]) -> list[Block]:
     return [mark for mark in moved if mark["start"] < mark["end"]]
 
 
-def _held(marks: list[Block], lo: int, hi: int, edges: bool) -> list[Block]:
-    """The marks held within [lo, hi], the empty ones left out; with `edges`, each saying whether it held the white
-    space before `lo` (`before`) and after `hi` (`after`), told once its edges are out of any CRLF (_whole; R6-01: a
-    code mark that ended within the CRLF at a cell's end held none of it, and the table was written as HTML). `lo` and
-    `hi` fall between no CR and its LF (the white space at the text's ends is taken out whole, a CRLF in it too), so a
-    range held and then moved out of a CRLF is the one moved and then held (R7-05)."""
+def _held(marks: list[Block], lo: int, hi: int) -> list[Block]:
+    """The marks held within [lo, hi], the empty ones left out. `lo` and `hi` fall between no CR and its LF (the white
+    space at the text's ends is taken out whole, a CRLF in it too), so a range held and then moved out of a CRLF
+    (_whole) is the one moved and then held (R7-05)."""
     return [dict(mark, start=max(mark["start"], lo), end=min(mark["end"], hi))
-            | ({"before": mark["start"] < lo, "after": mark["end"] > hi} if edges else {})
             for mark in marks if max(mark["start"], lo) < min(mark["end"], hi)]  # fmt: skip
 
 
@@ -323,9 +318,7 @@ def _cut(marks: list[Block]) -> list[Block]:
     written within the marks of its range (pieces that touch with nothing written between them are one span again,
     _rendered, _html_rendered). Sorted by start, the longest first; marks of the same range in their order, a formula
     after the others (R4-05: written between $, it holds no mark, so one of its range after it was not written) and
-    code after it (R2-08). A piece holds what its code held before the text (`before`) if it is the first piece, and
-    after it (`after`) if it is the last (R6-01: a formula over the white space a code mark held at a cell's end left
-    the code before it with it, and the table was written as HTML)."""
+    code after it (R2-08)."""
     bounds = sorted({at for mark in marks if mark.get("type") != "code" for at in (mark["start"], mark["end"])})
     out, reach = [], -1
     for mark in sorted(marks, key=lambda mark: (mark["start"], -mark["end"])):
@@ -334,11 +327,7 @@ def _cut(marks: list[Block]) -> list[Block]:
         elif mark["start"] >= reach:
             reach = mark["end"]
             cuts = bounds[bisect_right(bounds, mark["start"]) : bisect_left(bounds, mark["end"])]
-            for a, b in pairwise([mark["start"], *cuts, mark["end"]]):
-                piece = dict(mark, start=a, end=b)
-                if "before" in mark:
-                    piece.update(before=mark["before"] and a == mark["start"], after=mark["after"] and b == mark["end"])
-                out.append(piece)
+            out.extend(dict(mark, start=a, end=b) for a, b in pairwise([mark["start"], *cuts, mark["end"]]))
     out.sort(key=lambda mark: (mark["start"], -mark["end"], _inner(mark)))
     return out
 
@@ -364,11 +353,11 @@ def _apart(marks: list[Block]) -> list[Block]:
     return out
 
 
-def _pieces(text: str, marks: Any, *, cell: bool = False, bar: str = "\\|", edges: bool = False) -> list[Piece]:
-    """A block's (or a cell's) text with its marks as pieces, the white space around it left out (`edges`: code that
-    held white space at an edge says so)."""
-    lo, hi = len(text) - len(text.lstrip()), len(text.rstrip())
-    shown = _apart(_cut(_held(_whole(text, _valid(marks, 0, len(text))), lo, hi, edges)))
+def _pieces(text: str, marks: Any, *, cell: bool = False, bar: str = "\\|", whole: bool = False) -> list[Piece]:
+    """A block's (or a cell's) text with its marks as pieces, the white space around it left out, or kept (`whole`:
+    _flat)."""
+    lo, hi = (0, len(text)) if whole else (len(text) - len(text.lstrip()), len(text.rstrip()))
+    shown = _apart(_cut(_held(_whole(text, _valid(marks, 0, len(text))), lo, hi)))
     return _marked(text, lo, hi, shown, cell, False, 0, bar)
 
 
@@ -403,17 +392,23 @@ def _rows(attrs: Mapping[str, Any]) -> list[list[Block]] | None:
 
 
 def _flat(cell: Block) -> bool:
-    """A cell GFM can write: one cell (no span), its code with no line break and no white space at the cell's edges,
-    the code as inline writes it (R4-03: an edge within a CRLF at its start; R5-02: not code that overlaps code before
-    it, within a formula written between $, or deeper than MAX_NESTING, none of which is written). Each code's range is
-    looked up among the cell's line breaks, found once, not read (R2-10)."""
+    """A cell GFM can write: one cell (no span), its code with no line break and no white space at the cell's edges
+    (which GFM leaves out), the code as inline writes it (R4-03: an edge within a CRLF at its start; R5-02: not code
+    that overlaps code before it, within a formula written between $, or deeper than MAX_NESTING, none of which is
+    written). Told on the cell written whole, its white space kept: code written in that white space holds what GFM
+    leaves out (R6-01: not code a formula over it holds; R8-01: told on the cell with its white space left out, `ab `
+    all code but a formula over `b` lost its last space to GFM). A formula with the cell's white space in its range is
+    written whole as it may not be in GFM (between $ where its TeX would fold, not between $$): its code then counts,
+    and the cell may be HTML where GFM held it (a cost: HTML holds the cell as written). Each code's range is looked
+    up among the cell's line breaks, found once, not read (R2-10)."""
     if any(cell.get(name, 1) != 1 for name in ("colspan", "rowspan")):
         return False
     found = cell.get("text", "")
     text = found if isinstance(found, str) else str(found)
+    lo, hi = len(text) - len(text.lstrip()), len(text.rstrip())
     breaks = [at for at, c in enumerate(text) if c in "\r\n"]
-    codes = (piece for piece in _pieces(text, cell.get("marks"), cell=True, edges=True) if isinstance(piece, _Code))
-    return all(not code.edge and bisect_left(breaks, code.start) == bisect_left(breaks, code.end)
+    codes = (piece for piece in _pieces(text, cell.get("marks"), cell=True, whole=True) if isinstance(piece, _Code))
+    return all(lo <= code.start and code.end <= hi and bisect_left(breaks, code.start) == bisect_left(breaks, code.end)
                for code in codes)  # fmt: skip
 
 

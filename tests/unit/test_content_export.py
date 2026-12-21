@@ -765,7 +765,8 @@ def test_checking_a_table_for_gfm_reads_each_cell_once_whatever_its_code_ranges(
 
     for name in ("find", "count", "index", "rfind", "rindex", "split", "rsplit", "splitlines", "partition",
                  "rpartition", "strip", "replace", "translate", "lower", "upper", "casefold", "swapcase",
-                 "expandtabs", "encode"):  # fmt: skip
+                 "expandtabs", "encode", "removeprefix", "removesuffix", "center", "ljust", "rjust", "zfill",
+                 "capitalize", "title", "format", "format_map", "join", "__mod__", "__mul__", "__rmul__"):  # fmt: skip
         setattr(Read, name, looking(name))
 
     class Matched:  # a match: what it gives of the text is a copy, counted as it is read (R7-01)
@@ -784,6 +785,8 @@ def test_checking_a_table_for_gfm_reads_each_cell_once_whatever_its_code_ranges(
             return Read(got)
         if isinstance(got, (list, tuple)):  # split, partition, subn, findall and the like: their parts too
             return type(got)(made(part) for part in got)
+        if isinstance(got, dict):  # groupdict: the groups it names (R8-02)
+            return {key: made(value) for key, value in got.items()}
         if isinstance(got, re.Match):
             return Matched(got)
         if isinstance(got, Iterator):  # finditer: its matches as they come
@@ -817,12 +820,15 @@ def test_checking_a_table_for_gfm_reads_each_cell_once_whatever_its_code_ranges(
     # reads it once, whatever reads each code's range again would read n(n+1)/2 characters. R4-09: str() of it is it,
     # each look for a part is counted. R5-04: a copy of it (a slice, a concatenation, what a method that copies makes)
     # is counted as it is made and is counted again as it is read; every pattern the export holds, and any it compiles
-    # or uses through re, counts the characters given to it; and the whole text is walked once (its line breaks found
-    # in one walk, the index each code's range is looked up in), by a walk over it or a pattern. R6-03: the patterns are
+    # or uses through re, counts the characters given to it; and the whole text is walked once (its line breaks found in
+    # one walk, the index each code's range is looked up in), by a walk over it or a pattern. R6-03: the patterns are
     # counted as above, NEWLINE too, by position or by keyword; R6-04: so are the strings in a list or tuple a method
     # makes; R7-01: and what a pattern makes (the strings it splits off or gives in a list or tuple, what a match gives
-    # of the text). The counter's own controls below: what reads each code's range again is counted past the bound,
-    # however the copy it reads is made; one walk of a pattern over the text is the one walk
+    # of the text); R8-02: and the strings in a dict a match gives (groupdict), and what each of the text's own methods
+    # that makes a copy of it makes (removeprefix, removesuffix, center and the like). The counter's own controls below:
+    # what reads each code's range again is counted past the bound, whichever of these made the copy it reads (a plain
+    # string that a plain string's own method makes of it, as `"".join([text])`, is not followed); one walk of a pattern
+    # over the text is the one walk
     class Module:  # export.re: a pattern compiled is counted, and so is one used through a function of re
         def __getattr__(self, name: str) -> Any:
             found = getattr(re, name)
@@ -867,7 +873,15 @@ def test_checking_a_table_for_gfm_reads_each_cell_once_whatever_its_code_ranges(
         head = Scanned(re.compile(r"[^\n]*")).match(text).group(0)
         return [head[:end].find("\n") for end in range(1, n + 1)]
 
-    for quadratic in (searched, lines, parted, split, grouped):
+    def named(text: str) -> Any:  # the same, in a match's group by its name (R8-02)
+        head = Scanned(re.compile(r"(?P<line>[^\n]*)")).match(text).groupdict()["line"]
+        return [head[:end].find("\n") for end in range(1, n + 1)]
+
+    def suffixed(text: str) -> Any:  # the same, in a copy removesuffix makes
+        head = text.removesuffix("\n")
+        return [head[:end].find("\n") for end in range(1, n + 1)]
+
+    for quadratic in (searched, lines, parted, split, grouped, named, suffixed):
         assert cost(quadratic)[1] > 4 * n
     _, total, walked = cost(lambda text: list(export.NEWLINE.finditer(text)))  # one walk, by a pattern
     assert walked.count(n) == 1
@@ -1353,22 +1367,40 @@ def test_code_holds_a_cell_s_edge_only_where_it_is_written_holding_it(
     assert table(shown).startswith("# T\n\n<table>\n<tr><td>")
 
 
+def linked(start: int, end: int) -> dict[str, Any]:
+    return {"type": "link", "href": "https://e.org", "start": start, "end": end}
+
+
 @pytest.mark.parametrize(
-    ("text", "marks"),
+    ("text", "marks", "cell"),
     [
-        ("ab ", [code(0, 3), tex(0, 1, "a")]),  # cut by a formula: its last piece holds the space after
-        ("  ab", [code(0, 4), tex(3, 4, "b")]),  # its first piece holds the space before
-        ("ab ", [code(0, 3), {"type": "link", "href": "https://e.org", "start": 0, "end": 1}]),  # cut by a link
+        ("ab ", [code(0, 3), tex(0, 1, "a")], "$a$<code>b </code>"),  # cut by a formula: its last piece holds the
+        # space after
+        ("  ab", [code(0, 4), tex(3, 4, "b")], "<code>  a</code>$b$"),  # its first piece holds the space before
+        ("ab ", [code(0, 3), linked(0, 1)], '<a href="https://e.org"><code>a</code></a><code>b </code>'),  # by a link
+        # R8-01: a formula within it, the piece after it the space alone, or the piece before it
+        ("ab ", [code(0, 3), tex(1, 2, "b")], "<code>a</code>$b$<code> </code>"),
+        (" ab", [code(0, 3), tex(1, 2, "a")], "<code> </code>$a$<code>b</code>"),
+        ("ab\r\n", [code(0, 4), tex(1, 2, "b")], "<code>a</code>$b$<pre><code>&#13;&#10;</code></pre>"),  # a CRLF
+        # R8-03: a link that cuts the white space before; a deletion, a superscript that cut it
+        ("  ab", [code(0, 4), linked(1, 4)], '<code> </code><a href="https://e.org"><code> ab</code></a>'),
+        ("ab ", [code(0, 3), {"type": "del", "start": 0, "end": 1}], "<del><code>a</code></del><code>b </code>"),
+        (" ab", [code(0, 3), {"type": "sup", "start": 2, "end": 3}], "<code> a</code><sup><code>b</code></sup>"),
     ],
 )  # fmt: skip
 def test_a_piece_of_cut_code_holds_the_white_space_its_code_held_at_a_cell_s_edge(
-    text: str, marks: list[dict[str, Any]]
+    text: str, marks: list[dict[str, Any]], cell: str
 ) -> None:
     """R7-02: code cut by another mark (a formula, a link) holds the white space at the cell's edge by its piece there,
-    as the code uncut does: the table is HTML, whose cell keeps the space; GFM would leave it out."""
+    as the code uncut does: the table is HTML, whose cell keeps the space; GFM would leave it out. R8-01: told on the
+    cell written whole: a formula within the code leaves the white space to the piece after it (or before it) alone,
+    which the cell with its white space left out did not have (`ab ` was GFM's `` `a`$b$ ``, the space lost). R8-03:
+    the cell as written, each piece of code with its white space, among the marks that cut it."""
     rows = [[{"text": text, "header": False, "marks": marks}, {"text": "z", "header": False}],
             [{"text": "d", "header": False}, {"text": "e", "header": False}]]  # fmt: skip
-    assert written(block("table", "", cells=rows)).startswith("# T\n\n<table>\n<tr><td>")
+    assert written(block("table", "", cells=rows)) == (
+        f"# T\n\n<table>\n<tr><td>{cell}</td><td>z</td></tr>\n<tr><td>d</td><td>e</td></tr>\n</table>\n"
+    )
 
 
 @pytest.mark.parametrize(
@@ -1419,11 +1451,17 @@ def test_a_formula_in_a_gfm_cell_that_dollar_alone_would_not_hold_is_display_mat
 @pytest.mark.parametrize(
     ("tex_", "cell"),
     [("2|x", "2\\|x"), ("2`x", "2\\`x"), ("2$x", "2\\$x"), ("2<b>x", "2\\<b\\>x"), ("2![a](b)", "2\\!\\[a\\](b)"),
-     ("2\nx", "2<br>x")],
+     ("2\nx", "2<br>x"), ("2[x](https://e.org)", "2\\[x\\](https://e.org)")],
 )  # fmt: skip
 def test_a_formula_in_a_gfm_cell_that_neither_dollar_holds_is_its_text(tex_: str, cell: str) -> None:
     """R7-04: what $ and $$ both refuse (a pipe, a backtick, a $, HTML or what reads as a link or an image, a line
     break) a formula whose text is its TeX as written, that $ alone would not hold (a digit first), is not written
-    between $$ either: it is its text, escaped as any (a pipe between $$ ends the cell)."""
+    between $$ either: it is its text, escaped as any (a pipe between $$ ends the cell). R8-04: a link as written
+    (`](` with no `!`) too; a reader that does not know $ reads no link or image in the cell."""
     rows = [[{"text": tex_, "header": False, "marks": [tex(0, len(tex_), tex_)]}]]
-    assert written(block("table", "", cells=rows)) == f"# T\n\n|  |\n| --- |\n| {cell} |\n"
+    out = written(block("table", "", cells=rows))
+    assert out == f"# T\n\n|  |\n| --- |\n| {cell} |\n"
+    shown = MarkdownIt("commonmark").enable("table").render(out)
+    assert "<td>" in shown
+    assert "<a " not in shown
+    assert "<img" not in shown
