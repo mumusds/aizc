@@ -982,3 +982,130 @@ d969a953f8edf0c40420262c3684c9f25c468bd8ac05d4691d8cb2a9c14b4522  fix-r1-survivo
 9fc29583ff54fd2bf97b97f4b84ce660d65f98d6f28af34850c9f7d7550499f7  ../queue-s9/11-sj-t046-fix-r1.sh.done
 016799e33069a9e2b3fd7293bf906b07c869ebd79ec6b211b3af71acb1420bf6  ../queue-s9/11-sj-t046-fix-r1.log
 ```
+
+## 修复单元审核第 1 轮（2026-12-21）
+
+Codex（`gpt-6.3-astra`，xhigh，读自 `codex.log`）审本单元第 1 轮的修复：基线 `02137a71`，受审 `e6eaf271`，即修复 `1c6e769a`、`7c7918b0` 与记录 `e6eaf271`（`fix-review-r1.sh`）。结果 3 高 4 中 2 低，高、中合计 7。这是本单元的第 1 轮正式审核，上限 3 轮加 1 次收口复核，所以继续修。
+
+九条都成立：
+- F01–F05 先用产品的抽取（BeautifulSoup，锁定的依赖）在 `02137a71` 与 `e6eaf271` 的副本上复核（`reports/runtime/t046-land/fix-r1-verify/probe.py` 与 `probe.out`）。五条都是修复以前对、修复以后错，是第 1 轮修复带来的回归。
+- F06、F07 是用例缺口：被管的行为在 `e6eaf271` 上是对的，用例没有管住。
+- F08 是 ADR 的文字，F09 是记录的文字。
+
+| 编号 | 级别 | 问题 | 修复 |
+|---|---|---|---|
+| F01 | 高 | `_code_score` 只跳过单元格里面的链接，`_found` 又直接加上记在 `<pre>` 上的权重，绕过了 `_score` 对全部祖先的链接检查。侧栏整张表格在 `<a href>` 里时，`code` 单元格的 `<p>abcdef</p>` 仍给权重，正文 `正文` 丢了，只剩表格 | `_found` 加权重以前看这个 `<pre>` 的祖先：在链接里的不加，同 `_score` |
+| F02 | 高 | 第 1 轮让 `<pre>` 里的文字都算，第 0 步当作装饰去掉的复制按钮也算进行号列的判断：`<div class="gutter"><pre><button>复制</button>1</pre></div>` 不再算行号列，按钮去掉以后剩下的 `1` 反过来把旁边的 `42` 当成行号列去掉 | `code.py` 新增 `_decoration()`（按钮、装饰类名、`copy` 类名，`decorations()` 也用它）；`_strings` 在 `<pre>` 里不跳过清洗要删的，改跳过装饰 |
+| F03 | 高 | 单元格里的公式交给 `_formula` 时还没清洗，公式里隐藏的元素、隐藏的 TeX 照算：`<mi aria-hidden="true">abc</mi>` 让一格的分数从 1 变成 4，正文成了表格 | `_formula` 加 `cleaned`：为真时跳过第 2 步要删的元素；`_code_score` 用它 |
+| F04 | 中 | 遇到 `<math>` 就不再往里走，第 0 步在公式里读的逐行元素计 0：`<p><math><mi class="line">abc</mi></math></p>` 读出 `abc`，原来计 3，修复以后计 0，表格不再胜出 | 第 0 步整个读的公式（它自己或外面在读的范围里）照第 3 步计一次；只读其中一部分的，照常往里走，读到的文字照算。公式里的段落仍不给权重（见下面“修复中补的一处”） |
+| F05 | 中 | `_strings` 从候选列的子元素开始，不看候选列自己会不会被删：隐藏的 gutter 单元格里 `<pre>` 有隐藏的字母时，gutter 不算行号列，清洗把它换成空格，表格留下两格，代码 `abc` 成了表格 `\tabc` | 清洗删掉候选列自己时（`whole`），它的 `<pre>` 里清洗要删的照样不算 |
+| F06 | 中 | C-F04 的两例显示的文字与 TeX 相同，期望都是公式那边落选：公式计 0 时也全部通过，管不住“计一次”与“TeX 优先” | 新用例：显示 `x`、TeX `abc`，表格胜过两个字的正文；整页里 TeX 的十个字让 `article` 不过半。代码单元格与普通单元格各跑一次 |
+| F07 | 中 | C-F01 第三例（`<pre>` 以外隐藏的字母）只看代码列表，行号 `1` 残留成段落也看不出来 | 改用 `kinds()` 对整页的块断言：没有残留的行号段落 |
+| F08 | 低 | ADR-068 代价里“正文与普通单元格一样”写得过宽：第 0 步只读一部分时（几个直接的 `<code>`），其余段落不计，普通单元格里照计 | 代价那一条只在第 0 步读整个单元格时成立；只读一部分时写明两者可能不同 |
+| F09 | 低 | 第 1 轮记录写 C-F04 两例“都读成表格”，第二例不是 | 见下面的订正 |
+
+**订正第 1 轮记录（F09）。** 上一节“复现”的 C-F04 一条写“两例都读成表格”，不对。第一例读成表格：`assert [('table', 'abcabc\tx')] == [('paragraph', '正文很长')]`。第二例的公式不在段落里，表格没有段落权重；公式算了两遍，`article` 不过全页一半，胜出的是六个字的旁注：`assert [('paragraph', '旁注旁注旁注')] == [('paragraph', '正文一二'), ('paragraph', '正文三四')]`（`fix-r1-repro/before.out` 第 299 行）。两例都是断言失败，失败的个数不变。上一节的文字保持原样，以这里为准。
+
+**修复中补的一处。** F04 让第 0 步只读一部分的公式照常往里走以后，公式里的 `<p>` 也走到了，会给单元格以外的元素权重。ADR-068 第 1 条写的是公式里的段落不给权重。提交以前在本机用探针看到：`<math><mtext class="line"><p>abcdef</p></mtext></math>` 让表格胜过了正文。所以给段落权重时跳过在公式里的，并加了用例。
+
+**跟进项**（Codex 的 `follow_ups`，与前几轮的同一件事）：页面的标题、`meta`、`base` 的查找也会读到代码容器里的同名元素，另行核对，不在本单元改。
+
+提交：
+- `8b89947b`：ADR-068 原地修改（第 1 条单元格的计分、第 2 条行号列、代价、验收），docs/29“修复单元第 1 轮补”，MANIFEST。
+- `4ebfc35d`：`backend/app/content/code.py`、`backend/app/content/extract.py`、`tests/unit/test_content_code.py`。
+
+**新用例与改写的用例**（`tests/unit/test_content_code.py`）：
+- `test_a_cell_of_code_s_paragraphs_in_a_link_weigh_nothing`（F01）：表格在 `<a href>` 里，正文仍是 `正文`；没有 `href` 的 `<a>` 作对照，表格胜出。
+- `test_a_gutter_s_copy_button_does_not_keep_it_from_being_a_column`（F02）：代码是 `42`。
+- `test_what_step_2_drops_in_a_formula_in_a_cell_of_code_weighs_nothing`（2 个，F03）：隐藏的 `<mi>`，隐藏的 TeX 注释。
+- `test_a_line_step_0_reads_in_a_formula_weighs_its_text`（3 个，F04）：公式里的逐行元素计它的文字，表格胜过正文；公式外的逐行元素作对照；第 0 步一点不读的公式（单元格读的是两个直接的 `<code>`）不计，正文胜出。
+- `test_a_paragraph_in_a_formula_step_0_reads_in_part_weighs_nothing`（2 个，修复中补的一处）。
+- `test_code_the_page_shows_takes_a_gutter_cleaning_drops` 改为 2 个（F05）：原来的 `1`，加上 `<pre>` 里有隐藏字母的。
+- `test_a_formula_in_a_cell_of_code_weighs_its_tex`（2 个，F06）。
+- `test_a_hidden_element_s_text_in_a_pre_is_code_whether_it_is_a_column` 改为对整页的块断言（F07）。
+
+**复现**（`reports/runtime/t046-land/fix-r2-repro.sh 4ebfc35d`：这些用例照 `4ebfc35d`，`code.py` 与 `extract.py` 换回 `e6eaf271` 的，跑完复原；结果在 `fix-r2-repro/`）：17 个用例，6 个失败，都是断言失败（`fix-r2-repro/before.out`）：
+- F01：链接里的表格 `assert [('table', 'abcdef\tx')] == [('paragraph', '正文')]`；
+- F02：带复制按钮的行号列，代码读成了 `1`，不是 `42`；
+- F03 两个：隐藏的 `<mi>` 与隐藏的 TeX，都是 `('table', …) == [('paragraph', '正文')]` 失败；
+- F04：公式里逐行的 `<mi class="line">`，`assert [('paragraph', '正文')] == [('table', 'abc\ty')]`；
+- F05：`<pre>` 里有隐藏字母的 gutter，`assert [('table', '\tx')] == [('code', 'x')]`。
+
+通过的 11 个分三类：
+- 对照：没有 `href` 的 `<a>`；公式外的逐行元素；第 0 步一点不读的公式；原来的 gutter `1`。
+- 用例缺口：F06 两个、F07 三个。被管的行为在 `e6eaf271` 上本来就对，由下面的 `U1-F06` 与第 1 轮的 `R8-F04` 变异体证明。
+- 公式里的段落两个：`e6eaf271` 不往公式里走，本来就不给权重；这一处是 F04 修复以后才需要的。
+
+**变异**（`reports/runtime/t046-land/mutants-t046fix-r2.py`，69 个）：
+- 第 1 轮的 61 个照原样都跑，全在本单元改过的代码里。
+- 其中 9 个按新写法改了匹配的文字，去掉的规则不变：
+  - `T046 what no page shows read`、`R7-F06 no element skipped`（`_strings` 的遍历改用 `kept()`）；
+  - `C-F01` 两个（`<pre>` 在清洗删掉整列时也清洗）；
+  - `R8-F01 a paragraph in a formula counts`：含段落的公式照常往里走，并让公式里的段落给权重；
+  - `C-F03 a formula beside the code weighs`：第 0 步一点不读的公式照公式的字数计；
+  - `C-F04` 两个（公式按 `cleaned=True` 读）；
+  - `C-F02 weights after all paragraphs`（挪动的权重连同新加的链接检查）。
+- 加本轮 8 个：
+  - 链接里的段落照给权重（F01）；
+  - `<pre>` 里的装饰照算，`copy` 类名不算装饰（F02）；
+  - 公式不清洗就计（F03）；
+  - 只读一部分的公式计 0，公式里的段落给权重（F04）；
+  - 清洗删掉的整列里 `<pre>` 照不清洗读（F05）；
+  - 单元格里的公式计 0（F06 的缺口）。
+- F07 的缺口由 61 个里的 `R8-F04 a column's dropped text read` 管。
+- 判定同前：只有断言失败算杀死。
+- 提交以前在本机只用两个用例文件试过新加的 8 个，都以断言失败。这只作预查，判定以下面的检查为准。
+
+**检查**（串行队列任务 `11-sn-t046-fix-r2`：`MUT=mutants-t046fix-r2.py check.sh 4ebfc35d`）：
+- ruff、ruff format、mypy 通过；全部用例 3210 个通过（`check-4ebfc35d/`，2026-12-21T15:09Z–15:41Z）。
+- 变异体 69 个，每个都跑了全部 1029 个用例，跑完工作树干净：
+  - 68 个被断言杀死，其中本轮 8 个，各被自己那条的用例杀死。
+  - 1 个存活：`R1-F03 one taken out read again`。第 7、8 轮与本单元第 1 轮已记为等价变异体，理由见第 7 轮记录。本轮改的是单元格的计分（公式清洗以后计、公式里的段落不给权重、链接里的段落不给权重），没有碰第 0 步遍历页面的那一段。
+- 为这个存活的变异体在 `4ebfc35d` 与施加了它的副本上各跑了 6 个探针，两边输出逐行相同（`reports/runtime/t046-land/fix-r2-survivor/`，副本确认是被导入的那一份）：
+  - 第 7 轮的 4 个；
+  - 第 1 轮的 `t046fixprobe6.py`；
+  - 本轮新加的 `t046fixprobe7.py`。它放的是三种代码单元格：含段落且有第 2 步要删的文字与 TeX 的公式；链接里的段落；公式里的逐行元素。每种都放在别的代码取出的列里，隔 3、4 层，旁边有正文。
+- 记下理由，不算杀死，也不改代码。
+
+原始结果的 SHA-256（`reports/runtime/t046-land/fix-r2-hashes.txt`）：
+
+```
+196249fb4d4fb5bec6a7fe0690eb6052cb7dd69b9f3f785906443f5ad417f10f  fix-r2-repro.sh
+7b88ece7501ce10a326074682b0e2e85bcec4a10f052428b9fea5f8e4706b017  fix-r2-repro.log
+4cf50ea37dd3e71a35e0fd379f8d8b8f645974f97b0cca8e0a3d0d12a118952d  fix-r2-repro/before.out
+f05085e852160dd1adc299c1258164daf06b996cf0edcf00aadf12a785a16cb6  fix-r2-repro/before.result
+a3febe950af383116f0e2747786eb0bae9345ef23224c175c175e02aea4afa4f  fix-r2-repro/exits.txt
+d8270960d65727c35e53bc3fe67a49d7049256d881c7fb4114f10fb07842c9ee  fix-r2-repro/tree.txt
+fa93e94ee9eeb668c5a0dfd74383af860bed430422ccd07d4f99a0b832c82dfa  mutants-t046fix-r2.py
+240a9da806762169b2ee74f4575743f74a760446cc4ed7a5f8125b182dc9a96a  check.sh
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-4ebfc35d.log
+aa8df96ad524e037ae259e1db5031a761c701f73184f658a80fadccc7e2e272f  check-4ebfc35d/exits.txt
+02eae0eec614f7dd9e5ec647c9e728a9b5668c203cb5bb4f7227070524c44795  check-4ebfc35d/format.out
+6fe67988061f546f24705d7e26e7fb3c3e89613ee5a32d53bab305c0a704bfe1  check-4ebfc35d/format.result
+9d08bca78905999ca797658f51d072e393851c9561688033e0308cf460dce2e8  check-4ebfc35d/head.txt
+4a8b4e7943b7c5b55229d86d5e92f58d01d9754f4ab02f8896eb0c0c8888bf04  check-4ebfc35d/mutants.log
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-4ebfc35d/mutants.out
+710d7823556d050709380e0ac1da4e9bacd9072a5f98fa03405dd0719ffd5333  check-4ebfc35d/mutants.result
+aa3f3fffc890fbcbb1d545ae3b1643de0f1d19181264830ef57f9f7f6e5a2ce4  check-4ebfc35d/mypy.out
+5c34f97857e510b3673f86aff6bebf74e6db292337f0a072358bf3c3cca024a0  check-4ebfc35d/mypy.result
+82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18  check-4ebfc35d/ruff.out
+38c9e2ac40693b78807d0348b27f8709999ef3c6319291bcad4c11d4c1e3faa3  check-4ebfc35d/ruff.result
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-4ebfc35d/status-after.txt
+02aaafcbab66b32cb513622e171e7ea962c5928838a35056758ac54889f7b760  check-4ebfc35d/tests.out
+6a53494c7bc28fa830bbfc628949989610b6c39d542a42b7424d8008ac1509f1  check-4ebfc35d/tests.result
+c04816c7df835ee80c646fad1dd9d0e0313e18f31cd3dfe40ea9e18c465ef563  fix-r2-survivor/README.txt
+1a08c81c446152268a357f3bcea0f46271fbb91b3add997be4737c3eadc72304  fix-r2-survivor/t046fixprobe6.out
+c7ab76f5c25e3a62f0bcd170b8688d16bf6d9537460bd9aaa4e362d5266e0011  fix-r2-survivor/t046fixprobe6.py
+d039328ab6f12cfb505213b758093b7e57a7e8ba00ef942011a30928020d0601  fix-r2-survivor/t046fixprobe7.out
+829a33e4b345b76f5f4ae2c0ebcb112cc414eabf6d17a07bb26988779fc1c14e  fix-r2-survivor/t046fixprobe7.py
+5f39e091d18011d0827f597a74bfa35888bdd5bda7b8c3855e7a6b8aaa8c1597  fix-r2-survivor/t046r7probe.out
+7686e1449e0aeec38d70d7b3df6578d752d2d6d683057c72a8dd8f9898e808d4  fix-r2-survivor/t046r7probe.py
+cc504f9049f9254863b1ab543cff5e1a1ef063d7b7352b553029699fe362348a  fix-r2-survivor/t046r7probe3.out
+edd8292a774223cfaaa8fc78ef8b4e97abe48666f0b650edfbacf6d8b0f68ad9  fix-r2-survivor/t046r7probe3.py
+d969a953f8edf0c40420262c3684c9f25c468bd8ac05d4691d8cb2a9c14b4522  fix-r2-survivor/t046r7probe4.out
+f1d7d5b2bab723f5e4d67fc5d83220265de094cc356f0d55daabda06e9cc0b9e  fix-r2-survivor/t046r7probe4.py
+4b71722ded866dc36d23aff3fa4dbe621f0211b4549296e4cd16c61ed7ef418b  fix-r2-survivor/t046r7probe5.out
+3c66537986d0fb5a3fa8d8a53d83983d873b1bbb966c143e6cbf353edc772528  fix-r2-survivor/t046r7probe5.py
+ed4f19a0cbfece7a66c3a53c42611bf4785050e5e4c416a1eef427076102fccf  ../queue-s9/11-sn-t046-fix-r2.sh.done
+dabdff6aa9b2eb1ced73fbdc4ddcccc0a4fefa5b52d17e145e7dfb34b867728b  ../queue-s9/11-sn-t046-fix-r2.log
+```
