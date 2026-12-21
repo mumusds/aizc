@@ -1060,3 +1060,80 @@ e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-225bce8f
 d10e3fda04ac934053ebbfb693b1c1c71a066c05030167280c4fe07263fb5265  ../queue-s9/11-sw-s11-fix-r1.sh.done
 439988cc17b54892dd0115dce2ba3f781424ed0622c3a69c87e3e747c148478f  ../queue-s9/11-sw-s11-fix-r1.log
 ```
+
+## 修复单元审核第 1 轮（2026-12-21）
+
+`reports/runtime/t006s11-fix/review-r1.sh 18177df5`：
+- 审 `bd5ef58a..18177df5`，即本单元的 `9b36ed95`、`225bce8f` 与上一节记录；
+- 模型 gpt-6.3-astra，推理 xhigh，取自 codex.log；
+- 原始结果在 `reports/runtime/t006s11-fix/review-r1/`，从工作树里的 `codex-review-20261221T223541Z-r1.XQInCW/` 原样复制。
+
+结论 changes_requested：0 高 1 中 1 低，没有跟进项。高、中合计 1，本单元第 1 轮，不通过，做第 2 轮（至多 3 轮）。两条都成立，各自先对照代码核实过：
+
+| 编号 | 级别 | 问题 | 本机核实 | 修复 |
+|---|---|---|---|---|
+| R1-01 | 中 | 要靠第二遍（GFM 实际写的格子）才判成 HTML 的新用例，都只在格子开头有空白。把第二遍的范围从 `(lo, hi)` 改到文字末尾 `(lo, len(text))`，新用例全部通过。Codex 的反例：`ab`、换行、`c`、回车换行上 `[0,5)` 的删除、`[1,6)` 的链接、`[1,4)` 的公式（TeX `[x]`）与代码：整格写时链接与删除交叉，不写；去掉末尾的回车换行以后链接在删除里，公式只写文字，跨行的代码写了出来 | `reports/runtime/t006s11-fix/r1-verify/probe.py`（输出在 `probe.out`）。`18177df5` 上，末尾是回车换行或空格时都写成 HTML（`<del>a$[x]$</del><br>`、`<del>a$[x]$</del> `）。把第二遍取到文字末尾（在内存里改）以后都写成 GFM 的 `` ~~a[`b c`](https://e.org)~~ ``，换行折成空格。TeX `x` 的对照两边都是 GFM | 新用例的参数加三个：末尾回车换行、末尾空格两例断言 HTML 的整张表，TeX `x` 的对照断言 GFM 的整张表；用例说明补上格子末尾。ADR-072 验收照此补 |
+| R1-02 | 低 | ADR-072 本单元加的代价说两遍以后工作量仍随格的大小线性增长，不对：两遍都排序标记，每段代码的两端各在换行的位置里二分查找，随标记的数目 n 是 n log n。计数器只数读文字的字数，证明不了总工作量是线性的。上一节记录也照抄了这句 | 对照代码成立：`_cut` 排序，`_flat` 对每段代码 `bisect_left` 两次 | 代价改为：读文字的字数随格的大小线性增长，标记的排序与二分查找随标记的数目是 n log n，两遍各一次。docs/29 同步 |
+
+**上一节记录的更正**：上一节写“代价里加一条：两种写法各走一遍，工作量仍随格的大小线性增长”。应为：读文字的字数随格的大小线性增长；标记的排序与二分查找随格里标记的数目是 n log n，两遍各一次（R1-02）。原文保持原样，以这里为准。
+
+**修复的提交**：
+- `4a9bfe66`：ADR-072 的代价（R1-02）与验收（R1-01）；docs/29；MANIFEST。
+- `19d105b4`：`tests/unit/test_content_export.py`（R1-01 的三个参数与用例说明）。代码没有改。
+
+**对照**（`reports/runtime/t006s11-fix/r2-contrast.sh 19d105b4`，`r2-contrast/contrast.out`，只跑单元用例，跑完复原）：
+- “第二遍取到文字末尾”：在第 1 轮的用例（`18177df5` 的）上通过（159 个），被新用例以断言杀死（2 个失败）。是新用例补上的缺口。
+- “第二遍从文字开头取”：两边都被 C-01 的用例以断言杀死。
+- 前缀“R1-01”还选中了移植第 1 轮的旧变异体“R1-01 no ! escaped”，两边都被杀死，与本轮无关。
+
+代码没有改，不做修复以前的复现。
+
+**变异**（`reports/runtime/t006s11-fix/mutants-t006s11fix-r2.py`，215 个）：第 1 轮的 213 个照原样（本轮只改了用例与 ADR），加 R1-01 的两个（第二遍取到文字末尾、从文字开头取）。
+
+**检查**（串行队列任务 `11-sz-s11-fix-r2`）：
+- 先跑导出与正文接口的用例（`r2-after/`）：199 个通过。
+- 再跑 `MUT=mutants-t006s11fix-r2.py check.sh 19d105b4`（`check-19d105b4/`，2026-12-21T23:03Z–23:49Z）：ruff、ruff format、mypy 通过；全部用例 3239 个通过。
+- 变异体 215 个全部被断言杀死：208 个跑了导出的单元用例与接口的 Markdown 用例（166 个），7 个跑了正文接口的用例（37 个）。跑完工作树是干净的。
+- R1-01 的两个：取到文字末尾的被末尾回车换行那一例杀死，从文字开头取的被 C-01 的原例杀死。
+
+**审核没有核对的**：
+- Codex 的环境是 Python 3.14.4、markdown-it-py 3.0.0，缺 bs4 与 Pydantic，没有跑锁定依赖下的用例与 PostgreSQL。
+- 它在 `18177df5` 与 `bd5ef58a` 上跑过只读的内存探针（26,277 组单元格的差异检查与 82 个输出用例，用简化的块构造，没有经过 `canonical.checked`），输出只在它的会话里。
+- `reports/runtime` 在它的读取范围之外。
+
+原始结果的 SHA-256（`reports/runtime/t006s11-fix/r2-hashes.txt`）：
+
+```
+def0eae185850db8c07cedeb6e7a318561e6d2454f24366790989a0aa8c8e361  review-r1/codex.log
+59e1989f33aac78e60fcb7976c19fa15d5f19ceeec56852c9766ceb60f200bb2  review-r1/meta.txt
+1bf8274e0932676cea509ca1d9c7e190704c41e21303bddb266745333f69ee22  review-r1/prompt.md
+54904c62d7e31536b1d1336c784bef30034ffee49ef6d52c0b12abb5481360f0  review-r1/review.json
+2cc74b0a4a37889dca55cf84986e9dd68433a412559ef28ddef55a8124102e51  review-r1.sh
+df0640b72869408ad6c7272653ee1bce3b17f8e7664cd2c9234462a6d5931d7e  review-r1.out
+48c73e6f92162c0b869d930dc19ad34d4bcaf3c286149460f3fa52a9ed349e1f  r1-verify/probe.py
+0c730179c5cb5fe75469b15484b291eb3022cff584cc5c322d55791a74473669  r1-verify/probe.out
+c3d18dd6cb12ce4b8c2c23154410f4c43c0bb2fbf298e9f458fb8c2559851959  mutants-t006s11fix-r2.py
+6bfde61b29f6e3a50d270de5fb78fcb493c2efff8ca4d9f338a8c2908f812ee8  r2-contrast.sh
+7b88ece7501ce10a326074682b0e2e85bcec4a10f052428b9fea5f8e4706b017  r2-contrast.log
+570f60c9d7c4b94cd6e91e3580f5950fb41a1d68767dbcbfa4f9ab27c4eade11  r2-contrast/contrast.out
+8a975e787203ef39147f5c217eaf5516d7af0906d213f8f5b43a0f5fd8723665  r2-after/after.out
+7384906e2b82f3ad042f1aab058c23fee9faf587feaab1b749641ef94e5d8256  r2-after/after.result
+180764ac9d924406ebcae558a6a93fd6f5a0a32070cb9897ff773d1f63c1640a  r2-after/exits.txt
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-19d105b4.log
+0a281519ab464f626dbab7cb68e634309b3aa37c94919462dc5cf4c99f05c7d3  check-19d105b4/exits.txt
+c7a0bcb17dd5241a1dbb2b254c0354df368df4aaa0047285c2c961a709803a57  check-19d105b4/format.out
+60a51f8f19045c9fc469ff7f698f0f979d43336a0ac8d0a5d698dab9e0b21fd5  check-19d105b4/format.result
+2e03e54a47cf0749f244ff3c7613ea70cdeee4213fbc6db7104e81b6a68abfc7  check-19d105b4/head.txt
+ca9916917dfe63b08984a37a2c33e1f3c62430112b4b8085415a99e480b74259  check-19d105b4/mutants.log
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-19d105b4/mutants.out
+1438ceeacdd8afb8ae09597977a337693ca5dd429ee339426514bbd03aa927fd  check-19d105b4/mutants.result
+a4be80670a49e40967d7663defa16bbef3d09cd6a5dbd3e7d61ae68cbaf7a2e4  check-19d105b4/mypy.out
+494585834d5646f079bed5851a8d209d72a5abd0590d469187a56673d95185f9  check-19d105b4/mypy.result
+82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18  check-19d105b4/ruff.out
+1cae62f273b4d04036a6617fa8719d4b8202848bfa5156e0ca5f8eb0064cf4db  check-19d105b4/ruff.result
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-19d105b4/status-after.txt
+8adf549f48ea11aa3a11b1bed673b3406fc7b47e07e4a1fa98fc481dedc3c6e4  check-19d105b4/tests.out
+6e3281cf09dae7bef02cb6339b8a9d1edd0f0596a99caa5775855f9db38ebaf5  check-19d105b4/tests.result
+37a64f58ff96ca1ec4b3e698712760d37c3c5c6e7e9dc7001bc5987fb51dbfcd  ../queue-s9/11-sz-s11-fix-r2.sh.done
+eb83fbf272e4bb2b601397f020e15f726dfc1314d6b532b6bfeee384894e2300  ../queue-s9/11-sz-s11-fix-r2.log
+```
