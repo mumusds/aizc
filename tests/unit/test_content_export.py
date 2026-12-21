@@ -701,19 +701,27 @@ def test_checking_a_table_for_gfm_reads_each_cell_once_whatever_its_code_ranges(
     marks = [{"type": "code", "start": 0, "end": end} for end in range(1, n + 1)]
     cells = [[{"text": "x" * n, "header": False, "marks": marks}]]
     table = block("table", "", cells=cells)
-    seen = [0]
+    seen, walks = [0], []  # the characters given to patterns; the length of each text read whole
 
-    class Counted:  # export.NEWLINE, the characters given to it counted
+    class Scanned:  # a pattern, what is given to it counted, by position or by keyword (a whole text given is walked)
+        def __init__(self, pattern: Any) -> None:
+            self.pattern = pattern
+
         def __getattr__(self, name: str) -> Any:
-            method = getattr(NEWLINE, name)
+            method = getattr(self.pattern, name)
+            if not callable(method):
+                return method
 
             def counted(*args: Any, **kwargs: Any) -> Any:
-                seen[0] += sum(len(arg) for arg in args if isinstance(arg, str))
+                for arg in [*args, *kwargs.values()]:
+                    if isinstance(arg, str):
+                        seen[0] += len(arg)
+                        walks.append(len(arg))
                 return method(*args, **kwargs)
 
             return counted
 
-    monkeypatch.setattr(export, "NEWLINE", Counted())
+    monkeypatch.setattr(export, "NEWLINE", Scanned(NEWLINE))
     assert export.markdown(document(table)) == f"# T\n\n|  |\n| --- |\n| `{'x' * n}` |\n"
     assert seen[0] <= 4 * n
     # R3-08: the cell's own text, what is read from it counted (a slice, a look for a part, a walk over it): the check
@@ -721,8 +729,11 @@ def test_checking_a_table_for_gfm_reads_each_cell_once_whatever_its_code_ranges(
     # each look for a part is counted. R5-04: a copy of it (a slice, a concatenation, what a method that copies makes)
     # is counted as it is made and is counted again as it is read; every pattern the export holds, and any it compiles
     # or uses through re, counts the characters given to it; and the whole text is walked once (its line breaks found
-    # in one walk, the index each code's range is looked up in), by a walk over it or a pattern
-    read, walks = [0], []
+    # in one walk, the index each code's range is looked up in), by a walk over it or a pattern. R6-03: the patterns are
+    # counted as above, NEWLINE too, by position or by keyword; R6-04: so are the strings in a list or tuple a method
+    # makes. The counter's own controls below: what reads each code's range again is counted past the bound, however
+    # the copy it reads is made; one walk of a pattern over the text is the one walk
+    read = [0]
 
     def whole(text: str) -> None:  # `text` read whole
         read[0] += len(text)
@@ -779,6 +790,8 @@ def test_checking_a_table_for_gfm_reads_each_cell_once_whatever_its_code_ranges(
         def looked(self: str, *args: Any, **kwargs: Any) -> Any:
             whole(self)
             got = method(self, *args, **kwargs)
+            if isinstance(got, (list, tuple)):  # split, partition and the like: their parts too
+                return type(got)(Read(part) if isinstance(part, str) else part for part in got)
             return Read(got) if isinstance(got, str) else got
 
         return looked
@@ -787,24 +800,6 @@ def test_checking_a_table_for_gfm_reads_each_cell_once_whatever_its_code_ranges(
                  "rpartition", "strip", "replace", "translate", "lower", "upper", "casefold", "swapcase",
                  "expandtabs", "encode"):  # fmt: skip
         setattr(Read, name, looking(name))
-
-    class Scanned:  # a pattern, what is given to it counted (a whole text given to it is walked)
-        def __init__(self, pattern: Any) -> None:
-            self.pattern = pattern
-
-        def __getattr__(self, name: str) -> Any:
-            method = getattr(self.pattern, name)
-            if not callable(method):
-                return method
-
-            def counted(*args: Any, **kwargs: Any) -> Any:
-                for arg in [*args, *kwargs.values()]:
-                    if isinstance(arg, str):
-                        seen[0] += len(arg)
-                        walks.append(len(arg))
-                return method(*args, **kwargs)
-
-            return counted
 
     class Module:  # export.re: a pattern compiled is counted, and so is one used through a function of re
         def __getattr__(self, name: str) -> Any:
@@ -819,10 +814,34 @@ def test_checking_a_table_for_gfm_reads_each_cell_once_whatever_its_code_ranges(
         if isinstance(value, re.Pattern):
             monkeypatch.setattr(export, name, Scanned(value))
     monkeypatch.setattr(export, "re", Module())
-    seen[0] = 0
-    assert export._flat({"text": Read("x" * n), "header": False, "marks": marks})
-    assert walks.count(n) == 1
-    assert n <= read[0] + seen[0] <= 4 * n
+
+    def cost(check: Any) -> tuple[Any, int, list[int]]:
+        """What check(text) gives, of the counted text, and what it read: the characters, the lengths walked whole."""
+        read[0] = seen[0] = 0
+        walks.clear()
+        got = check(Read("x" * n))
+        return got, read[0] + seen[0], list(walks)
+
+    got, total, walked = cost(lambda text: export._flat({"text": text, "header": False, "marks": marks}))
+    assert got is True
+    assert walked.count(n) == 1
+    assert n <= total <= 4 * n
+
+    def searched(text: str) -> Any:  # each code's range searched again, by keyword (R6-03)
+        return [export.NEWLINE.search(string=text, pos=0, endpos=end) for end in range(1, n + 1)]
+
+    def lines(text: str) -> Any:  # each code's range read again in a copy of a line split off (R6-04)
+        return [line[:end].find("\n") for line in text.splitlines(keepends=True) for end in range(1, n + 1)]
+
+    def parted(text: str) -> Any:  # the same, in a copy partition makes
+        head = text.partition("\n")[0]
+        return [head[:end].find("\n") for end in range(1, n + 1)]
+
+    for quadratic in (searched, lines, parted):
+        assert cost(quadratic)[1] > 4 * n
+    _, total, walked = cost(lambda text: list(export.NEWLINE.finditer(text)))  # one walk, by a pattern
+    assert walked.count(n) == 1
+    assert total <= 4 * n
 
 
 @pytest.mark.parametrize(
@@ -1275,6 +1294,35 @@ def test_code_not_written_takes_no_table_to_html(
     assert table(shown).startswith("# T\n\n<table>\n<tr><td>")
 
 
+def tex(start: int, end: int, written: str) -> dict[str, Any]:
+    return {"type": "math", "notation": "tex", "tex": written, "start": start, "end": end}
+
+
+@pytest.mark.parametrize(
+    ("text", "marks", "cell", "shown"),
+    [
+        ("x\r\n", [code(0, 2)], "`x`", [code(0, 3)]),  # its end within the CRLF at the cell's end: none of it held
+        ("ab ", [code(0, 3), tex(1, 3, "b")], "`a`$b$", [code(0, 3)]),  # the space held by code within a formula
+        ("  ab", [tex(0, 3, "a"), code(0, 4)], "$a$`b`", [code(0, 4)]),  # the same, at the cell's start
+    ],
+)  # fmt: skip
+def test_code_holds_a_cell_s_edge_only_where_it_is_written_holding_it(
+    text: str, marks: list[dict[str, Any]], cell: str, shown: list[dict[str, Any]]
+) -> None:
+    """R6-01: code takes a table to HTML for the white space at a cell's edge only where the code written holds it:
+    told once its edges are out of a CRLF (code to within the CRLF at the cell's end holds none of it, as inline writes
+    `x`), and by the piece of it at that edge (a formula over the space the code held there leaves the code before it
+    with none). Code that holds the whole CRLF, or the space, does."""
+
+    def table(marks: list[dict[str, Any]]) -> str:
+        rows = [[{"text": text, "header": False, "marks": marks}, {"text": "z", "header": False}],
+                [{"text": "d", "header": False}, {"text": "e", "header": False}]]  # fmt: skip
+        return written(block("table", "", cells=rows))
+
+    assert table(marks) == f"# T\n\n|  |  |\n| --- | --- |\n| {cell} | z |\n| d | e |\n"
+    assert table(shown).startswith("# T\n\n<table>\n<tr><td>")
+
+
 @pytest.mark.parametrize(
     ("cell", "line"),
     [("$$a  b$$", "$$a  b$$"), ("$$a\tb$$", "$$a\tb$$"), ("$a  b$", "$a  b$"), ("$$ab$$", "$ab$")],
@@ -1290,3 +1338,22 @@ def test_a_formula_in_a_gfm_cell_whose_text_is_its_tex_as_written_is_display_mat
     assert written(*parsed("# T\n\n" + markdown)) == f"# T\n\n| {line} | c |\n| --- | --- |\n| d | e |\n"
     tex = [{"type": "math", "notation": "tex", "tex": "a  b", "start": 0, "end": 4}]
     assert written(block("paragraph", "a  b", marks=tex)) == "# T\n\n$a  b$\n"
+
+
+@pytest.mark.parametrize("cell", ["$$2  x$$", "$$a  b\\$$", "$$2x$$", "$$a\\$$", "[$$2  x$$](https://e.org)"])
+def test_a_formula_in_a_gfm_cell_that_dollar_alone_would_not_hold_is_display_math(cell: str) -> None:
+    """R6-02: a formula in a GFM cell whose text is its TeX as written, that $ alone would not hold (a digit first, an
+    odd run of backslashes last), is written between $$, which content.markdown reads to the next $$ whatever its TeX
+    begins or ends with: it reads back as it was (`$$2  x$$` was its text, `2 x` read back, a link's end moved), with
+    no white space to fold too. Its text folded, or out of a cell, it is its text, as R2-06 has it; in a link, with a
+    bracket in it, its text too, as between $ (R5-01)."""
+    markdown = f"| {cell} | c |\n| --- | --- |\n| d | e |\n"
+    given, back = read_back(markdown)
+    assert back == given
+    assert written(*parsed("# T\n\n" + markdown)) == f"# T\n\n| {cell} | c |\n| --- | --- |\n| d | e |\n"
+    rows = [[{"text": "2 x", "header": False, "marks": [tex(0, 3, "2  x")]}]]  # its text folded
+    assert written(block("table", "", cells=rows)) == "# T\n\n|  |\n| --- |\n| 2 x |\n"
+    assert written(block("paragraph", "2  x", marks=[tex(0, 4, "2  x")])) == "# T\n\n2  x\n"
+    link = {"type": "link", "href": "https://e.org", "start": 0, "end": 9}
+    rows = [[{"text": "n![a,  b)", "header": False, "marks": [link, tex(0, 9, "n![a,  b)")]}]]
+    assert written(block("table", "", cells=rows)) == "# T\n\n|  |\n| --- |\n| [n\\!\\[a,  b)](https://e.org) |\n"

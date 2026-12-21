@@ -25,7 +25,8 @@ document's size:
   subscripts as <sup> and <sub>. TeX math between $, its TeX as the mark keeps it, or its text where $ would not hold it
   (content.markdown's rule: no digit first, no backslash before the closing $; in a link written, no bracket, R5-01), an
   ASCII letter or digit right after it as a character reference; in a GFM cell, one whose text is its TeX as written,
-  white space an inline formula's would fold in it (display math's), between $$ (R5-03). Marks of the same range keep
+  white space an inline formula's would fold in it (display math's, R5-03) or that $ alone would not hold (a digit
+  first, a backslash last: R6-02), between $$, which content.markdown reads to the next $$. Marks of the same range keep
   their order (a formula within the others, code within it: R4-05); they nest as their ranges do, at most MAX_NESTING
   deep (deeper ones are their text); one that crosses another's boundary is left out (its text kept), and one within a
   formula written between $ is not written.
@@ -48,7 +49,8 @@ document's size:
   `+` (three `-` on a line are a divider). A loose list of one item with one block in it has no blank line to write
   and reads back tight (R4-06).
 - Tables: GFM when every cell is one (no span) and its code, as it is written (R4-03, R5-02: the code not written
-  does not count), fits a GFM cell (no line break in it, no white space at the cell's edges): each row as long as it
+  does not count; R6-01: the white space at a cell's edge only where the code written holds it), fits a GFM cell (no
+  line break in it, no white space at the cell's edges): each row as long as it
   is; a header row from the first row when it is all header cells, else an empty one; a pipe escaped, a line break as
   <br> (docs/17; the app's reader reads it back as its text, R4-07). Any other table as a safe HTML table (docs/10
   section 2): its spans as attributes, its text escaped, its marks as code, a, del, sup and sub (nested and cut as
@@ -95,7 +97,8 @@ Block = Mapping[str, Any]
 @dataclass(frozen=True)
 class _Code:
     """Code, `text`[`start`:`end`], written once the pieces around it are known (code that touches code is one span);
-    its text is read only then. `edge`: its mark held white space at the cell's edge (_flat)."""
+    its text is read only then. `edge`: its mark held white space at the cell's edge, where this piece of it is
+    (_flat)."""
 
     text: str
     start: int
@@ -186,14 +189,16 @@ def _tex(mark: Block, text: str) -> str | None:
     return (tex if isinstance(tex, str) else text[mark["start"] : mark["end"]]).strip() or None
 
 
-def _dollars(tex: str, linked: bool) -> bool:
-    """TeX that reads back as written between $: no $, backtick, pipe (a cell's end) or line break; nothing a reader
-    that does not know $ reads as a link, an image or HTML (UNSAFE_TEX), and in a link written (`linked`) no bracket,
-    which with the link's own `](` would be one (R5-01: `[$n![a,b)$](u)` is an image); not a digit first
-    (content.markdown: `$5` opens nothing), and no backslash escaping the closing $ (R2-06)."""
+def _dollars(tex: str, linked: bool, display: bool = False) -> bool:
+    """TeX that reads back as written between $ (between $$ when `display`): no $, backtick, pipe (a cell's end) or
+    line break; nothing a reader that does not know $ reads as a link, an image or HTML (UNSAFE_TEX), and in a link
+    written (`linked`) no bracket, which with the link's own `](` would be one (R5-01: `[$n![a,b)$](u)` is an image).
+    Between $ alone, also not a digit first (content.markdown: `$5` opens nothing) and no backslash escaping the closing
+    $ (R2-06); content.markdown reads $$ to the next $$, whatever is first or last (R6-02: `$$2  x$$` in a GFM cell was
+    its text, its white space folded when read back, _span)."""
     backslashes = len(tex) - len(tex.rstrip("\\"))
     return (not set(tex) & {"$", "`", "|", "\r", "\n", *("[]" if linked else "")} and not UNSAFE_TEX.search(tex)
-            and not tex[0].isdigit() and backslashes % 2 == 0)  # fmt: skip
+            and (display or (not tex[0].isdigit() and backslashes % 2 == 0)))  # fmt: skip
 
 
 def _span(mark: Block, text: str, inner: list[Block], cell: bool, linked: bool, depth: int, bar: str) -> list[Piece]:
@@ -201,10 +206,16 @@ def _span(mark: Block, text: str, inner: list[Block], cell: bool, linked: bool, 
     start, end = mark["start"], mark["end"]
     kind = mark.get("type")
     if kind == "code":  # a code span is one line (a line break in it reads as a space, _rendered)
-        return [_Code(text, start, end, mark.get("edge") is True)]
+        return [_Code(text, start, end, mark.get("before") is True or mark.get("after") is True)]
     tex = _tex(mark, text)
-    if tex is not None and _dollars(tex, linked):  # in a cell, TeX that an inline formula's text would fold, the
-        return [_Math(tex, cell and FOLDED.sub(" ", tex) != tex == text[start:end])]  # text as written: display (R5-03)
+    if tex is not None:
+        # in a cell, a formula whose text is its TeX as written between $$ where $ would fold its white space (R5-03)
+        # or would not hold it (R6-02): read as display math, to the next $$, as written
+        whole = cell and tex == text[start:end]
+        if _dollars(tex, linked) and not (whole and FOLDED.sub(" ", tex) != tex):
+            return [_Math(tex)]
+        if whole and _dollars(tex, linked, display=True):
+            return [_Math(tex, display=True)]
     url = _url(mark.get("href")) if kind == "link" and not linked else None
     shown = _marked(text, start, end, inner, cell, linked or url is not None, depth + 1, bar)
     if url:
@@ -273,13 +284,12 @@ def _rendered(pieces: list[Piece], cell: bool) -> str:
     return "".join(out)
 
 
-def _valid(marks: Any, lo: int, hi: int, *, edges: bool = False) -> list[Block]:
+def _valid(marks: Any, lo: int, hi: int) -> list[Block]:
     """The marks with a range, held within [lo, hi]; the empty ones left out. Each with what the export reads of it
     alone (READ): a mark's other keys are not copied again wherever it is cut or moved (R4-08: a code mark with many
-    keys cut by many marks copied them all for each piece). `edges`: each also says whether it was held (`edge`)."""
+    keys cut by many marks copied them all for each piece)."""
     return [{key: mark[key] for key in READ if key in mark}
             | {"start": max(mark["start"], lo), "end": min(mark["end"], hi)}
-            | ({"edge": mark["start"] < lo or mark["end"] > hi} if edges else {})
             for mark in (marks if isinstance(marks, list) else [])
             if isinstance(mark, Mapping) and isinstance(mark.get("start"), int) and isinstance(mark.get("end"), int)
             and max(mark["start"], lo) < min(mark["end"], hi)]  # fmt: skip
@@ -296,13 +306,26 @@ def _whole(text: str, marks: list[Block]) -> list[Block]:
     return [mark for mark in moved if mark["start"] < mark["end"]]
 
 
+def _held(marks: list[Block], lo: int, hi: int, edges: bool) -> list[Block]:
+    """The marks held within [lo, hi], the empty ones left out; with `edges`, each saying whether it held the white
+    space before `lo` (`before`) and after `hi` (`after`), told once its edges are out of any CRLF (_whole; R6-01: a
+    code mark that ended within the CRLF at a cell's end held none of it, and the table was written as HTML). Within
+    the text's white space at its ends no CRLF begins or ends, so a range held and then moved is the one moved and then
+    held."""
+    return [dict(mark, start=max(mark["start"], lo), end=min(mark["end"], hi))
+            | ({"before": mark["start"] < lo, "after": mark["end"] > hi} if edges else {})
+            for mark in marks if max(mark["start"], lo) < min(mark["end"], hi)]  # fmt: skip
+
+
 def _cut(marks: list[Block]) -> list[Block]:
     """Code that overlaps code before it left out (never written); the rest cut where another mark begins or ends in
     it (a link, R1-09; a deletion, a superscript or subscript, a formula, R3-03): code holds no mark, so each piece is
     written within the marks of its range (pieces that touch with nothing written between them are one span again,
     _rendered, _html_rendered). Sorted by start, the longest first; marks of the same range in their order, a formula
     after the others (R4-05: written between $, it holds no mark, so one of its range after it was not written) and
-    code after it (R2-08)."""
+    code after it (R2-08). A piece holds what its code held before the text (`before`) if it is the first piece, and
+    after it (`after`) if it is the last (R6-01: a formula over the white space a code mark held at a cell's end left
+    the code before it with it, and the table was written as HTML)."""
     bounds = sorted({at for mark in marks if mark.get("type") != "code" for at in (mark["start"], mark["end"])})
     out, reach = [], -1
     for mark in sorted(marks, key=lambda mark: (mark["start"], -mark["end"])):
@@ -311,7 +334,11 @@ def _cut(marks: list[Block]) -> list[Block]:
         elif mark["start"] >= reach:
             reach = mark["end"]
             cuts = bounds[bisect_right(bounds, mark["start"]) : bisect_left(bounds, mark["end"])]
-            out.extend(dict(mark, start=a, end=b) for a, b in pairwise([mark["start"], *cuts, mark["end"]]))
+            for a, b in pairwise([mark["start"], *cuts, mark["end"]]):
+                piece = dict(mark, start=a, end=b)
+                if "before" in mark:
+                    piece.update(before=mark["before"] and a == mark["start"], after=mark["after"] and b == mark["end"])
+                out.append(piece)
     out.sort(key=lambda mark: (mark["start"], -mark["end"], _inner(mark)))
     return out
 
@@ -341,7 +368,7 @@ def _pieces(text: str, marks: Any, *, cell: bool = False, bar: str = "\\|", edge
     """A block's (or a cell's) text with its marks as pieces, the white space around it left out (`edges`: code that
     held white space at an edge says so)."""
     lo, hi = len(text) - len(text.lstrip()), len(text.rstrip())
-    shown = _apart(_cut(_whole(text, _valid(marks, lo, hi, edges=edges))))
+    shown = _apart(_cut(_held(_whole(text, _valid(marks, 0, len(text))), lo, hi, edges)))
     return _marked(text, lo, hi, shown, cell, False, 0, bar)
 
 
