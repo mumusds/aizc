@@ -1403,6 +1403,46 @@ def test_a_piece_of_cut_code_holds_the_white_space_its_code_held_at_a_cell_s_edg
     )
 
 
+def struck(start: int, end: int) -> dict[str, Any]:
+    return {"type": "del", "start": start, "end": end}
+
+
+@pytest.mark.parametrize(
+    ("text", "marks", "table"),
+    [
+        # code [0, 2) within the formula, [1, 5) over it: whole, the one is not written and the other overlaps it; with
+        # the space left out both start at 1, and the longer, `b`, the line break and `c`, is written
+        (" ab\nc", [code(0, 2), code(1, 5), tex(0, 2, "a")], "<table>\n<tr><td>$a$b<br>c</td>"),
+        (" ab\r\nc", [code(0, 2), code(1, 6), tex(0, 2, "a")], "<table>\n<tr><td>$a$b<br>c</td>"),
+        (" ab\nc", [code(0, 2), tex(0, 2, "a")], "|  |  |\n| --- | --- |\n| $a$&#98;<br>c |"),  # no code over it
+        # a link that crosses a deletion whole holds the formula as GFM writes it: with a bracket in its TeX, $ in a
+        # link written does not hold it, and its code is written
+        ("  a\nbc", [struck(0, 3), linked(1, 6), tex(3, 6, "[x]"), code(3, 6)],
+         "<table>\n<tr><td><del>  a</del>$[x]$</td>"),
+        ("  a\r\nbc", [struck(0, 3), linked(1, 7), tex(3, 7, "[x]"), code(3, 7)],
+         "<table>\n<tr><td><del>  a</del>$[x]$</td>"),
+        ("  a\nbc", [struck(0, 3), linked(1, 6), tex(3, 6, "x"), code(3, 6)],
+         "|  |  |\n| --- | --- |\n| [~~a~~$x$](https://e.org) |"),  # no bracket: the formula holds the code
+        # C-02: a formula over the cell's white space that only $$ holds is its text whole, its code written there;
+        # HTML writes the formula, its code and its space not kept. One $ holds is a formula either way
+        ("2a ", [code(0, 3), tex(0, 3, "2a")], "<table>\n<tr><td>$2a$</td>"),
+        ("a  b ", [code(0, 5), tex(0, 5, "a  b")], "|  |  |\n| --- | --- |\n| $$a  b$$ |"),
+    ],
+)  # fmt: skip
+def test_a_table_is_html_where_the_code_either_the_cell_whole_or_gfm_writes_does_not_fit_a_gfm_cell(
+    text: str, marks: list[dict[str, Any]], table: str
+) -> None:
+    """Closing C-01: whether a table is GFM is told on the cell written whole (R8-01) and on the cell as GFM writes
+    it, its white space left out: the two may write different code, and told on the cell whole alone, GFM wrote code
+    with a line break in it, the line break folded (`` $a$`b c` ``, the text read back `ab c`). C-02: the cost as the
+    ADR has it, the output each writes."""
+    rows = [[{"text": text, "header": False, "marks": marks}, {"text": "z", "header": False}],
+            [{"text": "d", "header": False}, {"text": "e", "header": False}]]  # fmt: skip
+    gfm = table.startswith("|")
+    rest = " z |\n| d | e |\n" if gfm else "<td>z</td></tr>\n<tr><td>d</td><td>e</td></tr>\n</table>\n"
+    assert written(block("table", "", cells=rows)) == f"# T\n\n{table}{rest}"
+
+
 @pytest.mark.parametrize(
     ("cell", "line"),
     [("$$a  b$$", "$$a  b$$"), ("$$a\tb$$", "$$a\tb$$"), ("$a  b$", "$a  b$"), ("$$ab$$", "$ab$")],

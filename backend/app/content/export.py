@@ -50,12 +50,12 @@ document's size:
   and reads back tight (R4-06).
 - Tables: GFM when every cell is one (no span) and its code, as it is written (R4-03, R5-02: the code not written does
   not count; R6-01: the white space at a cell's edge only where the code written holds it; R8-01: told on the cell
-  written whole, its white space kept), fits a GFM cell (no line break in it, no white space at the cell's edges):
-  each row as long as it is; a header row from the first row when it is all header cells, else an empty one; a pipe
-  escaped, a line break as <br> (docs/17; the app's reader reads it back as its text, R4-07). Any other table as a
-  safe HTML table (docs/10 section 2): its spans as attributes, its text escaped, its marks as code, a, del, sup and
-  sub (nested and cut as text's), TeX math between $, code with a line break in it as pre (its line breaks as
-  character references, so that the table stays one HTML block). Its caption a paragraph before it.
+  written whole, its white space kept; closing C-01: and as GFM writes it), fits a GFM cell (no line break in it, no
+  white space at the cell's edges): each row as long as it is; a header row from the first row when it is all header
+  cells, else an empty one; a pipe escaped, a line break as <br> (docs/17; the app's reader reads it back as its text,
+  R4-07). Any other table as a safe HTML table (docs/10 section 2): its spans as attributes, its text escaped, its marks
+  as code, a, del, sup and sub (nested and cut as text's), TeX math between $, code with a line break in it as pre (its
+  line breaks as character references, so that the table stays one HTML block). Its caption a paragraph before it.
 - Images: an archived one points at its original (getAsset's path); a missing one at its address when http(s), else
   its alt text alone; an excluded one is left out. Its caption, then its text (read from the image), each a paragraph
   after it.
@@ -353,17 +353,26 @@ def _apart(marks: list[Block]) -> list[Block]:
     return out
 
 
-def _pieces(text: str, marks: Any, *, cell: bool = False, bar: str = "\\|", whole: bool = False) -> list[Piece]:
-    """A block's (or a cell's) text with its marks as pieces, the white space around it left out, or kept (`whole`:
-    _flat)."""
-    lo, hi = (0, len(text)) if whole else (len(text) - len(text.lstrip()), len(text.rstrip()))
-    shown = _apart(_cut(_held(_whole(text, _valid(marks, 0, len(text))), lo, hi)))
-    return _marked(text, lo, hi, shown, cell, False, 0, bar)
+def _moved(text: str, marks: Any) -> list[Block]:
+    """The marks with a range in `text` (_valid), moved out of its CRLFs (_whole)."""
+    return _whole(text, _valid(marks, 0, len(text)))
+
+
+def _edges(text: str) -> tuple[int, int]:
+    """Where `text` begins and ends, the white space around it left out."""
+    return len(text) - len(text.lstrip()), len(text.rstrip())
+
+
+def _pieces(text: str, moved: list[Block], lo: int, hi: int, *, cell: bool = False, bar: str = "\\|") -> list[Piece]:
+    """text[lo:hi] with its marks (_moved) as pieces: a block's (or a cell's) text, the white space around it left out
+    (inline), or a cell written whole (_flat)."""
+    return _marked(text, lo, hi, _apart(_cut(_held(moved, lo, hi))), cell, False, 0, bar)
 
 
 def inline(text: str, marks: Any, *, cell: bool = False, bar: str = "\\|") -> str:
     """A block's (or a cell's) text with its marks, escaped (a pipe as `bar`); the white space around it left out."""
-    return _line_starts(_rendered(_pieces(text, marks, cell=cell, bar=bar), cell))
+    lo, hi = _edges(text)
+    return _line_starts(_rendered(_pieces(text, _moved(text, marks), lo, hi, cell=cell, bar=bar), cell))
 
 
 def _fenced(content: str, info: str) -> str:
@@ -395,19 +404,27 @@ def _flat(cell: Block) -> bool:
     """A cell GFM can write: one cell (no span), its code with no line break and no white space at the cell's edges
     (which GFM leaves out), the code as inline writes it (R4-03: an edge within a CRLF at its start; R5-02: not code
     that overlaps code before it, within a formula written between $, or deeper than MAX_NESTING, none of which is
-    written). Told on the cell written whole, its white space kept: code written in that white space holds what GFM
-    leaves out (R6-01: not code a formula over it holds; R8-01: told on the cell with its white space left out, `ab `
-    all code but a formula over `b` lost its last space to GFM). A formula with the cell's white space in its range is
-    written whole as it may not be in GFM (between $ where its TeX would fold, not between $$): its code then counts,
-    and the cell may be HTML where GFM held it (a cost: HTML holds the cell as written). Each code's range is looked
-    up among the cell's line breaks, found once, not read (R2-10)."""
+    written). Told on the cell written whole, its white space kept, and on the cell as GFM writes it, its white space
+    left out: code written whole in that white space holds what GFM leaves out (R6-01: not code a formula over it
+    holds; R8-01: `ab ` all code but a formula over `b` lost its last space to GFM, the piece that holds it not written
+    with the white space left out), and code either writes takes the table to HTML, for the two may keep different code
+    (closing C-01: of code that overlaps code the one that starts first is kept, and the white space left out may
+    change which: ` ab`, a line break and `c` with code [0, 2) and [1, 5) and a formula over [0, 2) is no code whole,
+    but `b`, the line break and `c` as GFM writes it, the line break folded). A formula over the cell's white space
+    that only $$ holds (a digit first, an odd run of backslashes last: R6-02) is its text written whole, its range more
+    than its TeX: its code then counts, and the table is HTML where GFM held it (`2a ` all code and all a formula, GFM's
+    `$$2a$$`; HTML writes the formula by its own rule, `$2a$`, its code and its space not kept either: C-02). Each
+    code's range is looked up among the cell's line breaks, found once, not read (R2-10); the cell's marks are taken
+    and moved out of its CRLFs once for both."""
     if any(cell.get(name, 1) != 1 for name in ("colspan", "rowspan")):
         return False
     found = cell.get("text", "")
     text = found if isinstance(found, str) else str(found)
-    lo, hi = len(text) - len(text.lstrip()), len(text.rstrip())
+    lo, hi = _edges(text)
     breaks = [at for at, c in enumerate(text) if c in "\r\n"]
-    codes = (piece for piece in _pieces(text, cell.get("marks"), cell=True, whole=True) if isinstance(piece, _Code))
+    moved = _moved(text, cell.get("marks"))
+    codes = (piece for start, end in ((0, len(text)), (lo, hi))
+             for piece in _pieces(text, moved, start, end, cell=True) if isinstance(piece, _Code))  # fmt: skip
     return all(lo <= code.start and code.end <= hi and bisect_left(breaks, code.start) == bisect_left(breaks, code.end)
                for code in codes)  # fmt: skip
 
