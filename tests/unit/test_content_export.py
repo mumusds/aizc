@@ -1431,6 +1431,14 @@ def struck(start: int, end: int) -> dict[str, Any]:
          "<table>\n<tr><td><del>a$[x]$</del> </td>"),
         ("ab\nc ", [struck(0, 4), linked(1, 5), tex(1, 4, "x"), code(1, 4)],
          "|  |  |\n| --- | --- |\n| ~~a[$x$](https://e.org)~~ |"),
+        # R2-01: a line break in code that only the cell written whole writes: the formula that crosses
+        # the deletion whole is left out; with the white space at the cell's end left out it nests in it, holding the
+        # code. Code with no line break in it stays GFM
+        ("ab\nc ", [struck(0, 4), tex(1, 5, "x"), code(1, 4)],
+         "<table>\n<tr><td><del>a<pre><code>b&#10;c</code></pre></del> </td>"),
+        ("ab\r\nc ", [struck(0, 5), tex(1, 6, "x"), code(1, 5)],
+         "<table>\n<tr><td><del>a<pre><code>b&#13;&#10;c</code></pre></del> </td>"),
+        ("ab c ", [struck(0, 4), tex(1, 5, "x"), code(1, 4)], "|  |  |\n| --- | --- |\n| ~~a$x$~~ |"),
         # C-02: a formula over the cell's white space that only $$ holds is its text whole, its code written there;
         # HTML writes the formula, its code and its space not kept. One $ holds is a formula either way
         ("2a ", [code(0, 3), tex(0, 3, "2a")], "<table>\n<tr><td>$2a$</td>"),
@@ -1443,8 +1451,8 @@ def test_a_table_is_html_where_the_code_either_the_cell_whole_or_gfm_writes_does
     """Closing C-01: whether a table is GFM is told on the cell written whole (R8-01) and on the cell as GFM writes
     it, its white space left out: the two may write different code, and told on the cell whole alone, GFM wrote code
     with a line break in it, the line break folded (`` $a$`b c` ``, the text read back `ab c`), the white space at the
-    cell's start left out or (fix unit round 1, R1-01) at its end. C-02: the cost as the ADR has it, the output each
-    writes."""
+    cell's start left out or (fix unit round 1, R1-01) at its end; and (round 2, R2-01) code with a line break that
+    only the cell written whole writes. C-02: the cost as the ADR has it, the output each writes."""
     rows = [[{"text": text, "header": False, "marks": marks}, {"text": "z", "header": False}],
             [{"text": "d", "header": False}, {"text": "e", "header": False}]]  # fmt: skip
     gfm = table.startswith("|")
