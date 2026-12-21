@@ -7,7 +7,7 @@ language is set_code_language's.
 
 import itertools
 import re
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Container, Iterator
 
 from bs4.element import NavigableString, PageElement, PreformattedString, Tag
 
@@ -70,16 +70,17 @@ def _shown(container: Tag) -> Iterator[Tag]:
             stack.extend(child for child in reversed(tag.contents) if isinstance(child, Tag))
 
 
-def _strings(tag: Tag, *, skip: str = "") -> Iterator[str]:
+def _strings(tag: Tag, *, skip: str = "", dropped: Callable[[Tag], bool] | None = None) -> Iterator[str]:
     """`tag`'s text as written, in order: its strings, a <br> a line break; not what no page shows (SILENT), comments,
-    CDATA or declarations; nor what is in an element named `skip` in it (an item's items)."""
+    CDATA or declarations; nor what is in an element named `skip` in it (an item's items), nor in one `dropped` says
+    cleaning drops."""
     stack: list[PageElement] = list(reversed(tag.contents))
     while stack:
         node = stack.pop()
         if isinstance(node, Tag):
             if node.name == "br":
                 yield "\n"
-            elif node.name not in SILENT and node.name != skip:
+            elif node.name not in SILENT and node.name != skip and (dropped is None or not dropped(node)):
                 stack.extend(reversed(node.contents))
         elif isinstance(node, NavigableString) and not isinstance(node, PreformattedString):
             yield str(node)
@@ -115,14 +116,16 @@ def _holds_code(tag: Tag) -> bool:
     return any(_coded(found) for found in _shown(tag) if found.name in ("pre", "td", "th"))
 
 
-def _numbers(tag: Tag) -> bool:
-    """Whether `tag` is a line-number column by what it says: decoration (a DECOR class) that says nothing but numbers,
-    does not say it is code (_coded) and holds none (_holds_code); read no further than that. What it shows besides
-    its text is plan's to tell (an image, a rule, a formula)."""
+def _numbers(tag: Tag, dropped: Callable[[Tag], bool]) -> bool:
+    """Whether `tag` is a line-number column by what it says: decoration (a DECOR class) that says nothing but numbers
+    once cleaned (nothing in what cleaning drops, `dropped`, counts: review round 8 F04, a hidden formula's or a
+    hidden element's letter kept a gutter from being a column, and the gutter's code took the code beside it), does
+    not say it is code (_coded) and holds none (_holds_code); read no further than that. What it shows besides its
+    text is plan's to tell (an image, a rule, a formula)."""
     return (
         _decor(tag)
         and not _coded(tag)
-        and all(NUMBERS.fullmatch(string) for string in _strings(tag))
+        and all(NUMBERS.fullmatch(string) for string in _strings(tag, dropped=dropped))
         and not _holds_code(tag)
     )
 
@@ -155,13 +158,8 @@ def _says(container: Tag) -> bool:
     an empty line was no code, yet took the code beside it), a string that is not all whitespace (none in what no page
     shows, SILENT, nor in its decorations)."""
     out = {id(tag) for tag in decorations(container)}
-
-    def kept(tag: Tag) -> bool:
-        return id(tag) not in out and not any(id(above) in out for above in _between(tag, container))
-
     codes = [tag for tag in container.find_all("code", recursive=False) if id(tag) not in out]
-    lined = [tag for tag in _top_lines(container) if kept(tag)]
-    items = [tag for tag in _items(container) if kept(tag)]
+    lined, items = _lines_and_items(container, out)
     read = codes if len(codes) > 1 else lined or items or [container]
     skip = "li" if read is items else ""  # an item's own text, as _item reads it: each string once
     stack: list[PageElement] = [child for tag in reversed(read) for child in reversed(tag.contents)]
@@ -203,7 +201,7 @@ def plan(root: Tag, dropped: Callable[[Tag], bool], formula: Callable[[Tag], boo
 
     def numbers(tag: Tag) -> bool:
         if id(tag) not in told:
-            told[id(tag)] = _numbers(tag) and not _formula(tag) and not _shows(tag)
+            told[id(tag)] = _numbers(tag, dropped) and not _formula(tag) and not _shows(tag)
         return told[id(tag)]
 
     def _shows(tag: Tag) -> bool:
@@ -318,25 +316,26 @@ def _line(tag: Tag) -> str:
     return "".join(_strings(tag)).rstrip("\n")
 
 
-def _top_lines(container: Tag) -> list[Tag]:
-    """The elements of `container` the page shows that a LINES class names, none of them in another."""
-    found: list[Tag] = []
-    for tag in _shown(container):
-        if LINES & set(classes(tag)) and not any(LINES & set(classes(above)) for above in _between(tag, container)):
-            found.append(tag)
-    return found
-
-
-def _between(tag: Tag, container: Tag) -> Iterator[Tag]:
-    for above in tag.parents:
-        if above is container:
-            return
-        yield above
-
-
-def _items(container: Tag) -> list[Tag]:
-    """The <li>s of `container` the page shows, in document order."""
-    return [tag for tag in _shown(container) if tag.name == "li"]
+def _lines_and_items(container: Tag, out: Container[int] = ()) -> tuple[list[Tag], list[Tag]]:
+    """The elements of `container` the page shows, in document order, in one walk: those a LINES class names, none of
+    them in another, and the <li>s; none in an element `out` names (its decorations, for _says) nor in what holds none
+    of its content (SILENT). Each element's classes are read once, whether it is in a line passed down (review round 8
+    F05: each line read its ancestors' classes again, and a decoration with many classes around many lines, dropped
+    in the end, took time as their product)."""
+    lined: list[Tag] = []
+    items: list[Tag] = []
+    stack: list[tuple[Tag, bool]] = [(child, False) for child in reversed(container.contents) if isinstance(child, Tag)]
+    while stack:
+        tag, in_line = stack.pop()
+        if tag.name in SILENT or id(tag) in out:
+            continue
+        line = bool(LINES & set(classes(tag)))
+        if line and not in_line:
+            lined.append(tag)
+        if tag.name == "li":
+            items.append(tag)
+        stack.extend((child, in_line or line) for child in reversed(tag.contents) if isinstance(child, Tag))
+    return lined, items
 
 
 def _item(tag: Tag) -> str:
@@ -352,8 +351,7 @@ def text(container: Tag) -> str:
     text (_item), else its text as written; then no-break spaces as spaces, any line ending as a line feed, no blank
     lines before the code and no space after it. Indentation and blank lines within are kept."""
     codes = container.find_all("code", recursive=False)
-    lined = _top_lines(container)
-    items = _items(container)
+    lined, items = _lines_and_items(container)
     if len(codes) > 1:
         lines = [_line(tag) for tag in codes]
     elif lined:

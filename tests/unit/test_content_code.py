@@ -671,9 +671,9 @@ def test_whether_an_element_is_a_column_is_read_once(monkeypatch: pytest.MonkeyP
     told: list[int] = []
     numbers = code_blocks._numbers
 
-    def counted(tag: Any) -> bool:
+    def counted(tag: Any, dropped: Any) -> bool:
         told.append(id(tag))
-        return numbers(tag)
+        return numbers(tag, dropped)
 
     monkeypatch.setattr(code_blocks, "_numbers", counted)
     lines = 200
@@ -898,12 +898,17 @@ def test_a_container_takes_a_column_only_with_code_in_what_is_read_of_it(
         '<script type="math/tex" aria-hidden="true">z</script>',
         '<script type="math/tex" data-ad="1">z</script>',
         '<math aria-hidden="true"><mn>2</mn></math>',
+        '<math aria-hidden="true"><mi>z</mi></math>',
+        '<math data-ad="1"><mi>z</mi></math>',
+        '<span aria-hidden="true">z</span>',
     ],
 )
 def test_a_formula_cleaning_drops_keeps_nothing_from_being_a_column(script: str) -> None:
     """T046 review round 7 F05: a TeX script cleaning drops (hidden, an advert) is no formula the page shows, nor is
     MathML it drops: the gutter it is in is a column all the same, its <pre> of numbers in it takes nothing, and the
-    code beside the gutter is read."""
+    code beside the gutter is read. Round 8 F04: nor does what it says count, a letter in hidden MathML or in a hidden
+    element (round 7 tried a number only: the letter kept the gutter from being a column, its code, 1, took the code
+    beside it, 42, out, and 42 was lost)."""
     page = f'<article><p>前</p><div class="gutter"><pre>1</pre>{script}</div><pre class="line-numbers">42</pre>'
     page += "<p>后</p></article>"
     assert kinds(page) == [("paragraph", "前"), ("code", "42"), ("paragraph", "后")]
@@ -918,3 +923,122 @@ def test_each_item_of_code_is_a_line_of_its_own_read_once() -> None:
     ]
     deep = "<pre>" + "<ol><li>" * 200 + "a" * 2001 + "</li></ol>" * 200 + "</pre>"
     assert codes(deep) == [{"language": None, "code": "a" * 2001}]
+
+
+@pytest.mark.parametrize("cell", ["<p>404</p>", "<ol><li>404</li></ol>", "<div><p>404</p></div>"])
+def test_a_cell_of_code_with_a_paragraph_weighs_for_the_body_as_its_paragraph_did(cell: str) -> None:
+    """T046 review round 8 F01: the <pre> step 0 makes for a cell classed code that holds a paragraph (a <p>, an <li>)
+    is a paragraph where its table holds data, as the cell's paragraph was: with no article, the heading and the table
+    are read, not the note beside them only (round 7 F03 took any cell with no <pre> for a cell of text). A cell of
+    text, or one whose paragraph cleaning drops or no page shows, weighs nothing still."""
+    page = f'<h1>状态码</h1><table><tr><td class="code">{cell}</td><td>Not Found</td></tr></table>'
+    page += "<aside><p>注</p></aside>"
+    assert kinds(page) == [("heading", "状态码"), ("table", "404\tNot Found"), ("paragraph", "注")]
+    for text in (
+        "404",
+        '404<p aria-hidden="true">x</p>',
+        "404<template><p>x</p></template>",
+        "404<math><mtext><p>x</p></mtext></math>",
+    ):
+        assert kinds(page.replace(cell, text)) == [("paragraph", "注")], text
+
+
+@pytest.mark.parametrize(("gutter", "cell"), [("td", "td"), ("td", 'td class="highlight"'), ("td", "th"), ("th", "td")])
+def test_code_whose_gutter_cell_is_taken_out_weighs_as_the_highlighter_s(gutter: str, cell: str) -> None:
+    """T046 review round 8 F02: code in a cell beside a gutter cell it takes out is a highlighter's (its table lays
+    out the code), whatever its cell is classed, a header cell too, the gutter's or the code's: its <pre> is no
+    paragraph of a layout table, and the page's heading, paragraphs and each example are read, not the first example
+    only (round 6 asked the code cell to be classed code)."""
+    end = cell.split()[0]
+    numbers = f'<{gutter} class="gutter"><pre>1\n2</pre></{gutter}>'
+    example = f"<table><tr>{numbers}<{cell}><pre>a = 1\nb = a + 1</pre></{end}></tr></table>"
+    found = kinds(f"<h1>教程</h1>{example}<p>中间</p>{example}")
+    assert found == [
+        ("heading", "教程"),
+        ("code", "a = 1\nb = a + 1"),
+        ("paragraph", "中间"),
+        ("code", "a = 1\nb = a + 1"),
+    ]
+
+
+def test_link_text_in_code_weighs_nothing_for_the_body() -> None:
+    """T046 review round 8 F03: step 0's <pre> weighs what the page's did: no text in a link counts (its code is one
+    string, and the link's text in it counted), so a link in an aside's code does not outweigh the article. An anchor
+    with no href is no link: its text counts, as it did."""
+    page = '<article><h1>标题</h1><p>正文</p></article><aside><pre><a href="/api">identifier</a></pre></aside>'
+    assert kinds(page) == [("heading", "标题"), ("paragraph", "正文")]
+    assert kinds(page.replace(' href="/api"', "")) == [("code", "identifier")]
+    divided = '<div><h1>标题</h1><p>正文</p></div><div><pre><a href="/api">identifier</a></pre></div>'
+    assert kinds(divided) == [("heading", "标题"), ("paragraph", "正文")]
+
+
+@pytest.mark.parametrize(
+    ("code", "found"),
+    [
+        ('<pre><a href="/api">identifier</a></pre>', [("paragraph", "正文一二"), ("paragraph", "正文三四")]),
+        ('<pre>x<span aria-hidden="true">hidden-text-long</span></pre>', [("code", "xhidden-text-long")]),
+        (
+            '<pre><span class="copy">复制复制复制复制复制复制</span>x</pre>',
+            [("paragraph", "正文一二"), ("paragraph", "正文三四")],
+        ),
+        ("<pre>x<template>hidden-text-long</template></pre>", [("paragraph", "正文一二"), ("paragraph", "正文三四")]),
+        (
+            '<table><tr><td class="code">x<span aria-hidden="true">hidden-text-long</span></td><td>y</td></tr></table>',
+            [("paragraph", "正文一二"), ("paragraph", "正文三四")],
+        ),
+    ],
+)
+def test_code_weighs_for_the_page_what_the_page_s_container_did(code: str, found: list[tuple[str, str]]) -> None:
+    """T046 review round 8 F03: what step 0's code counts in the page as a whole (whether the article holds half of
+    its text) is what the page's container did: no link's text; in a <pre>, a hidden element's (step 2 keeps it in
+    code, and it is code), none of what no page shows nor of its decoration (a copy button's: no content, step 0 takes
+    it out); in a cell of code text, none of what step 2 drops there. The article holds half of the page's text when
+    a link's text in the aside's code, a template's or a copy button's in it, or a hidden element's in a cell does not
+    count, and is the body; else the note beside it was. With a hidden element's text in the aside's <pre>, the aside
+    holds more."""
+    page = "<article><div><p>正文一二</p></div><div><p>正文三四</p></div></article><div><p>旁注旁注旁注</p></div>"
+    assert kinds(f"{page}<aside>{code}</aside>") == found
+
+
+@pytest.mark.parametrize("wrapper", ["copy", ""])
+def test_the_classes_around_lines_are_read_once_however_many_lines(
+    monkeypatch: pytest.MonkeyPatch, wrapper: str
+) -> None:
+    """T046 review round 8 F05: finding a container's lines (whether it has code once its decoration is out, and its
+    text) reads each element's classes as often for many lines as for one: each line read its ancestors' classes
+    again, and an element with many classes around many lines, a decoration or not, took time as their product."""
+    read: list[int] = []
+    classes = code_blocks.classes
+
+    def counted(tag: Any) -> list[str]:
+        read.append(id(tag))
+        return classes(tag)
+
+    monkeypatch.setattr(code_blocks, "classes", counted)
+
+    def most(lines: int) -> int:
+        read.clear()
+        many = " ".join([wrapper, *(f"c{n}" for n in range(50))])
+        page = f'<pre><span class="{many}">' + '<span class="line">x</span>' * lines + "</span>a = 1</pre>"
+        code = "a = 1" if wrapper else "\n".join(["x"] * lines)
+        assert codes(page) == [{"language": None, "code": code}]
+        return max(Counter(read).values())
+
+    assert most(200) == most(1)
+
+
+@pytest.mark.parametrize(
+    ("pre", "found"),
+    [
+        ("<pre>JS<code></code><code></code></pre>", [("code", "42")]),
+        ("<pre>JS<code> </code><code>\n</code></pre>", [("code", "42")]),
+        ('<pre><code>x</code><code>y</code><span class="line"></span></pre>', [("code", "x\ny")]),
+        ("<pre><code>x</code><code>y</code><ol><li></li></ol></pre>", [("code", "x\ny")]),
+    ],
+)
+def test_a_container_of_codes_takes_a_column_only_with_code_in_them(pre: str, found: list[tuple[str, str]]) -> None:
+    """T046 review round 8 F06: a container with more than one <code> right in it is read as those (text()), and
+    whether it has code is told from them: a label beside empty ones is no code, and the numbers beside it stay code;
+    codes with code take them out, an empty line or item beside them is no reason not to."""
+    page = f'<article><p>前</p><pre class="line-numbers">42</pre>{pre}<p>后</p></article>'
+    assert kinds(page) == [("paragraph", "前"), *found, ("paragraph", "后")]
