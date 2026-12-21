@@ -829,3 +829,116 @@ e72e81462b6e5c7dd2622f9a614c3d354b0cfeb9a7eae5882f8c87c67f681e86  check-c3ecd0ec
 a1d2a595ef6b23e4748d30cdb0e9d7e73011ad6f109ed85556a9e73d76c2fc92  ../queue-s9/11-sr-s11-r7.sh.done
 dbecc35f1aeda7121398a23f79cf0d701c36e09023130c767320fb9318df8afc  ../queue-s9/11-sr-s11-r7.log
 ```
+
+## 移植分支的审核：第 8 轮（2026-12-21，上限）
+
+`reports/runtime/t006s11-land/review-r8.sh d8512949`：
+- 基线 `e8fb99f0`，关注点只列第 7 轮以后的修复提交（规则 8）；
+- 模型 gpt-6.3-astra，推理 xhigh，取自 codex.log；
+- 原始结果在 `reports/runtime/t006s11-land/review-r8/codex-review-20261221T185715Z-r8.22uclv/`。
+
+结论 changes_requested：1 高 3 中 2 低，没有跟进项。高、中合计 4，前七轮依次是 15、14、9、9、5、4、4。本轮是上限：修完以后只对修复的差异做一次收口复核（基线 `d8512949`），不通过就记 BLOCKED。
+
+六条都成立，各自先在本机用锁定的依赖核实过：
+- R8-01 是代码的错，探针复现了（`reports/runtime/t006s11-land/r8-verify/probe.py`，在 `d8512949` 的一份副本与修复后的树上各跑一次，输出 `probe.out`）：`ab ` 上 `[0,3)` 的代码配 `[1,2)` 的公式，`d8512949` 导出 GFM 的 `` `a`$b$ ``，代码里末尾的空格丢了；开头的空白、末尾的回车换行也一样；配 `[1,3)` 的公式时空格在公式里，GFM 是对的。修复以后前三种写成 HTML，`<code>a</code>$b$<code> </code>` 等，第四种仍是 GFM。
+- R8-02、R8-03、R8-04 是用例的缺口：被管的行为在 `d8512949` 上是对的，用例没有管住。由下面的对照证明。
+- R8-05：探针核对了，`[$$2  [x]$$](u)` 第一次读就没有链接（相对地址被读取器丢掉），导出的仍是 `$$2  [x]$$`；换成 `https://e.org` 才是第 6 条说的例外：导出 `[2  \[x\]](https://e.org)`，读回 `2 [x]`，链接终点 5。
+- R8-06：`e9c1b848` 改的是 ADR-072 第 5 条的表格规则、第 6 条与验收，没有改第 1 条。
+
+| 编号 | 级别 | 问题 | 修复 |
+|---|---|---|---|
+| R8-01 | 高 | `_pieces` 先用 `_held` 截去格子首尾的空白，再由 `_cut` 切开代码，看不出公式盖没盖住那段空白：`ab ` 整格是代码、公式只在 `b` 上时，公式后面压着末尾空格的那段代码截掉以后不见了，判断成 GFM，空格丢了 | `_flat` 改为照留着首尾空白、整格写出来的代码判断（`_pieces(..., whole=True)`）：写出来的代码有一段落在首尾的空白（含回车换行）上，就写成 HTML。原来逐段带的 `edge`、`before`、`after` 都去掉。代价：公式盖到首尾空白、GFM 格里只能写成 `$$…$$` 的（数字开头等），整格写时范围里的文字与 TeX 不同，只写文字，它里面压着空白的代码让整张表写成 HTML（`2a ` 整格是代码、整格是公式；去掉首尾空白时是 GFM 的 `$$2a$$`），写进 ADR-072 的代价。用例：切开代码的用例加 3 个参数（公式在中间、后一段只有末尾空格；开头的空格；末尾的回车换行），盖住空白的旧参数仍是 GFM |
+| R8-02 | 中 | 计数器的 `made()` 不包装字典，`groupdict()` 给的字符串不是 `Read`；`Read` 也没有包装 `removeprefix`、`removesuffix` 等复制方法。用一次 `re.finditer` 代替整格扫描、再在 `groupdict()["line"]` 里逐段切片查找，重读 12,502,500 个字符，计数仍只有一万多，整格只走一遍 | `made()` 逐个包装字典的值；`looking` 加上 `removeprefix`、`removesuffix`、`center`、`ljust`、`rjust`、`zfill`、`capitalize`、`title`、`format`、`format_map`、`join`、`%`、`*`。计数器自己的对照多两个：在按名字的分组里、在 `removesuffix` 的副本里逐段查找，都超过上限。说明写明计数器跟到哪里：普通字符串自己的方法拿它做出的副本（如 `"".join([text])`）不跟 |
+| R8-03 | 中 | R7-02 的三个参数只核对输出以 `<table>\n<tr><td>` 开头：只把切开的首尾那段代码的格边空白去掉，三个输出都错了，断言仍成立；也没核对公式、链接的位置 | 切开代码的用例逐个写出整格的 HTML 比较；加三个参数：链接切在开头的空白里、删除与上标切开代码 |
+| R8-04 | 中 | R7-04 的参数里只有 `2![a](b)` 有 `](`，普通链接的写法没有单独的参数：把 `UNSAFE_TEX` 缩成只拒绝图片与 HTML，六个参数都通过，`2[x](https://e.org)` 却写成 `$$2[x](https://e.org)$$`，不认 `$` 的阅读器读成链接 | 加参数 `2[x](https://e.org)`：只写文字，照常转义；每个参数都用不认 `$` 的 CommonMark（开表格）读一遍，格里没有链接、没有图片 |
+| R8-05 | 低 | ADR-072 第 6 条的例子 `[$$2  [x]$$](u)` 用了相对地址，读取器丢掉它，例子说的例外不发生 | 例子改用 `https://e.org` |
+| R8-06 | 低 | 第 7 轮记录把 R7-02 记成第 1 条 | 见下面的更正 |
+
+**第 7 轮记录的更正**（R8-06）：第 7 轮“修复的提交”一段说 `e9c1b848` 改了 ADR-072 第 1 条（R7-02），应为第 5 条的表格规则（R7-02），另有第 6 条（R7-03）与验收。原文保持原样，以这里为准。
+
+**修复的提交**：
+- `a2a4766b`：ADR-072 第 5 条表格规则（R8-01）、第 6 条的例子（R8-05）、代价（R8-01）、验收（审核第 8 轮补），docs/29“审核第 8 轮补”，MANIFEST。
+- `1885da41`：`backend/app/content/export.py`（`_flat`、`_pieces`、`_held`、`_cut`、`_span`、`_Code` 与模块说明）、`tests/unit/test_content_export.py`。
+
+**复现**（`reports/runtime/t006s11-land/r8-repro.sh 1885da41`，本机，只跑导出的单元用例；`export.py` 取 `d8512949` 的，跑完复原，树干净；输出 `r8-repro/before.out`）：3 个失败，都是断言失败，就是 R8-01 的三个新参数（输出是 GFM，应为 HTML）；其余 148 个通过。
+
+**对照**（`reports/runtime/t006s11-land/r8-verify/contrast.sh`，本机，只跑导出的单元用例；`r6-verify/premut.py` 逐个施加、跑完复原，树干净；输出 `contrast.out`）：
+- 本轮 8 个用第 8 轮以前的用例（`d8512949`）跑：
+  - R8-02 两个、R8-03“去掉格边空白”、R8-04 都通过，一个也没抓到，即 Codex 说的缺口；
+  - R8-01 三个与 R8-03“删除、上标里是代码时不写标签”旧用例也抓到（7 或 8 个失败）：R8-01 的规则本身由上面的复现证明，这三个管的是本轮新判断的写法。
+- 用本轮的用例跑，8 个都失败：R8-01 三个各 12 到 14 个失败；R8-02 两个都在计数器用例上失败；R8-03 两个各 9 个、4 个失败；R8-04 是新参数失败。
+- 改写的 17 个用本轮的用例跑，也都失败，各 1 到 12 个。
+
+第一版的 R8-02“按名字分组”变异体另加了一次 `re.match` 整格扫描，旧用例在整格走的遍数上抓到它，不是 Codex 说的缺口；改成 Codex 说的写法（用一次 `re.finditer` 代替原来的整格扫描），重跑了整份对照，上面是重跑的结果。
+
+**变异**（`reports/runtime/t006s11-land/mutants-t006s11land-r8.py`，208 个）：
+- 第 7 轮的 200 个：183 个照原样；17 个改写成本轮代码的样子，去掉的规则不变（白空保留、GFM 格的换行与首尾、行内先移出回车换行、HTML 里代码逐段写、格里代码照给的范围、不写的代码也算、逐段重读两个、R6-01 六个、R7-02）。R6-01 与 R7-02 原来去掉的是逐段带的首尾标志，本轮没有这些标志了，改为在整格写出来的代码上去掉同一条规则（照移出回车换行以前的范围、照代码标记的范围、只看前或后、只看没切开的代码）。
+- 加本轮 8 个：
+  - R8-01 三个：照去掉首尾空白的格子判断；整格写、标记却截去首尾空白；首尾空白也算在文字里；
+  - R8-02 两个：一次 `re.finditer` 找换行、在第一行的按名字分组里逐段重读；在 `removesuffix` 的副本里逐段重读（都不改结果，只加读取）；
+  - R8-03 两个：HTML 里切开的代码去掉格边的空白；删除、上标里是代码时不写标签；
+  - R8-04：`UNSAFE_TEX` 只拒绝图片与 HTML。
+- 判定同前。
+
+**修复以后**（串行队列 `reports/runtime/queue-s9/11-su-s11-r8.sh`，结果在 `reports/runtime/t006s11-land/r8-after/`）：导出的单元用例与内容接口的用例 188 个通过（`-W error`）。
+
+**检查**（`MUT=mutants-t006s11land-r8.py check.sh 1885da41`，同一个队列任务，2026-12-21 19:39Z–20:25Z，输出在 `reports/runtime/t006s11-land/check-1885da41/`）。每项都在有内存上限的作用域里，没有 OOM，开始与结束时树干净：
+- ruff、格式、mypy 通过；单元、合同与安全用例 3228 个通过（`-W error`）。
+- 变异体 208 个都以断言失败杀死，每个都跑完未变异时的用例数：
+  - 201 个跑导出的单元用例 151 个加内容接口的 Markdown 用例 4 个，共 155 个；
+  - 7 个跑内容接口的 37 个。
+- 本轮 8 个各被谁杀死：
+  - R8-01 三个被 `test_a_table_gfm_cannot_hold_is_a_safe_html_table_one_block_whatever_its_spans` 等杀死；
+  - R8-02 两个被计数器用例杀死；
+  - R8-03“去掉格边空白”被切开代码的用例杀死；“删除、上标里是代码时不写标签”被 `test_code_is_cut_where_any_other_mark_begins_or_ends_in_it` 杀死；
+  - R8-04 被新参数 `2[x](https://e.org)` 杀死。
+
+**审核没有核对的。**
+- Codex 按只读限制没有跑完整的用例与接口。它的环境是 Python 3.14.4、markdown-it-py 3.0.0，没有 bs4 与 Pydantic；它在 `d8512949` 上跑过只读探针，输出没有写进日志文件。
+- `reports/runtime` 在它的读取范围之外。
+
+上面的复核、复现、对照与检查在本机用锁定的依赖跑过。
+
+原始结果的 SHA-256（`reports/runtime/t006s11-land/r8-hashes.txt`）：
+
+```
+f38cb66a97c6052f11ee8db611cc69bc3b621d2caadd485ee13bde310ea487b9  review-r8/codex-review-20261221T185715Z-r8.22uclv/codex.log
+14bc03a6964ef7b024805a5d07511d180a60cb8a83a308ad6134ce72ab403f73  review-r8/codex-review-20261221T185715Z-r8.22uclv/meta.txt
+d11642fee2d7c1d9d23afbdf0ebad336d0c677aca48e1c5f94e89f6f6b2a8db6  review-r8/codex-review-20261221T185715Z-r8.22uclv/prompt.md
+8cfd887a696dcdcf18ed742b6ead2c6c1fa6bcecd831236763278f42b6100160  review-r8/codex-review-20261221T185715Z-r8.22uclv/review.json
+6b678195c5d3988ce2d30451177ec8abd8deb1163fcbb0e28efd772b50c8f745  review-r8.out
+b7bec10299b0304564368da7ff4586521ef50d082f39d00a5160e549b337da1c  review-r8.sh
+84b97cf3b053fcd88507b5a9e335f6cfaece82a4582007d366a6e80c7d8c83da  r8-verify/probe.py
+102cee5855e42aa7d55c995cb950a4ba4d3e87af2b24293d434b2c7fe9db426b  r8-verify/probe.out
+ba2758fe5f43ab5bfca70d62574dc900b844f4545547c841241c92790051b2df  r8-verify/contrast.sh
+d76967a630e127d0bfd76ff0921cb3b22b10b0030dd8ea8c48cdf0b85a96c72a  r8-verify/contrast.out
+0917a64089ff36a4b28c1c687c781e3a9a2ea80faf0db9aa4160552de5ddfae6  r8-repro.sh
+7b88ece7501ce10a326074682b0e2e85bcec4a10f052428b9fea5f8e4706b017  r8-repro.log
+c5dface8d793345f3a7c402175df97711898ac152265a41b792b9e2fc4eba952  r8-repro/before.out
+e3b8f8d9f2588bcadbb75191f9cab56d2c3f8b9208b25fb53a9c27128a82aa22  r8-repro/before.result
+03619e92dfcc4d345bbf90aa2dfbaedb4a76a40be36f012930d019cfc8e474d1  r8-repro/exits.txt
+837a96b9c79a32d65684f3b1a3afd7deb0968110f67ef307959bc3ecbf70bfb1  r8-repro/tree.txt
+1dcb84db0174e6b30850c4bbfbc7d39c8bf66846fa32d5a3e0e3dd0f8deff11d  r8-after/after.out
+4225c3656501880b69de56f4d78375e8c12367e20e907d98d66b9878a9163133  r8-after/after.result
+bfbf1e278fde42efd303d796d9cea3d6dcfcbe5de8cb6768ce5bc6fc877a45e7  r8-after/exits.txt
+84e0f009fe742216d4bdefdb685b29141595a0acc4a374cd27082bee090a2ce1  mutants-t006s11land-r8.py
+db99a627da5065fd6661f001e3e36087d96633ccf03a2dc477cdf52628918281  check.sh
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-1885da41.log
+8599f3d281a745a1bdcdf11fc52d79c98b8be9ed124249cc116fe694ba5121a3  check-1885da41/exits.txt
+c7a0bcb17dd5241a1dbb2b254c0354df368df4aaa0047285c2c961a709803a57  check-1885da41/format.out
+700551b5911a529b8ad18270373b282461f0e2ed5bef14c508a33bb71ca8ad7d  check-1885da41/format.result
+e7afb55da2ec694116bca5e93ffd6d98f73a8f8961b85091b557b6046fc9e19f  check-1885da41/head.txt
+7cf8d48431826d0317c66609ba3c83f90d43b2327ce52442c93fdd65c1b5b477  check-1885da41/mutants.log
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-1885da41/mutants.out
+809282cb673ecbc361791aff2317642a423c1c0e49fa13d0df5e7086600fd020  check-1885da41/mutants.result
+a4be80670a49e40967d7663defa16bbef3d09cd6a5dbd3e7d61ae68cbaf7a2e4  check-1885da41/mypy.out
+cbe8e6ecd8310ac28f7c41a4cf9f6e59993dd14f99657b54214ef1d3ef077412  check-1885da41/mypy.result
+82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18  check-1885da41/ruff.out
+3730cc24986ce30cf2b79de2c2c7eff82168e03798e3426ec0bdf7e03aed6e16  check-1885da41/ruff.result
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-1885da41/status-after.txt
+a2bd66e3e338fd640f8f0d433399ecd83ce1cc4cacdba1885bad74ad37239225  check-1885da41/tests.out
+459c3393ef9e2bac403d7e388539be41a353215ffb06cfe0a6e692b88256a194  check-1885da41/tests.result
+49289edce3a112b4d510335a133f44f9248aabd5ed4213428a2d7c3da101b4be  review-closing.sh
+842e9b27ee8ff3e958a9b6a77bdec578cc0f1e731a46a5de349c125709f470d4  ../queue-s9/11-su-s11-r8.sh.done
+73644c13a3621941c45d6d62008a7eae31d110cad6deca44f25e638931011081  ../queue-s9/11-su-s11-r8.log
+```
