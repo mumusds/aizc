@@ -528,3 +528,81 @@ a432ae5797f787c0c9dc5ee3f8dbcdb07744ead8b6717cdcb209ee58d07e8e71  review-r4.out
 1434dc0ce9c396cedd7cb7d4946e72e382d30057e4cc95a748393de5f4e77a7c  queue-s9/11-sf-s11-r4.sh.done
 89ca061ed94d6c7c4d2d7f61976e31e6043199230b00ad2c797c0baf40669d2d  queue-s9/11-sf-s11-r4.log
 ```
+
+## 移植分支的审核：第 5 轮（2026-12-21）
+
+`reports/runtime/t006s11-land/review-r5.sh 7ae1ffd8`，基线 `e8fb99f0`，关注点只列第 4 轮以后的修复提交（规则 8）。模型 gpt-6.3-astra（推理 xhigh，取自 codex.log）。原始结果在 `reports/runtime/t006s11-land/review-r5/codex-review-20261221T093452Z-r5.nrJkOT/`。结论 changes_requested：1 高 4 中 1 低（高、中合计 5；前四轮 15、14、9、9），没有跟进项。按收敛检查不停：要第 3、4、5 轮依次不减（5 ≥ 9 ≥ 9 不成立）；第 6 轮高、中合计不少于 5 就停审、做收口复核。六条都成立：R5-01 到 R5-03 与 R5-05 先在本机用锁定的依赖对照了受审的导出（`7ae1ffd8`）与修复以后的（`reports/runtime/t006s11-land/r5-verify/`：`probe.py` 的输出 `7ae1ffd8.out`、`b404f61d.out`），R5-04 到 R5-06 用变异体对照了第 5 轮以前与以后的用例（`contrast.out`、`r504.out`），再写会失败的用例、再修。
+
+| 编号 | 级别 | 问题 | 修复 |
+|---|---|---|---|
+| R5-01 | 高 | `_dollars` 只在 TeX 里找 `](`，没算外面链接自己的 `](`：`n![a,b)` 上范围相同的公式与链接，两种先后都写成 `[$n![a,b)$](https://example.org/lemma)`，不认 `$` 的 CommonMark 读成 `<img src="https://example.org/lemma" …>`，打开文档就加载 | `_dollars` 加 `linked`：写出的链接里（不论隔着几层别的标记）TeX 有 `[` 或 `]` 时只写文字；ADR-072 第 4 条写明 |
+| R5-02 | 中 | `_flat` 看格里所有的代码标记，没算 `_cut` 淘汰的重叠代码、写成 `$…$` 的公式里的代码与超过 32 层的代码：`ab\nc` 上 `[0,2)`、`[1,4)` 两段，后一段不写，整张表却写成 HTML | `_flat` 与行内共用 `_pieces`，看写出来的代码片段（`_Code` 带着范围，判断时不读代码的文字，写的时候才读）；压在格子首尾空白上的代码由 `_valid(edges=True)` 记下，照第 1 轮的规则写成 HTML |
+| R5-03 | 中 | GFM 格里单独的行间公式 `$$a  b$$`（抽取照原样存 `a  b`，ADR-057）写成 `$a  b$`，读回按行内公式折成 `a b`，标记终点从 4 变成 3 | GFM 格里，范围里的文字就是照原样的 TeX、TeX 里有会被折叠的空白的公式写成 `$$…$$`，读回不变；别的照旧写成 `$…$`；与别的文字在一起时读回另起一行，写进第 6 条的例外与代价 |
+| R5-04 | 中 | 计数器的 `Read.__getitem__` 回普通字符串，复制以后的读取数不到；另用正则逐段查找也数不到；下限证明不了数到检查本身读的一遍 | 切片、拼接与复制的方法回的副本照样计数；导出模块里的每个正则、经 `re` 编译或使用的正则都数给它的字符；断言整格文字只走一遍（`walks.count(n) == 1`）；ADR 与第 4 轮记录的说法在 ADR-072 验收里更正 |
+| R5-05 | 中 | R4-07 的 1,000 字用例只断言读回里没有表格，整张表丢了也通过 | 断言导出的整行，与读回的每个段落（996 个 `a`、两个 `<br>`、公式、其余三格，按顺序） |
+| R5-06 | 低 | ADR 说同范围标记在 HTML 表格里各种先后都核对了，用例只放前两个标记、只断言公式与链接 | 各组标记全部放进 HTML 表格逐个断言；公式里面的链接在 HTML 表格里也断言 |
+
+**修复的提交**：`c300e6ad`（ADR-072 第 4、5、6 条、代价与验收，docs/29 第五十四批“审核第 5 轮补”，MANIFEST），`b404f61d`（`backend/app/content/export.py` 与 `tests/unit/test_content_export.py`）。
+
+**新用例与改写的用例**（`tests/unit/test_content_export.py`）：
+- `test_a_formula_with_a_bracket_in_a_link_written_is_its_text`（2 个，R5-01：两种先后；不认 `$` 的 CommonMark 读不出图片；隔着删除的 `a]b`、`a[b`；链接外与只写文字的链接里照样是 `$…$`）；
+- `test_code_not_written_takes_no_table_to_html`（4 个，R5-02：重叠的、在格子边上重叠的、在公式里的、超过 32 层的代码不让表格写成 HTML；同样的代码写出来的对照照样是 HTML）；
+- `test_a_formula_in_a_gfm_cell_whose_text_is_its_tex_as_written_is_display_math`（4 个，R5-03：两个空白、制表符的行间公式读回不变；折叠过的、没有这种空白的写成 `$…$`；段落里的写成 `$…$`）；
+- `test_checking_a_table_for_gfm_reads_each_cell_once_whatever_its_code_ranges` 的计数器（R5-04）；
+- `test_a_line_break_in_a_gfm_cell_reads_back_as_text` 的 1,000 字用例（R5-05）；
+- `test_a_formula_is_written_within_the_marks_of_its_range` 与 `test_a_mark_within_a_formula_s_range_is_not_written` 的 HTML 表格断言（R5-06）。
+
+**复现**（`reports/runtime/t006s11-land/r5-repro.sh b404f61d`，串行队列任务 `11-sk-s11-r5`：导出的单元用例与内容接口的用例照 `b404f61d`，`backend/app/content/export.py` 换回修复以前 `c300e6ad` 的（本轮没改 `content.py`），跑完复原，`r5-repro/`）：8 个失败、155 个通过，8 个都是断言失败（`before.out`）：R5-01 2 个（两种先后）；R5-02 4 个（重叠的、在格子边上重叠的、在公式里的、超过 32 层的代码）；R5-03 2 个（两个空白、制表符的行间公式；折叠过的、没有这种空白的、段落里的是对照，通过）。修复以前就通过的：R5-04 到 R5-06 的用例（缺口在用例与 ADR，修的也是它们；由上面的对照与本轮的变异体证明）。修复以后（`r5-after/`）：163 个都通过。
+
+**变异**（`reports/runtime/t006s11-land/mutants-t006s11land-r5.py`，182 个）：第 4 轮的 163 个，18 个按本轮的写法改了匹配的文字（去掉的规则不变），加本轮 19 个：链接里的方括号照写、只拒 `[`、只拒 `]`、公式不知道在链接里、链接里别的标记不传下去（R5-01）；格里的代码全算、重叠的也算（R5-02）；从不写 `$$`、格外也写、照文字折不折、照 TeX 折不折、只有空格算折叠、`$$` 写成 `$`（R5-03）；逐段扫描复制的文字、每段用自己的正则查找（R5-04，不改结果，只加读取）；含换行的长格截到 999 字、整张表不写（R5-05）；HTML 表格里有公式时只写前两个标记、里面有标记的公式写成文字（R5-06）。判定同前。提交以前在本机只用导出的单元用例试过本轮新增的，都以断言失败（不作为记录，判定以下面的检查为准）。R5-04 到 R5-06 的 6 个用第 5 轮以前的用例对照（`r5-verify/contrast.sh`，`contrast.out`）：每段用自己的正则查找、长格的两个、HTML 表格的两个都通过；逐段扫描复制的文字只因复制本身多数了一份而失败（`20001 <= 20000` 不成立，逐段读的 12,502,500 个字符一个没数到，`r504.out`）。用本轮的用例 6 个都以断言失败（计数器的两个在 `walks.count(n) == 1` 上：4、5001）。
+
+**检查**（`MUT=mutants-t006s11land-r5.py check.sh b404f61d`，串行队列 `reports/runtime/queue-s9/11-sk-s11-r5.sh`，输出在 `reports/runtime/t006s11-land/check-b404f61d/`，2026-12-21 12:02Z–12:41Z），每项都在有内存上限的作用域里，没有 OOM，开始与结束时树干净：ruff、格式、mypy 通过；单元、合同与安全用例 3203 个通过（`-W error`）。变异体 182 个都以断言失败杀死，每个都跑完未变异时的用例数（导出的单元用例 126 个加内容接口的 Markdown 用例 4 个，共 130 个；或内容接口的 37 个）。
+
+**审核没有核对的。** Codex 按只读限制没有跑用例与接口；它的环境是 Python 3.14、markdown-it-py 3.0.0，没有 bs4 与 Pydantic；`reports/runtime` 在它的读取范围之外。上面的复核与检查在本机用锁定的依赖跑过。
+
+原始结果的 SHA-256（`reports/runtime/t006s11-land/r5-hashes.txt`）：
+
+```
+a73c6f8fffdcef2a9c5842c4d516be382fc5a39278430bd99898b601c8c9f6a6  review-r5/codex-review-20261221T093452Z-r5.nrJkOT/codex.log
+e13267f276a9096da251d4b2753203596df30917cb499ece82178c6db30dde14  review-r5/codex-review-20261221T093452Z-r5.nrJkOT/meta.txt
+12506bb529f9a3296577eaf1f44600a27032e97ce4981cb94e9b63fe59fbc569  review-r5/codex-review-20261221T093452Z-r5.nrJkOT/prompt.md
+566c2576be5128471dbee4757b67ef309c9c1112ded4948fd4ad6b79e11bb6f7  review-r5/codex-review-20261221T093452Z-r5.nrJkOT/review.json
+48eb977fa52ddc8c979d71be9ca56cc3c0a02486a54f0d4264d4e676e39fbfb9  review-r5.sh
+dad696dc9bde08cf966ede7f070fa7f5b96a63bac460742f04ca188676a2538e  review-r5.out
+fe8ffed68a1db0fb74c2baab9e2c6e8a883633e43ef7aa3a82d713ea05ec64b7  r5-verify/probe.py
+81a5d1e5bfb7ea921fbd47bebc7967c2c7fc726edbdd82cc0d50d092ccf0769c  r5-verify/7ae1ffd8.out
+edf99c8f18e31b71040e99d96fdc35170857f7ad364e11558010df99ebfeb354  r5-verify/b404f61d.out
+b596088784b864f3be95374dff460953d8d21824dd0ae7dcabfd8474293aeaf8  r5-verify/contrast.sh
+1678509219c290d695a2f8547a29cffaebd623cab1e96c62c48b37dc3a39c90a  r5-verify/contrast.out
+88489ad97ce74fef167b37226409bff80d7db00e35777dd72724306b45bd6648  r5-verify/premut.py
+a67c01951c21422d6c6909878a00ef8a66f54a1757aef0b91ccff086cbaa34da  r5-verify/r504.py
+38628fca118e2222a0ecd2340e59f4d880e187ae3bdbdb9b7da0709f612dddc4  r5-verify/r504.out
+668f0462df26930778780efa38eed193e12774af5c9b0f12d94588b3c1f8bd86  r5-repro.sh
+7b88ece7501ce10a326074682b0e2e85bcec4a10f052428b9fea5f8e4706b017  r5-repro.log
+471b07edca515c999ee7f5e43e227b764190b5fe6b03130c1e4c10b90a0049dd  r5-repro/before.out
+200d83d76064aea0ab42a5eba60e495dc5a53b5ba4acae188b95a94a1597f8f1  r5-repro/before.result
+c7a15e07758d12ca45718a8843c4a3e81a326dd3c5c8881aab4c47454c1ae46d  r5-repro/exits.txt
+01897efe9613b71e51cd7252c12d979d3fed59b5c5e842394cb94c77d7fdfdea  r5-repro/tree.txt
+7706a60b604ed8e21d04dbb4adc8bc309e27f85cc631c39536c0e045ef619266  r5-after/after.out
+6ceb41bd9ff4de045be2066fd6c011b9f8fe78d5b02b9a8aa76ecf887f6c7fd3  r5-after/after.result
+5acb194f66ba178676f86fde7f222ca7363ebad4620e4aaa94dc0a0d05ea8ec0  r5-after/exits.txt
+d728d579f446a7cb289ca394c29f4864c7c096a0e15a6d86a5a4baa9bf1fedf0  mutants-t006s11land-r5.py
+db99a627da5065fd6661f001e3e36087d96633ccf03a2dc477cdf52628918281  check.sh
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-b404f61d.log
+b224eee1e15af1b977675e4cea83c368ba795fbd4a9060528df3caf922e51ea7  check-b404f61d/exits.txt
+c7a0bcb17dd5241a1dbb2b254c0354df368df4aaa0047285c2c961a709803a57  check-b404f61d/format.out
+0c729e6d218319f5b6bf5d8159c531aa1c322f1b6014672a449625d1b36a3863  check-b404f61d/format.result
+4a83d28f4ba9b0b86d0e1e336b93b9ffe74bec310fffa55c82194dac3c974f6f  check-b404f61d/head.txt
+1744ccc346fbe544653668cf304265951b02aadba95bf9757db301ba584e59a5  check-b404f61d/mutants.log
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-b404f61d/mutants.out
+0e65259ea9236dd3b0b43818436c3e7f623dc883821f22e229cb6aec49feb9e6  check-b404f61d/mutants.result
+a4be80670a49e40967d7663defa16bbef3d09cd6a5dbd3e7d61ae68cbaf7a2e4  check-b404f61d/mypy.out
+fffcbf2b0a59782d19888dcf9ff29bdc38dd18e9b873264e68797182aca6fad4  check-b404f61d/mypy.result
+82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18  check-b404f61d/ruff.out
+66a2af3097570e0fb4a41292f30b44a83e8a00031eddeeb35e137d9fb9e0cf48  check-b404f61d/ruff.result
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-b404f61d/status-after.txt
+7e978e0fcbfff2ddaf91c6a4256dcd75f19012b8dc4e10d336b633f7ae5d048a  check-b404f61d/tests.out
+b09ce7aa2eec85b1b67bf4ca530a45739adf26d6dc40c7c86b7d5120874a8d86  check-b404f61d/tests.result
+750487323ed50137cea66f95dd6f662ad878bcbe8cf5b31938ad1ac9fa7f63ff  ../queue-s9/11-sk-s11-r5.sh.done
+5339db21f30c7822a248caf8957c77c65ebcabd80f83187c63105fa54da9e670  ../queue-s9/11-sk-s11-r5.log
+```
