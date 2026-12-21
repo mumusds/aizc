@@ -569,12 +569,14 @@ def test_what_wraps_code_in_a_cell_classed_code_is_no_column(page: str) -> None:
     assert [(b["type"], b["text"]) for b in blocks(f"<article>{page}</article>")] == [("code", "42")]
 
 
+@pytest.mark.parametrize("gutter", ['<td class="gutter"><pre class="lineno">1</pre></td>', ""])
 @pytest.mark.parametrize("pre", ['<pre class="line-numbers">{}</pre>', "<pre>{}</pre>"])
-def test_highlighted_tables_with_a_pre_are_no_paragraphs_that_pick_the_body(pre: str) -> None:
+def test_highlighted_tables_with_a_pre_are_no_paragraphs_that_pick_the_body(pre: str, gutter: str) -> None:
     """T046 review round 5 F02: a highlighter's <pre> in its cell classed code is none of the page's paragraphs either
     (as one step 0 puts in a cell with none, round 1 F02): with no article or main, the first example is not the body,
-    and the heading, the text and every example are read."""
-    table = '<table><tr><td class="gutter"><pre class="lineno">1</pre></td><td class="code"><div class="highlight">{}'
+    and the heading, the text and every example are read. With no gutter cell too (line numbers turned off): its cell
+    classed code tells it, not a column taken out (round 8 F02's; round 8's mutation check)."""
+    table = f'<table><tr>{gutter}<td class="code"><div class="highlight">{{}}'
     table = table.format(pre) + "</div></td></tr></table>"
     page = f"<h1>示例</h1>{table.format('a = 1')}<p>再</p>{table.format('b = 2')}"
     found = [(b["type"], b["text"]) for b in blocks(page)]
