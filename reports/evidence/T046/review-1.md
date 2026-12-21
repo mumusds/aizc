@@ -873,3 +873,38 @@ d969a953f8edf0c40420262c3684c9f25c468bd8ac05d4691d8cb2a9c14b4522  r8-survivor/t0
 b7ae5b30573f5bb8c074b12244118be9f77941023c3174c7186d1a97b7145c0d  ../queue-s9/11-sd9-t046-r8s.sh.done
 279151820ca5ec583adb6cde407c2f713aeb0d8de35f60f1a5092614764bdc3b  ../queue-s9/11-sd9-t046-r8s.log
 ```
+
+## 收口复核（2026-12-21）：不通过，BLOCKED
+
+`reports/runtime/t046-land/review-closing.sh 816b69dc`，只审第 8 轮之后的修复差异 `206c7eb9..816b69dc`（`c30bf72f`、`aa2c796a`、`3ac40456` 与第 8 轮记录），模型 gpt-6.3-astra（推理 xhigh，取自 codex.log）。原始结果在 `reports/runtime/t046-land/review-closing/`。结论 changes_requested：3 高 1 中 1 低，1 条跟进。按审核规则第 6 条，收口复核仍有高、中级问题：不合并，T046 记为 BLOCKED（`.ai/state.json` 的 blockers），转做别的任务。
+
+五条都成立。前四条是第 8 轮修复带来的回归，都用锁定依赖里真实的 BeautifulSoup 在修复以前（`206c7eb9`）与以后（`816b69dc`）的代码上复现过（`reports/runtime/t046-land/closing-verify/`）：
+
+| 编号 | 级别 | 问题 | 本机复现（修复以前 → 以后） |
+|---|---|---|---|
+| C-F01 | 高 | `_numbers` 把清洗要删的判断传给 `_strings`，没有区分是不是已经在 `<pre>` 里。`<pre>` 里隐藏的文字（ADR-056 第 3 条在 `<pre>` 里照留）不算以后，只剩数字的 `<pre>` 被当成行号列，由下一个代码块取出 | `<pre class="line-numbers"><span aria-hidden="true">x = </span>42</pre><pre>next</pre>`：代码 `x = 42`、`next` → 只剩 `next` |
+| C-F02 | 高 | 单元格里只要有段落，第 0 步做的 `<pre>` 就按整个单元格的字数计（`written`），不是按原来那些段落计 | `<div><p>正文</p></div><aside><table><tr><td class="code">404<p>注</p></td><td>没有</td></tr></table></aside>`：正文 → 只剩侧栏的表格 |
+| C-F03 | 高 | `_code_score` 在知道有没有代码以前就计整个容器，归一化以后没有代码的空 `<pre>` 也登记了字数 | `<article><p>正文</p></article><aside><pre>SQL<code></code><code></code></pre></aside>`：正文 → 什么也没有 |
+| C-F04 | 中 | 没有 `<pre>` 的单元格里，`_code_score` 把 MathML 的全部字符串都计上，没有照清洗读公式的规则（ADR-057 第 4 条），显示的文字与 TeX 注释各计一次 | 正文 `<div><p>正文很长</p></div>`，侧栏数据表两格，一格 `td.code` 里只有那个公式：正文 → 只剩侧栏的表格（Codex 的原例只有一格，那是布局表，两边都读到正文；改成两格的数据表才复现） |
+| C-F05 | 低 | ADR-068 第 1 条新加了“没有 `<pre>`、有段落的数据单元格也计”，代价里仍说没有 `<pre>` 的 `code` 单元格不帮表格成为正文；`extract.py` 的模块说明也只列了原有 `<pre>` 的例外 | 文档前后矛盾 |
+
+**跟进项**（与第 4–8 轮的同一件事）：页面的标题、`meta`、`base` 的查找也会读到代码容器里的同名元素。
+
+**判断与建议。** 第 1–8 轮的高、中级意见依次是 6、4、7、6、7、6、6、6，收口复核又有 4 条，几乎都出在同一处：第 0 步改写代码容器以后，正文的计分要让第 0 步做的 `<pre>` 照页面原来的容器那样计（`written`、`cells`、`pres`），每补一种情形就带出相邻的情形。按审核规则第 5 条，这说明写法本身有问题。建议换一种写法重做一次（换后从第 1 轮开始）：先在第 0 步改写以前的页面上按落地抽取器的规则选出正文，再在选出的部分里做第 0 步；这样第 0 步不再影响选正文，`written`、`cells`、`pres` 这一套都可以去掉。另一个办法是对上面四条开修复单元（至多 3 轮加收口复核），但照以往的收敛情况，很可能又带出相邻的情形。
+
+**审核没有核对的。** Codex 的环境没有 BeautifulSoup，用标准库 `HTMLParser` 搭了简化的节点树对照；上面四条都已在本机用真实的依赖复核。`reports/runtime` 在它的读取范围之外。
+
+原始结果的 SHA-256（`reports/runtime/t046-land/closing-hashes.txt`）：
+
+```
+b7c58ce47ad50e509bbc95f88c28c7f5fea0ddb07d139d26c6063f7f57208374  review-closing/codex.log
+36c01b8b9d56127d503946c7011389c8aee8fe507af39caa3da3e916a48b6615  review-closing/meta.txt
+69bacc3c48ab317a425ce0338f6f8ae0d61896a030a0a156c3cd6c35762d5da0  review-closing/prompt.md
+f145adb3fca18fe19ec329ce46f7417b6bcceaedacdc3466c57ec483a6db8dc6  review-closing/review.json
+1b0864637af191e0c6b4493345fe94f339b20980f675e106ffd74f82f3942d93  review-closing.out
+b258c1771ba6ece593700e53f15e11fa280bb4eac2f807a12856699bc459d389  review-closing.sh
+6a09d84bd05252af10b1fecd9098b9e503d91520d1e3a036b52e7adbf4b4f1e9  closing-verify/probe.out
+a419f3973e571766d08a599a8ff525641e9a5fc53e4b2fee75f7e0857563b585  closing-verify/probe.py
+9aa862c3898be417a5ff40e78a95e4be0679cbde6b1c6da7745980f4445608ce  closing-verify/probe2.out
+10b6a7903464ad11b28b4e5be97389c8676cb8944a61e66707f38a2b61f9caf0  closing-verify/probe2.py
+```
