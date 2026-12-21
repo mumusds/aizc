@@ -73,15 +73,17 @@ def _shown(container: Tag) -> Iterator[Tag]:
 def _strings(tag: Tag, *, skip: str = "", dropped: Callable[[Tag], bool] | None = None) -> Iterator[str]:
     """`tag`'s text as written, in order: its strings, a <br> a line break; not what no page shows (SILENT), comments,
     CDATA or declarations; nor what is in an element named `skip` in it (an item's items), nor in one `dropped` says
-    cleaning drops."""
-    stack: list[PageElement] = list(reversed(tag.contents))
+    cleaning drops, but in a <pre>, `tag` too: cleaning keeps all there but what no page shows, and it is code (T046
+    closing check C-F01: a hidden element's text in a <pre> of a number did not count, and the <pre> was taken for a
+    column and taken out)."""
+    stack: list[tuple[PageElement, bool]] = [(node, tag.name != "pre") for node in reversed(tag.contents)]
     while stack:
-        node = stack.pop()
+        node, cleaned = stack.pop()
         if isinstance(node, Tag):
             if node.name == "br":
                 yield "\n"
-            elif node.name not in SILENT and node.name != skip and (dropped is None or not dropped(node)):
-                stack.extend(reversed(node.contents))
+            elif node.name not in SILENT and node.name != skip and not (cleaned and dropped and dropped(node)):
+                stack.extend((child, cleaned and node.name != "pre") for child in reversed(node.contents))
         elif isinstance(node, NavigableString) and not isinstance(node, PreformattedString):
             yield str(node)
 
@@ -119,7 +121,8 @@ def _holds_code(tag: Tag) -> bool:
 def _numbers(tag: Tag, dropped: Callable[[Tag], bool]) -> bool:
     """Whether `tag` is a line-number column by what it says: decoration (a DECOR class) that says nothing but numbers
     once cleaned (nothing in what cleaning drops, `dropped`, counts: review round 8 F04, a hidden formula's or a
-    hidden element's letter kept a gutter from being a column, and the gutter's code took the code beside it), does
+    hidden element's letter kept a gutter from being a column, and the gutter's code took the code beside it; but in
+    a <pre>, where cleaning keeps it as code: closing check C-F01, _strings), does
     not say it is code (_coded) and holds none (_holds_code); read no further than that. What it shows besides its
     text is plan's to tell (an image, a rule, a formula)."""
     return (
@@ -158,11 +161,9 @@ def _says(container: Tag) -> bool:
     an empty line was no code, yet took the code beside it), a string that is not all whitespace (none in what no page
     shows, SILENT, nor in its decorations)."""
     out = {id(tag) for tag in decorations(container)}
-    codes = [tag for tag in container.find_all("code", recursive=False) if id(tag) not in out]
-    lined, items = _lines_and_items(container, out)
-    read = codes if len(codes) > 1 else lined or items or [container]
-    skip = "li" if read is items else ""  # an item's own text, as _item reads it: each string once
-    stack: list[PageElement] = [child for tag in reversed(read) for child in reversed(tag.contents)]
+    roots, items = read(container, out)
+    skip = "li" if items else ""  # an item's own text, as _item reads it: each string once
+    stack: list[PageElement] = [child for tag in reversed(roots) for child in reversed(tag.contents)]
     while stack:
         node = stack.pop()
         if isinstance(node, Tag):
@@ -338,6 +339,17 @@ def _lines_and_items(container: Tag, out: Container[int] = ()) -> tuple[list[Tag
     return lined, items
 
 
+def read(container: Tag, out: Container[int] = ()) -> tuple[list[Tag], bool]:
+    """What of `container` is its code (section 3.3), none in an element `out` names (its decorations, for _says;
+    none once they are taken out): the <code>s right in it when there are several (WeChat), else its outermost
+    elements a LINES class names, else its <li>s (`items`: each its own text, _item), else itself."""
+    codes = [tag for tag in container.find_all("code", recursive=False) if id(tag) not in out]
+    lined, items = _lines_and_items(container, out)
+    if len(codes) > 1:
+        return codes, False
+    return (lined, False) if lined else (items, True) if items else ([container], False)
+
+
 def _item(tag: Tag) -> str:
     """An item's line: its text as written but for the items in it, each a line of its own (review round 7 F06: each
     item's text, those in it too, was read again for every item around it, the code many times the page's length;
@@ -350,15 +362,7 @@ def text(container: Tag) -> str:
     when there are several (WeChat), else for each outermost element a LINES class names, else for each <li>, its own
     text (_item), else its text as written; then no-break spaces as spaces, any line ending as a line feed, no blank
     lines before the code and no space after it. Indentation and blank lines within are kept."""
-    codes = container.find_all("code", recursive=False)
-    lined, items = _lines_and_items(container)
-    if len(codes) > 1:
-        lines = [_line(tag) for tag in codes]
-    elif lined:
-        lines = [_line(tag) for tag in lined]
-    elif items:
-        lines = [_item(tag) for tag in items]
-    else:
-        lines = [_line(container)]
+    roots, items = read(container)
+    lines = [_item(tag) if items else _line(tag) for tag in roots]
     code = "\n".join(lines).replace("\xa0", " ").replace("\r\n", "\n").replace("\r", "\n")
     return code.lstrip("\n").rstrip()  # linear (review round 1 F06); str.rstrip's whitespace is a pattern's \s

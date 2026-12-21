@@ -12,7 +12,10 @@ Deterministic, no model; run in the parsing child (child.py). In order:
    reads into; one with no code to an empty <pre>, no block, that parts the text around it as the page's did (a cell
    with no code is left empty); a <pre> of line numbers in a highlighter's gutter goes. A <pre> put in a cell classed
    `code` is none of the page's paragraphs (step 3), but one in the place of the page's own <pre> in a table of data,
-   which is one as the page's was (T046 review round 6 F01; round 7 F03: one made for a cell of text took the body).
+   which is one as the page's was (T046 review round 6 F01; round 7 F03: one made for a cell of text took the body);
+   the paragraphs of a cell of code (a <p>, an <li>) weigh in a table of data what they did on the page (round 8 F01,
+   closing check C-F02). Each <pre> step 0 makes weighs for the body what the page's container did, of what step 0
+   reads of it as code (closing check C-F03): no link's text, a formula in a cell once as step 3 reads it (C-F04).
 1. The tree as a browser builds it where html.parser does not: an element a browser closes when the next of its kind
    starts (`<p>a<p>b`, `<li>a<li>b`, a <dt> or <dd> in another, a cell in a cell, a row in a row or a cell; a group of
    rows, a caption or columns in a group, a row or a cell) is moved out of the one it was parsed into, with what follows
@@ -523,36 +526,59 @@ def _score(tag: Tag, read: dict[int, int], written: Mapping[int, int] | None = N
     return count
 
 
-def _code_score(container: Tag) -> int:
-    """What the page's code container, its decoration out, counted for the body (step 3, _score): the characters of
+# by step 0's <pre> in a cell of code: each element the cell's paragraphs weighed on the page, by how much, and the one
+# it stands for (_code_score)
+Held = Mapping[int, list[tuple[Tag, float, Tag]]]
+
+
+def _code_score(container: Tag) -> tuple[int, list[tuple[Tag, float, Tag]]]:
+    """What the page's code container, its decoration out, counted for the body (step 3, _score), of what step 0 reads
+    of it as its code (code_blocks.read; T046 closing check C-F03: text it leaves out, beside a WeChat snippet's
+    <code>s, counted for an empty <pre>, and an aside with nothing to read outweighed the article): the characters of
     its text outside links, whitespace not counted, nothing in what holds none of a page's content (SILENT) nor in a
-    comment; in a cell (no <pre>), nothing in what step 2 drops either, as it dropped it there (T046 review round 8
-    F03)."""
+    comment; in a cell (no <pre>), nothing in what step 2 drops either (review round 8 F03), and a formula its text as
+    step 3 reads it, once (_formula; closing check C-F04: the text its MathML shows and its TeX each counted, and a
+    cell of code outweighed the page's paragraphs). And, in a cell, what each of its paragraphs (a <p> or an <li>; none
+    in a link, a formula or what step 2 drops) gave the elements step 3 weighs (_found), counted the same way: its
+    parent its count, its parent's parent half of it; one in the cell stands for the cell, as step 0 takes it out
+    (closing check C-F02: the cell, a paragraph in it, weighed all of its text, and outweighed the page's paragraphs).
+    One walk: each element's count is the sum of its children's."""
     cell = container.name != "pre"
-    count = 0
-    stack: list[PageElement] = list(container.contents)
+    kept = {id(tag) for tag in code_blocks.read(container)[0]}
+    given: list[tuple[Tag, float, Tag]] = []
+    total = 0
+    counts: list[int] = []  # what each element under way counted so far, the innermost last
+    stack: list[tuple[PageElement, bool] | Tag] = [(container, False)]  # a Tag alone: its walk is done
     while stack:
-        node = stack.pop()
-        if isinstance(node, Tag):
-            if node.name not in SILENT and not _is_link(node) and not (cell and _why_dropped(node) is not None):
-                stack.extend(node.contents)
-        elif isinstance(node, NavigableString) and not isinstance(node, PreformattedString):
-            count += len(ANY_SPACE.sub("", node))
-    return count
-
-
-def _holds_paragraph(cell: Tag) -> bool:
-    """Whether a cell of code with no <pre> holds a paragraph step 3 counted (a <p> or an <li>), none in what step 2
-    drops (what no page shows, SILENT, is in DROPPED) nor in a formula (T046 review round 8 F01)."""
-    stack = [child for child in cell.contents if isinstance(child, Tag)]
-    while stack:
-        tag = stack.pop()
-        if tag.name == "math" or _why_dropped(tag) is not None:
+        item = stack.pop()
+        if isinstance(item, Tag):
+            count = counts.pop()
+            if counts:
+                counts[-1] += count
+            else:
+                total = count
+            if cell and item.name in ("p", "li"):
+                parent = item.parent
+                for tag, share in ((parent, 1.0), (parent.parent if parent is not None else None, 0.5)):
+                    if isinstance(tag, Tag):
+                        given.append((tag, share * count, tag if tag is container.parent else container))
             continue
-        if tag.name in ("p", "li"):
-            return True
-        stack.extend(child for child in tag.contents if isinstance(child, Tag))
-    return False
+        node, inside = item
+        if isinstance(node, Tag):
+            if node is not container and (
+                node.name in SILENT or _is_link(node) or (cell and _why_dropped(node) is not None)
+            ):
+                continue
+            inside = inside or id(node) in kept
+            if cell and node.name == "math":
+                counts[-1] += len(ANY_SPACE.sub("", _formula(node)[0])) if inside else 0
+                continue
+            counts.append(0)
+            stack.append(node)
+            stack.extend((child, inside) for child in reversed(node.contents))
+        elif isinstance(node, NavigableString) and not isinstance(node, PreformattedString) and inside:
+            counts[-1] += len(ANY_SPACE.sub("", node))
+    return total, given
 
 
 def _root(
@@ -561,6 +587,7 @@ def _root(
     made: Container[int] = (),
     pres: Container[int] = (),
     written: Mapping[int, int] | None = None,
+    held: Held | None = None,
 ) -> Tag:
     """Step 3 (see the module's docstring): the part found, read whole from outside the outermost list, table,
     paragraph, quote, code or heading it is in, through any wrapper (an article in a quote, a main that is a <pre>, a
@@ -570,7 +597,7 @@ def _root(
     a formula, read whole from its block as any formula is (ADR-057; landing review R1 F02)."""
     whole = soup  # the whole page, outside its <body> too, as its candidates are found in it (a browser moves what
     # follows </body> into the body)
-    found = _found(soup, whole, made, data, pres, written)
+    found = _found(soup, whole, made, data, pres, written, held)
     if _flows(found) and found.name != "math" and found.get("role") == "main" and found.find_parent("pre") is None:
         return found
     outer: Tag | None = None
@@ -592,15 +619,17 @@ def _found(
     data: Container[int] = (),
     pres: Container[int] = (),
     written: Mapping[int, int] | None = None,
+    held: Held | None = None,
 ) -> Tag:
     """The part of the page with the most of its text (step 3); `made`: <pre>s step 0 put in cells classed code, none
     of the page's paragraphs where their table lays out the page (review round 1 F02 and round 5 F02: a cell of code
     would be the body, and the rest of the page lost); those in the place of the page's <pre> (`pres`) in a table of
     data (`data`) are, as the page's was: the table is read whole from outside it (_part; review round 6 F01: else a
-    note beside the table was the body); one made for a cell of text is not, as its text was not (round 7 F03: a code
-    cell of a table of data outweighed the page's paragraphs, and the body was the table alone), unless the cell held
-    a paragraph (round 8 F01: its <p> or <li> no longer counted, and the body was a note beside the table). Each
-    <pre> step 0 made counts what the page's container did (`written`, _score)."""
+    note beside the table was the body); one made for a cell is not, as its text was not (round 7 F03: a code cell of
+    a table of data outweighed the page's paragraphs, and the body was the table alone), but the paragraphs the cell
+    held (a <p>, an <li>) weigh in a table of data what they did on the page, where they were (`held`, _code_score:
+    the <pre> made in their place; round 8 F01: they no longer counted, and the body was a note beside the table;
+    closing check C-F02). Each <pre> step 0 made counts what the page's container did (`written`, _score)."""
     read: dict[int, int] = {}
     half = _score(whole, read, written) / 2
     if not half:
@@ -625,7 +654,14 @@ def _found(
         table = tag.find_parent("table") if id(tag) in pres else None
         return id(tag) not in made or (table is not None and id(table) in data)
 
-    for paragraph in (tag for tag in found(["p", "pre", "li"]) if counted(tag)):
+    for paragraph in found(["p", "pre", "li"]):
+        given = held.get(id(paragraph), []) if held is not None else []
+        table = paragraph.find_parent("table") if given else None
+        for weighed, amount, stands in given if table is not None and id(table) in data else ():
+            # as the page had them, an element step 0 took out of the cell standing for it
+            scores[id(weighed)] = (scores.get(id(weighed), (0.0, stands))[0] + amount, stands)
+        if not counted(paragraph):
+            continue
         score = _score(paragraph, read, written)
         for parent, share in ((paragraph.parent, 1.0), (paragraph.parent.parent if paragraph.parent else None, 0.5)):
             if isinstance(parent, Tag):  # the page itself too: with no <body>, what is at its top is in it
@@ -809,9 +845,11 @@ class _Cleaner:
         self.kept: list[PageElement] = []  # what they replaced or code first took out, kept so that no id is reused
         self.codes: dict[int, tuple[str, str | None, Tag]] = {}  # by step 0's <pre>: its code, language, origin
         self.cells: set[int] = set()  # step 0's <pre>s in cells classed code (a highlighter's too): no paragraphs,
-        self.pres: set[int] = set()  # but those in the place of the page's <pre>, or a cell's paragraphs, in a table of
-        # data (_found); what each step 0's <pre> counts for the body: what the page's container did (_code_score)
+        self.pres: set[int] = set()  # but those in the place of the page's <pre> in a table of data (_found); what
+        # each step 0's <pre> counts for the body: what the page's container did (_code_score); what the paragraphs
+        # of a cell of code weighed (_code_score, _found)
         self.written: dict[int, int] = {}
+        self.held: dict[int, list[tuple[Tag, float, Tag]]] = {}
         # each table of data's rows, what is in no cell, how many rows its cells span
         self.data: dict[int, tuple[list[list[Tag]], list[PageElement], dict[int, int]]] = {}
         self.unread: set[int] = set()  # what a table of data reads as text (a cell, its caption) or leaves out
@@ -916,8 +954,7 @@ class _Cleaner:
             language = code_blocks.language(container)
             for tag in [*code_blocks.decorations(container), *claimed]:
                 self.cut(tag)  # a column two codes take is taken out once (extract leaves one taken out as it is)
-            written = _code_score(container)  # its decoration out (no content): before a cell's contents are cut
-            paragraphs = container.name != "pre" and _holds_paragraph(container)
+            written, given = _code_score(container)  # its decoration out (no content): before a cell's contents are cut
             text = code_blocks.text(container)
             for child in [] if container.name == "pre" else list(container.contents):
                 self.cut(child)  # a cell keeps its place in its table; the code is in it
@@ -932,9 +969,11 @@ class _Cleaner:
                 or any(tag.name in ("td", "th") for tag in claimed)  # its gutter cell taken out (review round 8 F02)
             ):
                 self.cells.add(id(made))  # a highlighter's <pre> in its cell too (review round 5 F02)
-                if container.name == "pre" or paragraphs:  # a cell's <p> or <li> was a paragraph (round 8 F01)
+                if container.name == "pre":
                     self.pres.add(id(made))
             self.written[id(made)] = written
+            if given:
+                self.held[id(made)] = given  # a cell's <p>s and <li>s (round 8 F01)
             if container.name == "pre":
                 # with the page's attributes: one it hides or marks as advertising is dropped (review round 1 F01)
                 made.attrs = dict(container.attrs)  # the page's is kept unchanged, taken out (self.kept)
@@ -1411,7 +1450,7 @@ def extract(html: str, url: str, xhtml: bool = False) -> dict[str, Any]:
     cleaner.drop()
     cleaner.formulas()
     cleaner.tables()
-    root = _root(soup, cleaner.data, cleaner.cells, cleaner.pres, cleaner.written)
+    root = _root(soup, cleaner.data, cleaner.cells, cleaner.pres, cleaner.written, cleaner.held)
     cleaner.bounded(root)
     # the body the page names its main, an inline element in a list (around its items, or loose in it) with nothing
     # but inline elements between: read as the list's own, its items and what is not in one as the list reads them,

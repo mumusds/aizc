@@ -1044,3 +1044,108 @@ def test_a_container_of_codes_takes_a_column_only_with_code_in_them(pre: str, fo
     codes with code take them out, an empty line or item beside them is no reason not to."""
     page = f'<article><p>前</p><pre class="line-numbers">42</pre>{pre}<p>后</p></article>'
     assert kinds(page) == [("paragraph", "前"), *found, ("paragraph", "后")]
+
+
+@pytest.mark.parametrize(
+    ("page", "found"),
+    [
+        ('<pre class="line-numbers"><span aria-hidden="true">x = </span>42</pre><pre>next</pre>', ["x = 42", "next"]),
+        ('<div class="gutter"><pre><span aria-hidden="true">x</span>1</pre></div><pre>42</pre>', ["x1", "42"]),
+        ('<div class="gutter"><span aria-hidden="true">x</span>1</div><pre>42</pre>', ["42"]),
+    ],
+)
+def test_a_hidden_element_s_text_in_a_pre_is_code_whether_it_is_a_column(page: str, found: list[str]) -> None:
+    """T046 closing check C-F01: what is hidden in a <pre> is code (step 2 keeps it there, ADR-056 point 3), so it
+    counts in whether the <pre>, or a column around it, says nothing but numbers: the <pre> of `x = 42` is code, not a
+    column the next code takes out, and a gutter whose <pre> says `x1` is none. One hidden outside a <pre> still does
+    not count (review round 8 F04)."""
+    assert [code["code"] for code in codes(f"<article><p>例</p>{page}</article>")] == found
+
+
+@pytest.mark.parametrize(
+    ("body", "cell", "found"),
+    [
+        ("正文", "404<p>注</p>", [("paragraph", "正文")]),
+        ("正文正文", "<div><p>注注注</p></div><div><p>注注注</p></div>", [("paragraph", "正文正文")]),
+        ("正文", "<div><p>注注注</p></div>", [("table", "注注注\t没有")]),
+        ("正文正文", "<div><p>注注</p></div>" * 5, [("table", "注" * 10 + "\t没有")]),
+    ],
+)
+def test_a_cell_of_code_s_paragraphs_weigh_for_the_body_what_they_did_on_the_page(
+    body: str, cell: str, found: list[tuple[str, str]]
+) -> None:
+    """T046 closing check C-F02: the paragraphs of a cell of code in a table of data weigh what they did on the page,
+    each its parent and half of it its parent's parent, not the cell's whole text (`404注` outweighed the body's
+    `正文`), nor all of them on the cell (two <div>s of three characters each weighed the cell six). One in the cell
+    still stands for it: where it outweighs the body, the table is read, from outside it, as a cell of text's is; and
+    the cell weighs half of what each of its children's paragraphs did (five <div>s of two outweigh the body's four)."""
+    page = f'<div><p>{body}</p></div><aside><table><tr><td class="code">{cell}</td><td>没有</td></tr></table></aside>'
+    assert kinds(page) == found
+    assert [kind for kind, _ in kinds(page.replace('<td class="code">', "<td>"))] == [kind for kind, _ in found]
+
+
+@pytest.mark.parametrize(
+    "pre",
+    [
+        "<pre>SQL<code></code><code></code></pre>",
+        '<pre>SQL<span class="line"></span></pre>',
+        "<pre>SQL<ol><li></li></ol></pre>",
+        '<table><tr><td class="code"><p><math><mi>abcdef</mi></math></p><code>a</code><code>b</code></td>'
+        "<td>x</td></tr></table>",
+    ],
+)
+def test_what_step_0_leaves_out_of_code_weighs_nothing_for_the_body(pre: str) -> None:
+    """T046 closing check C-F03: a container weighs for the body only the text step 0 reads of it as code: its
+    <code>s (WeChat), its lines or its items, else all of it. Text beside them weighed for an empty <pre>, and an aside
+    with nothing to read outweighed the article: nothing was read. In a cell, a paragraph and a formula beside its
+    <code>s weigh nothing either (the cell was the body, its table read and not the article). What it reads still
+    weighs."""
+    assert kinds(f"<article><p>正文</p></article><aside>{pre}</aside>") == [("paragraph", "正文")]
+    kept = "<pre>S<code>xyz</code><code>uvw</code></pre>"
+    assert kinds(f"<article><p>正文</p></article><aside>{kept}</aside>") == [("code", "xyz\nuvw")]
+
+
+@pytest.mark.parametrize("first", [True, False])
+@pytest.mark.parametrize("td", ['<td class="code">', "<td>"])
+def test_a_cell_of_code_s_paragraphs_weigh_where_they_were_on_the_page(first: bool, td: str) -> None:
+    """T046 closing check C-F02: a cell of code's paragraphs weigh where they were on the page, so that between parts
+    weighing alike the first in the page is the body, as with a cell of text: the table's, whole page read, when the
+    table comes first; the paragraph after it alone when it comes first."""
+    table = f"<table><tr>{td}<div><p>注注注</p></div></td><td>没有</td></tr></table>"
+    note = "<div><p>正文正</p></div>"
+    found = [("table", "注注注\t没有"), ("paragraph", "正文正")] if first else [("paragraph", "正文正")]
+    assert kinds(table + note if first else note + table) == found
+
+
+def test_a_cell_of_code_s_paragraphs_weigh_nothing_in_a_table_that_lays_out_the_page() -> None:
+    """T046 closing check C-F02: a cell of code's paragraphs weigh as they did on the page in a table of data only; in
+    one that lays out the page they weigh nothing, as its code does (review round 1 F02: else the cell is the body,
+    its code alone read); a cell of text's paragraph there is the body."""
+    page = '<div><p>正文</p></div><aside><table><tr><td class="code"><p>注注注</p></td></tr></table></aside>'
+    assert kinds(page) == [("paragraph", "正文")]
+    assert kinds(page.replace('<td class="code">', "<td>")) == [("paragraph", "注注注")]
+
+
+FORMULA = '<math><semantics><mi>{0}</mi><annotation encoding="application/x-tex">{0}</annotation></semantics></math>'
+
+
+@pytest.mark.parametrize(
+    ("body", "cell", "found"),
+    [
+        ("<div><p>正文很长</p></div>", "<p>" + FORMULA.format("abc") + "</p>", [("paragraph", "正文很长")]),
+        (
+            "<article><div><p>正文一二</p></div><div><p>正文三四</p></div></article><div><p>旁注旁注旁注</p></div>",
+            FORMULA.format("a"),
+            [("paragraph", "正文一二"), ("paragraph", "正文三四")],
+        ),
+    ],
+)
+def test_a_formula_in_a_cell_of_code_weighs_once_as_step_3_reads_it(
+    body: str, cell: str, found: list[tuple[str, str]]
+) -> None:
+    """T046 closing check C-F04: a formula in a cell of code (no <pre>) weighs its text as step 3 reads a formula, once
+    (its TeX when the page gives it, ADR-057 point 4), not the text its MathML shows and its TeX each: as a paragraph
+    of a table of data, the cell outweighed the body's `正文很长`; in the page as a whole, the article fell short of
+    half of its text, and the note beside it was the body."""
+    page = f'{body}<aside><table><tr><td class="code">{cell}</td><td>x</td></tr></table></aside>'
+    assert kinds(page) == found
