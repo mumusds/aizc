@@ -906,3 +906,33 @@ cb9e7fa5ebf11017fcf2d0f5dee8188a56a2af3aedc2dc8cd7c2d15492555fa1  check-46dc8901
 f438a80d1e935f45cceb87a9b47244631b530116d7ade3cb97be4d03d28133a6  ../queue-s9/11-sm-s9-r8.sh.done
 0c89a4dba75ca43a34e5f3e86d90a36e1f6f37365eb38a89a72b89667cd95e30  ../queue-s9/11-sm-s9-r8.log
 ```
+
+## 落地分支的收口复核（2026-12-21）
+
+`reports/runtime/t006s9-land/review-closing.sh e410b9e8`：
+- 只审修复差异 `ab201f53..e410b9e8`，即第 8 轮的修复与第 8 轮记录；
+- 模型 gpt-6.3-astra，推理 xhigh，取自 codex.log；
+- 原始结果在 `reports/runtime/t006s9-land/review-closing/`，从工作树里的 `codex-review-20261221T151105Z-rclosing.ggAiKJ/` 原样复制。
+
+结论 pass：0 高 0 中 0 低。Codex 的原话：“第 8 轮修复符合 ADR-070，计时、锁顺序及并发测试断言正确，未发现新增高、中级缺陷。”**第九片移植的审核到此通过。**
+
+**跟进项**：2 条，都是已有的问题，已在第 7、8 轮记过，不在第九片里改：
+- `fetching._leased` 只设 `lock_timeout`；
+- `structuring` 的写回等资源以前持有自己任务的行。
+
+**审核没有核对的**：
+- Codex 按只读限制没有跑用例、数据库与受控站点；
+- `reports/runtime` 在它的读取范围之外。
+
+上面第 8 轮的检查在本机跑过（`check-46dc8901/`）。落地前的全量门禁要在第十、十一片移到本分支以后，对合在一起的分支再跑一次，包括全部 114 个变异体。
+
+原始结果的 SHA-256（`reports/runtime/t006s9-land/closing-hashes.txt`）：
+
+```
+079aed2e774b1cfa8025082589736af1b4e51fde4645bff98ed9aa0f181342f9  review-closing/codex.log
+17c21a10ef77d308b0845cbb381696db1a7f8aef8a36dc6ded8d66c02ca53117  review-closing/meta.txt
+389bef7805caaa8e3927915945b6360fbf4562bcda3e0ec204142613dff950bf  review-closing/prompt.md
+63016ab4dde6c8006fa1d770e2ef2e9c20c2ce228e80d31a8379b0433ef8fe12  review-closing/review.json
+6a45e558fea4898bb6b40efba544d8f9646512017019791ba56eeb3d23f4a8fe  review-closing.sh
+977999e7ce9647c95596b96ef9336da04b8807c4fc04045c5729c513b77c4211  review-closing.out
+```
