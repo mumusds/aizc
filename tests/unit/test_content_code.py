@@ -1290,18 +1290,102 @@ def test_a_gutter_s_copy_button_does_not_keep_it_from_being_a_column(decoration:
 
 
 @pytest.mark.parametrize(
-    "gutter",
+    ("gutter", "code"),
     [
-        '<span aria-hidden="true">x</span><span class="line">1</span>',
-        '<span aria-hidden="true">x</span><code>1</code><code>2</code>',
-        '<span aria-hidden="true">x</span><ol><li>1</li></ol>',
+        ('<span aria-hidden="true">x</span><span class="line">1</span>', "42"),
+        ('<span aria-hidden="true">x</span><code>1</code><code>2</code>', "42"),
+        ('<span aria-hidden="true">x</span><ol><li>1</li></ol>', "42"),
+        ('<span class="copy"><span class="line">x</span></span>1', "42"),
+        ('<span aria-hidden="true">x</span><span class="line">1a</span>', "1a"),
     ],
 )
-def test_what_step_0_does_not_read_of_a_gutter_s_pre_does_not_keep_it_from_being_a_column(gutter: str) -> None:
+def test_what_step_0_does_not_read_of_a_gutter_s_pre_does_not_keep_it_from_being_a_column(
+    gutter: str, code: str
+) -> None:
     """T046 fix unit round 2 F02: in a gutter's <pre>, what a gutter says is what step 0 reads of the <pre> as code
     (its lines, its direct <code>s, its items): a hidden letter beside them, which step 0 leaves out, keeps it no less
     a column; the gutter is taken out, and the code beside it is `42`. Counted, the gutter was code, step 0 read its
-    lines alone, and their `1` took the code `42` as its column."""
+    lines alone, and their `1` took the code `42` as its column. Round 3 F05: its decoration out first, as step 0
+    takes it out: a line in a copy button is none, and the gutter says `1`; and what it reads is read: lines that say a
+    letter are code, the gutter is no column, and the line-number <pre> beside it, all numbers, is its column."""
     page = f'<div class="gutter"><pre>{gutter}</pre></div><pre class="line-numbers">42</pre>'
     page = f"<article><p>例</p>{page}</article>"
-    assert kinds(page) == [("paragraph", "例"), ("code", "42")]
+    assert kinds(page) == [("paragraph", "例"), ("code", code)]
+
+
+def test_a_pre_in_a_line_number_pre_is_its_code_for_the_column() -> None:
+    """T046 fix unit round 3 F01: a <pre> in a <pre> is the outer one's code (ADR-068 point 1), and what a line-number
+    <pre> says is what step 0 reads of the outer one: all its text, `x12`, a <pre>'s two <code>s in it not chosen
+    again. Read by them, it said `12`, was taken for a column, and the code after it took it out."""
+    page = '<article><pre class="line-numbers"><pre>x<code>1</code><code>2</code></pre></pre><pre>next</pre></article>'
+    assert kinds(page) == [("code", "x12"), ("code", "next")]
+
+
+def test_a_gutter_s_nested_items_and_pres_are_each_read_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """T046 fix unit round 3 F02: what a gutter says is read once, whatever its depth: its <pre>'s items each their
+    own text (as _item reads them), a <pre> in one its code, its items not chosen again. Each item was walked with the
+    items in it, then each of those again, and each <pre> chose its items again: a gutter of <pre>s and items 12 deep
+    said its one `1` 2048 times, 8 times at 4 deep."""
+    strings = code_blocks._strings
+    said = [0]
+
+    def counted(tag: Tag, **kwargs: Any) -> Iterator[str]:
+        for found in strings(tag, **kwargs):
+            said[0] += kwargs.get("dropped") is not None and found == "1"
+            yield found
+
+    monkeypatch.setattr(code_blocks, "_strings", counted)
+
+    def cost(depth: int) -> int:
+        said[0] = 0
+        gutter = "<pre><ol><li>" * depth + "1" + "</li></ol></pre>" * depth
+        page = f'<article><p>例</p><div class="gutter">{gutter}</div><pre class="line-numbers">42</pre></article>'
+        assert kinds(page) == [("paragraph", "例"), ("code", "42")]
+        return said[0]
+
+    assert cost(12) == cost(4)
+
+
+@pytest.mark.parametrize(
+    ("formula", "kind"),
+    [
+        (
+            '<math><mi>abc</mi><annotation encoding="application/x-tex">x<pre><span aria-hidden="true">def</span>'
+            "</pre></annotation></math>",
+            "table",
+        ),
+        (
+            '<math><mi>abc</mi><annotation encoding="application/x-tex">x<pre><script>def</script></pre></annotation>'
+            "</math>",
+            "paragraph",
+        ),
+        ('<math><mi>a</mi><mtext><pre><span aria-hidden="true">bcd</span></pre></mtext></math>', "table"),
+        (
+            '<math><mi>a</mi><mtext><pre><annotation encoding="application/x-tex"><span aria-hidden="true">bcd</span>'
+            "</annotation></pre></mtext></math>",
+            "table",
+        ),
+        ('<math><mtext class="line"><pre><span aria-hidden="true">abc</span></pre></mtext></math>', "table"),
+        (
+            '<math><mi>abc</mi><annotation encoding="application/x-tex"><span aria-hidden="true">zz</span>'
+            "</annotation></math>",
+            "table",
+        ),
+        (
+            '<math><mi>x</mi><annotation encoding="application/x-tex"><span aria-hidden="true">zz</span></annotation>'
+            '<annotation encoding="application/x-tex">defg</annotation></math>',
+            "table",
+        ),
+    ],
+)
+def test_a_formula_in_a_cell_of_code_weighs_what_step_2_keeps_of_it(formula: str, kind: str) -> None:
+    """T046 fix unit round 3 F03: in a cell of code, a formula weighs as step 3 reads it once step 2 has cleaned it,
+    and in a <pre>, step 2 keeps all but what holds none of a page's content: a hidden `def` in a <pre> in its TeX
+    weighs (`xdef`, 4), and the table outweighs `正文`, as with a plain cell; a script there does not (`x`, 1); a
+    hidden `bcd` in a <pre> in its MathML weighs too (`abcd`), in its TeX in a <pre> too (`bcd`), and in a <pre> in a
+    line step 0 reads in the formula (`abc`). Round 3 F04: a TeX step 2 leaves blank, the formula weighs its text as
+    shown (`abc`, 3: the table), or its next TeX (`defg`, 4: the table, not `x`)."""
+    page = f'<div><p>正文</p></div><aside><table><tr><td class="code"><p>{formula}</p></td>'
+    page += "<td>y</td></tr></table></aside>"
+    assert [found for found, _ in kinds(page)] == [kind]
+    assert [found for found, _ in kinds(page.replace('<td class="code">', "<td>"))] == [kind]

@@ -292,46 +292,48 @@ def _holds(tag: Tag, wanted: Callable[[Tag], bool]) -> bool:
     return False
 
 
-def _formula(math: Tag, *, cleaned: bool = False) -> tuple[str, str]:
+def _formula(math: Tag, *, cleaned: bool = False, in_pre: bool = False) -> tuple[str, str]:
     """A formula's text and its notation, in one walk of it: its own TeX (`tex`: its first annotation in
     application/x-tex that is not blank; not one in a formula in it, nor in an annotation), else its text as shown
     (`text`: its strings, annotations left out, whitespace collapsed). `cleaned`: as step 2 leaves it, nothing in what
     it drops (a formula not cleaned yet, read for the body: T046 fix unit round 1 F03, a hidden element's text or a
     hidden TeX in a cell of code counted, and the cell outweighed the page's paragraphs), in its TeX too (round 2 F01:
-    a hidden element's text or a script in the annotation counted)."""
+    a hidden element's text or a script in the annotation counted); in a <pre>, as step 2 keeps all there but what
+    holds none of a page's content (_drops; `in_pre`: whether the formula is in one; round 3 F03: a hidden element's
+    text in a <pre> in the TeX did not count, and the cell of code weighed less than its plain cell)."""
     shown: list[str] = []
-    stack: list[tuple[PageElement, bool]] = [(child, True) for child in reversed(math.contents)]
+    stack: list[tuple[PageElement, bool, bool]] = [(child, True, in_pre) for child in reversed(math.contents)]
     while stack:
-        node, own = stack.pop()
+        node, own, pre = stack.pop()
         if isinstance(node, Tag):
-            if cleaned and _why_dropped(node) is not None:
+            if cleaned and _drops(node, pre):
                 continue
             if node.name == "annotation":
                 if (
                     own
                     and str(node.get("encoding", "")).strip().lower() == TEX
-                    and (tex := _note_text(node, cleaned=cleaned).strip())
+                    and (tex := _note_text(node, cleaned=cleaned, in_pre=pre).strip())
                 ):
                     return tex, "tex"
             elif node.name != "annotation-xml":
-                stack.extend((child, own and node.name != "math") for child in reversed(node.contents))
+                inside = pre or node.name == "pre"
+                stack.extend((child, own and node.name != "math", inside) for child in reversed(node.contents))
         elif isinstance(node, NavigableString) and not isinstance(node, PreformattedString):
             shown.append(str(node))
     return _collapsed("".join(shown)), "text"
 
 
-def _note_text(note: Tag, *, cleaned: bool = False) -> str:
+def _note_text(note: Tag, *, cleaned: bool = False, in_pre: bool = False) -> str:
     """An annotation's own text: its strings, not those of a formula or an annotation in it (comments are none); with
-    `cleaned`, none in what step 2 drops either (_formula)."""
+    `cleaned`, none in what step 2 drops either (_drops; `in_pre`: whether the annotation is in a <pre>: _formula)."""
     parts: list[str] = []
-    stack: list[PageElement] = list(reversed(note.contents))
+    stack: list[tuple[PageElement, bool]] = [(child, in_pre) for child in reversed(note.contents)]
     while stack:
-        node = stack.pop()
+        node, pre = stack.pop()
         if isinstance(node, Tag):
-            if node.name not in ("math", "annotation", "annotation-xml") and not (
-                cleaned and _why_dropped(node) is not None
-            ):
-                stack.extend(reversed(node.contents))
+            if node.name not in ("math", "annotation", "annotation-xml") and not (cleaned and _drops(node, pre)):
+                inside = pre or node.name == "pre"
+                stack.extend((child, inside) for child in reversed(node.contents))
         elif isinstance(node, NavigableString) and not isinstance(node, PreformattedString):
             parts.append(str(node))
     return "".join(parts)
@@ -482,6 +484,13 @@ def _why_dropped(tag: Tag) -> str | None:
     return f"tag:{tag.name}" if tag.name in DROPPED else _why_hidden(tag)
 
 
+def _drops(tag: Tag, in_pre: bool) -> bool:
+    """Whether step 2 drops `tag` (_Cleaner.drop): what _why_dropped names; in a <pre> (`in_pre`: whether one is around
+    it), only what holds none of a page's content (SILENT): there all else is code as written (D11). Not told here: a
+    TeX script out of a formula, which step 2 makes a formula of (the callers read formulas, or no script)."""
+    return _why_dropped(tag) is not None and (tag.name in SILENT or not in_pre)
+
+
 def _why_hidden(tag: Tag) -> str | None:
     """Why the page's content in `tag` is not read: hidden, an advert, a tracking pixel."""
     if str(tag.get("aria-hidden", "")).strip().lower() == "true":
@@ -557,14 +566,15 @@ def _code_score(container: Tag) -> tuple[int, list[tuple[Tag, float, Tag]]]:
     cell, as step 0 takes it out (closing check C-F02: the cell, a paragraph in it, weighed all of its text, and
     outweighed the page's paragraphs). One walk: each element's count is the sum of its children's, and whether it is
     in a formula is passed down (fix unit round 2 F03: each paragraph looked up its ancestors for one, the paragraphs
-    times the depth)."""
+    times the depth), and whether it is in a <pre>, where step 2 drops only what holds none of a page's content
+    (_drops; a cell of code is in none: containers are the outermost; round 3 F03)."""
     cell = container.name != "pre"
     kept = {id(tag) for tag in code_blocks.read(container)[0]}
     given: list[tuple[Tag, float, Tag]] = []
     total = 0
     counts: list[int] = []  # what each element under way counted so far, the innermost last
     formulas: list[bool] = []  # whether each element under way is in a formula, the innermost last
-    stack: list[tuple[PageElement, bool, bool] | Tag] = [(container, False, False)]  # a Tag alone: its walk is done
+    stack: list[tuple[PageElement, bool, bool, bool] | Tag] = [(container, False, False, False)]  # a Tag: walked
     while stack:
         item = stack.pop()
         if isinstance(item, Tag):
@@ -580,21 +590,20 @@ def _code_score(container: Tag) -> tuple[int, list[tuple[Tag, float, Tag]]]:
                     if isinstance(tag, Tag):
                         given.append((tag, share * count, tag if tag is container.parent else container))
             continue
-        node, inside, in_formula = item
+        node, inside, in_formula, in_pre = item
         if isinstance(node, Tag):
-            if node is not container and (
-                node.name in SILENT or _is_link(node) or (cell and _why_dropped(node) is not None)
-            ):
+            if node is not container and (node.name in SILENT or _is_link(node) or (cell and _drops(node, in_pre))):
                 continue
             inside = inside or id(node) in kept
             if cell and node.name == "math" and inside:  # once, as step 3 reads it once cleaned (fix unit round 1 F03)
-                counts[-1] += len(ANY_SPACE.sub("", _formula(node, cleaned=True)[0]))
+                counts[-1] += len(ANY_SPACE.sub("", _formula(node, cleaned=True, in_pre=in_pre)[0]))
                 continue  # one not read whole: what step 0 reads in it, as text (fix unit round 1 F04)
             counts.append(0)
             formulas.append(in_formula)
             stack.append(node)
             in_formula = in_formula or node.name == "math"
-            stack.extend((child, inside, in_formula) for child in reversed(node.contents))
+            in_pre = in_pre or node.name == "pre"
+            stack.extend((child, inside, in_formula, in_pre) for child in reversed(node.contents))
         elif isinstance(node, NavigableString) and not isinstance(node, PreformattedString) and inside:
             counts[-1] += len(ANY_SPACE.sub("", node))
     return total, given

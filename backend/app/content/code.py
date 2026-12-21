@@ -80,9 +80,14 @@ def _strings(tag: Tag, *, skip: str = "", dropped: Callable[[Tag], bool] | None 
     button out and the number left took the code beside it), and of a <pre> only what step 0 reads of it as code (read:
     its direct <code>s, its lines or its items, when it has them; fix unit round 2 F02, a hidden letter beside a
     gutter's lines kept it from being a column, step 0 read the lines alone, and their number took the code beside
-    it); and when cleaning drops `tag` itself, nothing in it is kept, so what cleaning drops is left out in its <pre>s
-    too, as anywhere (fix unit round 1 F05: a hidden gutter cell's <pre> with a hidden letter was no column, and the
-    code's table was kept, its gutter a blank cell)."""
+    it): of the outermost <pre> only, the container step 0 reads (the tags plan asks about are in none: containers
+    are the outermost), a <pre> in it its code, walked as the rest of it (fix unit round 3 F01: a <pre> in a
+    line-number <pre> was read by its own two <code>s, its `x` left out, and the outer one's code `x12` was taken for a
+    column), and of its items each its own text, as _item reads it (round 3 F02: each item was walked with the items
+    in it, then each of those again, and a <pre> in one chose its items again: 2048 walks of the one `1` of a gutter
+    12 items and <pre>s deep); and when cleaning drops `tag` itself, nothing in it is kept, so what cleaning drops is
+    left out in its <pre>s too, as anywhere (fix unit round 1 F05: a hidden gutter cell's <pre> with a hidden letter
+    was no column, and the code's table was kept, its gutter a blank cell)."""
     whole = dropped is not None and dropped(tag)  # cleaning drops all of it
 
     def kept(node: Tag, cleaned: bool) -> bool:
@@ -90,21 +95,29 @@ def _strings(tag: Tag, *, skip: str = "", dropped: Callable[[Tag], bool] | None 
             return True
         return not dropped(node) if cleaned else not _decoration(node)
 
-    def inner(node: Tag, cleaned: bool) -> list[tuple[PageElement, bool]]:
-        if dropped is not None and node.name == "pre" and not whole:
-            roots, _ = read(node, {id(found) for found in decorations(node)})
+    def inner(node: Tag, cleaned: bool, code: bool, items: bool) -> list[tuple[PageElement, bool, bool, bool]]:
+        """`node`'s children to walk: whether cleaning's rule holds for each (not in a <pre>), whether each is in a
+        <pre>, whether each is in an item step 0 reads (whose items are their own lines)."""
+        if dropped is not None and node.name == "pre" and not whole and not code:
+            roots, by_items = read(node, {id(found) for found in decorations(node)})
             if roots != [node]:
-                return [(root, False) for root in roots]
-        return [(child, cleaned and (node.name != "pre" or whole)) for child in node.contents]
+                return [(child, False, True, by_items) for root in roots for child in root.contents]
+        pre = node.name == "pre"
+        return [(child, cleaned and (not pre or whole), code or pre, items) for child in node.contents]
 
-    stack = list(reversed(inner(tag, True)))
+    stack = list(reversed(inner(tag, True, False, False)))
     while stack:
-        node, cleaned = stack.pop()
+        node, cleaned, code, items = stack.pop()
         if isinstance(node, Tag):
             if node.name == "br":
                 yield "\n"
-            elif node.name not in SILENT and node.name != skip and kept(node, cleaned):
-                stack.extend(reversed(inner(node, cleaned)))
+            elif (
+                node.name not in SILENT
+                and node.name != skip
+                and not (items and node.name == "li")
+                and kept(node, cleaned)
+            ):
+                stack.extend(reversed(inner(node, cleaned, code, items)))
         elif isinstance(node, NavigableString) and not isinstance(node, PreformattedString):
             yield str(node)
 
