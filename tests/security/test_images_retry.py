@@ -929,6 +929,29 @@ def test_a_retry_that_read_before_an_administrator_retried_the_latest_answers_th
     assert [state for state, *_ in images_jobs(saver)] == ["succeeded", "succeeded", last]
 
 
+def turn_held_by(saver: Saver, pid: int) -> int | None:
+    """The backend holding the advisory lock (a retry's turn, resources.TURN) backend `pid` waits for; None when it
+    waits for none."""
+    rows = saver.rows(
+        """SELECT held.pid FROM pg_locks waiting JOIN pg_locks held
+             ON held.locktype = 'advisory' AND held.granted AND held.database = waiting.database
+            AND held.classid = waiting.classid AND held.objid = waiting.objid AND held.objsubid = waiting.objsubid
+           WHERE waiting.pid = %s AND waiting.locktype = 'advisory' AND NOT waiting.granted""",
+        pid,
+    )
+    return int(rows[0][0]) if rows else None
+
+
+def wrote_jobs(saver: Saver, pid: int) -> bool:
+    """Whether backend `pid`'s transaction has written a job's row (an insert takes ROW EXCLUSIVE on the table; the
+    locks a retry takes before its turn, FOR SHARE and FOR UPDATE, take ROW SHARE)."""
+    return bool(
+        saver.rows(
+            "SELECT 1 FROM pg_locks WHERE pid = %s AND relation = 'jobs'::regclass AND mode = 'RowExclusiveLock'", pid
+        )
+    )
+
+
 def first_retries(saver: Saver, site: Site, run: Callable[..., None]) -> tuple[str, Any]:
     """An article whose image is missing, its structure job cancelled by an administrator: no images job, so first
     retries lock no job's row (ADR-071 point 2). Its link and id."""
@@ -1053,7 +1076,9 @@ def test_two_first_retries_past_their_finds_queue_two_and_one_that_read_before_b
     first waits for its turn (resources.TURN) until the second commits, then its LATER sees the second's job (with no
     turn, each LATER saw no other job, not committed: both kept their transactions' start, the first's the earlier,
     and it was the earliest though committed last). F02: each job's key is of the version its retry read before the
-    locks, its payload of the version current when it read the resource again (the first's: the second's version)."""
+    locks, its payload of the version current when it read the resource again (the first's: the second's version).
+    Review round 7 F02: the first waits for the turn the second holds, and has written no job's row then (the turn is
+    taken before the insert: one taken after it, before LATER, gave the same order and receipts here)."""
     url, made = first_retries(saver, site, run)
     before = resource(saver, url)[2]
     again, _ = other_session(saver, live_app, live_db, contract)
@@ -1061,15 +1086,18 @@ def test_two_first_retries_past_their_finds_queue_two_and_one_that_read_before_b
     read, read_on = threading.Event(), threading.Event()
     found, found_on = threading.Event(), threading.Event()
     later, later_on = threading.Event(), threading.Event()
+    pids: dict[str, int] = {}
 
     def pausing(conn: Any, cursor: Any, statement: str, *_: Any) -> None:
         if "AS under_way" in statement and not read.is_set():
             read.set()  # the third's read before the locks: no latest
             assert read_on.wait(30)
         elif "AS ours" in statement and not found.is_set():
+            pids["first"] = cursor.connection.info.backend_pid
             found.set()  # the first's FOUND (the third waits before its own): nothing
             assert found_on.wait(30)
         elif second == "not committed" and "SET created_at" in statement and not later.is_set():
+            pids["second"] = cursor.connection.info.backend_pid
             later.set()  # the second's job queued and made the latest (LATER), its transaction still open
             assert later_on.wait(30)
 
@@ -1089,9 +1117,10 @@ def test_two_first_retries_past_their_finds_queue_two_and_one_that_read_before_b
             assert later.wait(10)
             found_on.set()
             deadline = time.monotonic() + 10
-            while first.is_alive() and not waiting(saver):  # until the first waits for its turn, or ends
+            while first.is_alive() and turn_held_by(saver, pids["first"]) is None:  # until it waits for a turn
                 assert time.monotonic() < deadline, "the first retry neither ended nor waited"
                 time.sleep(0.05)
+            waited_for, wrote = turn_held_by(saver, pids["first"]), wrote_jobs(saver, pids["first"])
             later_on.set()
             two = asked.finish()
         one = first.finish()
@@ -1102,6 +1131,8 @@ def test_two_first_retries_past_their_finds_queue_two_and_one_that_read_before_b
         later_on.set()
         read_on.set()
         event.remove(live_app.state.engine, "after_cursor_execute", pausing)
+    if second == "not committed":
+        assert (waited_for, wrote) == (pids["second"], False)
     assert [one.status_code, two.status_code, last.status_code] == [202, 202, 202]
     assert one.json() != two.json()
     assert [str(row[0]) for row in jobs_of(saver)] == [two.json()["job_id"], one.json()["job_id"]]
@@ -1109,3 +1140,69 @@ def test_two_first_retries_past_their_finds_queue_two_and_one_that_read_before_b
     keyed = {str(job): (key, payload["version_id"]) for job, _, payload, key in jobs_of(saver)}
     assert keyed[one.json()["job_id"]] == (f"images:{before}:images/1:after:none", str(after))
     assert keyed[two.json()["job_id"]] == (f"images:{after}:images/1:after:none", str(after))
+
+
+@pytest.mark.parametrize("ended", ["no", "user"])
+def test_a_retry_after_an_ended_job_answers_409_for_a_late_first_retry_s_job_committed_as_it_waited_its_turn(
+    saver: Saver, site: Site, run: Callable[..., None], live_app: FastAPI, live_db: LiveDatabase, contract: Contract,
+    ended: str,
+) -> None:  # fmt: skip
+    """Review round 7 F01: with no images job, a first retry is past its FOUND when another version is made current;
+    another session's retry queues its job (after none) and commits, and that job runs and ends, the image still not
+    there. The first then queues its own (after none, keyed by the version it read: no key in common) and, before it
+    commits, a third session's retry reads the ended job as the latest, finds nothing after it under its locks, and
+    waits for its turn (resources.TURN). Once the first commits, its job is under way after another latest than the
+    third read: the third answers 409, as it would have had it read the first's job before its locks (one under way),
+    and queues nothing. It queued a job after the ended one before, and the first's and its own were both under way,
+    both to fetch the same images. The user disabled as the third waits: once it has its turn the credential is looked
+    at again, 401 (the turn may have waited for another retry's commit)."""
+    _, made = first_retries(saver, site, run)
+    again, _ = other_session(saver, live_app, live_db, contract)
+    third, _ = other_session(saver, live_app, live_db, contract)
+    found, found_on = threading.Event(), threading.Event()
+    armed, later, later_on = threading.Event(), threading.Event(), threading.Event()
+    pids: dict[str, int] = {}
+
+    def pausing(conn: Any, cursor: Any, statement: str, *_: Any) -> None:
+        if "AS ours" in statement and not found.is_set():
+            found.set()  # the first's FOUND: nothing
+            assert found_on.wait(30)
+        elif armed.is_set() and "SET created_at" in statement and not later.is_set():
+            pids["first"] = cursor.connection.info.backend_pid
+            later.set()  # the first's job queued and made the latest (LATER), its transaction still open
+            assert later_on.wait(30)
+
+    event.listen(live_app.state.engine, "after_cursor_execute", pausing)
+    try:
+        first = Background(lambda: refresh(as_a_browser(saver), made))
+        assert found.wait(10)
+        another_version_current(saver, made)
+        two = refresh(again, made)  # to its commit: its FOUND and LATER are not paused
+        run(structured=False)  # its job: the image still not there
+        ran = [(str(row[0]), row[1]) for row in jobs_of(saver)]
+        armed.set()
+        found_on.set()
+        assert later.wait(10)
+        asked = Background(lambda: refresh(third, made))
+        deadline = time.monotonic() + 10
+        while asked.is_alive() and not saver.rows(
+            "SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted AND pid <> %s", pids["first"]
+        ):  # until the third waits for its turn, or ends
+            assert time.monotonic() < deadline, "the third retry neither ended nor waited"
+            time.sleep(0.05)
+        if ended == "user":
+            end(saver, "user")  # the first is past its last look at the credential: it commits its job
+        later_on.set()
+        one = first.finish()
+        last = asked.finish()
+    finally:
+        found_on.set()
+        later_on.set()
+        event.remove(live_app.state.engine, "after_cursor_execute", pausing)
+    assert ran == [(two.json()["job_id"], "succeeded")]
+    assert [one.status_code, two.status_code] == [202, 202]
+    assert code(last) == ((409, "invalid_state") if ended == "no" else (401, "unauthenticated"))
+    assert [(str(row[0]), row[1]) for row in jobs_of(saver)] == [
+        (two.json()["job_id"], "succeeded"),
+        (one.json()["job_id"], "queued"),
+    ]

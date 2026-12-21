@@ -16,7 +16,9 @@ generated article (ADR-070 point 1), has an images job queued (app.imaging) when
 older one, and no structure job of it is under way (one of a cancelled save does nothing: imaging.STRUCTURING): one
 after the latest it had, keyed by what was read before the locks, so that two retries at once queue one (under the
 locks, a job already after the same latest is answered, whatever version it was keyed by; two first retries that both
-found none, and read two versions, queue one each, the later one's queued after the other's commit: ADR-071's cost),
+found none, and read two versions, queue one each when images are left as the later one reads the resource again, the
+later one's queued after the other's commit: ADR-071's cost; one under way after another latest, committed as a retry
+waited for its turn, is 409),
 of the save
 that latest was of, or its latest structure job when it had none (unless cancelled), so that a cancel of the save
 cancels it too. Every other target, and a resource with nothing to fetch, read or archive again, is 409 invalid_state
@@ -126,6 +128,18 @@ HOLD_SAVES = text(
        ORDER BY id FOR KEY SHARE"""
 )
 KEYED = text("SELECT id FROM jobs WHERE workspace_id = :ws AND dedupe_key = :key")
+# After the turn, as committed then (a statement of its own): an images job under way after another latest than this
+# retry read (its key does not end as this one's, `after`; one with no key neither). A first retry's insert, not
+# committed as this read and locked (no row to lock), committed while this waited for its turn: 409, as for one under
+# way read before the locks (review round 7 F01: a retry that read an ended job as the latest queued one more after it,
+# and the two were under way, each to fetch the same images). One after the same latest is another first retry's: each
+# queues its own (ADR-071's cost).
+AFTER_ANOTHER = text(
+    """SELECT 1 FROM jobs WHERE workspace_id = :ws AND type = 'images' AND payload->>'resource_id' = :id
+         AND state IN ('queued', 'running', 'retry_wait')
+         AND right(dedupe_key, char_length(CAST(:after AS text))) IS DISTINCT FROM CAST(:after AS text)
+       LIMIT 1"""
+)
 # Retries of a resource take turns from just before their insert to their commit: a transaction-scoped advisory lock
 # on the workspace and the resource (review round 6 F01). With no images job, two first retries lock no job's row; both
 # past FOUND, each inserted its job and made it the latest (imaging.LATER) not seeing the other's, not committed yet:
@@ -167,8 +181,9 @@ def _images(conn: Connection, p: Any, resource_id: Any) -> schemas.JobReceipt:
     what was read before the locks, in one statement (the version current then, the latest images job): a retry at
     once reads the same, and a job after the same latest found under the locks is answered. The locks: the saves'
     rows (HOLD_SAVES), the resource's structure jobs' that may be under way, every images job's; before the insert,
-    the resource's turn (TURN), to the commit. The credential is looked at again after the locks, and after the turn
-    and the insert, either of which may have waited for another retry's."""
+    the resource's turn (TURN), to the commit, and once it is had, none under way after another latest
+    (AFTER_ANOTHER). The credential is looked at again after the locks, after the turn and after the insert, each of
+    which may have waited for another transaction."""
     ws, resource = p.workspace_id, str(resource_id)
     read = conn.execute(LATEST_IMAGES, {"ws": ws, "id": resource, "resource": resource_id}).one()
     if read.under_way:
@@ -201,9 +216,12 @@ def _images(conn: Connection, p: Any, resource_id: Any) -> schemas.JobReceipt:
         raise ApiError("invalid_state")
     payload = {"resource_id": resource, "version_id": str(now.current_version_id)}
     conn.execute(TURN, {"space": TURN_SPACE, "ws": ws, "id": resource})  # another retry's job first, committed
+    still_signed_in(conn, p)  # the turn may have waited for another retry's commit (review round 2 F01)
+    if conn.execute(AFTER_ANOTHER, {"ws": ws, "id": resource, "after": after}).first() is not None:
+        raise ApiError("invalid_state")
     queued = jobs.enqueue_unless_taken(conn, ws, imaging.IMAGES, payload, dedupe_key=key, ingestion_id=save)
-    still_signed_in(conn, p)  # the turn and the insert may have waited for another transaction (review round 2 F01)
-    if queued is None:  # another retry queued it since: with no images job to lock, the two do not wait on each other
+    still_signed_in(conn, p)  # the insert may have waited for a transaction with the key, which takes no turn
+    if queued is None:  # another retry queued it, committed as this waited for its turn (with no images job to lock)
         queued = conn.execute(KEYED, {"ws": ws, "key": key}).scalar_one()
     else:
         conn.execute(imaging.LATER, {"ws": ws, "id": resource, "job": queued})
