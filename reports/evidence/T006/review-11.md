@@ -982,3 +982,81 @@ fd0b8d8bc4345595145d2676724918d951cc80aee4299feb71f15063b9df7e7b  review-closing
 f78c68c908d76b2275553b07b815e5a9b3d0ccc3c1b22f52dcc1ddd4582483ba  closing-verify/probe.py
 7a349a8266ee2672ede0060810e15d242ef5e03ac03c4158be20139c3f33bf5d  closing-verify/probe.out
 ```
+
+## 收口复核修复单元（2026-12-21）
+
+所有者 2026-12-19 的指示：核实过的直接回归走限定范围的修复单元（至多 3 轮正式审核加 1 次收口复核，不改名重来，停下就记 BLOCKED）。收口复核的 C-01 是第 8 轮 R8-01 修复带来的回归（上一节的复核：修复以前写成 HTML 表格、不丢换行，以后 GFM 把换行折成空格），C-02 是文档的错，所以开修复单元。分支 `agent/T006-markdown-export-fix`，从收口记录 `bd5ef58a` 开出；审核以 `bd5ef58a` 为基线。
+
+**收口记录里的修法没有照做。** 收口记录以后原打算让 `_pieces` 先在整段文字上取舍重叠的代码、再截去首尾空白。这样只对齐了重叠的代码一种分歧，而且改变段落（表格以外）的写法。本机还找到同一类的另一种分歧：整格写时与前面的删除交叉、因而不写的链接，截去首尾空白以后不再交叉，包住了公式；公式的 TeX 里有方括号，写出的链接里 `$` 写不成，公式只写文字，里面跨行的代码写了出来。两个空格与 `a`、换行、`bc` 上 `[0,3)` 的删除、`[1,6)` 的链接、`[3,6)` 的公式（TeX `[x]`）与代码：`1885da41` 写成 GFM 的 `` [~~a~~`  bc `](https://e.org) ``，换行折成空格（`reports/runtime/t006s11-fix/c01b/probe.py`，输出在 `probe.out`；对照组在 `controls.py`、`controls.out`）。所以改为两种写法都看。
+
+| 编号 | 修复 |
+|---|---|
+| C-01 | `_flat` 照整格写出来的代码（R8-01，管首尾空白）与照 GFM 实际写出来（去掉首尾空白）的代码各看一遍，任一种写出来的代码有换行，或整格写出来的代码压在首尾的空白上，表格写成 HTML。格里的标记只取一次、只移出回车换行一次（新增 `_moved`、`_edges`，`_pieces` 改为接收移好的标记与范围），两遍共用，判断表格读的字符数仍在计数器的上限以内。`inline` 的写法不变。 |
+| C-02 | ADR-072 的代价改正：HTML 表格照第 5 条 HTML 的规则写公式，`2a ` 写成 `$2a$`，代码与末尾的空格都不在，不是照原样留着格子；`_flat` 的说明改为只有 `$$` 写得成的公式（数字开头、末尾奇数个反斜杠）盖到首尾空白时整格写成文字，`a  b ` 那样 `$` 写得成的仍是公式。 |
+
+ADR-072 第 5 条、代价与验收，docs/29 照上面补；代价里加一条：两种写法各走一遍，工作量仍随格的大小线性增长，整格写出来的代码有换行而 GFM 不写那段代码时，表格照样写成 HTML。
+
+**提交**：`9b36ed95`（ADR-072，docs/29，MANIFEST），`225bce8f`（`backend/app/content/export.py`、`tests/unit/test_content_export.py`）。
+
+**新用例**：`test_a_table_is_html_where_the_code_either_the_cell_whole_or_gfm_writes_does_not_fit_a_gfm_cell`（8 个，每个核对整张表的输出）：
+- C-01 的原例，换行与回车换行各一，写成 HTML 的 `$a$b<br>c`；没有重叠代码的对照仍是 GFM；
+- 交叉的链接那一种，换行与回车换行各一，写成 HTML；TeX 里没有方括号的对照仍是 GFM（公式包住代码）；
+- C-02：`2a ` 写成 HTML 的 `$2a$`，`a  b ` 仍是 GFM 的 `$$a  b$$`。
+
+**复现**（`reports/runtime/t006s11-fix/r1-repro.sh 225bce8f`：新用例照 `225bce8f`，`export.py` 换回 `bd5ef58a` 的，跑完复原；`r1-repro/`）：159 个用例，4 个失败，都是断言失败：C-01 的两例与交叉链接的两例都写成了 GFM（`assert '# T\n\n|  | ...\n| d | e |\n' == '# T\n\n<tabl...>\n</table>\n'`）；两个对照与 C-02 的两例在修复以前也对，留作对照。工作树复原以后是干净的。
+
+**变异**（`reports/runtime/t006s11-fix/mutants-t006s11fix-r1.py`，213 个）：第 8 轮的 208 个，13 个按新写法改了匹配的文字（去掉的规则不变：`_edges`、`_moved`、`_pieces` 与 `_flat` 两遍的写法），加本单元 5 个：
+- 只看整格（第 8 轮的写法）；
+- 收口记录原打算的修法（先在整段上取舍重叠的代码），只看整格；
+- 只在格子首尾没有空白时看 GFM 的写法；
+- 两遍各自重取、重移标记（计数器管）；
+- 盖到首尾空白的公式照去掉空白的文字比 TeX（C-02 的输出管）。
+
+**对照**（`reports/runtime/t006s11-fix/r1-contrast.sh 225bce8f`，`r1-contrast/contrast.out`）：前三个与最后一个通过修复以前（`bd5ef58a`）的用例，被新用例以断言杀死，是新用例补上的缺口；“各自重取、重移标记”在两边都被计数器以断言杀死，它管的是本单元的新结构。提交以前在本机只用单元用例试过新增与改了匹配文字的变异体，都以断言失败（`premut-r1.out`，不作为记录，判定以下面的检查为准）。
+
+**检查**（串行队列任务 `11-sw-s11-fix-r1`）：
+- 先跑导出与正文接口的用例（`r1-after/`）：196 个通过。
+- 再跑 `MUT=mutants-t006s11fix-r1.py check.sh 225bce8f`（`check-225bce8f/`，2026-12-21T21:46Z–22:33Z）：ruff、ruff format、mypy 通过；全部用例 3236 个通过。
+- 变异体 213 个全部被断言杀死：206 个跑了导出的单元用例与接口的 Markdown 用例（163 个），7 个跑了正文接口的用例（37 个）。跑完工作树是干净的。
+- 本单元的 5 个：前三个与最后一个被新用例杀死；“两遍各自重取、重移标记”被计数器杀死（`assert 34999 <= (4 * 5000)`）。
+
+原始结果的 SHA-256（`reports/runtime/t006s11-fix/r1-hashes.txt`）：
+
+```
+c0dcf3316bbdc4f701a5c44176d816f454b845c22ed72333a105d825ba5bd9cd  mutants-t006s11fix-r1.py
+dfe7803f319a6ff1a8b6b9b1afcfa0a1cb9fe87225633a2e76aa6edc0ae09ed8  premut-r1.out
+7a9c16858971863c11d93caadd3bac364d1c46e64d3ac1a3d3c8b76937c7da60  c01b/probe.py
+3533e550b22591af4c738f192b07d141216cc771581fb82c63b2f6e86198a702  c01b/probe.out
+972b2804ba0132fada8b4481a402f0aa78144095652cecd7224f4289ec3deba1  c01b/controls.py
+fadfaafc8582b683a410a720dd6a0268e39b741b83b85a0ac55e33512be81ebc  c01b/controls.out
+067a386513ce703b2950be1415c5f277011b7c20843bb84eeead9baa74b3f34b  r1-repro.sh
+7b88ece7501ce10a326074682b0e2e85bcec4a10f052428b9fea5f8e4706b017  r1-repro.log
+7f7dcc9c3c9843758742e48bd8296cb40584f0ac88e4a999cd189f41dd57c826  r1-repro/before.out
+e3b8f8d9f2588bcadbb75191f9cab56d2c3f8b9208b25fb53a9c27128a82aa22  r1-repro/before.result
+03619e92dfcc4d345bbf90aa2dfbaedb4a76a40be36f012930d019cfc8e474d1  r1-repro/exits.txt
+f198f1c7557764343df8cadf74e56dcd02a12be5069fdae90f5505eeae7c531d  r1-repro/tree.txt
+05088276b053a615d23094bac52b6a07ffa14942f6a0b1165e0df3d54ee2bd2f  r1-contrast.sh
+7b88ece7501ce10a326074682b0e2e85bcec4a10f052428b9fea5f8e4706b017  r1-contrast.log
+b42fa5ac20caeb069e3932bd8813ebac77c7a478966a8ce24cf7e152c97f4930  r1-contrast/contrast.out
+f6f0d6b4f5d01bcce163f6d8f470b5cee800e0481f4a310c11ca966704d81211  r1-after/after.out
+46af4b376b32c8c9e0e9752bbf92688733def4b3cffbfc8f77776ea6e5da4fa0  r1-after/after.result
+b7caa302202addafda8ea14691d8f60e7137c39a7ef29b69eb30fa78babba1c6  r1-after/exits.txt
+861bd94c72754e160a725f5eaa357f997a07cf27dc213e32a54650e68c7d5079  check.sh
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-225bce8f.log
+5d2aa67505bb6e3c2fde23d8bf3b1e6e77aa30ec2f5355d55d5adea023de7c32  check-225bce8f/exits.txt
+c7a0bcb17dd5241a1dbb2b254c0354df368df4aaa0047285c2c961a709803a57  check-225bce8f/format.out
+5d0e5756f898311e3c8977134a9f5651f4a03c850022364f10d1093d0e3dc9fa  check-225bce8f/format.result
+f83905761c756dce790ef74cbaf8a45da1636d2b1d890a9792be7e05ade8a7a2  check-225bce8f/head.txt
+70dcb5e989220711f382f7bad70044c8c59ed307ad2d9911e680e6c7a0b4506f  check-225bce8f/mutants.log
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-225bce8f/mutants.out
+a42a4a1b2c6a4306b2b9efb9f7fcef8b028355c54dbf9cfe55dd05fb85f69b50  check-225bce8f/mutants.result
+a4be80670a49e40967d7663defa16bbef3d09cd6a5dbd3e7d61ae68cbaf7a2e4  check-225bce8f/mypy.out
+f001572a8169853b575ebf29eab18ebc75df672c2c8208baa170b48c28870efd  check-225bce8f/mypy.result
+82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18  check-225bce8f/ruff.out
+32d44bba7f3cb51e054455689a3570c6e1634f157fc8d7febee0e5a88a5c786b  check-225bce8f/ruff.result
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-225bce8f/status-after.txt
+69174dea796507fddb4c589b085f218070cf3a8309ff1cb28c365c16937db19a  check-225bce8f/tests.out
+7a0fdc5693da21bf69a9d289eee139f54c8c0f67a947301d3fc27036ae9ca6e1  check-225bce8f/tests.result
+d10e3fda04ac934053ebbfb693b1c1c71a066c05030167280c4fe07263fb5265  ../queue-s9/11-sw-s11-fix-r1.sh.done
+439988cc17b54892dd0115dce2ba3f781424ed0622c3a69c87e3e747c148478f  ../queue-s9/11-sw-s11-fix-r1.log
+```
