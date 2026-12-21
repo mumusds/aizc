@@ -715,10 +715,15 @@ def test_checking_a_table_for_gfm_reads_each_cell_once_whatever_its_code_ranges(
     assert export.markdown(document(table)) == f"# T\n\n|  |\n| --- |\n| `{'x' * n}` |\n"
     assert seen[0] <= 4 * n
     # R3-08: the cell's own text, what is read from it counted (a slice, a look for a part, a walk over it): the check
-    # reads it once, whatever reads each code's range again would read n(n+1)/2 characters
+    # reads it once, whatever reads each code's range again would read n(n+1)/2 characters. R4-09: a copy of it is it
+    # (str() of it, what a check that reads a copy would read, is counted), each look for a part is counted, and the
+    # count is no less than the one walk the check makes over it (a counter that sees nothing fails)
     read = [0]
 
     class Read(str):
+        def __str__(self) -> str:
+            return self
+
         def __getitem__(self, at: Any) -> str:
             got = str.__getitem__(self, at)
             read[0] += len(got)
@@ -744,9 +749,43 @@ def test_checking_a_table_for_gfm_reads_each_cell_once_whatever_its_code_ranges(
             read[0] += len(self)
             return str.index(self, *args)
 
+        def rfind(self, *args: Any) -> int:
+            read[0] += len(self)
+            return str.rfind(self, *args)
+
+        def rindex(self, *args: Any) -> int:
+            read[0] += len(self)
+            return str.rindex(self, *args)
+
+        def startswith(self, *args: Any) -> bool:
+            read[0] += len(self)
+            return str.startswith(self, *args)
+
+        def endswith(self, *args: Any) -> bool:
+            read[0] += len(self)
+            return str.endswith(self, *args)
+
+        def split(self, *args: Any, **kwargs: Any) -> list[str]:
+            read[0] += len(self)
+            return str.split(self, *args, **kwargs)
+
+        def splitlines(self, *args: Any, **kwargs: Any) -> list[str]:
+            read[0] += len(self)
+            return str.splitlines(self, *args, **kwargs)
+
+        def lstrip(self, *args: Any) -> str:  # what it looks at: the white space it takes and one more
+            got = str.lstrip(self, *args)
+            read[0] += len(self) - len(got) + 1
+            return got
+
+        def rstrip(self, *args: Any) -> str:
+            got = str.rstrip(self, *args)
+            read[0] += len(self) - len(got) + 1
+            return got
+
     seen[0] = 0
     assert export._flat({"text": Read("x" * n), "header": False, "marks": marks})
-    assert read[0] + seen[0] <= 4 * n
+    assert n <= read[0] + seen[0] <= 4 * n
 
 
 @pytest.mark.parametrize(
@@ -971,3 +1010,158 @@ def test_read_back_is_within_the_reader_s_and_the_extractor_s_bounds() -> None:
         before, again = read_back(markdown)
         assert before == again
         assert ("table" in [b[0] for b in before]) is table
+
+
+def test_code_cut_where_nothing_is_written_is_one_element_in_an_html_table() -> None:
+    """R4-01: in an HTML table, as in Markdown (_rendered), code cut where a mark begins or ends in it is one element
+    again where nothing is written between its pieces (a link of a scheme not written, its text alone); code with a
+    line break in it is one `pre`, not a `code`, a `pre` and a `code`. A link written, or a deletion, parts it."""
+
+    def table(text: str, mark: dict[str, Any]) -> str:
+        cell = {"text": text, "header": False, "colspan": 2, "marks": [{"type": "code", "start": 0, "end": 5}, mark]}
+        return written(block("table", "", cells=[[cell]]))
+
+    ftp = {"type": "link", "href": "ftp://e.org", "start": 1, "end": 4}
+    row = '# T\n\n<table>\n<tr><td colspan="2">{}</td></tr>\n</table>\n'
+    assert table("ab cd", ftp) == row.format("<code>ab cd</code>")
+    assert table("a\nb\nc", ftp) == row.format("<pre><code>a&#10;b&#10;c</code></pre>")
+    link = ftp | {"href": "https://e.org"}
+    assert table("ab cd", link) == row.format(
+        '<code>a</code><a href="https://e.org"><code>b c</code></a><code>d</code>'
+    )
+    struck = {"type": "del", "start": 1, "end": 4}
+    assert table("ab cd", struck) == row.format("<code>a</code><del><code>b c</code></del><code>d</code>")
+
+
+@pytest.mark.parametrize(
+    ("text", "level", "marks", "line"),
+    [
+        ("a\r\nb", 3, [{"type": "del", "start": 0, "end": 2}], "### ~~a~~ b"),
+        ("a\nb", 3, [{"type": "del", "start": 0, "end": 1}], "### ~~a~~ b"),
+        ("a\r\nc x\\|y", 2, [{"type": "del", "start": 0, "end": 2}, {"type": "code", "start": 5, "end": 9}],
+         "## ~~a~~ c `x\\|y`"),
+    ],
+)  # fmt: skip
+def test_a_mark_s_edge_within_a_crlf_is_before_it_in_a_heading_on_one_line(
+    text: str, level: int, marks: list[dict[str, Any]], line: str
+) -> None:
+    """R4-02: a heading written on one line moves a mark's edge within a CRLF before it first, as R3-07 has it for
+    text, then writes the line break as a space: a deletion that ends within one is the line's before it, not one that
+    ends with a space (no deletion read). A level 2 heading R3-02 writes on one line too."""
+    assert written(block("heading", text, level=level, marks=marks)) == f"# T\n\n{line}\n"
+
+
+@pytest.mark.parametrize(("start", "end", "cell"), [(0, 2, "| `a`<br>b | c |"), (1, 2, "| a<br>b | c |")])
+def test_code_whose_edge_is_within_a_crlf_fits_a_gfm_cell(start: int, end: int, cell: str) -> None:
+    """R4-03: whether a table is GFM is told from its code as it is written, an edge within a CRLF before it: code `a`
+    (to within the CRLF after it), or code of nothing but the CR (none once moved), is no line break in the code, and
+    the table stays GFM. Code with the whole CRLF in it does not fit (an HTML table)."""
+
+    def table(start: int, end: int) -> str:
+        marks = [{"type": "code", "start": start, "end": end}]
+        rows = [[{"text": "a\r\nb", "header": False, "marks": marks}, {"text": "c", "header": False}],
+                [{"text": "d", "header": False}, {"text": "e", "header": False}]]  # fmt: skip
+        return written(block("table", "", cells=rows))
+
+    assert table(start, end) == f"# T\n\n|  |  |\n| --- | --- |\n{cell}\n| d | e |\n"
+    assert table(0, 3).startswith("# T\n\n<table>\n<tr><td><pre><code>a&#13;&#10;</code></pre>b</td>")
+
+
+def test_a_level_2_heading_written_on_one_line_keeps_an_item_tight() -> None:
+    """R4-04: a level 2 heading with a line break that R3-02 writes on one line (its last line, a pipe of code in it,
+    would be a table's header) interrupts the item's text as any heading on one line: the list stays tight, and reads
+    back so. A level 2 one written as a setext heading does not (its lines would be the text's)."""
+    heading = block("heading", "b\nc x\\|y", level=2, marks=[{"type": "code", "start": 4, "end": 8}])
+    out = written(block("list", "", block("list_item", "a", heading), block("list_item", "z"), ordered=False))
+    assert out == "# T\n\n- a\n  ## b c `x\\|y`\n- z\n"
+    items = parsed(out)[1]["children"]
+    assert [(item["text"], [child["type"] for child in item["children"]]) for item in items] == [
+        ("a", ["heading"]),
+        ("z", []),
+    ]
+    setext = block("heading", "b\nc", level=2)
+    out = written(block("list", "", block("list_item", "a", setext), block("list_item", "z"), ordered=False))
+    assert out == "# T\n\n- a\n\n  b\\\n  c\n  ---\n\n- z\n"
+
+
+@pytest.mark.parametrize(
+    ("marks", "line"),
+    [
+        (["tex", "link"], "[$x$](https://e.org)"),
+        (["link", "tex"], "[$x$](https://e.org)"),
+        (["tex", "del"], "~~$x$~~"),
+        (["tex", "sup"], "<sup>$x$</sup>"),
+        (["tex", "del", "link"], "~~[$x$](https://e.org)~~"),
+        (["code", "tex", "link"], "[$x$](https://e.org)"),
+    ],
+)
+def test_a_formula_is_written_within_the_marks_of_its_range(marks: list[str], line: str) -> None:
+    """R4-05: a formula written between $ holds no mark, so marks of its range are written around it whatever their
+    order (they keep theirs); code of its range is not written (R3-03). In an HTML table too."""
+    each = {
+        "tex": {"type": "math", "notation": "tex", "tex": "x"},
+        "link": {"type": "link", "href": "https://e.org"},
+        "del": {"type": "del"},
+        "sup": {"type": "sup"},
+        "code": {"type": "code"},
+    }
+    given = [each[name] | {"start": 0, "end": 1} for name in marks]
+    assert written(block("paragraph", "x", marks=given)) == f"# T\n\n{line}\n"
+    cell = {"text": "x", "header": False, "colspan": 2, "marks": given[:2]}
+    if marks[:2] in (["tex", "link"], ["link", "tex"]):
+        html = '<a href="https://e.org">$x$</a>'
+        assert (
+            written(block("table", "", cells=[[cell]]))
+            == f'# T\n\n<table>\n<tr><td colspan="2">{html}</td></tr>\n</table>\n'
+        )
+
+
+def test_a_mark_within_a_formula_s_range_is_not_written() -> None:
+    """R4-05: a mark within a formula's range, not the whole of it, is not written: between $ the formula is its TeX
+    (ADR-072 point 4)."""
+    marks = [{"type": "math", "notation": "tex", "tex": "abc", "start": 0, "end": 3},
+             {"type": "link", "href": "https://e.org", "start": 1, "end": 2}]  # fmt: skip
+    assert written(block("paragraph", "abc", marks=marks)) == "# T\n\n$abc$\n"
+
+
+def test_a_loose_list_of_one_item_with_one_block_reads_back_tight() -> None:
+    """R4-06 (ADR-072 point 6, an exception): a list of one item whose one block is a paragraph is loose, but written
+    with no blank line in it (none between items, none between blocks of the item), and reads back tight: the
+    paragraph is the item's text. Markdown writes it loose only with a block more that shows nothing (a link reference
+    definition after a blank line), which the export does not write."""
+    given, back = read_back("- [x][a]\n\n  [a]: https://e.org\n")
+    link = [{"type": "link", "href": "https://e.org", "start": 0, "end": 1}]
+    assert given[1][3] == [("list_item", "", {}, [("paragraph", "x", {"marks": link}, [])])]
+    assert back[1][3] == [("list_item", "x", {"marks": link}, [])]
+
+
+def test_a_line_break_in_a_gfm_cell_reads_back_as_text() -> None:
+    """R4-07 (ADR-072 point 6, an exception): a line break in a GFM cell is written as <br> (docs/17 section 7), which
+    the app's reader reads back as its text, raw HTML (ADR-064): the cell is 3 characters longer for each. A cell of
+    1,000 characters, a table, is more once read back, and read as a table that lays out the page (its text)."""
+    given, back = read_back("| a$$x$$b | c |\n| --- | --- |\n| d | e |\n")
+    assert given[1][2]["cells"][0][0]["text"] == "a\nx\nb"
+    assert back[1][2]["cells"][0][0]["text"] == "a<br>x<br>b"
+    given, back = read_back("| " + "a" * 996 + "$$x$$b | c |\n| --- | --- |\n| d | e |\n")
+    assert len(given[1][2]["cells"][0][0]["text"]) == 1000
+    assert [each[0] for each in given] == ["heading", "table"]
+    assert "table" not in [each[0] for each in back]
+
+
+def test_a_mark_s_other_keys_are_not_copied_where_it_is_cut() -> None:
+    """R4-08: the export works with what it reads of a mark (its type, address, notation, TeX and range): a code mark
+    with many keys more, cut by many marks, is written as it is without them, and no piece of it holds them (each was a
+    copy of them all, the work n times n)."""
+    n = 64
+    keys = {f"k{at}": at for at in range(n)}
+    marks = [
+        {"type": "code", "start": 0, "end": 2 * n},
+        *({"type": "sup", "start": 2 * at, "end": 2 * at + 1} for at in range(n)),
+    ]
+    text = "x" * (2 * n)
+    assert written(block("paragraph", text, marks=[marks[0] | keys, *marks[1:]])) == written(
+        block("paragraph", text, marks=marks)
+    )
+    pieces = export._cut(export._valid([marks[0] | keys, *marks[1:]], 0, len(text)))
+    assert len(pieces) == 3 * n
+    assert all(set(piece) <= {"type", "href", "notation", "tex", "start", "end"} for piece in pieces)
