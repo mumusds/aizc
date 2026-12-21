@@ -781,3 +781,134 @@ bac98cdfc7846276a15f2b638b20885a5e4d55ee36485388f184ada8c35085b6  ../queue-s9/11
 2caebe1cf091dd24ab1b43d3d1edbf390f61278d924ba535633d225a1a73c866  ../queue-s9/11-ss-s10-r7s.sh.done
 16fb71566faca419a69dedf3b13980ec352fc79e2befe9fa2da9725fd2f2091a  ../queue-s9/11-ss-s10-r7s.log
 ```
+
+## 移植分支的审核：第 8 轮（2026-12-21，上限）
+
+`reports/runtime/t006s10-land/review-r8.sh 8a6db1ca`，基线 `5e969ac0`，模型 gpt-6.3-astra（推理 xhigh，取自 codex.log）。原始结果在 `reports/runtime/t006s10-land/review-r8/`（工作树里的 `codex-review-20261221T190110Z-r8.PLW7o3/` 原样复制）。结论 changes_requested：0 高 3 中 2 低。高、中合计 3，前七轮依次是 5、3、3、2、3、2、2。本轮是上限：修完以后只对修复的差异做一次收口复核（基线 `8a6db1ca`），不通过就记 BLOCKED。另有 2 条跟进，与第 7 轮的相同。五条都成立，各自先对照代码核实过：
+
+| 编号 | 级别 | 问题 | 修复 |
+|---|---|---|---|
+| F01 | 中 | 轮到以后的查会抢在键相同的已有任务之前回 409。没有图片任务时，首次重试 A 找过以后暂停；B 读到同一个版本（同一个键），排出 J、提交，J 运行完，图片仍取不到；C 把 J 读作最新的，接在它后面排出 K、提交。A 轮到以后，`AFTER_ANOTHER` 先看到进行中、接在别的任务后面的 K，回 409；可 J 占着 A 的整个键，照 ADR-071 第 2 条应回 J。第 7 轮以前的代码经 `enqueue_unless_taken` 与 `KEYED` 回 J | 轮到并确认会话以后，先按整个键找任务（`resources.KEYED`），有就回它；没有，才查 `AFTER_ANOTHER`。新用例 `test_a_first_retry_answers_the_job_with_its_key_once_it_has_its_turn_though_one_after_that_job_is_under_way`：照上面的先后，A 回 202，回执与 B 的相同，只有 J（已成功）与 K（排队中）两个任务，K 的键接在 J 后面。ADR-071 第 2 条、代价与验收照此改 |
+| F02 | 中 | 第 7 轮 F01 的用例等第三次重试时，只排除 A 的进程号，数据库里任何别的连接在等任何咨询锁都能让循环退出；循环也允许第三次直接结束，没有断言它真的等过 | 用例在第三次的 `FOUND` 记下它的后端进程号，循环等到 `turn_held_by(第三次)` 有值；第三次在这以前结束、或 10 秒没等上，都让用例失败；最后断言它等的轮到由 A 持有 |
+| F03 | 中 | 锁以后查进行中任务的存活变异体（“R1-F02 none under way after the locks”）有能区分的先后：第三次 C 在 A 的任务 K 提交以前锁完，只锁到运行完的 J；A 在 C 的 `FOUND` 以前提交 K；K 在 C 的 `FOUND` 以后、`AFTER_ANOTHER` 以前运行完，图片仍取不到。原来的代码由 `FOUND` 看到 K 进行中，回 409；变异体漏掉 K，轮到以后 K 已运行完，接在 J 后面又排一个 | 新用例 `test_a_retry_answers_409_for_a_first_retry_s_job_committed_after_its_locks_though_it_ended_before_its_turn`：用监听器让 C 停在 `LOCK_IMAGES` 以后与 `FOUND` 以后，两次停之间提交 K，第二次停时跑完 K；断言 C 回 409，任务只有 J、K 两个，都已成功 |
+| F04 | 低 | 第 7 轮记录把还没写任务的那次写反了：F02 那一行与“改写的用例”一段说后到的那次还没在 `jobs` 上取 `RowExclusiveLock`。用例查的是 `pids["first"]`：后到的一次已插入、做完 `LATER`、持有轮到；还没写任务的是正在等的先到的一次 | 见下面的更正 |
+| F05 | 低 | ADR-071 的代价说有图片任务时重试本来就为任务的行一先一后，轮到时不再等。第 7 轮 F01 的验收就是反例：第三次锁住了运行完的 J，仍要等没锁到图片任务行的首次重试放开轮到 | 代价改为：两次都锁到了同一个图片任务的行时轮到不再等；一次没锁到那一行时，另一次仍可能等它的轮到 |
+
+**第 7 轮记录的更正**：
+- F04：第 7 轮问题表 F02 一行与“改写的用例”一段里“后到的那次还没在 `jobs` 上取 `RowExclusiveLock`”“那次还没写任务的行”，应为：持有轮到的是后到的那次（已插入、做完 `LATER`）；正在等的先到的那次还没在 `jobs` 上取 `RowExclusiveLock`，即还没写任务的行。断言 `(waited_for, wrote) == (后到的那次, False)` 里的 `wrote` 是先到的那次的。
+- F03：第 7 轮记“R1-F02 none under way after the locks”存活时说“推演没有找到用户能走到、回答因此不同的先后”。Codex 本轮给出了这样的先后（上表 F03），本轮的用例照它复现。
+
+两处原文保持原样，以这里为准。
+
+**跟进项**（与第 7 轮相同，Codex 原话照录在 review.json）：
+- 基线的图片写回（`imaging._kept`）先锁资源再锁任务，撤销先锁任务再锁资源。第九片移植分支已改了这个顺序，本分支移到它上面以后重新核对。F03 的用例要在 C 持锁时跑完 K：第九片定稿（`7180f025`）的写回取存入的行用 `FOR SHARE`、结构任务的行用 `FOR KEY SHARE`，与 C 持有的 `FOR KEY SHARE`、`FOR SHARE` 都相容，移过去以后照样走得到。
+- 数据库时钟回拨时，状态转换可能把更新时间写到 `LATER` 调过的建立时间以前。留给 ADR-070。
+
+**修复的提交**：
+- `10e5e779`：ADR-071 第 2 条（F01）、代价（F01、F05）与验收（F01 到 F03）；docs/29“审核第 8 轮补”；MANIFEST。
+- `e0d72c0b`：`backend/app/api/resources.py`（轮到以后先 `KEYED`；`KEYED`、`AFTER_ANOTHER` 的注释与 `_images` 的说明）、`tests/security/test_images_retry.py`（F01、F03 两个新用例；F02 改写第 7 轮 F01 的用例）。
+- `d6ba5dcf`、`da0f7179`：检查以后补的用例与注释，以及这个用例改用浏览器的客户端（见“存活的变异体与补的用例”）。
+
+**复现**（`reports/runtime/t006s10-land/r8-repro.sh e0d72c0b`，队列任务 11-sv）：
+- 做法：把 `backend/app/api/resources.py` 换回修复以前（`10e5e779` 的，即 `8a6db1ca` 的；`imaging.py` 本轮没改），跑新用例与改写的用例（`-k "answers_409_for_a_late_first_retry or answers_the_job_with_its_key or committed_after_its_locks"`，4 个），跑完复原，树干净（`r8-repro.log`）。
+- 选中的 4 个：F01 的新用例 1 个，改写的第 7 轮 F01 用例 2 个（参数 `no`、`user`），F03 的新用例 1 个。
+- 结果：1 个失败、3 个通过（`r8-repro/before.out`）。失败的是 F01 的新用例，断言失败：`assert [409, 202, 202] == [202, 202, 202]`（A 回 409）。
+- 另外 3 个在修复以前也通过：F02 加强的是用例本身；F03 的用例管的是第 7 轮存活的变异体，修复以前的代码本来就对（见下面的对照）。
+
+**修复以后**（`r8-after/`）：`test_images_retry.py`、`test_images_job.py`、`test_refresh_api.py` 共 178 个用例通过。
+
+**对照**（`r8-contrast.sh e0d72c0b`，同一个队列任务）：用第 8 轮以前的用例（`8a6db1ca` 的）跑本轮 3 个变异体与第 7 轮存活的“R1-F02 none under way after the locks”，逐个施加、跑完复原，树干净（`r8-contrast/contrast.out`）。
+- “轮到以后不按键找”“按键找放到 `AFTER_ANOTHER` 以后”：在旧用例上全部通过（56 个）；检查里都被 F01 的新用例以断言杀死。是新用例补上的缺口。
+- “按键找换成按最后一段找”：在旧用例上就有 4 个以断言失败，旧用例已经管住它，它守的是本轮的写法。这 4 个是 `test_two_first_retries_past_their_finds_queue_two_and_one_that_read_before_both_answers_the_earliest` 与 `test_a_retry_after_an_ended_job_answers_409_for_a_late_first_retry_s_job_committed_as_it_waited_its_turn`，各两个参数。
+- “R1-F02 none under way after the locks”：在旧用例上通过（56 个）；检查里被 F03 的新用例以断言杀死（`assert (202, '') == (409, 'invalid_state')`）。
+
+**变异**（`reports/runtime/t006s10-land/mutants-t006s10land-r8.py`，58 个）：
+- 第 7 轮的 55 个：53 个照原样；“查放到轮到以前”“轮到放在插入以后”两个改写成本轮代码的样子（`KEYED` 一段夹在轮到的会话确认与 `AFTER_ANOTHER` 之间，两个都把它留在轮到以后），去掉的规则不变。
+- 加本轮 3 个（F01）：轮到以后不按键找；按键找放到 `AFTER_ANOTHER` 以后；按键找换成按最后一段找（回接在同一个任务后面、版本不同的任务）。
+- 不在这里的：按键找放到轮到以前。轮到期间提交的同键任务在插入时被占（`enqueue_unless_taken`），插入以后的 `KEYED` 照样回它，回执相同。
+
+**检查**（`check-r1.sh`，`MUT=mutants-t006s10land-r8.py`，在 `e0d72c0b` 上，队列任务 11-sv，`check-e0d72c0b/`，2026-12-21T20:32Z–21:46Z）：
+- ruff、ruff format、mypy 通过；全部用例 3118 个通过。
+- 变异体 58 个：57 个被断言杀死，每个都跑了全部 58 个用例，跑完工作树干净。
+- 1 个存活：“port the key's job not answered”（插入发现键已被占时不按键找任务，回执里的任务号为空）。见下一段。
+
+**存活的变异体与补的用例。**
+- **为什么现在存活。** 第 7 轮以前杀死它的是两个首次重试同时到的用例（`test_two_first_retries_at_once_with_no_images_job_answer_one_job`）：后一次等前一次放开轮到，插入时键已被占，靠这条分支回前一次的任务。本轮 F01 把按键找放到轮到以后，后一次在 `KEYED` 就回答了，走不到插入。
+- **还有谁会走到。** 这条分支只剩不拿轮到、持有同一个键的事务。第 2 轮 F01 的用例就用这样的事务，让插入等它。在产品里，另一种同键的写入是结构任务结束时排的图片任务（`imaging.queue`，不拿轮到）。它在任务的行锁下写，而重试持有 `LOCK_STRUCTURES`；推演认为产品里走不到这条分支。分支留作 `enqueue_unless_taken` 回 None 时的处理，不是等价变异体，所以补用例管住它。
+- **补的用例**：`test_a_first_retry_whose_insert_waited_for_a_transaction_with_its_key_answers_that_job_once_it_commits`，照第 2 轮 F01 的做法。另一个连接插入同键的任务、不提交，重试的插入等它；它提交以后，重试回 202，回执是那个任务，只有这一个任务。
+- **提交**：`d6ba5dcf`，只加这个用例，并把分支的注释改为说明现在是谁占的键。
+
+复验：
+- **第一次**（队列任务 11-sx，`r8s-job.sh d6ba5dcf`，`r8s/`）：重试的用例 59 个通过。变异体让新用例失败，但失败的是服务端的 `pydantic_core.ValidationError`，没有到断言，判为 INCONCLUSIVE，不算杀死。原因是用例用使用者自己的客户端发请求，服务端的异常直接抛进用例。
+- **改正**：`da0f7179` 让这个用例像别的核对重试回答的用例一样用浏览器的客户端（`as_a_browser`，服务端出错时是它的 500）。
+- **第二次**（队列任务 11-sy，`r8s2-job.sh da0f7179`，`r8s2/`）：2026-12-21T22:52Z–22:55Z。重试的用例 59 个通过；这个变异体被新用例以断言杀死（`assert (500, 'internal_error') == (202, '')`），跑完工作树是干净的。第 8 轮的 58 个变异体由此全部以断言杀死。`d6ba5dcf`、`da0f7179` 只加了这个用例、改了一行注释，没有改代码，全部用例与别的变异体没有重跑；它们在移到第九片定稿以后的完整检查里再跑。
+
+**审核没有核对的。**
+- Codex 按只读限制没有跑用例与 PostgreSQL。F01、F03 的交错是它照 SQL 推出来的，这里的用例用暂停与 `pg_locks` 复现。
+- `reports/runtime` 在它的读取范围之外。
+- 第九片后续修复合并进来以后的组合没有核对（见跟进项）。
+
+原始结果的 SHA-256（`reports/runtime/t006s10-land/r8-hashes.txt`）：
+
+```
+26d403ea74c28135e0b248c5f1dd86a8e7f3c375fb16d4657381e4b6c865d815  review-r8/codex-review-20261221T190110Z-r8.PLW7o3/codex.log
+af09228a46d0cbe67eb8e8e7b5cb524b229a3ea59c04aa772b546681bc630f98  review-r8/codex-review-20261221T190110Z-r8.PLW7o3/meta.txt
+8bab080a64c304fcba3964b38ab4ad328a9ef950048c4aa5a2f8b736c93b6377  review-r8/codex-review-20261221T190110Z-r8.PLW7o3/prompt.md
+058e00a20569f8292ad98f9baa884132f10d8adf951670f0bd4a5634538af89e  review-r8/codex-review-20261221T190110Z-r8.PLW7o3/review.json
+607f65298fca8d8c90653a4124302033d30cf3d1fd1d295c24ca3567d7dfdd01  review-r8.sh
+35c8a6a40ecc1d3c2699553b0a342e5ef45cdb3f30e16ab14e952f46d4a97651  review-r8.out
+e0167a8dd9773bbae17aa4a9930c1c96177797ecd3aeaeb1895818d6f9c11830  mutants-t006s10land-r8.py
+6b6e131e965b1addcb7dcaf38fe02ff7b861c3b09b2fcc8bb8be9b33135ec7b3  r8-job.sh
+d4b2b07927ad9542829653dc7dceeb962bacf0999b30a420e72466ec8603703e  r8-repro.sh
+7b88ece7501ce10a326074682b0e2e85bcec4a10f052428b9fea5f8e4706b017  r8-repro.log
+20b7482155852eb034e1fd321b6d486f613e5b8a4dbdd066faa61c626d326fbf  r8-repro/before.out
+bb70914312641bff66995ba8d985d5cc160576b650cc9dbe4fdf4085ff117edc  r8-repro/before.result
+c89f1f4b540dff584acfed0b926003dd927d3c885809745309eb382a862d550e  r8-repro/exits.txt
+af9852e3a2b8234bd35674e1416f54ca10c2103893195559618280ccfd3acc5b  r8-repro/tree.txt
+ef1a5206c6dd40f4628f56c5899c23db18354b762aadc7bbd35157603b70e578  r8-after/after.out
+be6234d44f1d0f2eb8bea67598c418f5a0219c2e40b46d08f05f67b52345c032  r8-after/after.result
+d06ebf17f6a10eca46e4ac3723e8f93852833406657d8478d9af61abd590bab8  r8-after/exits.txt
+8fa55e307de482d8cf888608353bd71094cfabac6b950c9d0041cab877132ec4  r8-contrast.sh
+7fa07e4b36f3d6d991644512c0825bf8379f0384eb75f685d3fc5e17c7179d76  r8-contrast/contrast.out
+179b6abdb9182e50280c79e15b9734e6bff5b04d253a85e14fa26ca7b1414f8f  check-r1.sh
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-e0d72c0b.log
+06ccc23c248d90697943f7f17a9e0d4ba75a2b3dded66a4d613029c9d3b11811  check-e0d72c0b/exits.txt
+1e2a3e2494e870c6c9673511106baaea0670f3f2754bba81ff924dc4a504d597  check-e0d72c0b/format.out
+dc18e8d653c370bf13aea2e9a6c68c8dd2a8dd1ca689299f1a9e82c985b52561  check-e0d72c0b/format.result
+10abce5b01806ff4bc05b574e0ca10c8b5f9dbc4259464ce5c88c5e8da4e11ac  check-e0d72c0b/head.txt
+eaef3968b362ce55f4b7856e72c87c7d282ca255d7e4a32d09aebab4d908dd49  check-e0d72c0b/mutants.log
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-e0d72c0b/mutants.out
+1ce5313f4dc87b84b08fb86d6e71cbabc7c76cad30df97790e75370e3828bb6a  check-e0d72c0b/mutants.result
+610c3f8aec7dd5bdcb599052a5d122d72c10c912cff4f281c3166f8dc0e3ff46  check-e0d72c0b/mypy.out
+5596cdab5b64aca34887ecf1ffc6cafafdcc42346767f5ff53fd1d2b1ee5388e  check-e0d72c0b/mypy.result
+82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18  check-e0d72c0b/ruff.out
+58510a0241ea874ab65ad4c85cd989fd970e16ab12c7e775541496a4021ed325  check-e0d72c0b/ruff.result
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-e0d72c0b/status-after.txt
+87692653fb43bb7821e3f103e65c8e945e920ce1a635612bf8649d4716a0b554  check-e0d72c0b/tests.out
+94a767b0224abb53ad827b221e47264bff1b9eede47f16456382e3ee7a8cd994  check-e0d72c0b/tests.result
+b2b4ef62d08708b97e994c9b900f1e4e086014faf60bc34c3fb29e5dc605e380  mutants-t006s10land-r8s.py
+c02118f8e02787ac0ecf6382be30a19aeb93aedfcb184ca0139406f4d883052a  r8s-job.sh
+1234a700fa490a5fd13091c135c4d05f6fc4c81b20c7050afa2494975c0d11f3  r8s/after.out
+35cdf6d38cf4d8ae828be9c1a897fc1d920e140d3f46eee8da047183a459923d  r8s/after.result
+58eee664e2bd7fc10f52c3b8f53188c907d50c0d76f0a0316811cc4dad714d86  r8s/exits.txt
+15c1ca2b1b7e34399c9a76e9ebd8db26f2c1df49b52982ad244809ac7567ce01  r8s/head.txt
+580e448591ef3e2c6366ca1397b2ec25d234dd7f2b320c8f00797de466d755c1  r8s/mutants.log
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  r8s/mutants.out
+fdb69aa50a460e08ff09812a97ef3fb46029e67aeb94a73d849a6dae591b5c20  r8s/mutants.result
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  r8s/status-after.txt
+d10f22195355d3cc017caecaceea367e2aacab8a9bd2615f647b9b483b1671cc  r8s2-job.sh
+cf78da5c3497fcee86c0656871f14d12be4efa1dcf8ed27fc879c89f53903998  r8s2/after.out
+bc2cc0ce6845a589eb4f3eeefbdfc16553b16d428b461f423b622db111db5a0e  r8s2/after.result
+a2dc5ba21cceb2fce922c1b7a33db2377fce9fa5e9e1ae2dc4f05acea9857fa5  r8s2/exits.txt
+76c73e72759269af3da3d4a196a7b5b57af9927cc97299fa3fd886c176e3b856  r8s2/head.txt
+d9478175ca78e31033047b3186f31d41c50ebd68d8102cbc58a452c168c54222  r8s2/mutants.log
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  r8s2/mutants.out
+5a3e2580109db3afa924abeebfbffd3175edcd2d2243ef154d5ed88646b7ee8f  r8s2/mutants.result
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  r8s2/status-after.txt
+a097e2033323f2ab1a5d48ba96ceb77a67aa62dd6af598432877cfae73275a1e  ../queue-s9/11-sv-s10-r8.sh.done
+3605db7fd226f9d7674b592aa41f7b202a3bdd0e4e51b05a0dad1b75b4a421f2  ../queue-s9/11-sv-s10-r8.log
+b55926b46843e22f84bd1f4995415e969d900e84c72a87d74995ec7c64a9c553  ../queue-s9/11-sx-s10-r8s.sh.done
+e857f7fa5ac4bc6204f9ff7d394b391e3fceb243111de5316ef1fd47d5a1a0e2  ../queue-s9/11-sx-s10-r8s.log
+2f0867176d852ebe2eafac9c680bcf5cd227ccb398f257c4cb0500c095aaffb3  ../queue-s9/11-sy-s10-r8s2.sh.done
+93b31d608bc04fbe87308d81872b7718dfd91534bc14ab6bc19dc417e312ae9f  ../queue-s9/11-sy-s10-r8s2.log
+```
