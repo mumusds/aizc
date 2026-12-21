@@ -655,3 +655,106 @@ c1613605939836c10b4819faccdd0f264df6681da5ca782ba3f9939870d4f8cf  review-r6/code
 119b8b46fe868c7400ef5bda862d75a24447e53217a59724da52a37a186601e3  review-r6/prompt.md
 d89aaad7b7b8be95558e95f22a458285eb457a108f81a0cdf93691b654254546  review-r6/review.json
 ```
+
+## 审核第 7 轮（2026-12-20）
+
+Codex（`gpt-6.3-astra`，xhigh，读自 `codex.log`）审第 6 轮的修复（`5541883a`、`b05138bb`、`5cf0d934`、`6efc0688`），本轮重点只列这几个提交（`review-r7.sh`）：4 高 2 中 1 低，高、中级合计 6（第 1–6 轮 6、4、7、6、7、6）。按收敛检查不停：要第 5、6、7 轮依次不减（7 ≤ 6 ≤ 6 不成立）。七条都成立：每条先用产品的抽取（BeautifulSoup，锁定的依赖）对照了受审代码 `6efc0688`、`f2204565` 与落地基线 `3a365cd4`（`reports/runtime/t046-land/r7-verify/`），再写会失败的用例、再修。
+
+| 编号 | 级别 | 问题 | 修复 |
+|---|---|---|---|
+| R7-F01 | 高 | `containers()` 没有排除别的容器里的 `<pre>`：空 `<pre>` 里装饰用的 `<pre class="copy">` 成了容器，认领了旁边的 `pre.line-numbers`（`42`），外层那个没有代码、不认领；里层作为装饰删掉，认领没有兑现，`42` 留在树里却没有登记，整页抽取 `KeyError`。T046 原有的 | 只取最外层的容器：别的容器里的 `<pre>` 是那个容器的代码或装饰（ADR-068 第 1 条本来这样写） |
+| R7-F02 | 高 | 第 6 轮的“里面有说自己是代码的 `<pre>`、单元格的元素不是行号列”找遍了所有后代，模板里标着语言的 `<pre>` 也算：`pre.line-numbers` 的 `43` 带一个模板，就不再是行号列，反过来把旁边的 `42` 当成自己的行号列去掉；放在 `td.gutter` 里时高亮表格又成了数据表。第 6 轮的回归 | 只看页面显示的（`_shown`，不进 `SILENT`） |
+| R7-F03 | 高 | 第 6 轮让数据表里还原的 `<pre>` 一律算段落，`code` 单元格里没有 `<pre>`、代码是单元格的文字时也算：`<div>` 里一张数据表的 `404` 得的分胜过页面原有的段落，正文只剩那张表格，标题、注释与代码 `x` 都丢了。第 6 轮的回归 | 第 0 步不改变计分：让位的 `<pre>` 照它取代的页面原有的 `<pre>` 算，取代页面的 `<pre>` 的（`self.pres`）在数据表里算段落，为单元格的文字做的不算，那些文字原本也不算 |
+| R7-F04 | 高 | 第 6 轮的 `_says` 看去装饰以后的全部文字，`text()` 却有逐行的元素、`<li>` 时只读它们：标语言的 `<span>JS</span>` 旁边只有一个空行的 `<pre>`，`_says` 说有代码、读出来却是空的，它先去掉了旁边的 `42`，整页没有代码块。第 6 轮的回归 | `_says` 与 `text()` 选同样的部分：几个直接的 `<code>`、逐行的元素、`<li>`（装饰里的不算）、否则全部；`<li>` 只看它自己的文字 |
+| R7-F05 | 中 | 第 6 轮给找图片加了“跳过清洗要删的”，找公式没有：gutter 里一个隐藏的 TeX 脚本让它不算行号列，它里面的 `<pre>1</pre>` 反过来把旁边的 `42` 当成自己的行号列去掉，脚本最后由清洗删掉。T046 原有的 | 清洗要删的公式不算：清洗留着的 TeX 脚本才是公式（`extract.py` 给的判断加上 `_why_hidden`），找公式时跳过清洗要删的元素（隐藏的 MathML 也是） |
+| R7-F06 | 中 | `<li>` 逐行还原时每个 `<li>` 读它全部的文字，里面的 `<li>` 又各读一遍：100 层、2001 个字符读成 200199 个字符；推算 400 层、300 万字符在输入与 DOM 深度的界内，拼出来却超过解析子进程 1 GiB 的地址空间，等不到块的 20 万字符检查给出 `AST_LIMIT_EXCEEDED`。T046 原有的（参考实现也这样读） | 每个 `<li>` 一行，是它自己的文字，里面的 `<li>` 各成一行、不再算进它（`_item`，`_strings` 跳过 `li`），线性；ADR-068 写明这是与参考实现的差异 |
+| R7-F07 | 低 | `extract.py` 模块说明第 0 步与 `self.cells` 的注释仍写着第 6 轮以前的规则（单元格里的 `<pre>` 一律不算段落） | 改写模块说明、`self.cells` 与新的 `self.pres` 的注释 |
+
+**订正第 6 轮。** 第 6 轮 F01 的第二组用例（`<td class="code">404</td>`，单元格里没有 `<pre>`）期望标题与表格是正文，与本轮 F03 的原则相反：那张表格里的代码是单元格的文字，照单元格是普通文字时读，那一页没有 `article`，正文是旁边的注释，与落地基线 `3a365cd4` 一样（`r7-verify/3a365cd4.out`）。这组用例去掉，由本轮的 `test_a_cell_of_code_text_weighs_for_the_body_what_its_text_did` 断言两种写法读得一样；ADR-068 代价里写明。
+
+**本机另看到的边界（不是本轮的问题，不改）。** gutter 里有清洗要删的、写着字母的元素（`<span aria-hidden="true">z</span>`）时，它不算行号列，里面的 `<pre>1</pre>` 仍会把旁边的数字代码当成行号列去掉：行号列的文字照页面写的读，清洗要删的文字也算，与参考实现（`get_text()`）一样（`r7-verify/check4.py`）。
+
+后续待办（Codex 的 `follow_ups`，与第 4–6 轮的同一件事）：页面的标题、`meta`、`base` 的查找也会读到代码容器里的同名元素，另行核对，不在本轮改。
+
+提交：`ac334d83`（ADR-068 第 1、2 条与代价、验收，docs/29 第五十批，MANIFEST）、`003a4d55`（`backend/app/content/code.py`、`backend/app/content/extract.py`、`tests/unit/test_content_code.py`）。
+
+**复现。** `reports/runtime/t046-land/r7-repro.sh`（串行队列任务 `11-se-t046-r7`）：在 `003a4d55` 上把 `backend/app/content/code.py` 与 `extract.py` 换回被审的 `6efc0688`，跑 `tests/unit/test_content_code.py`，跑完换回，工作树干净：`10 failed, 202 passed`，退出码 1，十个都是断言（F01 那个是 `extracted` 把抽取抛出的 `KeyError` 改成的断言，见它的说明）：F01 里层是复制按钮的那个（`KeyError`）；F02 两个；F03 一个（只读出了表格）；F04 空行、空 `<li>` 两个；F05 三个；F06 一个（`'ab\nb\nc'`，`a\nb\nc` 才对）。新用例里修复以前就通过的四个：F01 里层是代码的那个，F04 有代码的行、装饰里的行、装饰里的 `<li>`：它们是这几条规则的另一边，修复不能改变它们。
+
+**新用例**（`tests/unit/test_content_code.py`）：
+- `test_a_container_in_another_is_none`（2 个，F01：里层是复制按钮、里层是代码）；
+- `test_code_in_a_template_does_not_make_a_column_hold_code`（2 个，F02：行号 `<pre>` 里的模板、gutter 单元格里的模板）；
+- `test_a_cell_of_code_text_weighs_for_the_body_what_its_text_did`（F03：`<div>` 里的数据表四块都读；`code` 单元格与普通单元格读得一样）；`test_code_in_a_table_of_data_counts_for_the_body` 只留单元格里有 `<pre>` 的一组；
+- `test_a_container_takes_a_column_only_with_code_in_what_is_read_of_it`（5 个，F04：空行、空 `<li>`、有代码的行，以及装饰里的行、装饰里的 `<li>`）；
+- `test_a_formula_cleaning_drops_keeps_nothing_from_being_a_column`（3 个，F05：隐藏的、广告的 TeX 脚本，隐藏的 MathML）；
+- `test_each_item_of_code_is_a_line_of_its_own_read_once`（F06：嵌套的三项读成三行；200 层、2001 个字符读成 2001 个字符）。
+
+**变异与检查。** `MUT=mutants-t046land-r7.py check.sh 003a4d55`：上一轮的 103 个（14 个按修复后的写法改了匹配的文字，去掉的规则不变），去掉 1 个，加本轮 12 个，共 114 个：
+- 去掉“第 5 轮 F03：找公式时进入页面不显示的元素”：本轮在进入元素以前先看清洗要不要删，页面不显示的（`SILENT`）都在清洗要删的标签里（`extract.DROPPED`），清洗留着的 TeX 脚本又先认作公式，这个变异体不改变抽取的任何结果（等价），原来的模板参数照样通过；
+- 容器里的容器（F01）；
+- 模板里的代码算（F02）；
+- 为单元格的文字做的 `<pre>` 在数据表里算段落、取代页面 `<pre>` 的不登记（F03）；
+- `_says` 看全部文字、装饰里的行算、装饰里的 `<li>` 算（F04）；
+- 隐藏的 TeX 脚本算公式、找公式时不跳过清洗要删的、先看要不要删再看是不是公式（F05：TeX 脚本本来就在清洗要删的标签里）；
+- `<li>` 连同里面的读、`_strings` 不跳过（F06）。
+提交以前在本机用探针（`test_content_code.py` 一个文件）核对过新加与改了匹配文字的 26 个：25 个以断言失败，第 5 轮 F03 那个全部通过，按上面的理由去掉。
+
+**检查结果。** `reports/runtime/t046-land/check-003a4d55/`（2026-12-21T05:08Z–05:54Z，每一步在限内存的作用域里跑，全部 `oom_kill=0`）：`ruff check`、`ruff format --check`、`mypy` 都是退出码 0；单元、合同与内容相关的用例 `3155 passed`，退出码 0；变异体 114 个，未变异时 974 个通过，113 个由断言杀死（各自跑满 974 个），1 个存活：
+- `R1-F03 one taken out read again`（去掉 `code_first` 里“已经取出的不再读”的 `_in(container, self.soup)`）：本轮 F01 以后它是等价的，记下理由，不算杀死，也不改代码。原来杀死它的 `test_a_pre_taken_out_is_not_read_again_nor_one_of_numbers_made_code` 有两个参数是 `<pre>` 里的 `<pre>`，F01 以后里层的不再是容器。容器不再嵌套，一个容器已经取出，只能是它在别的代码取出的列里，而且离那一列隔了 NEAR 层以上（在 NEAR 层以内的，计划把那一列记作它所在的列，它只把那一列再取出一次，那一列已经不在页面里，没有效果）。它要取出的列也都在那一列里面，所以处理它只改那棵已经离开页面的子树：`self.kept` 只为留住对象，`codes`、`cells`、`pres` 只在遍历页面时查。探针（`reports/runtime/t046-land/r7-survivor/`）在修复后的代码与施加了这个变异的副本上跑同样的页面：列在代码之后、列里隔 0 到 5 层的 `<pre>`，带装饰的、自己旁边还有列的、有语言的，`code_blocks.plan` 的划分也打印出来；两边的结果逐行相同。
+- 用例 `test_a_pre_taken_out_is_not_read_again_nor_one_of_numbers_made_code` 照样断言这四种页面的结果，不改。
+
+**审核没有核对的。** Codex 的环境只有 Python 3.14，没有 BeautifulSoup 与 Pydantic；它用标准库 `HTMLParser` 搭的简化节点树对照，输出只在它那次会话里；F06 的 400 层样本是它推算的，没有运行。上面的七条都在本机用锁定的依赖复核过（F06 用 100 层、200 层）。`reports/runtime` 在它的读取范围之外。
+
+原始结果的 SHA-256（`reports/runtime/t046-land/r7-hashes.txt`）：
+
+```
+1f14237c11f7450a9f3c0924191c0e7dd3f7337edd9b3d3a08090979a0027e9d  check-003a4d55/exits.txt
+02eae0eec614f7dd9e5ec647c9e728a9b5668c203cb5bb4f7227070524c44795  check-003a4d55/format.out
+1dd6787b7de402b4dd41c8914d1deabcb8718035e5e33a116eddccdad99b0468  check-003a4d55/format.result
+a327f7001b6d79147738cf7f6680db790d7d9ed8bfdae5d5fd3ef50f454c2363  check-003a4d55/head.txt
+1f37be0628f5551a7d0161eefd013ed75599b663380f6a0364343d8b033a72f7  check-003a4d55/mutants.log
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-003a4d55/mutants.out
+e53eb2e20dacf5ada7bb65e26a912268b18b6ef205d2afc5325bed62236586f5  check-003a4d55/mutants.result
+aa3f3fffc890fbcbb1d545ae3b1643de0f1d19181264830ef57f9f7f6e5a2ce4  check-003a4d55/mypy.out
+f53cac0bd9da5312c6d7f91d2189747de72e1f6f5b02a31a94344c858c168863  check-003a4d55/mypy.result
+82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18  check-003a4d55/ruff.out
+1c99eb2655191b36e63cb17fcf8fecdf1fd374ef28cbf88daaca297b9e27ee24  check-003a4d55/ruff.result
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-003a4d55/status-after.txt
+0c047d2a47e7dbeca36ee258f8fc461b23081a41a2e8dda7dd2ecb4cd039c0ad  check-003a4d55/tests.out
+fec7e0627d27177dc15678b6cd3887730383d0fb22ac5ec26342470c27448b8f  check-003a4d55/tests.result
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-003a4d55.log
+240a9da806762169b2ee74f4575743f74a760446cc4ed7a5f8125b182dc9a96a  check.sh
+9a19c8c43f2ae2d436167e41f2300c6af0389a5bb38323a49b2810b2d473c8d3  mutants-t046land-r7.py
+acb9cb48eab789f1e3b53a416826e487a98faf3f3655f9b56b40360be9589296  r7-repro/before.out
+a441d6b2b3db7515f64502a15ea2d46681faa17d61930b4dcb4c8cc4d5855e7f  r7-repro/before.result
+1bb3b0aa3c6e6cbc64a801057869b115e21adeb89e5985b68f883de35d50401f  r7-repro/exits.txt
+aaf336849aeb7c30e08fbf3222cc2f83876f81cd765ac972157bb29ee31dfffc  r7-repro/tree.txt
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  r7-repro.log
+8733f9d8cbe5538adec527fdefc7c25ca2ecfbd4279360b3ba415cbef9d4636f  r7-repro.sh
+848a7eaccbc59a5b676a59d7a280577fbb2d8904649479c2e7c06618cfe45294  r7-verify/3a365cd4.out
+0a2d1f77cbeacd5e54e37e7c8b3d9075a13019eb66ab6d64b5d866ac1c3dcc0e  r7-verify/6efc0688.out
+20e4a15d07d8826317a19c700d8a0ba08a0a7ef661bc8ae24d1562abb7f3ca7c  r7-verify/WORK-fixed-uncommitted.out
+f3fe9c21c1b9c3eed47f0630b20bda4cddb25db29012313503d9c72df402ed10  r7-verify/WORK.out
+afac7c28ff28ac3a2065327878c6694d6b739cdd08b9f076967d62740145c442  r7-verify/check.py
+0c9c5f734ac45a66ceeee95fe68b62505a33f1cef497eaf50b117c50d884acc8  r7-verify/check2.py
+ca64f10b5c985ba91263970ecd9151b32bffe928b9dba44b7224b226dbfa24b6  r7-verify/check3.py
+33db45080dc832ecbd2bdaca47c285084cdb722e7ebb7dceb973d7e409f05b63  r7-verify/check4.py
+db0c6f11598161965eda36e0e5ac721180e2657afebe5ce60659dcfeb1a2eef7  r7-verify/f2204565.out
+f720abfde3136f522325678aee98591e5d0721e081068728735ee26bcb04de91  r7-verify/run.sh
+c73f37a65a57856ba1c6d48cf15df5ac0d3c4f6a68e564d48247e6749e8ea720  r7-survivor/README.txt
+5f39e091d18011d0827f597a74bfa35888bdd5bda7b8c3855e7a6b8aaa8c1597  r7-survivor/probe.out
+0c7c57e3eb94590a5dc5271888f57262c80e605ebd0d23feaaf1188af8ae30d9  r7-survivor/probe3.out
+d969a953f8edf0c40420262c3684c9f25c468bd8ac05d4691d8cb2a9c14b4522  r7-survivor/probe4.out
+4b71722ded866dc36d23aff3fa4dbe621f0211b4549296e4cd16c61ed7ef418b  r7-survivor/probe5.out
+7686e1449e0aeec38d70d7b3df6578d752d2d6d683057c72a8dd8f9898e808d4  r7-survivor/t046r7probe.py
+edd8292a774223cfaaa8fc78ef8b4e97abe48666f0b650edfbacf6d8b0f68ad9  r7-survivor/t046r7probe3.py
+f1d7d5b2bab723f5e4d67fc5d83220265de094cc356f0d55daabda06e9cc0b9e  r7-survivor/t046r7probe4.py
+3c66537986d0fb5a3fa8d8a53d83983d873b1bbb966c143e6cbf353edc772528  r7-survivor/t046r7probe5.py
+9c95d62ac9febee785283373582c88bf13034bbba52c0036f89e16c85a2f86fe  review-r7/codex.log
+159a1d79b9d245eeb92315ad72a3a56104ffa318ce3752cb01e0d73a30bf88ee  review-r7/meta.txt
+cc75fc1f020c281cd8c095f1ec09763567c7eb1fbb1b29956dfbcb89f3fc8475  review-r7/prompt.md
+ffa8b81b7cd39e825401c9177fe087c2c30b5acd27f3117ae4f3df2985c71024  review-r7/review.json
+c736d56171ff590e2796e0ed24d226d688959b3a122ef140def7e50cc1a925a2  review-r7.sh
+58963437102f480d2bede6437f44d64267b9792a68383741c61745f76f906f7a  review-r7.out
+118fae5ac75c168400fe71ed0e3bd0b757f31184b9820d73ade57915ee1d4c86  queue-s9/11-se-t046-r7.sh.done
+b2471f73137507985d75e8022080642febeb988a2f8f1d2a802811c2cb778a75  queue-s9/11-se-t046-r7.log
+```
