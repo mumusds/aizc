@@ -6,10 +6,11 @@ already), after the resource's latest images job (so that a structure job an adm
 queues one more). An attempt:
 
 1. reads the resource's current version: none, or the resource gone, leaves nothing to do; nor does a structure job of
-   the resource under way (queued, running, waiting): its end queues another images job, and the two never race for
-   the current version (review round 1 F08). The version its result would have (its key: the version's hash, its
-   parser version, its pipeline version and ` images/1`) there already is made current when it is validated (nothing
-   fetched), else fails the job (NOT_VALIDATED), as an extraction's and a structure job's;
+   the resource under way (queued, running, waiting), of no save or of a save not cancelled: its end queues another
+   images job, and the two never race for the current version (review round 1 F08; one of a cancelled save writes
+   nothing and queues none, the slice 10 port's review round 3 F02). The version its result would have (its key: the
+   version's hash, its parser version, its pipeline version and ` images/1`) there already is made current when it is
+   validated (nothing fetched), else fails the job (NOT_VALIDATED), as an extraction's and a structure job's;
 2. finds the addresses (`attrs.src`) of its images still missing, in document order, each once, MAX_IMAGES at most,
    and fetches them one by one outside any transaction: each counted in fetch_requests first, in a transaction of its
    own that holds the job's row and checks its lease after the count (the page fetch's way, app.fetching: attempts that
@@ -70,10 +71,16 @@ VERSION = text(
     """SELECT canonical_ast, content_hash, raw_artifact_id, parser_version, pipeline_version, cleaning_report
        FROM content_versions WHERE workspace_id = :ws AND id = :id"""
 )
-# A structure job of the resource not ended: the images wait for its end, which queues them again (ADR-070 point 1).
+# A structure job of the resource not ended, of no save or of a save not cancelled: the images wait for its end, which
+# queues them again (ADR-070 point 1). One of a cancelled save (failed for good, which a cancel leaves as it was, then
+# retried by an administrator) writes nothing and queues no images job when it ends (structuring, point 1): waited
+# for, the images an images job of another save, or of none (ADR-071), fetched were dropped, and none was queued again
+# (T006 slice 10 port, review round 3 F02).
 STRUCTURING = text(
-    """SELECT 1 FROM jobs WHERE workspace_id = :ws AND type = 'structure' AND payload->>'resource_id' = :id
-         AND state IN ('queued', 'running', 'retry_wait', 'blocked') LIMIT 1"""
+    """SELECT 1 FROM jobs j WHERE j.workspace_id = :ws AND j.type = 'structure' AND j.payload->>'resource_id' = :id
+         AND j.state IN ('queued', 'running', 'retry_wait', 'blocked')
+         AND NOT EXISTS (SELECT 1 FROM ingestions g WHERE g.workspace_id = j.workspace_id AND g.id = j.ingestion_id
+                           AND g.state = 'cancelled') LIMIT 1"""
 )
 LATEST = text(
     """SELECT id FROM jobs WHERE workspace_id = :ws AND type = 'images' AND payload->>'resource_id' = :id

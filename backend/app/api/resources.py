@@ -13,10 +13,11 @@ while it puts what the save made in the trash, and the worker reads an article i
 was cancelled by a caller that may only save (its failed job left as it was) is read again too, with no structure job
 after (ADR-062). A resource whose current version has images still missing, with their addresses (ADR-071), not a
 generated article (ADR-070 point 1), has an images job queued (app.imaging) when none of its own, the latest or an
-older one, and no structure job of it is under way: one after the latest it had, keyed by what was read before the
-locks, so that two retries at once queue one, of the save that latest was of, or its latest structure job when it had
-none (unless cancelled), so that a cancel of the save cancels it too. Every other target, and a resource with nothing
-to fetch, read or archive again, is 409 invalid_state until the task that serves it (T017 and others).
+older one, and no structure job of it is under way (one of a cancelled save does nothing: imaging.STRUCTURING): one
+after the latest it had, keyed by what was read before the locks, so that two retries at once queue one, of the save
+that latest was of, or its latest structure job when it had none (unless cancelled), so that a cancel of the save
+cancels it too. Every other target, and a resource with nothing to fetch, read or archive again, is 409 invalid_state
+until the task that serves it (T017 and others).
 """
 
 from typing import Annotated, Any
@@ -55,12 +56,15 @@ LATEST = text(
 SAVE_OF_JOB = text("SELECT state FROM ingestions WHERE workspace_id = :ws AND id = :id")
 DOCUMENT = text("SELECT canonical_ast FROM content_versions WHERE workspace_id = :ws AND id = :id")
 # Before the locks, in one statement (one snapshot, review round 2 F03): whether any images job of the resource is not
-# ended yet (the latest, or an older one an administrator queued again), and its latest as committed, not locked (the
-# save it is of is taken before it, HOLD_SAVE). In two statements, another retry's job committed between them was read
-# as under way after the latest before it: 409, where the same key was to answer that job.
+# ended yet (the latest, or an older one an administrator queued again), its latest as committed, not locked (the save
+# it is of is taken before it, HOLD_SAVES), and the resource's current version then, the key's (review round 3 F03:
+# read before, a retry that read the version an images job's end replaced and that job ended had another key than one
+# that read both after it, and the two queued a job each after the same one). In two statements, another retry's job
+# committed between them was read as under way after the latest before it: 409, where the same key was to answer it.
 LATEST_IMAGES = text(
     """SELECT EXISTS (SELECT 1 FROM jobs WHERE workspace_id = :ws AND type = 'images' AND payload->>'resource_id' = :id
-                        AND state IN ('queued', 'running', 'retry_wait')) AS under_way, latest.id, latest.ingestion_id
+                        AND state IN ('queued', 'running', 'retry_wait')) AS under_way, latest.id, latest.ingestion_id,
+              (SELECT current_version_id FROM resources WHERE workspace_id = :ws AND id = :resource) AS version
        FROM (SELECT 1) one LEFT JOIN LATERAL (
          SELECT id, ingestion_id FROM jobs
          WHERE workspace_id = :ws AND type = 'images' AND payload->>'resource_id' = :id
@@ -73,10 +77,12 @@ STRUCTURE_SAVE = text(
        ORDER BY created_at DESC, id DESC LIMIT 1"""
 )
 # The resource's structure jobs that are, or may be again, under way (an administrator retries a failed one), held to
-# the commit after the save's row and before the images jobs' rows, as the images write-back takes them (ADR-070 point
-# 1): an administrator's retry that comes after waits for this request, and one committed while this waited is seen by
-# images_left after the locks (409). Its end, which queues an images job after the latest (ADR-070 point 1), comes
-# after this request's job then (review round 2 F02: in between, both were after the same job).
+# the commit after the saves' rows (HOLD_SAVES) and before the images jobs' rows: the images write-back takes its save's
+# row, then these, as ADR-070 point 1 has it once amended by the slice 9 port's review round 2 F04 (this branch is
+# rebased onto that before it lands; its base's write-back takes neither: review round 3 F04). An administrator's retry
+# that comes after waits for this request, and one committed while this waited is seen by images_left after the locks
+# (409). Its end, which queues an images job after the latest (ADR-070 point 1), comes after this request's job then
+# (review round 2 F02: in between, both were after the same job).
 LOCK_STRUCTURES = text(
     """SELECT 1 FROM jobs WHERE workspace_id = :ws AND type = 'structure' AND payload->>'resource_id' = :id
          AND state IN ('queued', 'running', 'retry_wait', 'blocked', 'failed') ORDER BY id FOR SHARE"""
@@ -104,10 +110,22 @@ LATER = text(
              WHERE workspace_id = :ws AND type = 'images' AND payload->>'resource_id' = :id AND id <> :job) o
        WHERE jobs.workspace_id = :ws AND jobs.id = :job AND jobs.created_at <= o.last"""
 )
-# A save's row held against a cancel (its FOR UPDATE) until the transaction ends, in the cancel's order: the save
-# first, then its jobs (ADR-071 point 2). A save's own job that takes the row FOR UPDATE (pipeline) waits for this
-# request at most; none of them holds an images job's row as it does.
-HOLD_SAVE = text("SELECT state FROM ingestions WHERE workspace_id = :ws AND id = :id FOR KEY SHARE")
+# The rows of the saves the resource's structure and images jobs are of, and of the save its job is to be of (`save`),
+# held against a cancel (its FOR UPDATE) until the transaction ends, in id order, before any job's row: a cancel takes
+# its save's row, then all its jobs' in id order (ADR-071 point 2). With only the new job's save held, a retry whose job
+# was of no save took a cancelled save's failed structure job, then its images jobs, while a repeated cancel of that
+# save took its jobs in id order: each waited for the other (review round 3 F01). The saves are those of the jobs as
+# committed when it reads them: a resource's structure and images jobs are of the save that made it (a link saved again
+# is merged into it, with no job: pipeline._merge) or of none (ADR-071), and that save had its structure job queued
+# when its version was made current (ADR-062), before images_left found the version. A save's own job that takes its
+# row FOR UPDATE (pipeline) waits for this request at most; none of them holds an images job's row as it does, nor
+# another save's row.
+HOLD_SAVES = text(
+    """SELECT id, state FROM ingestions WHERE workspace_id = :ws AND (id = :save OR id IN (
+         SELECT ingestion_id FROM jobs
+         WHERE workspace_id = :ws AND type IN ('structure', 'images') AND payload->>'resource_id' = :id))
+       ORDER BY id FOR KEY SHARE"""
+)
 KEYED = text("SELECT id FROM jobs WHERE workspace_id = :ws AND dedupe_key = :key")
 
 
@@ -135,26 +153,28 @@ def images_left(conn: Connection, ws: Any, resource_id: Any, row: Any) -> bool:
     return conn.execute(imaging.STRUCTURING, {"ws": ws, "id": str(resource_id)}).first() is None
 
 
-def _images(conn: Connection, p: Any, resource_id: Any, version: Any) -> schemas.JobReceipt:
+def _images(conn: Connection, p: Any, resource_id: Any) -> schemas.JobReceipt:
     """An images job queued after the resource's latest, none of its own under way, of the save that latest was of,
     or its latest structure job when it had none, unless that save was cancelled (ADR-071 point 2). Its key is of
-    what was read before the locks (`version` current then, the latest images job): a retry at once reads the same.
-    The locks: the save's row, the resource's structure jobs' that may be under way, every images job's. The
-    credential is looked at again after them, and after the insert, which may have waited for another retry's."""
+    what was read before the locks, in one statement (the version current then, the latest images job): a retry at
+    once reads the same. The locks: the saves' rows (HOLD_SAVES), the resource's structure jobs' that may be under
+    way, every images job's. The credential is looked at again after them, and after the insert, which may have
+    waited for another retry's."""
     ws, resource = p.workspace_id, str(resource_id)
-    read = conn.execute(LATEST_IMAGES, {"ws": ws, "id": resource}).one()
+    read = conn.execute(LATEST_IMAGES, {"ws": ws, "id": resource, "resource": resource_id}).one()
     if read.under_way:
         raise ApiError("invalid_state")  # read before the locks, as the rest of point 1: none is waited for then
     if read.id is not None:
         save = read.ingestion_id
     else:
         save = conn.execute(STRUCTURE_SAVE, {"ws": ws, "id": resource}).scalar_one_or_none()
-    if save is not None and conn.execute(HOLD_SAVE, {"ws": ws, "id": save}).scalar_one() == "cancelled":
+    saves = {row.id: row.state for row in conn.execute(HOLD_SAVES, {"ws": ws, "id": resource, "save": save})}
+    if saves.get(save) in (None, "cancelled"):
         save = None  # its jobs were cancelled with it; this one is none of its own (ADR-070 point 1)
     conn.execute(LOCK_STRUCTURES, {"ws": ws, "id": resource})
     conn.execute(LOCK_IMAGES, {"ws": ws, "id": resource})
     still_signed_in(conn, p)  # after the locks it may have waited for, before anything found under them is answered
-    key = f"{imaging.IMAGES}:{version}:{imaging.STEP}:after:{'none' if read.id is None else read.id}"
+    key = f"{imaging.IMAGES}:{read.version}:{imaging.STEP}:after:{'none' if read.id is None else read.id}"
     found = conn.execute(FOUND, {"ws": ws, "id": resource, "key": key}).one_or_none()
     if found is not None and found.ours:  # another retry at once queued it: that one is answered
         return schemas.JobReceipt(job_id=found.id, status_url=f"/api/v1/jobs/{found.id}")
@@ -197,7 +217,7 @@ def refresh_resource(
     elif readable(resource):
         stage, ended = EXTRACT, ENDED_UNREAD
     elif images_left(conn, p.workspace_id, resource_id, resource):
-        return _images(conn, p, resource_id, resource.current_version_id)
+        return _images(conn, p, resource_id)
     else:
         raise ApiError("invalid_state")
     job = conn.execute(LATEST, {"ws": p.workspace_id, "type": stage, "id": str(resource_id)}).one_or_none()
