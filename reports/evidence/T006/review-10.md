@@ -315,3 +315,79 @@ bb53c0663e91837e4cb213bef4a18f4b2df11b49d122e2f2466cd412aa86d67d  review-r2.out
 4c5f8368b3424142256b38fe2c86f368562ff7a522df56cd095d7994a2638ab8  queue-s9/11-sc-s10-r2b.sh.done
 47f13899b36d37394bf0fe6cd4a30da38f4295703909f12d5b943d01dbb91260  queue-s9/11-sc-s10-r2b.log
 ```
+
+
+## 移植分支的审核：第 3 轮（2026-12-21）
+
+`reports/runtime/t006s10-land/review-r3.sh 2177ac38`，基线 `5e969ac0`，模型 gpt-6.3-astra（推理 xhigh，取自 codex.log）。原始结果在 `reports/runtime/t006s10-land/review-r3/`（工作树里的 `codex-review-20261221T004342Z-r3.far2ZB/` 原样复制）。结论 changes_requested：0 高 3 中 1 低（高、中合计 3，前两轮 5、3；按停审规则 3 ≥ 3 ≥ 5 不成立，继续），1 条跟进。四条都成立，各自先用探针与代码核实：
+
+| 编号 | 级别 | 问题 | 修复 |
+|---|---|---|---|
+| F01 | 中 | 最新的图片任务不属于存入时（存入撤销以后第一次重试排的），第二次重试一个存入也不锁，先锁已撤销存入的失败结构任务（`LOCK_STRUCTURES`，`FOR SHARE`），再按 id 锁图片任务，其中有那个存入的；再次撤销同一个存入先锁存入、再按 id 锁它的全部任务，然后才看它是否已撤销。两边的 id 顺序交错时互相等待 | `HOLD_SAVE` 换成 `HOLD_SAVES`：锁任务以前，按 id 锁住这份资源的结构任务、图片任务所属的每一个存入，连同要挂的那个（`FOR KEY SHARE`），要挂的存入的状态从这里读。撤销与重试于是都先存入、再任务。资源的这两种任务只属于建立它的存入或不属于存入（再次存入同一链接只合并，`pipeline._merge` 不排任务），所以读到的就是全部 |
+| F02 | 中 | 独立重试排的图片任务（不属于存入）运行期间，管理员重试已撤销存入的失败结构任务：图片写回看到它在排队（`imaging.STRUCTURING`），放弃写回；结构任务因存入已撤销什么也不做，结束时 `imaging.queue` 也不排；取到的图片丢了，也没有任务再排 | `imaging.STRUCTURING` 不算属于已撤销存入的结构任务（它什么也不写、不排图片任务，两者不争当前版本）：图片任务开始时、写回时与重试的 `images_left` 都照这条判断。改的是第九片的文件，原因在本片：不属于存入的图片任务是本片带来的（第九片里同一份资源两次存入时也能遇到，本片一并改） |
+| F03 | 中 | 键的版本取自请求开头那次读资源，最新的图片任务取自锁以前的 `LATEST_IMAGES`，两者不在同一个快照：那个任务在两次读之间结束、换了当前版本，这次重试的键是旧版本，之后读的重试是新版本，两个键接在同一个任务后面，各排一个，重复抓取 | 当前版本放进 `LATEST_IMAGES` 同一条语句读（`version`），键用它；`_images` 不再接收版本 |
+| F04 | 低 | ADR-071、`resources.py` 的 `LOCK_STRUCTURES` 注释、用例说明与本记录第 2 轮表格 F02 的修复栏都说锁序“与第九片写回一致”，可本分支基底的写回先锁资源、再不加锁地读结构任务；第九片的那次修复还没变基进来 | 改写这几处：那是 ADR-070 第 1 条经第九片移植审核第 2 轮 F04 修改以后的顺序，本分支基底还没有，落地前先变基到它上面。第 2 轮表格保持原样，以这里为准 |
+
+**跟进项。** 第九片写回与撤销的锁序、`imaging.run` 对已撤销存入的检查：第九片移植分支第 2 轮以后已经修了（`imaging._save_first`、`imaging.CANCELLED`），第 5 轮仍在审。本分支等第九片收敛以后变基，变基以后在实际结果上重新核对这两条与本轮 F01、F02 的修复，再合并。
+
+**修复的提交**：`7dafa227`（ADR-071 第 1、2 条与代价、验收、影响到的文件，docs/29 第 15 行“审核第 3 轮补”，MANIFEST），`81278dc4`（`backend/app/api/resources.py`、`backend/app/imaging.py`、`tests/security/test_images_retry.py`）。
+
+**新用例与改写的用例**（`tests/security/test_images_retry.py`）：
+- `test_a_retry_whose_latest_images_job_is_of_no_save_takes_the_cancelled_save_s_row_before_its_jobs`（F01）：存入撤销以后（只许存入的调用者撤销的，失败的结构任务与已结束的图片任务留着），第一次重试排的不属于存入的任务运行过；一个像再次撤销那样锁着存入的事务期间，第二次重试等它；那个事务随后不用等就锁得到存入的全部任务（`FOR UPDATE SKIP LOCKED` 一个不少）；放开以后重试 202，任务不挂存入；
+- `test_an_administrator_s_retry_of_a_cancelled_save_s_structure_job_is_not_waited_for`（3 个：管理员在重试以前、在图片任务运行以前、在它抓图片期间重试那个结构任务；F02）：重试 202，图片归档；结构任务随后运行，什么也不做，也不排图片任务；
+- `test_a_retry_that_read_the_version_before_the_latest_images_job_ended_answers_the_job_of_one_that_read_after`（F03）：重试读资源时最新的图片任务还排着；那个任务随后运行、归档一张、换了当前版本；这次重试接着读到它已结束，另一个会话的重试读到同样的、排了任务、提交；这次按键回那个任务，两次都是 202、同一个回执，只排一个；
+- `test_an_administrator_s_retry_of_the_structure_job_waits_for_a_retry_that_holds_its_locks` 只改说明（F04）。
+
+**复现**（`reports/runtime/t006s10-land/r3-repro.sh 81278dc4`，在 `81278dc4` 上把 `backend/app/api/resources.py` 与 `backend/app/imaging.py` 换回 `7dafa227`（修复以前）的样子，跑新用例，跑完恢复，工作树干净）：`5 failed`，退出码 1，五个都是断言：
+- F01：`the requests never waited`（用例自己的 `wait_until` 断言：旧代码不锁已撤销的存入，第二次重试不等锁着存入的事务）；
+- F02 三个参数：`before the retry` 重试 409（`assert (409, [...]) == (202, [...])`，`images_left` 把那个结构任务算作在跑）；另两个图片写回放弃，图片仍是 `missing`（`assert (['queued'], ['missing']) == (['queued'], ['archived'])`）；
+- F03：`assert [202, 409] == [202, 202]`（旧版本的键接在已结束的任务后面，另一次重试的键已排了任务，这次 409）。
+
+**检查**（`reports/runtime/t006s10-land/r3-job.sh 81278dc4`，串行队列任务 `11-sd2-s10-r3`，2026-12-21T04:19Z–05:01Z，每一步在限内存的作用域里跑，全部 `oom_kill=0`）：
+- 修复后的相关用例（`reports/runtime/t006s10-land/r3-after/`：`tests/security/test_images_retry.py`、`test_images_job.py`、`test_refresh_api.py`）：`160 passed`，退出码 0；
+- `check-r1.sh 81278dc4`（`reports/runtime/t006s10-land/check-81278dc4/`）：`ruff check`、`ruff format --check`、`mypy` 都是退出码 0；单元、合同与内容相关的安全、集成用例 `3100 passed`，退出码 0；
+- 变异体（`mutants-t006s10land-r3.py`，41 个：第 2 轮的 34 个按本轮改写的代码改了写法，要去掉的规则不变；本轮新加 7 个：只锁新任务的存入、存入在结构任务以后才锁、重试等已撤销存入的结构任务、图片任务开始时等它、写回等它、三处都等、先读版本再读最新的图片任务）：未变异时 `test_images_retry.py` 40 个通过；41 个都由断言杀死（`not_killed=[]`），跑完工作树干净。
+
+两种情形没有写成变异体，理由写在脚本开头：按 id 以外的顺序锁存入（资源的任务最多属于一个存入，ADR-071 第 2 条，没有用例造得出两个）；`in (None, "cancelled")` 改成 `== "cancelled"`（有任务的存入删不掉：`jobs.ingestion_id` 引用它且不级联，读到的存入一定在）。
+
+**审核没有核对的。** Codex 按只读限制没有跑用例；`reports/runtime` 在它的读取范围之外；第九片后续分支变基以后的组合也没有核对（见跟进项）。上面的检查在本机跑过。
+
+原始结果的 SHA-256（`reports/runtime/t006s10-land/r3-hashes.txt`）：
+
+```
+37cd035335362a189236801248a084e71a945c45f4730e3f0406531549be72aa  check-81278dc4/exits.txt
+1e2a3e2494e870c6c9673511106baaea0670f3f2754bba81ff924dc4a504d597  check-81278dc4/format.out
+282bae11ede343b0fee319b20585dca416e2654ebbf29959667b0cbbf5c04748  check-81278dc4/format.result
+f2167987dd8f11ab08667f75448c4f2241ef96f8aea302b3d557231143bdef28  check-81278dc4/head.txt
+75129f3ff7bf8f794c4f5042874bfa159669a581c9f5049f5c6c033d4eb2674d  check-81278dc4/mutants.log
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-81278dc4/mutants.out
+6b035d40ab5618d6d1ec1cfb8d1f9a94c06e4fcb1c46002e2e905bd30f5a6329  check-81278dc4/mutants.result
+610c3f8aec7dd5bdcb599052a5d122d72c10c912cff4f281c3166f8dc0e3ff46  check-81278dc4/mypy.out
+e9f5b8f55d35e4b9c2338f410338de0f637443e217fa8b915eb79d9302453320  check-81278dc4/mypy.result
+82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18  check-81278dc4/ruff.out
+62d1cf9a6b815a1435916a9fc529a276d0b84db4eae300d10bc49bbb47c955fa  check-81278dc4/ruff.result
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-81278dc4/status-after.txt
+28d1a5800768b678a9575705009cdea2aff4f41a7123e3cb4b8aa23266e3c8bc  check-81278dc4/tests.out
+0b499533b7d7418dc6e52c9ad011ed6b6a9f3fd3e964538fe1e89f27b3fd3723  check-81278dc4/tests.result
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-81278dc4.log
+61af2554629e8a41a644e6e0e15b44399abf6f18ea7be5531c3df4a6f29e852b  r3-repro/before.out
+bea70bc22b2aa83916418b9c07707d550037c56ad22b984d7f5cd04cd2b47656  r3-repro/before.result
+ec8a5b1a0e64dd3e29ee38793589dddf874a8ec382ad9633051b0db439ad4479  r3-repro/exits.txt
+45ea0810caca038a5360af5e77ae54466aab07245d8527632a8c1ca99963c16c  r3-repro/tree.txt
+7b88ece7501ce10a326074682b0e2e85bcec4a10f052428b9fea5f8e4706b017  r3-repro.log
+69c62bc3faabdffe44d87578f203bd8a47d0a9bb7f1ea6d70d512922673550d9  r3-repro.sh
+91ffe404bf8ea8f8659f433c8dbf7b23c7cb18bd2369a2cf7c30911a50f075d3  r3-after/after.out
+d2399aa9c8efe97bae9692cf97834065b3d459c565ba93df1041dd345acbd250  r3-after/after.result
+7324c519f9712783ea55c484333a0fdba5c248f747a514ab95202c3b8b8fc238  r3-after/exits.txt
+83aa2b159318b23e3feddc02e8653a266ef3bd5dd27a29393c47c537d9f43c64  review-r3/codex-review-20261221T004342Z-r3.far2ZB/codex.log
+4382fa0ad04a416da7d9ec691d50619ebd5e81dde07f9733b25a4edf9fd647ae  review-r3/codex-review-20261221T004342Z-r3.far2ZB/meta.txt
+e37cbea8590922a6e59f638cea33fee28a22a5da442277faf150d5a66f3fe110  review-r3/codex-review-20261221T004342Z-r3.far2ZB/prompt.md
+6032a3388d986d0c8e19954aeeb85f8f21b8a7e062078a339569bbba5537be86  review-r3/codex-review-20261221T004342Z-r3.far2ZB/review.json
+7dfcd185e020263514358cdd1e84d2515772edb6accaadee228d00926c1d4887  review-r3.sh
+ca0536fd8daa4fe4477f14690f1100548064051a0b7302550a8d9271dcb9e14d  review-r3.out
+90937a35e3d7322f179b89c14049f5c9e0bd3cc01f7512ce696ae3ea404361c0  mutants-t006s10land-r3.py
+39bf3ed7fc963117c30b39b50f64c431ebbfb963465f7eff765313913ce7578c  r3-job.sh
+179b6abdb9182e50280c79e15b9734e6bff5b04d253a85e14fa26ca7b1414f8f  check-r1.sh
+1b7d189a06816fc2e53d6541055c8458a9a9b6b9d999d6e16673fd8b48763cbf  queue-s9/11-sd2-s10-r3.sh.done
+648065c578c431062219018532ab532e6a6c548ace3f6ff7de4ab4d5cc1cbb7d  queue-s9/11-sd2-s10-r3.log
+```
