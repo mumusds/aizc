@@ -1405,3 +1405,54 @@ e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-2fe1d835
 f69f16e5f74a3854acd7b80831a5cf2e3de7e99394b9c4e8b4cbcc0ae2f3b632  ../queue-s9/11-st-t046-fix-closing.sh.done
 1e06e06d284e4553b41114bc10b6966ece9307c22d973e9d5f4580137036df24  ../queue-s9/11-st-t046-fix-closing.log
 ```
+
+## 修复单元的收口复核（2026-12-21）：不通过，BLOCKED
+
+`reports/runtime/t046-land/fix-review-closing.sh dbc22f13`：
+- 只审第 3 轮的修复差异 `05781b56..dbc22f13`（`9f80001e`、`2fe1d835` 与第 3 轮记录）；
+- 模型 gpt-6.3-astra，推理 xhigh，取自 codex.log；
+- 原始结果在 `reports/runtime/t046-land/fix-review-closing/`，从工作树里的 `codex-review-20261221T194104Z-rclosing.p2V1ue/` 原样复制。
+
+结论 changes_requested：0 高 2 中 1 低，3 条跟进。修复单元三轮的高、中级意见依次是 7、5、5，收口复核又有 2 条中级。按所有者 2026-12-19 的指示与审核规则第 6 条，修复单元到此停下：不合并，不再修补，不改名重开。T046 记为 BLOCKED（`.ai/state.json` 的 blockers），转做别的任务。
+
+三条都成立。前两条用锁定依赖里真实的 BeautifulSoup，在第 2 轮修复以后（`05781b56`）与第 3 轮修复以后（`dbc22f13`）的副本上复核过：
+- 探针是 `reports/runtime/t046-land/fix-closing-verify/probe.py`，输出在 `probe.out`；
+- 副本由 `git archive` 取出。
+
+| 编号 | 级别 | 问题 | 本机复核 |
+|---|---|---|---|
+| F01 | 中 | 第 3 轮 F03 的修复带来的回归。公式里第 0 步读的一行 `<pre class="line">` 中又有公式，内层公式的 TeX 注释 `aria-hidden`：`_code_score` 把 `in_pre=True` 传给 `_formula`，`<pre>` 里的隐藏注释照留，成了这条公式唯一计分的文字（1 个字），代码单元格不再让表格成为正文。按 ADR-057 第 4 条，`<pre>` 里的公式按代码原文计 | 代码单元格：`05781b56` 读出表格 `abcx\ty`；`dbc22f13` 只剩旁边的段落 `正文`。普通单元格两边都是表格 `abc\ty` |
+| F02 | 中 | 第 3 轮 F02 的新用例 `test_a_gutter_s_nested_items_and_pres_are_each_read_once` 只断言 `cost(12) == cost(4)`。把 `_strings` 里的 `for root in roots` 改成 `roots[:1]`，两边都是 0，断言照样通过；最内层换成字母时，这个变异让含字母的 gutter 代码块被当成行号列删掉 | `dbc22f13` 原样：深 4、深 12 都只说一次 `1`，最内层是 `a` 时代码块 `a` 保留。施加变异以后：两个深度都是 0 次，最内层是 `a` 时只剩 `42`（`a` 丢了）。`05781b56` 原样是 8 次与 2048 次，即第 3 轮 F02 |
+| F03 | 低 | ADR-068 代价里“普通单元格里……装饰照文字计”太宽：清洗要删的装饰（`button` 在 `extract.DROPPED` 里）在普通单元格里也不计，普通单元格里隐藏的 TeX 脚本也不变成公式 | 对照 `extract.py` 第 91 行的 `DROPPED`：成立 |
+
+**跟进项**（Codex 原话照录在 review.json）：
+- `containers()`、`_eligible()`、`_holds_code()` 对嵌套的 `<pre>` 仍会反复查找祖先，深度增加时祖先的访问次数可能成平方增长；本单元只去掉了 `_strings` 的重复读取。
+- 整列隐藏时，`whole` 分支仍把 `<pre>` 里的装饰与没选读的文字计入行号列的判断。基线已有。
+- 页面的标题、`meta`、`base` 的查找仍可能读到代码容器里的同名元素。基线已有，第 4 轮起每轮都记着。
+
+**判断与建议（交所有者决定）。**
+- T046 的审核：
+  - 落地分支八轮的高、中级意见依次是 6、4、7、6、7、6、6、6；
+  - 落地分支的收口复核 4 条；
+  - 修复单元三轮依次 7、5、5，收口复核 2 条。
+- 几乎都出在同一处：第 0 步改写代码容器以后，选正文的计分要让第 0 步做的 `<pre>` 照页面原来的容器那样计；每补一种情形，就带出相邻的情形。本单元的三轮在单元格、公式、行号列三处来回。
+- 建议仍是落地收口复核那一节说的：换一种写法重做一次，从第 1 轮开始审。先在第 0 步改写以前的页面上，按落地抽取器的规则选出正文，再在选出的部分里做第 0 步。这样第 0 步不再影响选正文，`written`、`cells`、`pres` 这一套与本单元加的 `_drops` 的 `<pre>` 例外都可以去掉。
+- 这属于“已经达到停止条件的同一问题”，按指示不自动重开，等所有者决定：重做、改 ADR-068 的范围，或者放下。
+- 在那以前，`agent/T046-code-blocks-land` 与本分支都不开 PR。
+
+**审核没有核对的。**
+- Codex 的环境只有 Python 3.14.4，没有 BeautifulSoup 与 Pydantic；对照用的是只读的内存探针与替代的节点树，输出只在它的工具记录里。上面两条已在本机用真实的依赖复核。
+- `reports/runtime` 在它的读取范围之外。
+
+原始结果的 SHA-256（`reports/runtime/t046-land/fix-closing-check-hashes.txt`）：
+
+```
+ecd44c41bd99f7bce069440d0de641ed890ea8438805158acd65ac5ffb61d5d9  fix-review-closing/codex.log
+2d57fe53e1d94e12f9b8f477ae1dcea364fe4496df5ceb3c0a820d86cee4e2f6  fix-review-closing/meta.txt
+be0d65478d881cd6b319ea82b98f7a5d27b761a8069b3aa12b5a827c17241411  fix-review-closing/prompt.md
+6e89a21ba16d34cf22e1678a5b7c76aaacf2ecc45876bac2caa2a2678ece6dc4  fix-review-closing/review.json
+a4fae9ac0aab8869b24adf9bca5386a99e53f90365e6ee237562d415b943c067  fix-review-closing.out
+76c4add7cb26be311bc65c67634809933c6a8fbed15c88e9bfbb652ecac51481  fix-review-closing.sh
+1fa9f34fb3264316050b714f0f830e96f44eaf49284bdcbcb48bab92bc78404e  fix-closing-verify/probe.py
+29e1d523dd7b9d4b8db3d4a2398d529034be16896a6c693346cf7788cd5030b0  fix-closing-verify/probe.out
+```
