@@ -121,19 +121,24 @@ def test_a_retry_while_one_is_under_way_is_409_and_one_after_it_ended_queues_ano
     assert (state_now, key.rsplit(":", 1)[1]) == ("queued", str(retried))
 
 
-def test_a_retry_while_the_latest_images_job_runs_is_409_and_does_not_wait_for_its_row(
-    saver: Saver, site: Site, run: Callable[..., None]
+@pytest.mark.parametrize("state", ["queued", "running", "retry_wait"])
+def test_a_retry_while_the_latest_images_job_is_under_way_is_409_and_does_not_wait_for_its_row(
+    saver: Saver, site: Site, run: Callable[..., None], state: str
 ) -> None:
-    """ADR-071 point 2: whether an images job is under way is read before the locks too. The latest one running, its row
-    held (as its end holds it): the retry answers 409 at once, and does not wait to find it ended and queue another."""
+    """ADR-071 point 2: whether an images job is under way is read before the locks too. The latest one queued, running
+    or waiting to be tried again, its row held (as a worker's claim, the job's end or an administrator's action holds
+    it): the retry answers 409 at once, and does not wait to find it ended and queue another. The 409 alone does not
+    tell it: once a retry has its turn, it answers 409 for a job still under way after another latest too
+    (resources.AFTER_ANOTHER, review round 7 F01)."""
     _, made = with_one_missing(saver, site, run)
     ((first, *_),) = jobs_of(saver)
     admin(
         saver,
-        """UPDATE jobs SET state = 'running', lease_token = gen_random_uuid(),
-                          lease_expires_at = now() + interval '1 minute' WHERE id = %s""",
-        first,
-    )
+        """UPDATE jobs SET state = %s, lease_token = CASE WHEN %s THEN gen_random_uuid() END,
+                          lease_expires_at = CASE WHEN %s THEN now() + interval '1 minute' END
+           WHERE id = %s""",
+        state, state == "running", state == "running", first,
+    )  # fmt: skip
     with saver.db.admin() as holder:
         holder.autocommit = False
         holder.execute("SELECT 1 FROM jobs WHERE id = %s FOR UPDATE", (first,))
