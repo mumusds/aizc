@@ -127,13 +127,17 @@ HOLD_SAVES = text(
          WHERE workspace_id = :ws AND type IN ('structure', 'images') AND payload->>'resource_id' = :id))
        ORDER BY id FOR KEY SHARE"""
 )
+# The job with this retry's whole key, as committed then: after the turn, before AFTER_ANOTHER, it is answered (review
+# round 8 F01: a first retry past its FOUND, another with the same key queued its job, committed, and it ran to its
+# end; a third queued one after that job. Once this had its turn, AFTER_ANOTHER found the third's under way: 409, where
+# the job with its key was to answer it, ADR-071 point 2). After the insert, the key taken, it is the one answered.
 KEYED = text("SELECT id FROM jobs WHERE workspace_id = :ws AND dedupe_key = :key")
-# After the turn, as committed then (a statement of its own): an images job under way after another latest than this
-# retry read (its key does not end as this one's, `after`; one with no key neither). A first retry's insert, not
-# committed as this read and locked (no row to lock), committed while this waited for its turn: 409, as for one under
-# way read before the locks (review round 7 F01: a retry that read an ended job as the latest queued one more after it,
-# and the two were under way, each to fetch the same images). One after the same latest is another first retry's: each
-# queues its own (ADR-071's cost).
+# After the turn, as committed then (a statement of its own), with no job of this retry's key: an images job under way
+# after another latest than this retry read (its key does not end as this one's, `after`; one with no key neither). A
+# first retry's insert, not committed as this read and locked (no row to lock), committed while this waited for its
+# turn: 409, as for one under way read before the locks (review round 7 F01: a retry that read an ended job as the
+# latest queued one more after it, and the two were under way, each to fetch the same images). One after the same
+# latest is another first retry's: each queues its own (ADR-071's cost).
 AFTER_ANOTHER = text(
     """SELECT 1 FROM jobs WHERE workspace_id = :ws AND type = 'images' AND payload->>'resource_id' = :id
          AND state IN ('queued', 'running', 'retry_wait')
@@ -176,14 +180,14 @@ def images_left(conn: Connection, ws: Any, resource_id: Any, row: Any) -> bool:
 
 
 def _images(conn: Connection, p: Any, resource_id: Any) -> schemas.JobReceipt:
-    """An images job queued after the resource's latest, none of its own under way, of the save that latest was of,
-    or its latest structure job when it had none, unless that save was cancelled (ADR-071 point 2). Its key is of
-    what was read before the locks, in one statement (the version current then, the latest images job): a retry at
-    once reads the same, and a job after the same latest found under the locks is answered. The locks: the saves'
-    rows (HOLD_SAVES), the resource's structure jobs' that may be under way, every images job's; before the insert,
-    the resource's turn (TURN), to the commit, and once it is had, none under way after another latest
-    (AFTER_ANOTHER). The credential is looked at again after the locks, after the turn and after the insert, each of
-    which may have waited for another transaction."""
+    """An images job queued after the resource's latest, none of its own under way, of the save that latest was of, or
+    its latest structure job when it had none, unless that save was cancelled (ADR-071 point 2). Its key is of what was
+    read before the locks, in one statement (the version current then, the latest images job): a retry at once reads the
+    same, and a job after the same latest found under the locks is answered. The locks: the saves' rows (HOLD_SAVES),
+    the resource's structure jobs' that may be under way, every images job's; before the insert, the resource's turn
+    (TURN), to the commit, and once it is had, the job with this key answered (KEYED), else none under way after another
+    latest (AFTER_ANOTHER). The credential is looked at again after the locks, after the turn and after the insert, each
+    of which may have waited for another transaction."""
     ws, resource = p.workspace_id, str(resource_id)
     read = conn.execute(LATEST_IMAGES, {"ws": ws, "id": resource, "resource": resource_id}).one()
     if read.under_way:
@@ -217,6 +221,9 @@ def _images(conn: Connection, p: Any, resource_id: Any) -> schemas.JobReceipt:
     payload = {"resource_id": resource, "version_id": str(now.current_version_id)}
     conn.execute(TURN, {"space": TURN_SPACE, "ws": ws, "id": resource})  # another retry's job first, committed
     still_signed_in(conn, p)  # the turn may have waited for another retry's commit (review round 2 F01)
+    keyed = conn.execute(KEYED, {"ws": ws, "key": key}).scalar_one_or_none()
+    if keyed is not None:  # another retry with this key queued it since FOUND, committed: it is answered (round 8 F01)
+        return schemas.JobReceipt(job_id=keyed, status_url=f"/api/v1/jobs/{keyed}")
     if conn.execute(AFTER_ANOTHER, {"ws": ws, "id": resource, "after": after}).first() is not None:
         raise ApiError("invalid_state")
     queued = jobs.enqueue_unless_taken(conn, ws, imaging.IMAGES, payload, dedupe_key=key, ingestion_id=save)
