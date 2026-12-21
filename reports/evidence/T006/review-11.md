@@ -723,3 +723,109 @@ f77d5b3fe213d63f7594d6303aa0d1e6236fd530091a2bc3f88bf20e8a4209c3  check-36bda189
 3d8d5738ec4960d23c87ea59ce6eb09b5f67cc920fb9e026140e1e5ab3c39d22  ../queue-s9/11-so-s11-r6.sh.done
 0a9ddfe8758597fe2735aad3a61590c8e59f24a71439075a44251d05afa90be3  ../queue-s9/11-so-s11-r6.log
 ```
+
+## 移植分支的审核：第 7 轮（2026-12-21）
+
+`reports/runtime/t006s11-land/review-r7.sh 599db446`：
+- 基线 `e8fb99f0`，关注点只列第 6 轮以后的修复提交（规则 8）；
+- 模型 gpt-6.3-astra，推理 xhigh，取自 codex.log；
+- 原始结果在 `reports/runtime/t006s11-land/review-r7/codex-review-20261221T162705Z-r7.Q31eKF/`。
+
+结论 changes_requested：0 高 4 中 1 低，没有跟进项。高、中合计 4，前六轮依次是 15、14、9、9、5、4。
+- 按收敛检查不停：要第 5、6、7 轮依次不减，即 4 ≥ 4 ≥ 5，不成立。
+- 第 8 轮是上限，审完对修复的差异做一次收口复核。
+
+五条都成立，各自先在本机用锁定的依赖核实过：
+- R7-01、R7-02、R7-04 是用例的缺口：被管的行为在 `599db446` 上是对的，用例没有管住。由下面的对照证明：旧用例放过 Codex 说的变异体，新用例抓住。
+- R7-03 是 ADR 的漏写，探针复现了（`reports/runtime/t006s11-land/r7-verify/probe.py`，在 `c3ecd0ec` 上用锁定的依赖跑，输出 `probe.out`）：GFM 格里 `[$$2  [x]$$](https://e.org)` 导出成 `[2  \[x\]](https://e.org)`，读回 `2 [x]`，链接终点从 6 到 5。
+- R7-05 是说明的文字。
+
+| 编号 | 级别 | 问题 | 修复 |
+|---|---|---|---|
+| R7-01 | 中 | 计数器里，`Scanned` 只数给正则的文字，正则回的东西原样交回：`NEWLINE.split`、`re.split`、`subn` 回的列表、元组里的字符串不是 `Read`。用 `NEWLINE.split` 代替整格扫描、再在分出的第一行里逐段切片查找，重读 12,502,500 个字符，计数器只数到一万多，整格也只算走了一遍，断言都通过。ADR-072 与第 6 轮记录说副本都计数，不成立 | 计数器先定义 `Read`，再用 `made()` 包装方法与正则回的东西：字符串成 `Read`，列表、元组里的逐个包装，匹配包成 `Matched`（它给的分组、`string` 也是 `Read`），`finditer` 逐个包装。`Scanned` 与复制方法都用它。计数器自己的对照多两个：在 `NEWLINE.split` 分出的行里、在匹配的分组里逐段查找，都超过上限 |
+| R7-02 | 中 | R6-01 的两个公式用例里，压着空白的代码段都被公式盖住；要写成 HTML 的对照却都没有切开代码。把 `_cut` 改成只给没有切点的代码留 `before`、`after`，三个用例与对照都照样通过；但 `ab ` 上 `[0,3)` 的代码配 `[0,1)` 的公式，会从 HTML 变成 GFM，末尾的空格丢了。开头的空白、被链接切开的也一样 | 新用例 3 个：被公式切开、最后一段压着末尾空格；被公式切开、最前一段压着开头空白；被链接切开。都写成 HTML 表格 |
+| R7-03 | 中 | ADR-072 第 6 条只说只写文字的 TeX 读回是文字。GFM 格里文字照原样、`$` 与 `$$` 都写不成的公式（如写出的链接里 TeX 有方括号）只写文字，读回时文字里要折叠的空白折成一个空格，链接终点也跟着前移，比“只去掉公式标记”多。第 6 轮的用例用了连续空格，却只核对了导出的文字 | ADR-072 第 6 条把这一种列为读回的例外，写上例子。R6-02 的用例接着核对读回：`n![a, b)`，链接终点 8。HTML 表格里的文字读回也折叠空白，所以改写成 HTML 也保不住；它是公式只写文字的代价，不改代码 |
+| R7-04 | 中 | R6-02 只用链接里的方括号核对 `$` 与 `$$` 共有的限制。文字与 TeX 相同、走 `display=True` 的公式里有管道、反引号、`$`、换行、HTML 的，没有用例：只给 `display=True` 放开管道，用例都通过，但 `2|x` 会写成 `$$2|x$$`，把表格的列断开。ADR 第 6 轮的验收说核对了末尾三个反斜杠，新参数最多只有一个，三个的旧用例只看段落 | 新用例 `test_a_formula_in_a_gfm_cell_that_neither_dollar_holds_is_its_text`（6 个：管道、反引号、`$`、HTML、图片写法、换行）：都只写文字，照常转义。R6-02 的用例加末尾三个反斜杠的参数 `$$a\\\$$`，读回不变 |
+| R7-05 | 低 | `_held` 的说明说文字首尾的空白里不会有回车换行的起止，第 6 轮记录 R6-01 那一行也这么说；可新用例 `x\r\n` 的末尾空白里正有一个完整的回车换行。成立的是 `lo`、`hi` 不会落在回车与换行之间，所以先截再移与先移再截得到同样的范围 | `_held` 的说明照此改。第 6 轮记录的更正见下 |
+
+**第 6 轮记录的更正**（R7-01、R7-05）：
+- 第 6 轮的问题表里 R6-01 一行说“格子首尾的空白里不会有回车换行的起止”，应为：`lo`、`hi` 不会落在回车与换行之间，首尾的空白连同其中的回车换行整个截掉。
+- 第 6 轮说计数器数复制方法回的列表、元组里的字符串，这一句对；但正则回的同样东西当时没有计数（R7-01）。
+
+两处原文保持原样，以这里为准。
+
+**修复的提交**：
+- `e9c1b848`：ADR-072 第 1 条（R7-02）、第 6 条（R7-03）、验收（第 6 轮补的更正与审核第 7 轮补），docs/29“审核第 7 轮补”，MANIFEST。
+- `c3ecd0ec`：`tests/unit/test_content_export.py`；`backend/app/content/export.py` 只改 `_held` 的说明。
+
+**对照**（`reports/runtime/t006s11-land/r7-verify/contrast.sh`，本机，只跑导出的单元用例；`r6-verify/premut.py` 逐个施加、跑完复原，树干净；输出 `contrast.out`）：
+- 本轮 7 个变异体用第 7 轮以前的用例（`599db446`）跑，都通过，一个也没抓到。
+- 用本轮的用例跑，7 个都失败：
+  - R7-01：计数器在整格走的遍数上失败；
+  - R7-02：新用例 3 个都失败；
+  - R7-04 五个：各自那一个参数失败，“`$$` 收 HTML”是 HTML 与图片写法两个参数失败。
+
+本轮没有改代码的行为，所以没有“修复以前的代码跑新用例”的复现；缺口由这里的对照证明。
+
+**变异**（`reports/runtime/t006s11-land/mutants-t006s11land-r7.py`，200 个）：
+- 第 6 轮的 193 个照原样都跑。本轮只改了 `export.py` 的说明，匹配的文字都没变。
+- 加本轮 7 个：
+  - R7-01：用 `re.split` 带分组切开整格，由切出的段算换行的位置，再在第一段里逐段重读（不改结果，只加读取）；
+  - R7-02：切开的代码各段都不带首尾；
+  - R7-04：`$$` 收管道、收反引号、收 `$`、收换行、收 HTML 与链接、图片的写法。
+- 判定同前。
+
+**修复以后**（串行队列 `reports/runtime/queue-s9/11-sr-s11-r7.sh`，结果在 `reports/runtime/t006s11-land/r7-after/`）：导出的单元用例与内容接口的用例 181 个通过（`-W error`）。
+
+**检查**（`MUT=mutants-t006s11land-r7.py check.sh c3ecd0ec`，同一个队列任务，2026-12-21 18:11Z–18:56Z，输出在 `reports/runtime/t006s11-land/check-c3ecd0ec/`）。每项都在有内存上限的作用域里，没有 OOM，开始与结束时树干净：
+- ruff、格式、mypy 通过；单元、合同与安全用例 3221 个通过（`-W error`）。
+- 变异体 200 个都以断言失败杀死，每个都跑完未变异时的用例数：
+  - 193 个跑导出的单元用例 144 个加内容接口的 Markdown 用例 4 个，共 148 个；
+  - 7 个跑内容接口的 37 个。
+- 本轮 7 个各被谁杀死：
+  - R7-01 被计数器用例杀死（`assert 3 == 1`：整格走了三遍）；
+  - R7-02 被切开代码的新用例杀死；
+  - R7-04 五个各被 `test_a_formula_in_a_gfm_cell_that_neither_dollar_holds_is_its_text` 里对应的参数杀死，“`$$` 收 HTML”是 HTML 与图片写法两个参数。
+
+**审核没有核对的。**
+- Codex 按只读限制没有跑用例与接口。它的环境是 Python 3.14、markdown-it-py 3.0.0，没有 bs4 与 Pydantic。
+- `reports/runtime` 在它的读取范围之外。
+
+上面的复核、对照与检查在本机用锁定的依赖跑过。
+
+原始结果的 SHA-256（`reports/runtime/t006s11-land/r7-hashes.txt`）：
+
+```
+4a690c3d634e064b890a1eeadcd031cc5ba974982aceefe17037eb55a0479f1c  review-r7/codex-review-20261221T162705Z-r7.Q31eKF/codex.log
+319522f54d5e78477c86a5f1f69aaaa5b55f819f221bc514409c00ade667f5a8  review-r7/codex-review-20261221T162705Z-r7.Q31eKF/meta.txt
+8e6d7c00e7a694cc01206f0464376756fd66d653abe047ec87310a1a3d35c9dd  review-r7/codex-review-20261221T162705Z-r7.Q31eKF/prompt.md
+52e0f632957f3032c71d7509ce9ee912a465d1765f585c2e7b698fcfa2cefa50  review-r7/codex-review-20261221T162705Z-r7.Q31eKF/review.json
+6cb8b446d1df99c9166efef80cd5860cbb953068b14f2abe0a3562cb88e05d28  review-r7.out
+f78baacc88fd957685cda2c4653ca60298d532ae4ea21afa1a7237f47bd18b86  review-r7.sh
+2eb88e35c7151738e1919accf83a05b2238271789b6e17e098c1f44eee0d1719  r7-verify/contrast.out
+bfca3d656a9457a412a576a8686a5b951887fcdb5fa6d3c3fefd54c093ee6f0b  r7-verify/contrast.sh
+8b9bb580afc0baceb36bd07446874b4cb4ca3ae1eb35e9b9cc04aa55762769b0  r7-verify/probe.out
+f6ea13a5ac390f748d2897667ec572625b0e0be59a76bbf671ff7c1aa16e6a0a  r7-verify/probe.py
+47b672166ceae71cd5c742d6975e1f8acb6844c65853dd9bdf5de9fde1eb6b85  r7-after/after.out
+9a0dfa345b6c6e6ac3839336bb45f29341f6f3b63d10ce511a06b37d7019da02  r7-after/after.result
+4481f53c90f3fa5d1825c06b8f90b74ee4bff3165b81d0ed1daed431412a1a82  r7-after/exits.txt
+a323a5ed1ee13a03f61249f270fd8be7083e303c9a7f5b928d3f5b9356b248d4  mutants-t006s11land-r7.py
+db99a627da5065fd6661f001e3e36087d96633ccf03a2dc477cdf52628918281  check.sh
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-c3ecd0ec.log
+9a2e571df8867c46921dfc18adedf2b84b04e7425200cf8c219429f20ee43f7f  check-c3ecd0ec/exits.txt
+c7a0bcb17dd5241a1dbb2b254c0354df368df4aaa0047285c2c961a709803a57  check-c3ecd0ec/format.out
+6ceea378926f430690e0300a5c55b2ad27531f415e1d5b233146811305309738  check-c3ecd0ec/format.result
+5f29112a8fabbf9e1b8370e3f3f35453c6402465d43fc4b9e5f7a9bce9f2144d  check-c3ecd0ec/head.txt
+9845f1cb1382a5cfaa193032f3882bba9f27203beb8f87e80a2ca9c90dcec44e  check-c3ecd0ec/mutants.log
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-c3ecd0ec/mutants.out
+b6400c9c42a264dfe162eaf88c786e0685548c011b425fe66f6681d3d3c7a517  check-c3ecd0ec/mutants.result
+a4be80670a49e40967d7663defa16bbef3d09cd6a5dbd3e7d61ae68cbaf7a2e4  check-c3ecd0ec/mypy.out
+cf9066adb517f019c55aa4ba915c7fbb7d230afa9cf9c0b7f296f80e93f7433f  check-c3ecd0ec/mypy.result
+82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18  check-c3ecd0ec/ruff.out
+e513e4df5df0e28dc3de1599b73dd2fcf66703cdeea03c79f7bd72cd93cf57b3  check-c3ecd0ec/ruff.result
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-c3ecd0ec/status-after.txt
+2dbc46e4757f9566c5b24eefc2b4e9905d5b0f5eb85fa4da4e1a927a202807e9  check-c3ecd0ec/tests.out
+e72e81462b6e5c7dd2622f9a614c3d354b0cfeb9a7eae5882f8c87c67f681e86  check-c3ecd0ec/tests.result
+a1d2a595ef6b23e4748d30cdb0e9d7e73011ad6f109ed85556a9e73d76c2fc92  ../queue-s9/11-sr-s11-r7.sh.done
+dbecc35f1aeda7121398a23f79cf0d701c36e09023130c767320fb9318df8afc  ../queue-s9/11-sr-s11-r7.log
+```
