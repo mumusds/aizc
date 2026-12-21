@@ -820,7 +820,8 @@ def test_a_structure_job_under_way_renews_and_ends_while_the_write_back_waits_fo
     (admin_job_action takes it FOR UPDATE). Meanwhile the structure job's heartbeat renews its lease and the job ends,
     waiting for nothing: the write-back holds its row FOR KEY SHARE, not FOR SHARE as before, which held the renewal
     (FOR NO KEY UPDATE) until the administrator's transaction ended. Then the images job succeeds, writing nothing,
-    and the images are queued again, as the structure job's end queues them (point 1)."""
+    and the images are queued again, as the structure job's end queues them (point 1). Review round 8 F03: whether
+    the renewal and the end are done is taken as it is while the write-back waits, not read once it is let go."""
     site.routes["/p.png"] = reply(200, PNG, TEXT)
     with monkeypatch.context() as patched:
         patched.setattr(generate, "step", exhausted)
@@ -866,52 +867,78 @@ def test_a_structure_job_under_way_renews_and_ends_while_the_write_back_waits_fo
 
         threads.append(Background(end))
         wait_until(lambda: bool(ended) or len(waiting(saver)) > 1, "the structure job's end neither ended nor waited")
-        meanwhile = (renewed != [], ended, writing.is_alive())
+        meanwhile = (bool(renewed), bool(ended), writing.is_alive())  # as they were then (review round 8 F03)
     finally:
         release.set()
         for each in threads:
             each.finish()
-    assert meanwhile == (True, [True], True)  # both with no wait, as the write-back still waited
+    assert meanwhile == (True, True, True)  # both with no wait, as the write-back still waited
     assert [row[1] for row in structure_jobs(saver)] == ["succeeded"]
     assert images_jobs_coded(saver) == [("succeeded", None), ("queued", None)]  # the end's, after the first
     assert resource(saver, url)[2] == first and len(versions(saver)) == 1 and image_artifacts(saver) == []
 
 
-def test_a_structure_job_queued_once_the_write_back_locked_the_structure_jobs_is_seen_under_the_resource(
-    saver: Saver, site: Site, run: Callable[..., None], engine: Engine, config: AppConfig
-) -> None:
+@pytest.mark.parametrize("state", ["queued", "failed"])
+def test_a_structure_job_queued_while_the_write_back_waits_for_the_resource_is_seen_under_it(
+    saver: Saver, site: Site, run: Callable[..., None], engine: Engine, config: AppConfig,
+    monkeypatch: pytest.MonkeyPatch, state: str,
+) -> None:  # fmt: skip
     """Review round 7 F04: a structure job of the resource queued once the write-back has locked its structure jobs
-    (none under way then: LOCK_STRUCTURING reads none) and before it has the resource is seen under the resource's
-    lock (STRUCTURING read again there): nothing is stored, the current version stays, the image is still missing;
-    the images job succeeds and that structure job, still queued, queues the images again as it ends (point 1)."""
+    (none under way then: LOCK_STRUCTURING reads none) is seen under the resource's lock (read again there): nothing is
+    stored, the current version stays, the image is still missing; the images job succeeds. Review round 8 F04: it is
+    queued as the write-back waits for the resource (the transaction that holds it queues the job and commits), so a
+    look before the resource's lock would miss it. Review round 8 F02: one failed by then (its attempts over, with no
+    write-back) is not under way, and LOCK_STRUCTURING did not lock it: an administrator's retry of it would not wait
+    for the write-back, so the write-back ends there too."""
     site.routes["/p.png"] = reply(200, PNG, TEXT)
     url = saved(saver, site, run, "/p.png")
-    first = resource(saver, url)[2]
+    made, _, first, *_ = resource(saver, url)
     ((structure, ended, *_),) = structure_jobs(saver)
     assert ended in ("succeeded", "failed")  # ended: LOCK_STRUCTURING ends nothing here
     job = jobs.claim(engine, saver.account.workspace_id, [imaging.IMAGES])
     assert job is not None
     outcome = imaging.run(engine, config, job, threading.Event())
     assert isinstance(outcome, worker.Done) and outcome.write is not None
-    queued: list[bool] = []
+    write = outcome.write
+    stored: list[bool] = []
+    put = storage.put
 
-    def queueing(conn: Any, cursor: Any, statement: str, parameters: Any, context: Any, many: bool) -> None:
-        if sent(context, imaging.LOCK_STRUCTURING) and not queued:
-            queued.append(True)
-            admin(
-                saver,
-                """INSERT INTO jobs(workspace_id, ingestion_id, type, payload, dedupe_key)
-                   SELECT workspace_id, ingestion_id, type, payload, dedupe_key || ':again' FROM jobs WHERE id = %s""",
-                structure,
+    def putting(*args: Any, **kwargs: Any) -> Any:
+        stored.append(True)
+        return put(*args, **kwargs)
+
+    monkeypatch.setattr(storage, "put", putting)
+    locked, queue = threading.Event(), threading.Event()
+    holder: list[int] = []
+
+    def hold() -> None:
+        with saver.db.admin() as holding, holding.transaction():
+            holding.execute("SELECT 1 FROM resources WHERE id = %s FOR UPDATE", (made,))
+            ((pid,),) = holding.execute("SELECT pg_backend_pid()").fetchall()
+            holder.append(pid)
+            locked.set()
+            assert queue.wait(20)
+            holding.execute(
+                """INSERT INTO jobs(workspace_id, ingestion_id, type, payload, dedupe_key, state)
+                   SELECT workspace_id, ingestion_id, type, payload, dedupe_key || ':again', %s
+                   FROM jobs WHERE id = %s""",
+                (state, structure),
             )
 
-    event.listen(engine, "after_cursor_execute", queueing)
+    threads = [Background(hold)]
     try:
-        jobs.complete(engine, job, outcome.write)
+        assert locked.wait(10)
+        threads.append(Background(lambda: jobs.complete(engine, job, write)))
+        wait_until(
+            lambda: any(holder[0] in blockers(saver, each) for each in waiting(saver)),
+            "the write-back did not wait for the resource",
+        )
     finally:
-        event.remove(engine, "after_cursor_execute", queueing)
-    assert queued == [True]
-    assert [row[1] for row in structure_jobs(saver)] == [ended, "queued"]
+        queue.set()
+        for each in threads:
+            each.finish()
+    assert stored == []
+    assert [row[1] for row in structure_jobs(saver)] == [ended, state]
     assert images_jobs_coded(saver) == [("succeeded", None)]
     assert resource(saver, url)[2] == first and len(versions(saver)) == 1 and image_artifacts(saver) == []
     assert [image["image_state"] for image in images(current(saver, url)["ast"])] == ["missing"]
@@ -1359,6 +1386,70 @@ def test_a_count_s_bound_is_counted_from_once_it_is_set(
         holding.finish()
         event.remove(engine, "after_cursor_execute", slow)
     assert set_slowly == [True]
+    assert raised == [imaging.QUERY_CANCELED]
+    assert fetch_count(saver) == counted
+
+
+@pytest.mark.parametrize("which", ["the second bound's setting", "the lease's look"])
+def test_a_count_s_statement_is_told_against_the_bound_in_force_as_it_is_sent(
+    saver: Saver, site: Site, run: Callable[..., None], engine: Engine, which: str
+) -> None:
+    """Review round 8 F01: each of the count's statements under a bound is told against its own, the bound in force as
+    it is sent, counted from then: the second bound's setting runs under the first bound, the lease's look
+    (STILL_HELD) under the last. The statement before it takes 3 s here (the count, or the job's row), and the one
+    under test runs on (held at the server by a pg_sleep) until an operator cancels it (pg_cancel_backend) 1 s past
+    the end, past the bound of the statement before, 2 s before its own bound can cancel it: the cancel is raised as it
+    came, not taken as the time running out; nothing counted."""
+    site.routes["/p.png"] = reply(200, PNG, TEXT)
+    saved(saver, site, run, "/p.png")
+    job = jobs.claim(engine, saver.account.workspace_id, [imaging.IMAGES])
+    assert job is not None
+    counted = fetch_count(saver)
+    setting = which == "the second bound's setting"
+    before, under_test, nth = (fetching.COUNT, imaging.BOUND, 2) if setting else (fetching.LOCK_JOB, jobs.STILL_HELD, 1)
+    end = time.monotonic() + 5.0
+    slowed: list[bool] = []
+    sends: list[bool] = []
+    held: list[int] = []  # the count's backend, as the statement under test is sent
+
+    def slow(conn: Any, cursor: Any, statement: str, parameters: Any, context: Any, many: bool) -> None:
+        if sent(context, before) and not slowed:
+            slowed.append(True)
+            time.sleep(3.0)  # the statement before took 3 s: the one under test is sent 3 s into the bound before
+
+    def holding(conn: Any, cursor: Any, statement: str, parameters: Any, context: Any, many: bool) -> tuple[str, Any]:
+        if sent(context, under_test):
+            sends.append(True)
+            if len(sends) == nth:
+                held.append(cursor.connection.info.backend_pid)
+                nap = f"SELECT held.* FROM ({statement}) AS held CROSS JOIN pg_sleep(10)"  # noqa: S608  # the app's own
+                return nap, parameters
+        return statement, parameters
+
+    cancelled: list[bool] = []
+
+    def cancelling() -> None:
+        active = "SELECT 1 FROM pg_stat_activity WHERE pid = %s AND state = 'active' AND query LIKE '%%pg_sleep%%'"
+        wait_until(lambda: bool(held) and bool(saver.rows(active, held[0])), "the statement under test was not sent")
+        time.sleep(max(0.0, end + 1.0 - time.monotonic()))  # past `end`, 2 s before the statement's own bound
+        with saver.db.admin() as operator:
+            ((done,),) = operator.execute("SELECT pg_cancel_backend(%s)", (held[0],)).fetchall()
+            cancelled.append(done)
+
+    event.listen(engine, "after_cursor_execute", slow)
+    event.listen(engine, "before_cursor_execute", holding, retval=True)
+    canceller = Background(cancelling)
+    raised: list[str | None] = []
+    try:
+        try:
+            imaging._counted(engine, job, end, threading.Event())
+        except OperationalError as error:
+            raised.append(getattr(error.orig, "sqlstate", None))
+    finally:
+        canceller.finish()
+        event.remove(engine, "before_cursor_execute", holding)
+        event.remove(engine, "after_cursor_execute", slow)
+    assert (slowed, len(sends), cancelled) == ([True], nth, [True])
     assert raised == [imaging.QUERY_CANCELED]
     assert fetch_count(saver) == counted
 

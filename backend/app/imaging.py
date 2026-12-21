@@ -93,18 +93,25 @@ LATEST = text(
     """SELECT id FROM jobs WHERE workspace_id = :ws AND type = 'images' AND payload->>'resource_id' = :id
        ORDER BY created_at DESC, id DESC LIMIT 1"""
 )
-# Locked before the resource and held to the commit, the resource's structure jobs that are, or may be again, under
-# way (an administrator retries a failed one): a retry waits for the write-back, or the write-back for the retry, and
-# STRUCTURING, read after the resource's lock, sees them as they are then (review round 2 F04). After the save's row,
-# as a structure job's write-back takes them (structuring.LOCK_SAVE, then its job's row). FOR KEY SHARE, as HOLD_JOB:
-# an administrator's action (admin_job_action takes the row FOR UPDATE) waits for it, a structure job's heartbeat, its
-# write-back and its end (FOR NO KEY UPDATE) do not (review round 7 F01: held FOR SHARE to the commit, the row of one
-# under way held its renewal while the write-back, ended there, took its own job's row, which an administrator's action
-# held). Their states as locked: one under way (not failed) ends the write-back there, before the resource is waited
-# for (review round 6 F01).
+# Locked before the resource and held to the commit, the resource's structure jobs that are, or may be again, under way
+# (an administrator retries a failed one): a retry waits for the write-back, or the write-back for the retry, and
+# STRUCTURING_NOW, read after the resource's lock, sees them as they are then (review round 2 F04). After the save's
+# row, as a structure job's write-back takes them (structuring.LOCK_SAVE, then its job's row). FOR KEY SHARE, as
+# HOLD_JOB: an administrator's action (admin_job_action takes the row FOR UPDATE) waits for it, a structure job's
+# heartbeat, its write-back and its end (FOR NO KEY UPDATE) do not (review round 7 F01: held FOR SHARE to the commit,
+# the row of one under way held its renewal while the write-back, ended there, took its own job's row, which an
+# administrator's action held). Their states as locked: one under way (not failed) ends the write-back there, before the
+# resource is waited for (review round 6 F01).
 LOCK_STRUCTURING = text(
-    """SELECT state FROM jobs WHERE workspace_id = :ws AND type = 'structure' AND payload->>'resource_id' = :id
+    """SELECT id, state FROM jobs WHERE workspace_id = :ws AND type = 'structure' AND payload->>'resource_id' = :id
          AND state IN ('queued', 'running', 'retry_wait', 'blocked', 'failed') ORDER BY id FOR KEY SHARE"""
+)
+# The same jobs read again once the resource is locked, not locked: one LOCK_STRUCTURING did not lock (queued as the
+# write-back waited for the resource, failed by then or not) ends the write-back, as one under way does; a failed one
+# an administrator could retry as the images are stored, not waiting for the write-back (review round 8 F02).
+STRUCTURING_NOW = text(
+    """SELECT id, state FROM jobs WHERE workspace_id = :ws AND type = 'structure' AND payload->>'resource_id' = :id
+         AND state IN ('queued', 'running', 'retry_wait', 'blocked', 'failed')"""
 )
 SAVE_STATE = text("SELECT state FROM ingestions WHERE workspace_id = :ws AND id = :id")
 # The job's save, its row locked first by every transition that ends the job (_save_first), as a cancel takes it before
@@ -252,12 +259,16 @@ def _counted(engine: Engine, job: jobs.Claimed, end: float, lost: threading.Even
     its bound is past (not by it) is raised: told by when its error came back, before the rollback and the
     connection's return (review round 6 F02: told after them, a slow rollback took an operator's cancel for the
     bound's), against its bound counted from once the bound is set, as the statement is sent (review round 7 F03:
-    counted from before, the setting's round trip was taken for the statement's time). One whose error comes back
-    within the reply's way back after the bound is taken as the bound's: the error says no more (57014 either way; its
-    message is in the server's language). A cancel of anything but the count's statements (taking the connection, the
-    commit) is raised (review round 7 F02)."""
+    counted from before, the setting's round trip was taken for the statement's time). Each statement under a bound is
+    told against its own: the bound in force as it is sent, counted from then; the second setting runs under the
+    first bound, the lease's look under the last (review round 8 F01: told against the statement's before, a cancel
+    past that one's bound and before its own was taken for the bound's). One whose error comes back within the reply's
+    way back after the bound is taken as the bound's: the error says no more (57014 either way; its message is in the
+    server's language). A cancel of anything but the count's statements (taking the connection, the commit) is raised
+    (review round 7 F02)."""
     row = {"ws": job.workspace_id, "id": job.id}
-    bound = math.inf  # the earliest a bound in force may cancel the statement under way (time.monotonic())
+    ms = 0  # the bound in force (statement_timeout, ms), set by BOUND; none before the first
+    bound = math.inf  # the earliest the bound in force may cancel the statement under way (time.monotonic())
     failed: float | None = None  # when one of the count's statements failed, before the rollback (time.monotonic())
     try:
         with engine.begin() as conn:
@@ -268,6 +279,8 @@ def _counted(engine: Engine, job: jobs.Claimed, end: float, lost: threading.Even
                     left = end - time.monotonic()  # as this statement's bound is set
                     if left <= 0:
                         raise _Late
+                    # the setting runs under the bound before it, counted from as it is sent (review round 8 F01)
+                    bound = time.monotonic() + ms / 1000 if ms else math.inf
                     ms = max(1, int(left * 1000))
                     conn.execute(BOUND, {"left": f"{ms}ms"})
                     now = time.monotonic()  # the statement is sent after this: its bound cancels it after now + ms
@@ -275,6 +288,7 @@ def _counted(engine: Engine, job: jobs.Claimed, end: float, lost: threading.Even
                         raise _Late
                     bound = now + ms / 1000
                     conn.execute(statement, params)
+                bound = time.monotonic() + ms / 1000  # the lease's look, under the last bound, as it is sent
                 if conn.execute(jobs.STILL_HELD, row | {"token": job.lease_token}).one_or_none() is None:
                     raise jobs.LeaseLost  # the transaction rolled back as it leaves
                 if lost.is_set():
@@ -356,17 +370,20 @@ def _kept(
 ) -> jobs.WriteBack:
     """The images taken stored and pointed at, in a new version of the version current then (point 3): its save's row
     taken before it (_save_first), then the resource's structure jobs that may be under way, then the resource, then
-    the job's (_still_held); the heartbeat looked at before each image is stored (review round 5 F01)."""
+    the job's (_still_held); the heartbeat looked at before each image is stored (review round 5 F01). Nothing is
+    stored when a structure job is under way, or once the resource is locked, when one the first lock did not take is
+    there (review round 8 F02)."""
     ws = job.workspace_id
 
     def write(w: jobs.Writes) -> None:
-        locked = w.execute(LOCK_STRUCTURING, {"ws": ws, "id": str(resource)}).scalars().all()  # held to the commit
-        if any(state != "failed" for state in locked):
+        locked = {row.id: row.state for row in w.execute(LOCK_STRUCTURING, {"ws": ws, "id": str(resource)})}
+        if any(state != "failed" for state in locked.values()):  # held to the commit
             return  # one under way: its end queues the images again (point 1); the resource not waited for
         current = w.execute(LOCK_RESOURCE, {"ws": ws, "id": resource}).scalar_one_or_none()
         _still_held(w, job, lost)
-        if current is None or w.execute(STRUCTURING, {"ws": ws, "id": str(resource)}).first() is not None:
-            return
+        now = w.execute(STRUCTURING_NOW, {"ws": ws, "id": str(resource)}).all()
+        if current is None or any(row.state != "failed" or row.id not in locked for row in now):
+            return  # one queued as the resource was waited for, failed by then or not (review round 8 F02)
         row = w.execute(VERSION, {"ws": ws, "id": current}).one()
         key = _key(ws, resource, row)
         same = _validated(w, key)
