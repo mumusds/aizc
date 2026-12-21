@@ -309,9 +309,9 @@ def _whole(text: str, marks: list[Block]) -> list[Block]:
 def _held(marks: list[Block], lo: int, hi: int, edges: bool) -> list[Block]:
     """The marks held within [lo, hi], the empty ones left out; with `edges`, each saying whether it held the white
     space before `lo` (`before`) and after `hi` (`after`), told once its edges are out of any CRLF (_whole; R6-01: a
-    code mark that ended within the CRLF at a cell's end held none of it, and the table was written as HTML). Within
-    the text's white space at its ends no CRLF begins or ends, so a range held and then moved is the one moved and then
-    held."""
+    code mark that ended within the CRLF at a cell's end held none of it, and the table was written as HTML). `lo` and
+    `hi` fall between no CR and its LF (the white space at the text's ends is taken out whole, a CRLF in it too), so a
+    range held and then moved out of a CRLF is the one moved and then held (R7-05)."""
     return [dict(mark, start=max(mark["start"], lo), end=min(mark["end"], hi))
             | ({"before": mark["start"] < lo, "after": mark["end"] > hi} if edges else {})
             for mark in marks if max(mark["start"], lo) < min(mark["end"], hi)]  # fmt: skip
