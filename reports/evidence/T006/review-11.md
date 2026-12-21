@@ -942,3 +942,43 @@ a2bd66e3e338fd640f8f0d433399ecd83ce1cc4cacdba1885bad74ad37239225  check-1885da41
 842e9b27ee8ff3e958a9b6a77bdec578cc0f1e731a46a5de349c125709f470d4  ../queue-s9/11-su-s11-r8.sh.done
 73644c13a3621941c45d6d62008a7eae31d110cad6deca44f25e638931011081  ../queue-s9/11-su-s11-r8.log
 ```
+
+## 移植分支的收口复核（2026-12-21）：不通过，BLOCKED
+
+`reports/runtime/t006s11-land/review-closing.sh caacd240`：
+- 只审第 8 轮的修复差异 `d8512949..caacd240`（`a2a4766b`、`1885da41` 与第 8 轮记录）；
+- 模型 gpt-6.3-astra，推理 xhigh，取自 codex.log；
+- 原始结果在 `reports/runtime/t006s11-land/review-closing/`，从工作树里的 `codex-review-20261221T202745Z-rclosing.cuNxY4/` 原样复制。
+
+结论 changes_requested：1 高 0 中 1 低，1 条跟进。按审核规则第 6 条，收口复核仍有高级问题：不合并，第十一片的移植记为 BLOCKED（`.ai/state.json` 的 blockers）。
+
+两条都成立，用锁定的依赖在第 8 轮修复以前（`d8512949`）与以后（`1885da41`，与 `caacd240` 的代码相同）的副本上复核过：
+- 探针是 `reports/runtime/t006s11-land/closing-verify/probe.py`，输出在 `probe.out`；
+- 副本由 `git archive` 取出。
+
+| 编号 | 级别 | 问题 | 本机复核（修复以前 → 以后） |
+|---|---|---|---|
+| C-01 | 高 | 第 8 轮 R8-01 修复带来的回归。`_flat` 照整格写出来的代码判断，实际写 GFM 的 `inline` 却先截去首尾空白，再取舍重叠的代码，两边选的代码不同。` ab\nc` 上 `[0,2)`、`[1,5)` 两段代码，加 `[0,2)` 的公式（TeX `a`）：整格判断时前一段在公式里不写，后一段与它重叠也不写，判成 GFM；截去开头空格以后两段都从 1 起，长的后一段反而先选上，跨行的 `b\nc` 写成代码，换行折成空格 | `d8512949`：HTML 表格 `$a$b<br>c`。`1885da41`：GFM `` $a$`b c` ``，读回文字 `ab c`，换行丢了。回车换行的同样 |
+| C-02 | 低 | ADR-072 第 8 轮补的代价说 HTML 表格照原样留着格子，不对：`2a ` 整格是代码、整格是公式时，HTML 照第 5 条先写公式，是 `$2a$`，代码与末尾的空格也不在。`_flat` 的说明把会折叠空白的公式也算进整格写时只写文字的一类，可 `a  b ` 配同范围的代码与 TeX `a  b` 时，整格写仍是公式，表格照旧是 GFM 的 `$$a  b$$` | `2a `：`d8512949` 是 GFM 的 `$$2a$$`，`1885da41` 是 HTML 的 `$2a$`。`a  b `：两边都是 GFM 的 `$$a  b$$`，读回不变 |
+
+**跟进项**（Codex 原话照录在 review.json）：计数器仍跟不到格式化做出的副本（f-string 补宽再切回原长，得到普通字符串）。第 8 轮的记录与用例说明已写明计数器不跟普通字符串自己的方法拿它做出的副本，这是同一类。
+
+**下一步。** C-01 是第 8 轮修复直接带来的回归，C-02 是文档的错，都在所有者 2026-12-19 指示的修复单元范围里（至多 3 轮正式审核加 1 次收口复核，不改名重来，停下就记 BLOCKED）。修复单元从本记录开出：`agent/T006-markdown-export-fix`，审核以本记录为基线。
+
+**审核没有核对的。**
+- Codex 的环境是 Python 3.14.4、markdown-it-py 3.0.0，没有 bs4、Pydantic 与锁定的依赖，没有跑用例。
+- 它在 `caacd240` 与 `d8512949` 上跑过只读的内存探针，输出只在它的会话里；它也说没有确认现有的导入会做出这样重叠的标记。
+- `reports/runtime` 在它的读取范围之外。
+
+原始结果的 SHA-256（`reports/runtime/t006s11-land/closing-hashes.txt`）：
+
+```
+21de3cf7456847db816b59d963aac7a8d5032580169985bceb55a0b1407a86cb  review-closing/codex.log
+adbddf40c808ee1b53f14af15293957ca65292bb28c0fe709d5979891aabb2ea  review-closing/meta.txt
+e0ef6730355a1e51bb27eb7015b079cf5ab147955073d3d0eae21cf3973de396  review-closing/prompt.md
+fd0b8d8bc4345595145d2676724918d951cc80aee4299feb71f15063b9df7e7b  review-closing/review.json
+5169dbc34888e06c2b236d2e0b46955098f3ecba7a109124f8376e8233ae1684  review-closing.out
+49289edce3a112b4d510335a133f44f9248aabd5ed4213428a2d7c3da101b4be  review-closing.sh
+f78c68c908d76b2275553b07b815e5a9b3d0ccc3c1b22f52dcc1ddd4582483ba  closing-verify/probe.py
+7a349a8266ee2672ede0060810e15d242ef5e03ac03c4158be20139c3f33bf5d  closing-verify/probe.out
+```
