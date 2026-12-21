@@ -1423,6 +1423,14 @@ def struck(start: int, end: int) -> dict[str, Any]:
          "<table>\n<tr><td><del>  a</del>$[x]$</td>"),
         ("  a\nbc", [struck(0, 3), linked(1, 6), tex(3, 6, "x"), code(3, 6)],
          "|  |  |\n| --- | --- |\n| [~~a~~$x$](https://e.org) |"),  # no bracket: the formula holds the code
+        # R1-01: the same with the white space at the cell's end left out, a CRLF or a space: the link that crosses
+        # the deletion whole nests in it
+        ("ab\nc\r\n", [struck(0, 5), linked(1, 6), tex(1, 4, "[x]"), code(1, 4)],
+         "<table>\n<tr><td><del>a$[x]$</del><br></td>"),
+        ("ab\nc ", [struck(0, 4), linked(1, 5), tex(1, 4, "[x]"), code(1, 4)],
+         "<table>\n<tr><td><del>a$[x]$</del> </td>"),
+        ("ab\nc ", [struck(0, 4), linked(1, 5), tex(1, 4, "x"), code(1, 4)],
+         "|  |  |\n| --- | --- |\n| ~~a[$x$](https://e.org)~~ |"),
         # C-02: a formula over the cell's white space that only $$ holds is its text whole, its code written there;
         # HTML writes the formula, its code and its space not kept. One $ holds is a formula either way
         ("2a ", [code(0, 3), tex(0, 3, "2a")], "<table>\n<tr><td>$2a$</td>"),
@@ -1434,8 +1442,9 @@ def test_a_table_is_html_where_the_code_either_the_cell_whole_or_gfm_writes_does
 ) -> None:
     """Closing C-01: whether a table is GFM is told on the cell written whole (R8-01) and on the cell as GFM writes
     it, its white space left out: the two may write different code, and told on the cell whole alone, GFM wrote code
-    with a line break in it, the line break folded (`` $a$`b c` ``, the text read back `ab c`). C-02: the cost as the
-    ADR has it, the output each writes."""
+    with a line break in it, the line break folded (`` $a$`b c` ``, the text read back `ab c`), the white space at the
+    cell's start left out or (fix unit round 1, R1-01) at its end. C-02: the cost as the ADR has it, the output each
+    writes."""
     rows = [[{"text": text, "header": False, "marks": marks}, {"text": "z", "header": False}],
             [{"text": "d", "header": False}, {"text": "e", "header": False}]]  # fmt: skip
     gfm = table.startswith("|")
