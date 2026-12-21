@@ -77,9 +77,12 @@ def _strings(tag: Tag, *, skip: str = "", dropped: Callable[[Tag], bool] | None 
     closing check C-F01: a hidden element's text in a <pre> of a number did not count, and the <pre> was taken for a
     column and taken out). There, with `dropped` given, step 0's decoration is left out instead (_decoration: fix unit
     round 1 F02, a copy button's text in a gutter's <pre> kept the gutter from being a column, then step 0 took the
-    button out and the number left took the code beside it); and when cleaning drops `tag` itself, nothing in it is
-    kept, so what cleaning drops is left out in its <pre>s too, as anywhere (fix unit round 1 F05: a hidden gutter
-    cell's <pre> with a hidden letter was no column, and the code's table was kept, its gutter a blank cell)."""
+    button out and the number left took the code beside it), and of a <pre> only what step 0 reads of it as code (read:
+    its direct <code>s, its lines or its items, when it has them; fix unit round 2 F02, a hidden letter beside a
+    gutter's lines kept it from being a column, step 0 read the lines alone, and their number took the code beside
+    it); and when cleaning drops `tag` itself, nothing in it is kept, so what cleaning drops is left out in its <pre>s
+    too, as anywhere (fix unit round 1 F05: a hidden gutter cell's <pre> with a hidden letter was no column, and the
+    code's table was kept, its gutter a blank cell)."""
     whole = dropped is not None and dropped(tag)  # cleaning drops all of it
 
     def kept(node: Tag, cleaned: bool) -> bool:
@@ -87,14 +90,21 @@ def _strings(tag: Tag, *, skip: str = "", dropped: Callable[[Tag], bool] | None 
             return True
         return not dropped(node) if cleaned else not _decoration(node)
 
-    stack: list[tuple[PageElement, bool]] = [(node, tag.name != "pre" or whole) for node in reversed(tag.contents)]
+    def inner(node: Tag, cleaned: bool) -> list[tuple[PageElement, bool]]:
+        if dropped is not None and node.name == "pre" and not whole:
+            roots, _ = read(node, {id(found) for found in decorations(node)})
+            if roots != [node]:
+                return [(root, False) for root in roots]
+        return [(child, cleaned and (node.name != "pre" or whole)) for child in node.contents]
+
+    stack = list(reversed(inner(tag, True)))
     while stack:
         node, cleaned = stack.pop()
         if isinstance(node, Tag):
             if node.name == "br":
                 yield "\n"
             elif node.name not in SILENT and node.name != skip and kept(node, cleaned):
-                stack.extend((child, cleaned and (node.name != "pre" or whole)) for child in reversed(node.contents))
+                stack.extend(reversed(inner(node, cleaned)))
         elif isinstance(node, NavigableString) and not isinstance(node, PreformattedString):
             yield str(node)
 

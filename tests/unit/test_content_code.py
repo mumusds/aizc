@@ -6,10 +6,11 @@ import html
 import itertools
 import json
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from typing import Any
 
 import pytest
+from bs4.element import PageElement, Tag
 from conftest import ROOT
 from test_content_structure import document, run
 
@@ -1197,12 +1198,16 @@ def test_a_cell_of_code_s_paragraphs_in_a_link_weigh_nothing(link: str, found: l
         '<math><mi>x</mi><mi aria-hidden="true">abc</mi></math>',
         '<math><semantics><mi>x</mi><annotation encoding="application/x-tex" aria-hidden="true">abcdef</annotation>'
         "</semantics></math>",
+        '<math><mi>x</mi><annotation encoding="application/x-tex"><span aria-hidden="true">abc</span></annotation>'
+        "</math>",
+        '<math><mi>x</mi><annotation encoding="application/x-tex"><script>abc</script></annotation></math>',
     ],
 )
 def test_what_step_2_drops_in_a_formula_in_a_cell_of_code_weighs_nothing(formula: str) -> None:
     """T046 fix unit round 1 F03: a formula in a cell of code weighs as step 3 reads it once step 2 has cleaned it: a
     hidden element's text, a hidden TeX, weigh nothing (the formula is `x`), as in a cell of text; the body is `正文`,
-    not the table beside it."""
+    not the table beside it. Round 2 F01: what step 2 drops in a TeX annotation (a hidden element, a script) neither:
+    the annotation is blank once cleaned, and the formula weighs its text, `x`."""
     page = f'<div><p>正文</p></div><aside><table><tr><td class="code"><p>{formula}</p></td>'
     page += "<td>y</td></tr></table></aside>"
     assert kinds(page) == [("paragraph", "正文")]
@@ -1215,13 +1220,15 @@ def test_what_step_2_drops_in_a_formula_in_a_cell_of_code_weighs_nothing(formula
         ("正文", '<p><math><mi class="line">abc</mi></math></p>', [("table", "abc\ty")]),
         ("正文", '<p class="line">abc</p>', [("table", "abc\ty")]),
         ("正文正", "<p><math><mi>abcdef</mi></math></p><code>z</code><code>w</code>", [("paragraph", "正文正")]),
+        ("正文", '<p><math><mi class="line">a</mi><mi>bcde</mi></math></p>', [("paragraph", "正文")]),
     ],
 )
 def test_a_line_step_0_reads_in_a_formula_weighs_its_text(body: str, cell: str, found: list[tuple[str, str]]) -> None:
     """T046 fix unit round 1 F04: a line (an element a LINES class names) in a formula in a cell of code is what step 0
     reads of the cell, and weighs its text for the body: the table (`abc`) outweighs a body of `正文`, as with the line
     outside the formula. A formula step 0 does not read (the cell's code is its two <code>s, `zw`) weighs nothing: the
-    body is `正文正`."""
+    body is `正文正`. Round 2 F04: the line weighs its own text, not the formula's: a line `a` in a formula `abcde`
+    weighs 1, and the body is `正文`."""
     page = f'<div><p>{body}</p></div><aside><table><tr><td class="code">{cell}</td><td>y</td></tr></table></aside>'
     assert kinds(page) == found
 
@@ -1242,10 +1249,59 @@ def test_a_paragraph_in_a_formula_step_0_reads_in_part_weighs_nothing(cell: str)
     assert kinds(page.replace('<td class="code">', "<td>")) == [("paragraph", "正文")]
 
 
-def test_a_gutter_s_copy_button_does_not_keep_it_from_being_a_column() -> None:
+def test_a_cell_of_code_s_paragraphs_look_up_no_ancestors_for_a_formula(monkeypatch: pytest.MonkeyPatch) -> None:
+    """T046 fix unit round 2 F03: weighing a cell of code's paragraphs (_code_score) tells whether each is in a formula
+    as the walk passes it down, and looks up no ancestors for it: deep in the page, the ancestors extraction walks are
+    as many for 200 paragraphs in the cell as for 50. Each paragraph looked up its ancestors for a formula, the
+    paragraphs times the depth."""
+    walked = [0]
+
+    def counted(self: PageElement) -> Iterator[Tag]:
+        parent = self.parent
+        while parent is not None:
+            walked[0] += 1
+            yield parent
+            parent = parent.parent
+
+    monkeypatch.setattr(PageElement, "parents", property(counted))
+    body = "正文" * 300
+
+    def cost(paragraphs: int) -> int:
+        walked[0] = 0
+        cell = '<table><tr><td class="code">' + "<p>x</p>" * paragraphs + "</td><td>y</td></tr></table>"
+        found = kinds("<div>" * 100 + cell + "</div>" * 100 + f"<p>{body}</p>")
+        assert found == [("table", "x" * paragraphs + "\ty"), ("paragraph", body)]  # the page, read whole
+        return walked[0]
+
+    assert cost(200) == cost(50)
+
+
+@pytest.mark.parametrize(
+    "decoration",
+    ["<button>复制</button>", '<span class="copy">复制</span>', '<span class="line-number">行</span>', ""],
+)
+def test_a_gutter_s_copy_button_does_not_keep_it_from_being_a_column(decoration: str) -> None:
     """T046 fix unit round 1 F02: what step 0 takes out of a <pre> as decoration (a copy button) is not what a gutter
     says: the gutter whose <pre> holds a copy button and `1` is a column, taken out with it, and the code beside it is
-    `42`, as with no button. Counted, the gutter was code, and its `1` took the code `42` as its column."""
-    page = '<div class="gutter"><pre>{}1</pre></div><pre class="line-numbers">42</pre>'
-    for button in ("<button>复制</button>", ""):
-        assert kinds(f"<article><p>例</p>{page.format(button)}</article>") == [("paragraph", "例"), ("code", "42")]
+    `42`, as with no button. Counted, the gutter was code, and its `1` took the code `42` as its column. Round 2 F05:
+    decoration by its class too (a `copy` class, a DECOR class), as step 0 takes it out."""
+    page = f'<div class="gutter"><pre>{decoration}1</pre></div><pre class="line-numbers">42</pre>'
+    assert kinds(f"<article><p>例</p>{page}</article>") == [("paragraph", "例"), ("code", "42")]
+
+
+@pytest.mark.parametrize(
+    "gutter",
+    [
+        '<span aria-hidden="true">x</span><span class="line">1</span>',
+        '<span aria-hidden="true">x</span><code>1</code><code>2</code>',
+        '<span aria-hidden="true">x</span><ol><li>1</li></ol>',
+    ],
+)
+def test_what_step_0_does_not_read_of_a_gutter_s_pre_does_not_keep_it_from_being_a_column(gutter: str) -> None:
+    """T046 fix unit round 2 F02: in a gutter's <pre>, what a gutter says is what step 0 reads of the <pre> as code
+    (its lines, its direct <code>s, its items): a hidden letter beside them, which step 0 leaves out, keeps it no less
+    a column; the gutter is taken out, and the code beside it is `42`. Counted, the gutter was code, step 0 read its
+    lines alone, and their `1` took the code `42` as its column."""
+    page = f'<div class="gutter"><pre>{gutter}</pre></div><pre class="line-numbers">42</pre>'
+    page = f"<article><p>例</p>{page}</article>"
+    assert kinds(page) == [("paragraph", "例"), ("code", "42")]
