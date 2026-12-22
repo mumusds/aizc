@@ -1439,6 +1439,20 @@ def struck(start: int, end: int) -> dict[str, Any]:
         ("ab\r\nc ", [struck(0, 5), tex(1, 6, "x"), code(1, 5)],
          "<table>\n<tr><td><del>a<pre><code>b&#13;&#10;c</code></pre></del> </td>"),
         ("ab c ", [struck(0, 4), tex(1, 5, "x"), code(1, 4)], "|  |  |\n| --- | --- |\n| ~~a$x$~~ |"),
+        # R3-01: both write code, only one of them with a line break in it. Whole, the two pieces of code overlap and
+        # the first, cut by the formula, writes `b`; with the space left out both start at 1 and the longer, cut by
+        # it, writes `b`, the line break and `c`
+        (" ab\nc", [code(0, 3), code(1, 5), tex(0, 2, "a")], "<table>\n<tr><td>$a$<code>b</code><br>c</td>"),
+        (" ab\r\nc", [code(0, 3), code(1, 6), tex(0, 2, "a")], "<table>\n<tr><td>$a$<code>b</code><br>c</td>"),
+        (" ab c", [code(0, 3), code(1, 5), tex(0, 2, "a")], "|  |  |\n| --- | --- |\n| $a$`b c` |"),
+        # and the other way: whole, the formula that crosses the deletion is left out and its code written across the
+        # line break; with the space at the cell's end left out it nests in the deletion and the code before it, `b`,
+        # is written
+        ("ab\nc ", [struck(0, 4), tex(2, 5, "x"), code(1, 4)],
+         "<table>\n<tr><td><del>a<pre><code>b&#10;c</code></pre></del> </td>"),
+        ("ab\r\nc ", [struck(0, 5), tex(2, 6, "x"), code(1, 5)],
+         "<table>\n<tr><td><del>a<pre><code>b&#13;&#10;c</code></pre></del> </td>"),
+        ("ab c ", [struck(0, 4), tex(2, 5, "x"), code(1, 4)], "|  |  |\n| --- | --- |\n| ~~a`b`$x$~~ |"),
         # C-02: a formula over the cell's white space that only $$ holds is its text whole, its code written there;
         # HTML writes the formula, its code and its space not kept. One $ holds is a formula either way
         ("2a ", [code(0, 3), tex(0, 3, "2a")], "<table>\n<tr><td>$2a$</td>"),
@@ -1452,7 +1466,8 @@ def test_a_table_is_html_where_the_code_either_the_cell_whole_or_gfm_writes_does
     it, its white space left out: the two may write different code, and told on the cell whole alone, GFM wrote code
     with a line break in it, the line break folded (`` $a$`b c` ``, the text read back `ab c`), the white space at the
     cell's start left out or (fix unit round 1, R1-01) at its end; and (round 2, R2-01) code with a line break that
-    only the cell written whole writes. C-02: the cost as the ADR has it, the output each writes."""
+    only the cell written whole writes; and (round 3, R3-01) both writing code, only one of them with a line break in
+    it, either way round. C-02: the cost as the ADR has it, the output each writes."""
     rows = [[{"text": text, "header": False, "marks": marks}, {"text": "z", "header": False}],
             [{"text": "d", "header": False}, {"text": "e", "header": False}]]  # fmt: skip
     gfm = table.startswith("|")
