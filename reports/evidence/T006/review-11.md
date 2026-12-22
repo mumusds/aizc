@@ -1215,3 +1215,88 @@ e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-b37aa291
 c18a9bd8a632dca7cce266416e3b77935d71c4dc84b35df2307a2e1c18ca54b8  ../queue-s9/11-tb-s11-fix-r3.sh.done
 43927002498851fdaf9dfcef4ef275c4cd80f94cf1cc9f3b95d303e1753b49f8  ../queue-s9/11-tb-s11-fix-r3.log
 ```
+
+## 修复单元审核第 3 轮（2026-12-21，本单元最后一轮）
+
+`reports/runtime/t006s11-fix/review-r3.sh c3dfa24a`：
+- 审 `bd5ef58a..c3dfa24a`，重点是第 2 轮以后的 `79d453a0`、`b37aa291` 与上一节记录；
+- 模型 gpt-6.3-astra，推理 xhigh，取自 codex.log；
+- 原始结果在 `reports/runtime/t006s11-fix/review-r3/`，从工作树里的 `codex-review-20261222T015430Z-r3.V7ygKb/` 原样复制。
+
+结论 changes_requested：0 高 1 中 1 低，1 条跟进。三轮的高、中合计依次是 1、1、1。本轮是本单元的最后一轮，修完以后只对本轮修复的差异（`c3dfa24a` 以后）做一次收口复核；收口复核不通过，第十一片的移植记为 BLOCKED。两条都成立，各自先核实过：
+
+| 编号 | 级别 | 问题 | 本机核实 | 修复 |
+|---|---|---|---|---|
+| R3-01 | 中 | 新加的跨行用例里，一种写法写出跨行代码时，另一种写出的代码都是空的。把 `_flat` 改成只看两种写法里第一个写出代码的，现有用例全部通过。Codex 给了两个方向的反例（见右栏），ADR-072 变更测试的要求没有满足 | `reports/runtime/t006s11-fix/r3-verify/probe.py`（输出在 `probe.out`），在 `c3dfa24a` 的代码上跑。第一例：` ab`、换行、`c` 上 `[0,3)`、`[1,5)` 两段代码与 `[0,2)` 的公式（TeX `a`）。整格写时两段代码重叠，只写出前一段被公式切剩的 `b`；去掉开头的空白以后，两段都从同一处开始，写出长的那段，切剩的 `b`、换行、`c` 跨行。现在的代码写成 HTML（`$a$<code>b</code><br>c`）；只看整格的变异写成 GFM 的 `` $a$`b c` ``，换行丢了。第二例：`ab`、换行、`c`、空格上 `[0,4)` 的删除、`[2,5)` 的公式（TeX `x`）与 `[1,4)` 的代码。整格写时公式与删除交叉、不写，代码跨行；去掉末尾的空格以后公式在删除里，只写出它前面的 `b`。现在的代码写成 HTML；先看 GFM 的变异写成 GFM 的 `` ~~a`b`$x$~~ ``。回车换行同样。换行换成空格的对照，三种写法都是 GFM | 用例的参数加六个：两个方向各有换行、回车换行两例，断言 HTML 的整张表；各有一个换行换成空格的对照，断言 GFM 的整张表。用例说明补上这一种。ADR-072 验收照此补，docs/29 同步 |
+| R3-02 | 低 | 上一节记录说“整格只看换行”被 R8-01 的用例 `test_a_table_gfm_cannot_hold_is_a_safe_html_table_one_block_whatever_its_spans` 杀死。这个用例管首尾空白的断言来自 `73c081e2`，在 R8-01 修复以前的 `d8512949` 上也通过；R8-01 的专项参数在 `test_content_export.py` 第 1382–1384 行 | `git log -S` 与 `git merge-base --is-ancestor 73c081e2 d8512949` 成立。在 `d8512949` 的归档里，用它自己的 `backend` 跑这个用例，1 个通过。先确认过导入的确实是归档里的 `export.py`：第一次没设 `PYTHONPATH`，导入的是工作树里的，那次不算 | 见下面的更正 |
+
+**上一节记录的更正**（R3-02）：上一节“对照”第二条“‘整格只看换行’：两边都被 R8-01 的用例以断言杀死”，与“检查”最后一条“‘整格只看换行’被 R8-01 的用例（`test_a_table_gfm_cannot_hold_is_a_safe_html_table_one_block_whatever_its_spans`）杀死”，应为：
+- 这个变异体在两边都被 13 个用例以断言杀死（`r3-contrast/contrast.out`）。
+- `mutants.log` 记下的第一个是 `test_a_table_gfm_cannot_hold_is_a_safe_html_table_one_block_whatever_its_spans`。它管首尾空白的断言是移植审核第 1 轮检查以后补的（`73c081e2`），不是 R8-01 的用例。
+- R8-01 的专项参数在 `test_a_piece_of_cut_code_holds_the_white_space_its_code_held_at_a_cell_s_edge`，即“R8-01”注释下的三例。
+
+原文保持原样，以这里为准。
+
+**跟进项**（Codex 原话照录在 review.json）：已有的表格用例没有代码里单独一个回车的情形；把换行的位置改成只认换行符，它重放的 77 个用例仍通过。不在本单元的差异里，留待移到第九片定稿以后的审核。
+
+**修复的提交**：
+- `404cd223`：ADR-072 的验收（R3-01）、docs/29、MANIFEST。
+- `654532c5`：`tests/unit/test_content_export.py`，R3-01 的六个参数与用例说明。代码没有改。
+
+**对照**（`reports/runtime/t006s11-fix/r4-contrast.sh 654532c5`，`r4-contrast/contrast.out`）：只跑单元用例，跑完复原，树干净。
+- “只看第一个写出代码的，先看整格”（Codex 的变异）：在本轮以前的用例（`c3dfa24a` 的）上通过（165 个）；被新用例以断言杀死，2 个失败。是新用例补上的缺口。
+- “只看第一个写出代码的，先看 GFM 的写法”：在本轮以前的用例上就有 14 个以断言失败，旧用例已经管住它；新用例上 16 个失败，多出的两个是新加的第二个方向。
+- 前缀“R3-01”还选中了移植第 3 轮的旧变异体“R3-01 no : at a line's start”，两边都被杀死，与本轮无关。
+
+代码没有改，不做修复以前的复现。
+
+**变异**（`reports/runtime/t006s11-fix/mutants-t006s11fix-r4.py`，219 个）：上一节的 217 个照原样（本轮只改了用例与 ADR），加 R3-01 的两个（上面两种）。
+
+**检查**（串行队列任务 `11-td-s11-fix-r4`）：
+- 先跑导出与正文接口的用例（`r4-after/`）：208 个通过。
+- 再跑 `MUT=mutants-t006s11fix-r4.py check.sh 654532c5`（`check-654532c5/`，2026-12-22T03:14Z–04:00Z）：ruff、ruff format、mypy 通过；全部用例 3248 个通过。
+- 变异体 219 个全部被断言杀死：212 个跑了导出的单元用例与接口的 Markdown 用例（175 个），7 个跑了正文接口的用例（37 个）。没有 OOM、超时、崩溃；跑完工作树是干净的。
+- R3-01 的两个：“先看整格”被本轮新加的两例（换行、回车换行）以断言杀死；“先看 GFM 的写法”记下的第一个是 `test_a_table_gfm_cannot_hold_is_a_safe_html_table_one_block_whatever_its_spans`，与对照里旧用例已经管住它一致。
+
+**审核没有核对的**：
+- Codex 没有跑锁定依赖（Python 3.12）下的用例、静态检查与 PostgreSQL 的接口用例。
+- 它在 `c3dfa24a` 上跑过只读的内存探针：重放 77 个用例，比对 15,555 组单元格。文档用简化的方法构造，没有经过 `canonical.checked` 与 Markdown 读取器；输出只在它的会话里。
+- `reports/runtime` 在它的读取范围之外。
+- 它没有确认现有的导入器能不能产生反例里那样交叉的标记；表格的 attrs 合同允许这样的形状。
+
+原始结果的 SHA-256（`reports/runtime/t006s11-fix/r4-hashes.txt`）：
+
+```
+d91564d35f61b562f1bf6e7800a2c7f245a60ac53cc4c0f3e539a2dd94778bc0  review-r3/codex.log
+83762d3f33651a4ef972e963b388c441991e680bca7603ed760c8757335e60c6  review-r3/meta.txt
+ae46bae1be2d5ab272c15e06d109834c83d857792abc40a9a67615fc14abd355  review-r3/prompt.md
+d0f389a6f43d8dfa5840b383af08291197a1ed237de19a1164f713f10c0c5d3b  review-r3/review.json
+0b9d48cc6323821f1bffec16088d261980ba268eab36a197498b423a9d9de4c9  review-r3.sh
+941680b8c7a343e96648ae176efdd07cd770758522eec756d80441c56b197777  review-r3.out
+c4e88212ec2619c220507f7e6ee84efa8624024bd703482130361d9b75baf898  r3-verify/probe.out
+8f3c29db9c7856d8c1b5ec42fbb5d5fa020d3029dc8373db322a2d434d7fc135  r3-verify/probe.py
+d030c21ac4e714502e19fc61916fd7c9319fed9e393dbfeae525a570932b8a9a  mutants-t006s11fix-r4.py
+9ec12b9703ec38d22d87a685c5d191b40278b8a2d0540ad148fc2e6023291d30  r4-contrast.sh
+7b88ece7501ce10a326074682b0e2e85bcec4a10f052428b9fea5f8e4706b017  r4-contrast.log
+e7b9e9873a4f1a48d65ba5d3faa4b560d182ad295fe350e856f9cc952cbc9a6b  r4-contrast/contrast.out
+680e077cc106fc5118b276aba389d7c1b5f3aa6c545447e20c8f4674a7f98a1f  r4-after/after.out
+c292f33b3d62f5c4dce36c2ffae8cbadd74a405d01e9ef8b8edd37692cbc77ff  r4-after/after.result
+329c309f7c2f7a61548552ea1114acccae9ac8bed99ae0f813ce95fecdb475a5  r4-after/exits.txt
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-654532c5.log
+15173718c3df2a92dbedd20862012490e792095b65047e05f296e257bae993ce  check-654532c5/exits.txt
+c7a0bcb17dd5241a1dbb2b254c0354df368df4aaa0047285c2c961a709803a57  check-654532c5/format.out
+efcc7cda200d5169e443197cb035b1f4788aa2ab1922f5f8c01398e8389d6577  check-654532c5/format.result
+21c76f42237ec4909469beda48329c54693119dd6d203f614417f56d22fe471d  check-654532c5/head.txt
+b46c0d7e48931152df2f556fac112fdc39d1116bb905eaebf4083dfa03416b57  check-654532c5/mutants.log
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-654532c5/mutants.out
+4cead574c0fb346cba89703fb8ac4bed46cb81fd5d8d4119f91617ea98dc3e69  check-654532c5/mutants.result
+a4be80670a49e40967d7663defa16bbef3d09cd6a5dbd3e7d61ae68cbaf7a2e4  check-654532c5/mypy.out
+a6844c98704288bb45f6a149e10490e75a2a17158cba760f0216895a15494b9f  check-654532c5/mypy.result
+82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18  check-654532c5/ruff.out
+1ca623d03f8d28d62cc8829b4a3c8ed019e5c48844a6c947efe63656d20184d1  check-654532c5/ruff.result
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-654532c5/status-after.txt
+3def3dbb7f987e897b0a84367c0709e6a7379d7e5bd5bd5260d4d66e6542696e  check-654532c5/tests.out
+5ef317b8215130007f4640c868c7d33f4737cc578d318be7511ce31b2e2f4083  check-654532c5/tests.result
+53116cdb9739ad116dece08d77938519375c441732c0cb58ccfc8eae54ff5770  ../queue-s9/11-td-s11-fix-r4.sh.done
+53bf98b5ebc6ca75c73e2f4c4acc8dc84cafa7c408423d53685e14997b3c3779  ../queue-s9/11-td-s11-fix-r4.log
+```
