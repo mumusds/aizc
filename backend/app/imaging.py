@@ -3,20 +3,25 @@
 A structure job that ends queues one images job (queue) in the transaction that ends it, succeeded or failed, whether
 the worker or the reaper ends it: a job of that job's save (cancelled with it, ADR-040; none for a save cancelled
 already), after the resource's latest images job (so that a structure job an administrator retried, ending again,
-queues one more). An attempt:
+queues one more). Every transition that ends an images job takes its save's row first (_save_first,
+jobs.JobType.first), as a cancel of the save takes it before its jobs' rows and the resources it made (review round 2
+F02). An attempt:
 
-1. does nothing when its save is cancelled (an administrator retried it after the cancel left it failed: the slice 10
-   port's review round 4 F01, as the slice 9 port's round 2 F01 has it); reads the resource's current version: none, or
-   the resource gone, leaves nothing to do; nor does a structure job of
-   the resource under way (queued, running, waiting), of no save or of a save not cancelled: its end queues another
-   images job, and the two never race for the current version (review round 1 F08; one of a cancelled save writes
-   nothing and queues none, the slice 10 port's review round 3 F02). The version its result would have (its key: the
-   version's hash, its parser version, its pipeline version and ` images/1`) there already is made current when it is
-   validated (nothing fetched), else fails the job (NOT_VALIDATED), as an extraction's and a structure job's;
+1. does nothing when its save is cancelled (the job failed for good, which a cancel leaves as it was, and an
+   administrator retried it after: review round 2 F01; the slice 10 port's review round 4 F01); reads the resource's
+   current version: none, or the resource gone, leaves nothing to do; nor does a structure job of the resource under
+   way (queued, running, waiting), of no save or of a save not cancelled: its end queues another images job, and the
+   two never race for the current version (review round 1 F08; one of a cancelled save writes nothing and queues
+   none, the slice 10 port's review round 3 F02). The version its result would have (its key: the version's hash, its
+   parser version, its pipeline version and ` images/1`) there already is made current when it is validated (nothing
+   fetched), else fails the job (NOT_VALIDATED), as an extraction's and a structure job's;
 2. finds the addresses (`attrs.src`) of its images still missing, in document order, each once, MAX_IMAGES at most,
    and fetches them one by one outside any transaction: each counted in fetch_requests first, in a transaction of its
-   own that holds the job's row and checks its lease after the count (the page fetch's way, app.fetching: attempts that
-   fail count too, and a wait for the counter or the row is within the time left, which the next request then has);
+   own that holds the job's row and checks its lease, the database's and the heartbeat's (`lost`), after the count
+   (the page fetch's way, app.fetching: attempts that fail count too); each wait in it, for the counter's row and for
+   the job's, within what is left of FETCH_TIME as it begins, each lock and the statement as a whole, a wait that
+   outlasts it rolling the count back (review round 2 F05, F06; round 5 F02); the heartbeat looked at again before the
+   request;
    through app.fetch (its address checks, egress rules and bounds: 10 MiB), its lease checked as each request is
    written, a redirect's too (fetching._leased), a video not asked for nor read (D09); each within TIMEOUT and all
    within FETCH_TIME (the worker's step bounds the job with its write-back). An image is taken when the reply is 2xx
@@ -26,10 +31,16 @@ queues one more). An attempt:
    taken. A lost lease stops it, nothing written;
 3. ends under the resource's row lock, taken alone and the version read after it (READ COMMITTED: a join locked with
    it would lose the row when another transaction changed the version it waited for, review round 1 F07), on the
-   version current then (maybe not the one read): nothing while a structure job of the resource is under way (1); the
+   version current then (maybe not the one read): nothing while a structure job of the resource is under way (1),
+   whether it was so already (its row locked before the resource's, a failed one's too: an administrator's retry of it
+   waits for the write-back, or the write-back for the retry, review round 2 F04) or was queued while the write-back
+   waited for the resource (an extraction's); then the job's row is taken (FOR KEY SHARE: an administrator's action
+   on the job waits for the write-back, the heartbeat's renewal does not) and the lease checked under it, nothing
+   stored when it is gone (review round 4 F01, round 5 F01); the
    version its key has made current when there is one, validated (else the write-back raises, and the next attempt
    fails the job); else each of its blocks still missing whose address was taken, as far as MAX_TOTAL lets it (that
-   version's archived images counted), has the image stored (storage.put) and is made archived, pointing at it, its
+   version's archived images counted), has the image stored (storage.put; none once the heartbeat gave the lease up)
+   and is made archived, pointing at it, its
    content hash made again; a quarantined content is left. When a block changed, the document is checked whole and
    kept as a new version made current (validated, by the parser, the same original; the version's hash its source
    hash, its parser version, its pipeline version and ` images/1`; its cleaning report), the resource's revision one
@@ -43,6 +54,7 @@ corrupt rolls the write-back back, and the job is tried again.
 import contextlib
 import copy
 import json
+import math
 import threading
 import time
 from collections.abc import Iterator, Mapping
@@ -89,6 +101,26 @@ LATEST = text(
     """SELECT id FROM jobs WHERE workspace_id = :ws AND type = 'images' AND payload->>'resource_id' = :id
        ORDER BY created_at DESC, id DESC LIMIT 1"""
 )
+# Locked before the resource and held to the commit, the resource's structure jobs that are, or may be again, under way
+# (an administrator retries a failed one): a retry waits for the write-back, or the write-back for the retry, and
+# STRUCTURING_NOW, read after the resource's lock, sees them as they are then (review round 2 F04). After the save's
+# row, as a structure job's write-back takes them (structuring.LOCK_SAVE, then its job's row). FOR KEY SHARE, as
+# HOLD_JOB: an administrator's action (admin_job_action takes the row FOR UPDATE) waits for it, a structure job's
+# heartbeat, its write-back and its end (FOR NO KEY UPDATE) do not (review round 7 F01: held FOR SHARE to the commit,
+# the row of one under way held its renewal while the write-back, ended there, took its own job's row, which an
+# administrator's action held). Their states as locked: one under way (not failed) ends the write-back there, before the
+# resource is waited for (review round 6 F01).
+LOCK_STRUCTURING = text(
+    """SELECT id, state FROM jobs WHERE workspace_id = :ws AND type = 'structure' AND payload->>'resource_id' = :id
+         AND state IN ('queued', 'running', 'retry_wait', 'blocked', 'failed') ORDER BY id FOR KEY SHARE"""
+)
+# The same jobs read again once the resource is locked, not locked: one LOCK_STRUCTURING did not lock (queued as the
+# write-back waited for the resource, failed by then or not) ends the write-back, as one under way does; a failed one
+# an administrator could retry as the images are stored, not waiting for the write-back (review round 8 F02).
+STRUCTURING_NOW = text(
+    """SELECT id, state FROM jobs WHERE workspace_id = :ws AND type = 'structure' AND payload->>'resource_id' = :id
+         AND state IN ('queued', 'running', 'retry_wait', 'blocked', 'failed')"""
+)
 SAVE_STATE = text("SELECT state FROM ingestions WHERE workspace_id = :ws AND id = :id")
 # The job queued made the resource's latest by created_at, just after the latest before it, when the transaction's start
 # (the column's default) is not after it (ADR-071 point 2): a user's retry that began before the job it is after was
@@ -101,13 +133,32 @@ LATER = text(
              WHERE workspace_id = :ws AND type = 'images' AND payload->>'resource_id' = :id AND id <> :job) o
        WHERE jobs.workspace_id = :ws AND jobs.id = :job AND jobs.created_at <= o.last"""
 )
+# The job's save, its row locked first by every transition that ends the job (_save_first), as a cancel takes it before
+# its jobs' rows and the resources it made: the write-back never holds the resource while a cancel that holds the job's
+# row waits for it (review round 2 F02).
+LOCK_SAVE = text(
+    """SELECT g.id FROM ingestions g JOIN jobs j ON j.workspace_id = g.workspace_id AND j.ingestion_id = g.id
+       WHERE j.workspace_id = :ws AND j.id = :job FOR SHARE OF g"""
+)
 # The job's save cancelled: its job, failed for good (a cancel leaves it so) and retried by an administrator after,
-# does nothing (the slice 9 port's review round 2 F01, not yet in this branch's base: the slice 10 port's review round
-# 4 F01, as STRUCTURING no longer waits for that save's structure job, retried with it).
+# does nothing (review round 2 F01; the slice 10 port's review round 4 F01: with a structure job of that save, retried
+# with it, no longer waited for, it fetched and made a version of a cancelled save's resource).
 CANCELLED = text(
     """SELECT 1 FROM jobs j JOIN ingestions g ON g.workspace_id = j.workspace_id AND g.id = j.ingestion_id
        WHERE j.workspace_id = :ws AND j.id = :job AND g.state = 'cancelled'"""
 )
+# The job's row, held by the write-back from once the resource is taken to the commit (_still_held, review round 4 F01):
+# FOR KEY SHARE, which an administrator's action on the job (admin_job_action takes its row FOR UPDATE) waits for and
+# the heartbeat's renewal (jobs.LOCK, FOR NO KEY UPDATE) does not. Held FOR NO KEY UPDATE, it kept the lease from being
+# renewed while the images were stored, which may wait for other transactions' artifacts rows: the heartbeat gave the
+# lease up meanwhile and the images after were stored all the same (review round 5 F01).
+HOLD_JOB = text("SELECT 1 FROM jobs WHERE workspace_id = :ws AND id = :id FOR KEY SHARE")
+# The bound on each of the count's waits (_counted): lock_timeout is timed per lock taken, and one statement may take
+# several in turn (the counters' table, then the counter's row, which several transactions may hold one after another),
+# so the statement's own time is bounded too, by the same time left (review round 5 F02). A statement it ends is
+# cancelled (QUERY_CANCELED).
+BOUND = text("SELECT set_config('lock_timeout', :left, true), set_config('statement_timeout', :left, true)")
+QUERY_CANCELED = "57014"
 ARCHIVED = text("SELECT COALESCE(sum(size_bytes), 0) FROM artifacts WHERE workspace_id = :ws AND id = ANY(:ids)")
 SAME_KEY = """SELECT id, status FROM content_versions
               WHERE workspace_id = :ws AND resource_id = :resource AND source_hash = :source
@@ -131,7 +182,14 @@ MAKE_CURRENT = text(
 )
 
 FIELDS: dict[str, jobs.Kind] = {"resource_id": "uuid", "version_id": "uuid"}
-jobs.register(jobs.JobType(IMAGES, FIELDS, frozenset(FIELDS)))
+
+
+def _save_first(w: jobs.Writes, ws: UUID, job: UUID) -> None:
+    """The job's save's row, locked first by every transition that ends the job (jobs.JobType.first, LOCK_SAVE)."""
+    w.execute(LOCK_SAVE, {"ws": ws, "job": job})
+
+
+jobs.register(jobs.JobType(IMAGES, FIELDS, frozenset(FIELDS), first=_save_first))
 
 
 @dataclass(frozen=True)
@@ -204,24 +262,73 @@ def _got(config: AppConfig, src: str, timeout: float, sending: fetch.Sending) ->
     return Image(page.body, media_type) if media_type is not None else None
 
 
-def _counted(engine: Engine, job: jobs.Claimed, left: float) -> bool:
+class _Late(Exception):
+    """The count's time ran out within its transaction (rolled back as it leaves): nothing counted."""
+
+
+def _counted(engine: Engine, job: jobs.Claimed, end: float, lost: threading.Event) -> float | None:
     """One request counted, in a transaction of its own that holds the job's row and finds the lease still held after
-    the count (as fetching._counted); its waits for the counter and the row within `left` seconds. False, nothing
-    counted, when they outlast it (review round 1 F09); LeaseLost, nothing counted, when the lease is gone."""
+    the count, by the database and by the heartbeat (`lost`, review round 2 F06), as fetching._counted. Each of its
+    statements that waits, the counter's row's and the job's, is within what is left until `end` (time.monotonic())
+    as it begins (review round 2 F05: a wait's lock_timeout is its own, and the first one's would let the two add up
+    past `end`), its locks each (lock_timeout) and the statement as a whole (statement_timeout: one statement may wait
+    for several locks in turn, each within its own lock_timeout, review round 5 F02), so together they end by `end`,
+    give or take the round trip that set the last bound; and the time left is looked at before each statement's bound
+    is set, again once it is set, just before the statement (review round 4 F02: setting it may take the rest), and
+    before the commit, a lock got at once included (review round 3 F02). The seconds left as it commits; None, nothing
+    counted, when one wait outlasts them (review round 1 F09: a lock not got, or the statement cancelled once its
+    bound is past) or none is left; LeaseLost, nothing counted, when the lease is gone. A statement cancelled before
+    its bound is past (not by it) is raised: told by when its error came back, before the rollback and the
+    connection's return (review round 6 F02: told after them, a slow rollback took an operator's cancel for the
+    bound's), against its bound counted from once the bound is set, as the statement is sent (review round 7 F03:
+    counted from before, the setting's round trip was taken for the statement's time). Each statement under a bound is
+    told against its own: the bound in force as it is sent, counted from then; the second setting runs under the
+    first bound, the lease's look under the last (review round 8 F01: told against the statement's before, a cancel
+    past that one's bound and before its own was taken for the bound's). One whose error comes back within the reply's
+    way back after the bound is taken as the bound's: the error says no more (57014 either way; its message is in the
+    server's language). A cancel of anything but the count's statements (taking the connection, the commit) is raised
+    (review round 7 F02)."""
     row = {"ws": job.workspace_id, "id": job.id}
+    ms = 0  # the bound in force (statement_timeout, ms), set by BOUND; none before the first
+    bound = math.inf  # the earliest the bound in force may cancel the statement under way (time.monotonic())
+    failed: float | None = None  # when one of the count's statements failed, before the rollback (time.monotonic())
     try:
         with engine.begin() as conn:
-            _scope(conn, job.workspace_id)
-            conn.execute(fetching.LOCK_WAIT, {"left": f"{max(1, int(left * 1000))}ms"})
-            conn.execute(fetching.COUNT, {"ws": job.workspace_id})  # the UTC month's (review round 1 F10)
-            conn.execute(fetching.LOCK_JOB, row)
-            if conn.execute(jobs.STILL_HELD, row | {"token": job.lease_token}).one_or_none() is None:
-                raise jobs.LeaseLost  # the transaction rolled back as it leaves
+            try:
+                _scope(conn, job.workspace_id)
+                # the UTC month's count (review round 1 F10), then the job's row
+                for statement, params in ((fetching.COUNT, {"ws": job.workspace_id}), (fetching.LOCK_JOB, row)):
+                    left = end - time.monotonic()  # as this statement's bound is set
+                    if left <= 0:
+                        raise _Late
+                    # the setting runs under the bound before it, counted from as it is sent (review round 8 F01)
+                    bound = time.monotonic() + ms / 1000 if ms else math.inf
+                    ms = max(1, int(left * 1000))
+                    conn.execute(BOUND, {"left": f"{ms}ms"})
+                    now = time.monotonic()  # the statement is sent after this: its bound cancels it after now + ms
+                    if end - now <= 0:  # as the statement begins: setting the bound took the rest
+                        raise _Late
+                    bound = now + ms / 1000
+                    conn.execute(statement, params)
+                bound = time.monotonic() + ms / 1000  # the lease's look, under the last bound, as it is sent
+                if conn.execute(jobs.STILL_HELD, row | {"token": job.lease_token}).one_or_none() is None:
+                    raise jobs.LeaseLost  # the transaction rolled back as it leaves
+                if lost.is_set():
+                    raise jobs.LeaseLost
+                left = end - time.monotonic()  # as it commits
+                if left <= 0:
+                    raise _Late
+            except OperationalError:
+                failed = time.monotonic()  # as the error came back, not once the rollback is done (review round 6 F02)
+                raise
+    except _Late:
+        return None
     except OperationalError as error:
-        if getattr(error.orig, "sqlstate", None) != jobs.LOCK_NOT_AVAILABLE:
-            raise
-        return False
-    return True
+        state = getattr(error.orig, "sqlstate", None)
+        if state == jobs.LOCK_NOT_AVAILABLE or (state == QUERY_CANCELED and failed is not None and failed >= bound):
+            return None
+        raise
+    return left
 
 
 def _fetched(
@@ -238,12 +345,13 @@ def _fetched(
     for src in wanted:
         if lost.is_set():
             raise jobs.LeaseLost
-        left = end - time.monotonic()
-        if left <= 0 or not _counted(engine, job, left):
+        # what the count's waits left (review round 1 F09), as it was committed: a request counted is asked for, the
+        # commit's own time not taken off (review round 3 F02)
+        left = _counted(engine, job, end, lost) if end - time.monotonic() > 0 else None
+        if left is None:
             break
-        left = end - time.monotonic()  # what the count's waits left (review round 1 F09)
-        if left <= 0:
-            break
+        if lost.is_set():  # given up as the count was committed: not asked for (review round 2 F06)
+            raise jobs.LeaseLost
         image = _got(config, src, min(TIMEOUT, left), sending)
         if image is not None and len(image.data) <= room:
             taken[src] = image
@@ -265,13 +373,39 @@ def _validated(w: jobs.Writes, key: dict[str, Any]) -> UUID | None:
     return UUID(str(row.id))
 
 
-def _kept(config: AppConfig, ws: UUID, resource: UUID, taken: Mapping[str, Image]) -> jobs.WriteBack:
-    """The images taken stored and pointed at, in a new version of the version current then (point 3)."""
+def _still_held(w: jobs.Writes, job: jobs.Claimed, lost: threading.Event) -> None:
+    """The job's row taken FOR KEY SHARE (HOLD_JOB: an administrator's action waits for the write-back's commit, the
+    heartbeat's renewal does not, review round 5 F01; jobs takes the row again last, and then waits for no other row)
+    and the lease checked under it, by the database and by the heartbeat: LeaseLost, the write-back rolled back, when
+    it is gone. Once the rows the write-back may wait for are taken and before anything is stored: an administrator's
+    cancel of the job alone (admin_job_action takes its row only), under way or committed while the write-back waited
+    for them, or the lease's end meanwhile, stores nothing (review round 4 F01; round 3 F01 is the save's cancel,
+    waited for before the write-back)."""
+    held = {"id": job.id, "ws": job.workspace_id, "token": job.lease_token}
+    w.execute(HOLD_JOB, held)
+    if w.execute(jobs.STILL_HELD, held).one_or_none() is None or lost.is_set():
+        raise jobs.LeaseLost("the lease ended while the write-back waited")
+
+
+def _kept(
+    config: AppConfig, job: jobs.Claimed, lost: threading.Event, resource: UUID, taken: Mapping[str, Image]
+) -> jobs.WriteBack:
+    """The images taken stored and pointed at, in a new version of the version current then (point 3): its save's row
+    taken before it (_save_first), then the resource's structure jobs that may be under way, then the resource, then
+    the job's (_still_held); the heartbeat looked at before each image is stored (review round 5 F01). Nothing is
+    stored when a structure job is under way, or once the resource is locked, when one the first lock did not take is
+    there (review round 8 F02)."""
+    ws = job.workspace_id
 
     def write(w: jobs.Writes) -> None:
+        locked = {row.id: row.state for row in w.execute(LOCK_STRUCTURING, {"ws": ws, "id": str(resource)})}
+        if any(state != "failed" for state in locked.values()):  # held to the commit
+            return  # one under way: its end queues the images again (point 1); the resource not waited for
         current = w.execute(LOCK_RESOURCE, {"ws": ws, "id": resource}).scalar_one_or_none()
-        if current is None or w.execute(STRUCTURING, {"ws": ws, "id": str(resource)}).first() is not None:
-            return
+        _still_held(w, job, lost)
+        now = w.execute(STRUCTURING_NOW, {"ws": ws, "id": str(resource)}).all()
+        if current is None or any(row.state != "failed" or row.id not in locked for row in now):
+            return  # one queued as the resource was waited for, failed by then or not (review round 8 F02)
         row = w.execute(VERSION, {"ws": ws, "id": current}).one()
         key = _key(ws, resource, row)
         same = _validated(w, key)
@@ -285,6 +419,8 @@ def _kept(config: AppConfig, ws: UUID, resource: UUID, taken: Mapping[str, Image
             if src not in taken:
                 continue
             if src not in stored:
+                if lost.is_set():  # given up as the images before were stored: no other is (review round 5 F01)
+                    raise jobs.LeaseLost("the lease was given up while the write-back stored images")
                 image = taken[src]
                 stored[src] = None
                 if len(image.data) <= room:
@@ -326,7 +462,7 @@ def run(engine: Engine, config: AppConfig, job: jobs.Claimed, lost: threading.Ev
         room = MAX_TOTAL - _archived(conn, ws, row.canonical_ast)
     if same is not None:  # nothing fetched: the version there is made current, or the job fails (point 1)
         return (
-            worker.Done(write=_kept(config, ws, resource, {}))
+            worker.Done(write=_kept(config, job, lost, resource, {}))
             if same.status == "validated"
             else worker.Fail(NOT_VALIDATED)
         )
@@ -335,7 +471,7 @@ def run(engine: Engine, config: AppConfig, job: jobs.Claimed, lost: threading.Ev
         taken = _fetched(engine, config, job, wanted, room, lost)
     except jobs.LeaseLost:
         return worker.Drop("lease lost while images were fetched")
-    return worker.Done(write=_kept(config, ws, resource, taken))
+    return worker.Done(write=_kept(config, job, lost, resource, taken))
 
 
 def handler(config: AppConfig, engine: Engine | None = None) -> worker.Handler:
