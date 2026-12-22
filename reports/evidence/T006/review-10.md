@@ -1009,3 +1009,72 @@ e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-632d5c3e
 711102ea324d525320ef4c868822e5cad768f9ecbdefe7f088b0924b7c0d66fa  ../queue-s9/11-ta-s10-fix-r1.sh.done
 719bb31862f62107d5df47b42fea053346fa63c4528be3e974557f4b70232825  ../queue-s9/11-ta-s10-fix-r1.log
 ```
+
+## 修复单元审核第 1 轮（2026-12-21）
+
+`reports/runtime/t006s10-fix/review-r1.sh e9d2b70f`：基线 `24cbd3f7`，模型 gpt-6.3-astra（推理 xhigh，取自 codex.log）。原始结果在 `reports/runtime/t006s10-fix/review-r1/`，从工作树里的 `codex-review-20261222T011025Z-r1.oTNOBA/` 原样复制。
+
+结论 changes_requested：0 高 1 中 1 低，2 条跟进。高、中合计 1。本单元至多 3 轮，这是第 1 轮，修完进第 2 轮。两条都成立，都先对照代码核实过：
+
+| 编号 | 级别 | 问题 | 核实与修复 |
+|---|---|---|---|
+| F01 | 中 | C-F01 的参数管住了把 `KEYED` 整段挪到轮到以前，管不住在轮到以前多找一次。多找的这一次找到就回，没找到仍走原来的查。`past its FOUND` 放开时 J 已经提交，A 不取轮到就回 J，也跳过轮到以后那次会话确认；`before its turn` 多找的一次在暂停以前，没找到，放开以后照常回 J。两个参数都通过，用例说明里“轮到以后才按整个键找”没有断言管住。例如 C 提交以后、A 放开以前用户被停用，这样的实现仍回 202 | 核实：`resources.py` 第 207 行 `FOUND` 与第 222 行 `TURN` 之间只有 `RESOURCE` 与 `images_left`，会话确认在第 204 行与第 223 行。照 Codex 的写法，`FOUND` 以后多找一次、找到就回，A 放开以后不取轮到、不再确认会话就回了 J，与两个参数的断言都相符。修复：用例在 `after_cursor_execute` 上记下每次执行 `TURN` 与 `KEYED` 的后端进程号。A 的进程号在暂停时取得；只看 A 的，断言先取轮到、再按整个键找，只找一次（`["TURN", "KEYED"]`）。另加一种：停在 `FOUND` 以后，C 提交以后停用用户（A 持有会话的行，不持有用户的行），A 轮到以后回 401，不按键找（`["TURN"]`），任务仍只有 J 与 K。ADR-071 的验收照补 |
+| F02 | 低 | ADR-071 第 2 条说插入时键被占的不取轮到的事务，“插入等它提交”，并非都要等。在 `KEYED` 以后、`jobs.enqueue_unless_taken` 的 `TAKEN` 以前提交的，`TAKEN` 读到，回 None，根本不插入；在 `TAKEN` 以后、插入以前提交的，插入撞上已提交的键，也不等。本单元记录 C-F02 那一行重复了这句话 | 核实：`jobs.py` 第 325–327 行。修复：ADR-071 第 2 条分三种写：插入以前已提交的，`TAKEN` 读到或插入撞上，都不等；插入时还没提交的，插入等它提交。`resources.py` 那个分支的注释原写“插入等它的时候提交”，同样不准，改为“不取轮到的事务在 `KEYED` 以后占了键”。注释改动不碰任何变异体的匹配文字。记录的更正见下 |
+
+**本单元记录的更正**：上一节 C-F02 一行“插入时键被占，只能是不取轮到、在这次按整个键找以后才提交的事务，插入等它提交”，应为：只能是不取轮到、在这次按整个键找以后提交的事务；插入以前已经提交的，`TAKEN` 读到或插入撞上，都不等；插入时还没提交的，插入等它提交。原文保持原样，以这里为准。
+
+**跟进项**（Codex 原话照录在 review.json）：
+- 基线 `test_images_retry.py` 第 488 行的用例判断第二次重试在等，看的是数据库里任何一个连接在等，注释也仍说等的是插入。可以照 `turn_held_by` 按后端进程号核对它实际等的咨询锁。这不在本单元的差异里：本单元只修收口复核的两条与本轮的两条，留待移到第九片定稿以后的审核。
+- 基线 `imaging._kept` 与撤销的锁顺序，以及数据库时钟回拨以后任务的更新时间可能早于建立时间：与第 7、8 轮和收口复核相同。
+
+**修复的提交**：
+- `aee8b669`：ADR-071 第 2 条（F02）与验收（F01），docs/29，MANIFEST。
+- `0fd49b6b`：`tests/security/test_images_retry.py`（F01：执行顺序的断言与停用用户的一种）；`backend/app/api/resources.py`（F02，只改一行注释）。
+
+**对照**（`reports/runtime/t006s10-fix/r2-contrast.sh 0fd49b6b`，`r2-contrast/contrast.out`）：F01 的两个变异体放到第 1 轮记录 `e9d2b70f` 的用例上，都是 60 passed（退出码 0）：修复以前的用例确实管不住，缺口成立。
+
+**变异**（`reports/runtime/t006s10-fix/mutants-t006s10fix-r2.py`，61 个）：第 1 轮的 59 个照原样，加 F01 两个：
+- 轮到以前也按整个键找，找到就回；
+- 同上，但多找以前先确认一次会话。这一个停用用户的那一种管不住，只有执行顺序的断言管得住。
+
+**检查**（串行队列任务 `11-tc-s10-fix-r2`，`r2-job.sh 0fd49b6b`）：修复上先跑改过的用例文件连同图片任务与 refreshResource 的用例，181 passed（`r2-after/`）。完整检查在 `0fd49b6b` 上（2026-12-22T01:56:58Z–03:14:23Z，`check-0fd49b6b/`）：ruff、format、mypy 退出码 0；全部用例 3121 passed；变异体 61 个，61 个都以断言失败杀死（每个都跑了 61 个用例；没有 OOM、超时、崩溃），检查以后工作树干净。F01 的两个变异体都由 `test_a_first_retry_answers_the_job_with_its_key_once_it_has_its_turn_though_one_after_that_job_is_under_way` 杀死：`[past its FOUND]` 断言 `['KEYED'] == ['TURN', 'KEYED']` 失败，`[before its turn]` 断言 `['KEYED', 'TURN', 'KEYED'] == ['TURN', 'KEYED']` 失败。
+
+**审核没有核对的**：
+- Codex 按只读限制没有跑用例、PostgreSQL 与变异体，并发的结论是照代码与 SQL 的先后推出来的；
+- `reports/runtime` 在它的读取范围之外；
+- 移到第九片定稿 `7180f025` 以后的组合。
+
+原始结果的 SHA-256（`reports/runtime/t006s10-fix/r2-hashes.txt`）：
+
+```
+e768e120683fdf36630f64787238cf7e787779175f5da2607734586acf38e4bb  review-r1/codex.log
+9c2ccaf4b1dc27cd99a16eaf6cdad394500c320f2c77d9208a12ad76cd4cab88  review-r1/meta.txt
+1531537e782643a04bf688e5cff7abb759e898cb66345f533c3c57253238931a  review-r1/prompt.md
+64e75673615f804895634a7dad77562aaf47c2f6f6fabaf0c86540479b8aface  review-r1/review.json
+668a0567aeaeea26512793873e2f0fd9dca78063de70c39500cf959bfc4b0640  review-r1.sh
+753f3c57eb9ce08ba29f0a554bf17c467ceb24b0b051e4eeec851cf7aaf0949c  review-r1.out
+bcfe884cab128d3bd2c86787b76bb7282aeed6226cf1c19604f8d70198028fa7  mutants-t006s10fix-r2.py
+f3d7d5da54287c9995eed51bc4ee855048323e410d509da07bb6d307acfcb614  r2-contrast.sh
+f5ca07e0b039062d6f85de61909dac88faef865eaff55b97a1392efb36180c95  r2-contrast/contrast.out
+8e84bf06d1438e48ad7f79e722d980ccc5debbdea20b6838cbea7b045987a952  r2-job.sh
+a488242525af6c8a7a68da443d263e1465956baf6f4fe08c3a7ca5e835518185  r2-after/after.out
+df8db3b4f346d184258464c7c6287610f8328f1c6784c1012aed537738013010  r2-after/after.result
+7dc8ab1ea790199d51de5591a973481bcd903c7863f2a177539b4f242a6b430a  r2-after/exits.txt
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-0fd49b6b.log
+af8ebc058df04591f9ee3dfcf49bf9b645cb715e149873d7189d13c863071a95  check-0fd49b6b/exits.txt
+1e2a3e2494e870c6c9673511106baaea0670f3f2754bba81ff924dc4a504d597  check-0fd49b6b/format.out
+5f7e852deff7fa311d20fafcbaf8b9b15b6f82a9328e686b7efc3fd0889844b4  check-0fd49b6b/format.result
+545d61f2d0a4886279180116685888cb682159a777a32f171f93fc61d792e8a4  check-0fd49b6b/head.txt
+9fc23e6a3c6daee5c2b6aa74e20a67a61e613a7b83e26d3330f070b326c49281  check-0fd49b6b/mutants.log
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-0fd49b6b/mutants.out
+b9dfa9419287f4397631381d3cc93ed753d5e32073175536a88edffa9913e26d  check-0fd49b6b/mutants.result
+610c3f8aec7dd5bdcb599052a5d122d72c10c912cff4f281c3166f8dc0e3ff46  check-0fd49b6b/mypy.out
+4f56f02908d0dbf68f0c093ad42ab8eda1a68f531fade5da3c93a7aca3ea16bd  check-0fd49b6b/mypy.result
+82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18  check-0fd49b6b/ruff.out
+7642bb655a49a15be1e52b75412e4291ab19a60023a41122f84928dc59745eb1  check-0fd49b6b/ruff.result
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-0fd49b6b/status-after.txt
+9da595ad13520d81e880e2a27b993ec01eb2911ce1c98b816ec3a9215c14bb15  check-0fd49b6b/tests.out
+c07b6dd3f4edebb11e58ffc884bb251c4b0959e3701513652831b392789ab35b  check-0fd49b6b/tests.result
+c8093101faa3e72d757378f5bf37306d1a4c6d86cc9fa2c2879cfea15e861b83  ../queue-s9/11-tc-s10-fix-r2.sh.done
+157f46fd2b97844aa15bafb00e23498348109ff0ce64ecf37d3a2cb379d1806d  ../queue-s9/11-tc-s10-fix-r2.log
+```
