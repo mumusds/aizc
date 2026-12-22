@@ -1078,3 +1078,53 @@ c07b6dd3f4edebb11e58ffc884bb251c4b0959e3701513652831b392789ab35b  check-0fd49b6b
 c8093101faa3e72d757378f5bf37306d1a4c6d86cc9fa2c2879cfea15e861b83  ../queue-s9/11-tc-s10-fix-r2.sh.done
 157f46fd2b97844aa15bafb00e23498348109ff0ce64ecf37d3a2cb379d1806d  ../queue-s9/11-tc-s10-fix-r2.log
 ```
+
+## 修复单元审核第 2 轮（2026-12-21，通过）
+
+`reports/runtime/t006s10-fix/review-r2.sh 1d79de96`：基线 `24cbd3f7`，模型 gpt-6.3-astra（推理 xhigh，取自 codex.log）。原始结果在 `reports/runtime/t006s10-fix/review-r2/`，从工作树里的 `codex-review-20261222T031638Z-r2.YOEglI/` 原样复制。
+
+结论 pass：0 高 0 中 2 低，2 条跟进。两轮的高、中合计依次是 1、0。这一轮没有高、中级问题，本单元通过，不再做收口复核。两条低级问题都对照代码核实过，统一在一次提交里修好（`0e0ae6ef` 改注释，本记录改正上一节的说法）：
+
+| 编号 | 级别 | 问题 | 核实与修复 |
+|---|---|---|---|
+| F01 | 低 | 上一节说第二个 F01 变异体（轮到以前先确认会话再按整个键找）停用用户的那一种管不住。按那个变异的位置，A 从 `FOUND` 以后放开，在 `TURN` 以前就因用户停用回 401；状态码虽然相符，同一个参数还要过第 1326 行执行顺序的断言，A 的序列是空的，应为 `["TURN"]`，仍会失败 | 核实：`test_images_retry.py` 第 1326 行的断言对三个参数都执行，停用用户的那一种预期 `["TURN"]`。实跑见下。修复：更正见下 |
+| F02 | 低 | `resources.py` 第 231 行的新注释说不取轮到的事务“在 `KEYED` 以后占了键”。第 599–607 行的用例恰好让另一个事务在重试开始以前就插入同键的任务，等重试的插入在等它时才提交。`KEYED` 以后才能确定的只是它的提交，插入可以早于 `KEYED`；ADR-071 第 2 条已经分清了这一点 | 核实：那个用例的 `holder` 在 `held(...)` 以前插入，在重试的插入等它以后才 `commit()`。修复（`0e0ae6ef`，只改一行注释）：改为不取轮到的事务在 `KEYED` 读以后提交了这个键的任务（`KEYED` 看得到另一次重试的）。没有变异体匹配这一行，变异体干检 61 个都能套上 |
+
+**上一节记录的更正**：上一节“变异”一段第二个变异体后面说“这一个停用用户的那一种管不住，只有执行顺序的断言管得住”，应为：只看停用用户以后的 401 管不住它（它在轮到以前确认会话，同样回 401），执行顺序的断言管得住，停用用户的那一种也在内。原文保持原样，以这里为准。
+
+**实跑**（串行队列任务 `11-te-s10-fix-r3`，`reports/runtime/t006s10-fix/r3-verify.sh 0e0ae6ef`，`r3-verify/`）：提交以前 ruff、ruff format、mypy 通过，变异体干检 61 个都能套上。
+- 修复上（`0e0ae6ef`，只改一行注释）跑重试的用例文件：61 个通过。
+- F01 的两个变异体各自套上以后，只跑那个用例的三个参数（`r3-verify/params.out`），都是 3 个失败，都是断言：
+  - `past its FOUND`：两个变异体都失败在执行顺序，`['KEYED'] == ['TURN', 'KEYED']`；
+  - `before its turn`：两个都失败在执行顺序，`['KEYED', 'TURN', 'KEYED'] == ['TURN', 'KEYED']`；
+  - `past its FOUND, its user disabled`：第一个失败在状态码，`(202, '') == (401, 'unauthenticated')`；第二个（先确认会话）状态码相符，失败在执行顺序，`[] == ['TURN']`。这正是 F01 说的。
+- 跑完复原，树干净。
+
+**跟进项**（Codex 原话照录在 review.json）：
+- 基线 `test_images_retry.py` 第 488 行的用例判断第二次重试在等，仍然看任何一个连接在等；第 553–554 行仍把不取轮到、占了键的事务说成另一次重试。可以按后端进程号核对它等的咨询锁，并改正旧说明。与上一轮的跟进相同，不在本单元的差异里，留待移到第九片定稿以后的审核。
+- 移到第九片定稿以后，复核 `imaging._kept` 与撤销的锁顺序，以及数据库时钟回拨时任务的 `updated_at` 可能早于 `created_at`：与第 7、8 轮和收口复核相同。
+
+**审核没有核对的**：
+- Codex 按只读限制没有跑用例、PostgreSQL 与变异体，连接、锁与执行顺序的结论来自静态核对；
+- `reports/runtime` 在它的读取范围之外；
+- 移到第九片定稿 `7180f025` 以后的组合。
+
+**结论**：第十片收口复核的两条（C-F01、C-F02）由本修复单元修好，第 2 轮通过，`.ai/state.json` 里第十片的 BLOCKED 由本提交解除。之后把第十片移到第九片定稿 `7180f025` 上，做完整门禁，随 T006 图片与重试交付。
+
+原始结果的 SHA-256（`reports/runtime/t006s10-fix/r3-hashes.txt`）：
+
+```
+28551ed684676d1cb60e6441d90124e7706a5cfa30603380e855a18bed05343c  review-r2/codex.log
+2021dac09e56c8f1087013ce304e0a7cf82543345b5a93aba1acf05459209ff4  review-r2/meta.txt
+7738cc0b9ee9a9707466d3b140273c65fd36bf4ecf67216bfaf88875b7b6d3d0  review-r2/prompt.md
+e3cbacb21f320bf7c7e3315fcb8da7bd907e42766e146c288bb7f2809c6197bc  review-r2/review.json
+6b17f378ab3f0dd758b264511b2737f48eae1e6dd3273c8ec0d51e9d861d0781  review-r2.sh
+cebff3e4415c68b09479aa999f2305d90a23cfab422cd4d69036f2e46fc33060  review-r2.out
+189600d736193ad1ca7104530073862d95a497e5a8b3624854d8eead06d3ef58  r3-verify.sh
+bccf22fb52ffc7495de8c2b36127db5bc9e0af6fc34817213a87632d22982ee0  r3-verify/after.out
+35cdf6d38cf4d8ae828be9c1a897fc1d920e140d3f46eee8da047183a459923d  r3-verify/after.result
+b1d63494ac3b79819823c59d5e717c1ba21794501a097d4dc47ca1d53a80a97a  r3-verify/exits.txt
+e62b6b7e53916010ec4877cd96e279d84516fdf4040d7eb11feae5edcfe7bf34  r3-verify/params.out
+ccc4ac735dce41b9be4e8f38f1c9900a9b7ab9293d833fc61be52a27028b56ea  ../queue-s9/11-te-s10-fix-r3.sh.done
+51c6e86e9a885a2ad14f3125c8d4e134d5caaaaafe58a6e2aeaedcbc1e0bb60a  ../queue-s9/11-te-s10-fix-r3.log
+```
