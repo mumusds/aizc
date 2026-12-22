@@ -1128,3 +1128,71 @@ e62b6b7e53916010ec4877cd96e279d84516fdf4040d7eb11feae5edcfe7bf34  r3-verify/para
 ccc4ac735dce41b9be4e8f38f1c9900a9b7ab9293d833fc61be52a27028b56ea  ../queue-s9/11-te-s10-fix-r3.sh.done
 51c6e86e9a885a2ad14f3125c8d4e134d5caaaaafe58a6e2aeaedcbc1e0bb60a  ../queue-s9/11-te-s10-fix-r3.log
 ```
+
+
+## 移到第九片终版（2026-12-21）
+
+第十片的修复单元通过以后（上一节，`43adabad`），把 `agent/T006-images-retry-land` 快进到 `43adabad`，再合入第九片的终版 `7180f025`（收口复核通过，review-9.md 文末）。第十片原先建在第九片第 1 轮修复（`5e969ac0`）上；ADR-071 第 2 条写着落地前要移到第九片后来的锁顺序上（审核第 3 轮 F04）。
+
+**合并**（`8e3f4fde`，`git -c rerere.enabled=false merge`）。冲突四处：
+- `backend/app/imaging.py`：
+  - 模块说明第 1 条合成一条：先看所属存入已撤销（第九片第 2 轮 F01、第十片第 4 轮 F01），再看还在进行、不属于已撤销存入的结构任务（第十片第 3 轮 F02）。
+  - 常量两边都留：第九片的 `LOCK_SAVE`、`HOLD_JOB`、`BOUND`，第十片的 `LATER`。`CANCELLED` 两边都加过，内容相同，只留一份，注释写两边的来由。
+  - `run` 里 `CANCELLED` 的查两边加在同一处，自动合成一次。`queue` 用第十片的 `LATER`，自动合并。
+- `docs/26_ADR.md`：ADR-070 的“影响的文件”用第九片的（多了 `jobs.py`、`test_jobs.py`），其后接 ADR-071 全文。
+- `.ai/state.json`：用第九片的，`next_action` 开头写两片的状态。
+- `MANIFEST.json`：取第九片的，再 `verify.py --write-manifest`。
+
+合并时第十片“写回不等已撤销存入的结构任务”这一条，还没有进第九片后来给写回加的两处：锁资源以前先锁的结构任务（`LOCK_STRUCTURING`，第九片第 2 轮 F04），与锁到资源以后再读的（`STRUCTURING_NOW`，第九片第 8 轮 F02）。第十片原先的写回用 `STRUCTURING`，第十片改的就是它。
+
+**移植补的**：
+- `c76a5c65`：ADR-071 第 1 条补上写回的这两处；第 2 条写明移到第九片终版以后已是那个锁顺序，重试对结构任务仍取 `FOR SHARE`（写回取 `FOR KEY SHARE`，第九片第 7 轮 F01）及其理由；验收与“影响的文件”照补；docs/29 同步。
+- `4ca11d6a`：`LOCK_STRUCTURING` 与 `STRUCTURING_NOW` 都不含属于已撤销存入的结构任务（与 `STRUCTURING` 同一个 `NOT EXISTS`）；`LOCK_STRUCTURING` 改成 `FOR KEY SHARE OF j`，只锁任务的行，存入只读。`resources.LOCK_STRUCTURES` 的注释写明为什么仍是 `FOR SHARE`。
+
+**复现**（`reports/runtime/t006s10-port/port-job.sh 4ca11d6a`，串行队列任务 `11-tf-s10-port`，`repro/`）：把 `backend/app/imaging.py` 与 `backend/app/api/resources.py` 换回合并 `8e3f4fde` 的样子（`status-mutated.txt` 只这两个文件），跑第十片第 3 轮 F02 的用例 `test_an_administrator_s_retry_of_a_cancelled_save_s_structure_job_is_not_waited_for`：退出码 1，3 个参数（before the retry、before the images job runs、while it fetches）全部按断言失败，`assert (['queued'], ['missing']) == (['queued'], ['archived'])`：重试 202、图片任务也取了图，但写回把那个已撤销存入的、排着队的结构任务算作还在进行，什么也没存，图片没有归档。换回以后工作区干净（`status-after.txt` 为空）。合并以后、补上以前，写回确实等已撤销存入的结构任务，ADR-071 第 1 条补的这一句有复现为据。
+
+**移植以后**（`after/`）：重试的、图片任务的、`refreshResource` 的与任务队列的用例（`test_images_retry.py`、`test_images_job.py`、`test_refresh_api.py`、`tests/integration/test_jobs.py`）：退出码 0，397 passed。
+
+**变异**：
+- `mutants-t006s10port.py`，63 个：第十片修复单元第 2 轮的 61 个，其中“R3-F02 the write-back waits for it”原先改写回里的 `STRUCTURING`，合并以后写回不再用它，改成让 `LOCK_STRUCTURING` 与 `STRUCTURING_NOW` 都含已撤销存入的结构任务；另加两个，各只改其中一处（P-01、P-02）。用例照第 2 轮（重试的）。
+- `mutants-t006s10port-s9.py`，11 个：第九片第 8 轮的 114 个里，落在合并与移植改过的 `imaging.py` 行上或紧挨着（前后两行内）的。其中 7 个的匹配文字被移植改写了，照改（规则不变：`LOCK_STRUCTURING` 与 `STRUCTURING_NOW` 读 `j.*`、不含已撤销存入的，`LOCK_STRUCTURING` 锁 `OF j`；`STRUCTURING` 是第十片的写法）。别的 103 个落在没改的行上，以 `7180f025` 的用例判的结果仍有效；全部 114 个在最后的全量门禁里跑。用例照第 8 轮（图片任务的、任务队列的）。
+
+**检查**（`check.sh 4ca11d6a`，`check-4ca11d6a/`）：`4ca11d6a`，2026-12-22T04:24:58Z–06:11:23Z（UTC）。ruff、format、mypy（156 个源文件）通过；第十片修复单元第 2 轮的用例清单加 `tests/integration/test_jobs.py`：3337 passed；`mutants-t006s10port.py` 63/63 按断言判死（每个都跑满 61 个用例），P-01、P-02 都由第 3 轮 F02 的用例判死（`(['queued'], ['missing']) == (['queued'], ['archived'])`）；`mutants-t006s10port-s9.py` 11/11 按断言判死（每个都跑满 100 个用例）；跑完工作区干净（`status-after.txt` 为空）。每一步都没有 OOM（`exits.txt` 的 `oom_kill=0`，峰值内存最高约 731 MB）。
+
+原始结果的 SHA-256（`reports/runtime/t006s10-port/port-hashes.txt`）：
+
+```
+bb79bcd39f4bbd3857164fce33658cc1d22ff73b5f14037c9b86dbd5c1926255  repro/exits.txt
+c499db9a9d1cc6440000921b325fc4088309067e69244e7b19c4b167cdd790be  repro/repro.out
+86b66289b1081e7ae8bc47ac4d6645ecfe2405ce0891352fbc873f5983449875  repro/repro.result
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  repro/status-after.txt
+e55c6b68801026883d865cb3068298c15af0bd41da6c9523e97517919898804c  repro/status-mutated.txt
+66ea0af076503e9fae2d92bc02b1d1fef799a2c049c308054ffa5718eaa0d4d4  after/after.out
+6c8a257d6f8caadb195c3ee70532ae6b3b856746150cd985f9ad75bb4413bcc9  after/after.result
+6e7b5dca56cef94bff6c9a031c0a4ef80f22ffa03252565a1694dbbdfba2f983  after/exits.txt
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-4ca11d6a.log
+402a122bb342cd3840f59e9aa70e67089677a502ac3e64dedbed38dd74f0c604  check-4ca11d6a/exits.txt
+1e2a3e2494e870c6c9673511106baaea0670f3f2754bba81ff924dc4a504d597  check-4ca11d6a/format.out
+9589e12e21f8dc9f4ce23bf764db5fb3fe34c1bb617ff58d5f59f0ccbf93d60a  check-4ca11d6a/format.result
+b8a5d11fabb142541a2d6f5b8e7b1b54b9576eca01d569fe95e7a33a2e264b9f  check-4ca11d6a/head.txt
+c326db00b3ea6dcdfabd8e03721fd7e3ed51fe9f3c370eee355954b1a8c2e85a  check-4ca11d6a/mutants.log
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-4ca11d6a/mutants.out
+ee7f5b54c51713779bb8d4035e1bf30aa491fdd38c55581aa7e70774bc3e5e21  check-4ca11d6a/mutants.result
+8cb3b137c20d808c3f4fcac02754d60934974f5f22c57ddffccd76a58e16d7df  check-4ca11d6a/mutants9.log
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-4ca11d6a/mutants9.out
+31112d6fb2afea58996c28f0f87076872d487f77fe1d90a9e0de59c19fb33d4d  check-4ca11d6a/mutants9.result
+610c3f8aec7dd5bdcb599052a5d122d72c10c912cff4f281c3166f8dc0e3ff46  check-4ca11d6a/mypy.out
+2dd6bb244818afff4d21dcfd2621846c26a9a8cc8d956cacc67a3a65b73ac332  check-4ca11d6a/mypy.result
+82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18  check-4ca11d6a/ruff.out
+0b9c11867be2d7e52ac74ffb8be0b786172156b010b295d66a48c450a4ea70ea  check-4ca11d6a/ruff.result
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-4ca11d6a/status-after.txt
+0459ebe53b6880efd8a6145328db7c9ee7087aba1b071638f02ef9c0d34c9b25  check-4ca11d6a/tests.out
+40e6236c1c65bf4be0160109cb137a1e557378fdbe4d15fd5ee1e6b6271a0e20  check-4ca11d6a/tests.result
+beef129081064229be8a46622c0f0b70b153ca837d0c88b51fad7d0e1e48c500  mutants-t006s10port.py
+e3effd56243617f60063c87670f99250e3471857c329b97c24e4192655aaf885  mutants-t006s10port-s9.py
+fa179b4f2694841ba9ec3d4f643d0e00ce6ff87054eb4e0f516427696a8526ca  check.sh
+735d96bb7ef2fabc4db89ba2cd230860c3fc3ce6ba578e695fc41af499176e0e  port-job.sh
+5e8be8dc22166558892d8416f39e32cfaca5c33a1c3e324ec120cc1932fbb2a2  ../queue-s9/11-tf-s10-port.sh.done
+54dfa1cb50a8c56e699c23f58faf625854e0c6a2e940b0bbf1bb48f01ba9a3ec  ../queue-s9/11-tf-s10-port.log
+1ba05bfddfd0dc65131c26de1cda57698b881bcbc16621f6732166885477efbe  review-r1.sh
+```
