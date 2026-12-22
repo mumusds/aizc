@@ -83,11 +83,14 @@ STRUCTURE_SAVE = text(
 )
 # The resource's structure jobs that are, or may be again, under way (an administrator retries a failed one), held to
 # the commit after the saves' rows (HOLD_SAVES) and before the images jobs' rows: the images write-back takes its save's
-# row, then these, as ADR-070 point 1 has it once amended by the slice 9 port's review round 2 F04 (this branch is
-# rebased onto that before it lands; its base's write-back takes neither: review round 3 F04). An administrator's retry
+# row, then these, as ADR-070 point 1 has it once amended by the slice 9 port's review round 2 F04 (review round 3
+# F04: this branch's base before it went onto the slice 9 port's last head took neither). An administrator's retry
 # that comes after waits for this request, and one committed while this waited is seen by images_left after the locks
 # (409). Its end, which queues an images job after the latest (ADR-070 point 1), comes after this request's job then
-# (review round 2 F02: in between, both were after the same job).
+# (review round 2 F02: in between, both were after the same job). FOR SHARE, not the write-back's FOR KEY SHARE (the
+# slice 9 port's review round 7 F01): a structure job under way that ends now waits for this request, so its images
+# job comes after this one's too; its heartbeat waits for no more than this request's transaction, which neither
+# fetches nor stores.
 LOCK_STRUCTURES = text(
     """SELECT 1 FROM jobs WHERE workspace_id = :ws AND type = 'structure' AND payload->>'resource_id' = :id
          AND state IN ('queued', 'running', 'retry_wait', 'blocked', 'failed') ORDER BY id FOR SHARE"""

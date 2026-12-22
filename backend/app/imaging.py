@@ -109,17 +109,27 @@ LATEST = text(
 # heartbeat, its write-back and its end (FOR NO KEY UPDATE) do not (review round 7 F01: held FOR SHARE to the commit,
 # the row of one under way held its renewal while the write-back, ended there, took its own job's row, which an
 # administrator's action held). Their states as locked: one under way (not failed) ends the write-back there, before the
-# resource is waited for (review round 6 F01).
+# resource is waited for (review round 6 F01). One of a cancelled save is not among them, as STRUCTURING has it: it
+# writes nothing and queues no images job (the slice 10 port's review round 3 F02, moved onto this write-back as that
+# port went onto the slice 9 port's last head). Only the jobs' rows are locked, the saves' are read.
 LOCK_STRUCTURING = text(
-    """SELECT id, state FROM jobs WHERE workspace_id = :ws AND type = 'structure' AND payload->>'resource_id' = :id
-         AND state IN ('queued', 'running', 'retry_wait', 'blocked', 'failed') ORDER BY id FOR KEY SHARE"""
+    """SELECT j.id, j.state FROM jobs j
+       WHERE j.workspace_id = :ws AND j.type = 'structure' AND j.payload->>'resource_id' = :id
+         AND j.state IN ('queued', 'running', 'retry_wait', 'blocked', 'failed')
+         AND NOT EXISTS (SELECT 1 FROM ingestions g WHERE g.workspace_id = j.workspace_id AND g.id = j.ingestion_id
+                           AND g.state = 'cancelled')
+       ORDER BY j.id FOR KEY SHARE OF j"""
 )
 # The same jobs read again once the resource is locked, not locked: one LOCK_STRUCTURING did not lock (queued as the
 # write-back waited for the resource, failed by then or not) ends the write-back, as one under way does; a failed one
-# an administrator could retry as the images are stored, not waiting for the write-back (review round 8 F02).
+# an administrator could retry as the images are stored, not waiting for the write-back (review round 8 F02). One of a
+# cancelled save is not among them (LOCK_STRUCTURING).
 STRUCTURING_NOW = text(
-    """SELECT id, state FROM jobs WHERE workspace_id = :ws AND type = 'structure' AND payload->>'resource_id' = :id
-         AND state IN ('queued', 'running', 'retry_wait', 'blocked', 'failed')"""
+    """SELECT j.id, j.state FROM jobs j
+       WHERE j.workspace_id = :ws AND j.type = 'structure' AND j.payload->>'resource_id' = :id
+         AND j.state IN ('queued', 'running', 'retry_wait', 'blocked', 'failed')
+         AND NOT EXISTS (SELECT 1 FROM ingestions g WHERE g.workspace_id = j.workspace_id AND g.id = j.ingestion_id
+                           AND g.state = 'cancelled')"""
 )
 SAVE_STATE = text("SELECT state FROM ingestions WHERE workspace_id = :ws AND id = :id")
 # The job queued made the resource's latest by created_at, just after the latest before it, when the transaction's start
@@ -391,10 +401,10 @@ def _kept(
     config: AppConfig, job: jobs.Claimed, lost: threading.Event, resource: UUID, taken: Mapping[str, Image]
 ) -> jobs.WriteBack:
     """The images taken stored and pointed at, in a new version of the version current then (point 3): its save's row
-    taken before it (_save_first), then the resource's structure jobs that may be under way, then the resource, then
-    the job's (_still_held); the heartbeat looked at before each image is stored (review round 5 F01). Nothing is
-    stored when a structure job is under way, or once the resource is locked, when one the first lock did not take is
-    there (review round 8 F02)."""
+    taken before it (_save_first), then the resource's structure jobs that may be under way (none of a cancelled save,
+    point 1), then the resource, then the job's (_still_held); the heartbeat looked at before each image is stored
+    (review round 5 F01). Nothing is stored when a structure job is under way, or once the resource is locked, when
+    one the first lock did not take is there (review round 8 F02)."""
     ws = job.workspace_id
 
     def write(w: jobs.Writes) -> None:
