@@ -1250,9 +1250,13 @@ def test_a_retry_after_an_ended_job_answers_409_for_a_late_first_retry_s_job_com
 
 
 @pytest.mark.parametrize(
-    ("when", "at"),
-    [("after_cursor_execute", "AS ours"), ("before_cursor_execute", "pg_advisory_xact_lock(")],
-    ids=["past its FOUND", "before its turn"],
+    ("when", "at", "ended"),
+    [
+        ("after_cursor_execute", "AS ours", False),
+        ("before_cursor_execute", "pg_advisory_xact_lock(", False),
+        ("after_cursor_execute", "AS ours", True),
+    ],
+    ids=["past its FOUND", "before its turn", "past its FOUND, its user disabled"],
 )
 def test_a_first_retry_answers_the_job_with_its_key_once_it_has_its_turn_though_one_after_that_job_is_under_way(
     saver: Saver,
@@ -1263,6 +1267,7 @@ def test_a_first_retry_answers_the_job_with_its_key_once_it_has_its_turn_though_
     contract: Contract,
     when: str,
     at: str,
+    ended: bool,
 ) -> None:
     """Review round 8 F01: with no images job, a first retry is past its FOUND (nothing) when another session's retry,
     reading the same version (the same key), queues its job and commits, and that job runs and ends, the image still
@@ -1270,17 +1275,34 @@ def test_a_first_retry_answers_the_job_with_its_key_once_it_has_its_turn_though_
     has its turn, the job with its key is answered (ADR-071 point 2): 202, the second's receipt, nothing queued. It
     answered 409 before: once it had its turn, AFTER_ANOTHER found the third's job under way after another latest.
     The closing check's C-F01: the first held also just before it takes its turn (TURN), the job with its key looked
-    for only once the turn is had: looked for before the turn (nothing then), it would answer 409 the same way."""
+    for only once the turn is had: looked for before the turn (nothing then), it would answer 409 the same way. The
+    fix unit's round 1 F01: on the first's connection the turn is taken, then the job with its key looked for, once
+    (looked for before the turn as well, and answered when found then, the first held past its FOUND would answer the
+    same, never having taken its turn); and its user disabled as it is held past its FOUND, once it has its turn the
+    credential is looked at again: 401, nothing queued, the job with its key not looked for."""
     _, made = first_retries(saver, site, run)
     again, _ = other_session(saver, live_app, live_db, contract)
     third, _ = other_session(saver, live_app, live_db, contract)
     found, found_on = threading.Event(), threading.Event()
+    dialect = live_app.state.engine.dialect
+    names = {
+        str(resources.TURN.compile(dialect=dialect)): "TURN",
+        str(resources.KEYED.compile(dialect=dialect)): "KEYED",
+    }
+    pids: dict[str, int] = {}
+    ran: list[tuple[int, str]] = []
 
     def pausing(conn: Any, cursor: Any, statement: str, *_: Any) -> None:
         if at in statement and not found.is_set():
+            pids["first"] = cursor.connection.info.backend_pid
             found.set()  # the first's FOUND (nothing), or the first's TURN not yet run
             assert found_on.wait(30)
 
+    def told(conn: Any, cursor: Any, statement: str, *_: Any) -> None:
+        if statement in names:  # every session's: the first's told apart by its backend below
+            ran.append((cursor.connection.info.backend_pid, names[statement]))
+
+    event.listen(live_app.state.engine, "after_cursor_execute", told)
     event.listen(live_app.state.engine, when, pausing)
     try:
         first = Background(lambda: refresh(as_a_browser(saver), made))
@@ -1288,13 +1310,20 @@ def test_a_first_retry_answers_the_job_with_its_key_once_it_has_its_turn_though_
         two = refresh(again, made)  # the same version read, the same key; to its commit
         run(structured=False)  # its job: the image still not there
         last = refresh(third, made)  # after the ended job, to its commit
+        if ended:
+            end(saver, "user")  # the first holds its session's row, not its user's
         found_on.set()
         one = first.finish()
     finally:
         found_on.set()
         event.remove(live_app.state.engine, when, pausing)
-    assert [one.status_code, two.status_code, last.status_code] == [202, 202, 202]
-    assert one.json() == two.json() != last.json()
+        event.remove(live_app.state.engine, "after_cursor_execute", told)
+    assert code(one) == ((401, "unauthenticated") if ended else (202, ""))
+    assert [two.status_code, last.status_code] == [202, 202]
+    assert two.json() != last.json()
+    if not ended:
+        assert one.json() == two.json()
+    assert [name for pid, name in ran if pid == pids["first"]] == (["TURN"] if ended else ["TURN", "KEYED"])
     rows = [(str(job), state, key) for job, state, _, key in jobs_of(saver)]
     assert [(job, state) for job, state, _ in rows] == [
         (two.json()["job_id"], "succeeded"),

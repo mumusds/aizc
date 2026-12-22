@@ -228,7 +228,7 @@ def _images(conn: Connection, p: Any, resource_id: Any) -> schemas.JobReceipt:
         raise ApiError("invalid_state")
     queued = jobs.enqueue_unless_taken(conn, ws, imaging.IMAGES, payload, dedupe_key=key, ingestion_id=save)
     still_signed_in(conn, p)  # the insert may have waited for a transaction with the key, which takes no turn
-    if queued is None:  # taken by a transaction with no turn, committed as the insert waited (a retry's is KEYED's)
+    if queued is None:  # a transaction with no turn took the key since KEYED (a retry's is KEYED's)
         queued = conn.execute(KEYED, {"ws": ws, "key": key}).scalar_one()
     else:
         conn.execute(imaging.LATER, {"ws": ws, "id": resource, "job": queued})
