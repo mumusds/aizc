@@ -1300,3 +1300,32 @@ e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-654532c5
 53116cdb9739ad116dece08d77938519375c441732c0cb58ccfc8eae54ff5770  ../queue-s9/11-td-s11-fix-r4.sh.done
 53bf98b5ebc6ca75c73e2f4c4acc8dc84cafa7c408423d53685e14997b3c3779  ../queue-s9/11-td-s11-fix-r4.log
 ```
+
+## 修复单元的收口复核（2026-12-21）：通过
+
+`reports/runtime/t006s11-fix/review-closing.sh 14070374`：
+- 只审第 3 轮以后的修复差异 `c3dfa24a..14070374`（`404cd223`、`654532c5` 与上一节记录）；
+- 模型 gpt-6.3-astra，推理 xhigh，取自 codex.log；
+- 原始结果在 `reports/runtime/t006s11-fix/review-closing/`，从工作树里的 `codex-review-20261222T040226Z-rclosing.FbKWfk/` 原样复制。
+
+结论 pass：0 高 0 中 0 低，1 条跟进。Codex 的说法：六组参数断言了完整的表格；两种错误的判断顺序，各有两个新加的用例拦住；ADR-072、用例说明与 R3-02 归属的更正，都与代码和提交历史一致；没有新增高、中级问题。
+
+**跟进项**（Codex 原话照录在 review.json）：已有的表格用例仍没有代码里单独一个回车的情形，只认换行符的变异实现能通过它重放的相关用例。与第 3 轮的跟进相同，留待移到第九片定稿以后的审核。
+
+**审核没有核对的**：
+- `reports/runtime` 在它的读取范围之外，原始日志、哈希、3248 个用例与 219 个变异体的结果它没有自己核对；
+- 它没有跑锁定依赖（Python 3.12）下的用例、静态检查与 PostgreSQL 的接口用例；
+- 它的只读内存探针用 Python 3.14.4 与 markdown-it-py 3.0.0（不是锁定的 4.3.0），在 `14070374` 上退出码 0，输出只在它的会话里；六组输入经过 JSON Schema 校验，没有经过 `canonical.checked` 与应用的 Markdown 读取器。
+
+**结论**：第十一片移植的收口复核两条（C-01 高、C-02 低）由本修复单元修好，三轮加收口复核通过，`.ai/state.json` 里第十一片的 BLOCKED 由本提交解除。之后与第十片一起移到第九片定稿 `7180f025` 上，做完整门禁，随 T006 图片与重试、Markdown 导出交付。
+
+原始结果的 SHA-256（`reports/runtime/t006s11-fix/closing-hashes.txt`）：
+
+```
+3f52c29c56771b0fb2c965018fa8eaf282a149a4b25d929a473dac955201579c  review-closing/codex.log
+4f1a80d136272d0108459e5f55adc1698066b146afcb30a6740a4fbb1668ad63  review-closing/meta.txt
+499573f3bb461901b1715d4e1c6efd32a68ad7e774871c58a46b6bf7a46f12fa  review-closing/prompt.md
+99ad176acd826d570b07b51782a4aadcec1404c0b12bbf9691d4a58b30cd37bb  review-closing/review.json
+c3d3480b58f7c50bbe1e748dd3af21c36ed1767b556a4932ba88595baa911880  review-closing.sh
+86ecf7dd28c3d9be22535ea1cf13710dacd8017163c48da8f7d8625578b558d4  review-closing.out
+```
