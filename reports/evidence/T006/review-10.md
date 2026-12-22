@@ -948,3 +948,64 @@ ede2b1de04ca2ea27aedd699f8c8c7a1ff2a6b2dd86160c1631eabdd8281fc7a  review-closing
 555fa37048285fe21eb220a3e3f18263ee3dcfecf53286aa1571b25094d9930b  review-closing.out
 e39d01fbc9d08feedf14972d7be775c1e77d83ca37069c25e3c2dea679b65d61  review-closing.sh
 ```
+
+## 收口复核修复单元（2026-12-21）
+
+所有者 2026-12-19 的指示：核实过的用例缺口与文档错误走限定范围的修复单元，至多 3 轮正式审核加 1 次收口复核，不改名重来，停下就记 BLOCKED。收口复核的 C-F01 是第 8 轮补的用例守不住它所说的规则，连同第 8 轮记录的一处错；C-F02 是 ADR 的错。所以开修复单元：分支 `agent/T006-images-retry-fix`，从收口记录 `24cbd3f7` 开出，审核以 `24cbd3f7` 为基线。生产代码不改：收口复核认为第 8 轮的修复顺序正确。
+
+| 编号 | 修复 |
+|---|---|
+| C-F01 | 第 8 轮 F01 的用例（`test_a_first_retry_answers_the_job_with_its_key_once_it_has_its_turn_though_one_after_that_job_is_under_way`）加一个参数：A 停在取轮到的语句（`pg_advisory_xact_lock(`）执行以前（`before_cursor_execute`）。`KEYED` 若挪到轮到以前，这时已经执行过、什么也没找到。原来停在 `FOUND` 以后的一种照留（参数 `past its FOUND`）。两种都断言：A 回 202，回执与 B 的相同；只有 J（已成功）与 K（排队中）两个任务，K 的键接在 J 后面 |
+| C-F02 | ADR-071 第 2 条：插入时键被占，只能是不取轮到、在这次按整个键找以后才提交的事务，插入等它提交；另一次重试排的任务，在轮到以后按整个键找时就回了。验收补 C-F01 的先后：A 停在取轮到以前时也一样，按整个键找在轮到以后（在轮到以前找、没找到时，轮到以后回 409）。docs/29 照改 |
+
+**提交**：
+- `f414601a`：ADR-071 第 2 条与验收，docs/29，MANIFEST；
+- `632d5c3e`：`tests/security/test_images_retry.py`，C-F01 的参数与用例说明。
+
+**第 8 轮记录的更正**：第 8 轮“变异”一段说“不在这里的：按键找放到轮到以前。轮到期间提交的同键任务在插入时被占（`enqueue_unless_taken`），插入以后的 `KEYED` 照样回它，回执相同”。这个理由只看了轮到期间提交的同键任务。同键任务也可能在挪前的 `KEYED` 以后、轮到以前提交，接在它后面的另一个任务也已排出、还在进行。那样 A 轮到以后先由 `AFTER_ANOTHER` 回 409，走不到插入（收口复核 C-F01）。所以这个变异体应当在里面：本单元的变异脚本加了它（见下）。原文保持原样，以这里为准。
+
+**复现与对照**：生产代码没改，没有修复以前与以后的复现。缺口用变异体对照（`reports/runtime/t006s10-fix/r1-contrast.sh 632d5c3e`，`r1-contrast/contrast.out`）：
+- 变异体“C-F01 the job with this key looked for before the turn”：把 `KEYED` 整段挪到取轮到以前，经 `t006s9-land/apply8.py` 施加。
+- 在收口记录时的用例（`24cbd3f7` 的 `test_images_retry.py`）上，59 个全部通过，跑完复原，树干净。这就是 C-F01 说的缺口。
+- 在 `632d5c3e` 的用例上，它被新参数以断言杀死（`[before its turn]`：`assert [409, 202, 202] == [202, 202, 202]`，A 回 409）。见下面的检查。
+
+**变异**（`reports/runtime/t006s10-fix/mutants-t006s10fix-r1.py`，59 个）：第 8 轮的 58 个照原样，加上面的 C-F01 一个。
+
+**检查**（串行队列任务 `11-ta-s10-fix-r1`，`r1-job.sh 632d5c3e`）：
+- 先跑重试、图片任务与 `refreshResource` 的用例（`r1-after/`）：180 个通过。
+- 再跑 `MUT=mutants-t006s10fix-r1.py check.sh 632d5c3e`（`check-632d5c3e/`，2026-12-21T23:52Z–2026-12-22T01:07Z）：
+  - ruff、ruff format、mypy 通过；全部用例 3120 个通过。
+  - 变异体 59 个全部被断言杀死，每个都跑了重试的全部 60 个用例，跑完工作树干净。
+- 第 8 轮存活、由 `da0f7179` 的用例单独杀死的“port the key's job not answered”，这次在完整检查里也被它以断言杀死（`assert (500, 'internal_error') == (202, '')`）。
+
+**没有核对的**：第九片后续修复合并进来以后的组合。移到第九片定稿 `7180f025` 以后，与第十一片一起再做完整检查。
+
+原始结果的 SHA-256（`reports/runtime/t006s10-fix/r1-hashes.txt`）：
+
+```
+a91daf743b83d9aa2d897617d4d97d11401313bde25ae7be089f0aad323d4b0a  mutants-t006s10fix-r1.py
+786b956a8947017938d508956e287ed82b0607d0d75cda4579802da56c7924f0  r1-job.sh
+475d248c121b2a23612473fea152bd56be1e028c811c1043664d6077d0b0927d  r1-after/after.out
+f0613fe3165781e36313cb3570479149bd20410461480ca20d00613e873f4dab  r1-after/after.result
+0ec8c322e190c961bdf84d05e8827db83c4effe1b739080330657dab24307ee6  r1-after/exits.txt
+578d6122b09fa0789d2a35f5520ae79390b7c8a7eba4c4632e404d5f0fabe68e  r1-contrast.sh
+c0851f734562fbf3cb3663c196d1a47f7a0e0cd8f858a8514f34aaf31b6fda89  r1-contrast/contrast.out
+a4fef1ebca178ed137f146c3041c6e9ddf57b8457d7c189b067134f0805ba310  check.sh
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-632d5c3e.log
+4da870d6a5b3e23a58a0e2fa2241062f2738a01101c3a4176a149439aac1274a  check-632d5c3e/exits.txt
+1e2a3e2494e870c6c9673511106baaea0670f3f2754bba81ff924dc4a504d597  check-632d5c3e/format.out
+90726783bdb6f34ffc8b6c52ecf27acfe6c5050539eb18799a6d54e989a28e2c  check-632d5c3e/format.result
+3386f657eef4df8badede1d5827eda7deec895aa899fea91e08fa9bf89eec1b9  check-632d5c3e/head.txt
+cace184ee5c68e96b16c30e35732b6870c66bf002b2250d4807a96a3848daf50  check-632d5c3e/mutants.log
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-632d5c3e/mutants.out
+9ca8a6378855007eb2e8a086863fe4a221cd90c0804c16760cbf23c48dc959cb  check-632d5c3e/mutants.result
+610c3f8aec7dd5bdcb599052a5d122d72c10c912cff4f281c3166f8dc0e3ff46  check-632d5c3e/mypy.out
+b2b09f5c59caf7613c76b0ef46ce7b43da6e983ee108496feadc60d2fb0598ba  check-632d5c3e/mypy.result
+82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18  check-632d5c3e/ruff.out
+fcc4666fd2d1f9762d4d990ed1d5bff17b10a208753acc967f4bbfaec346c307  check-632d5c3e/ruff.result
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  check-632d5c3e/status-after.txt
+0a366b5ad344857ca2c29eb161635e846fcc83fd602528487d7ddfa29e315d05  check-632d5c3e/tests.out
+686dac21b2f23a33553fb7bce82e630b03b45951829b55c7fc5de06290a411ce  check-632d5c3e/tests.result
+711102ea324d525320ef4c868822e5cad768f9ecbdefe7f088b0924b7c0d66fa  ../queue-s9/11-ta-s10-fix-r1.sh.done
+719bb31862f62107d5df47b42fea053346fa63c4528be3e974557f4b70232825  ../queue-s9/11-ta-s10-fix-r1.log
+```
